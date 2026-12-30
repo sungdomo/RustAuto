@@ -118,7 +118,7 @@ impl SafetyInitStatus {
     }
 }
 
-#[cfg(any(feature = "bringup-ecm-default", feature = "bringup-mpu-default"))]
+#[cfg(any(feature = "bringup-ecm-default", feature = "bringup-mpu-default", test))]
 #[inline(always)]
 const fn encode_safety_init_status(status: SafetyInitStatus) -> u32 {
     SAFETY_INIT_MAGIC | (status as u8 as u32)
@@ -149,10 +149,40 @@ pub fn mpu_init_status() -> SafetyInitStatus {
     decode_safety_init_status(MPU_INIT_STATUS.load(Ordering::Acquire))
 }
 
+/// Reset `ECM_INIT_STATUS` to the magic-tagged [`SafetyInitStatus::NotRun`]
+/// value before running ECM initialization so stale warm-reset values cannot
+/// mislead callers.
+#[cfg(any(feature = "bringup-ecm-default", test))]
+pub(crate) fn reset_ecm_init_status() {
+    ECM_INIT_STATUS.store(
+        encode_safety_init_status(SafetyInitStatus::NotRun),
+        Ordering::Release,
+    );
+}
+
+/// Reset `MPU_INIT_STATUS` to the magic-tagged [`SafetyInitStatus::NotRun`]
+/// value before running MPU initialization so stale warm-reset values cannot
+/// mislead callers.
+#[cfg(any(feature = "bringup-mpu-default", test))]
+pub(crate) fn reset_mpu_init_status() {
+    MPU_INIT_STATUS.store(
+        encode_safety_init_status(SafetyInitStatus::NotRun),
+        Ordering::Release,
+    );
+}
+
 #[cfg(test)]
 pub(crate) fn store_raw_safety_init_word_for_test(ecm_word: u32, mpu_word: u32) {
     ECM_INIT_STATUS.store(ecm_word, Ordering::Release);
     MPU_INIT_STATUS.store(mpu_word, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn load_raw_safety_init_words_for_test() -> (u32, u32) {
+    (
+        ECM_INIT_STATUS.load(Ordering::Acquire),
+        MPU_INIT_STATUS.load(Ordering::Acquire),
+    )
 }
 
 /// Record the outcome of an RH850 safety bring-up step into `cell` and invoke
@@ -301,19 +331,36 @@ pub unsafe extern "C" fn _rustauto_release_secondary_cores() {
 /// Strong Flash startup hook performing opt-in ECM and/or MPU bring-up on PE0.
 ///
 /// Enabled via `bringup-ecm-default`, `bringup-mpu-default`, or `bringup-safety`.
-/// Records outcomes in [`ecm_init_status`] and [`mpu_init_status`] and invokes
-/// `_rustauto_safety_init_failed(error_code)` on error.
+/// Resets each enabled status cell to magic-tagged [`SafetyInitStatus::NotRun`]
+/// on entry, records outcomes in [`ecm_init_status`] and [`mpu_init_status`],
+/// and invokes `_rustauto_safety_init_failed(error_code)` on error.
+///
+/// When `bringup-mpu-default` is enabled, `_rustauto_safety_init` requests the
+/// board's region table from the weak overridable `_rustauto_mpu_board_regions`
+/// hook (which returns `0` by default in `bsp/rh850-u2x/start.s`). At least one
+/// valid enabled region must be configured before `MPM.MPE` is enabled;
+/// otherwise `MPU_INIT_STATUS` is set to [`SafetyInitStatus::InvalidConfig`],
+/// the MPU remains disabled, and `_rustauto_safety_init_failed` is invoked.
 ///
 /// # Safety
 /// Invoked automatically by `bsp/rh850-u2x/start.s` on PE0 after Cluster RAM
 /// ECC zeroing and shared RAM initialization, and before `.init_array` and
-/// secondary PE release.
+/// secondary PE release. Any strong `_rustauto_mpu_board_regions` override must
+/// return a count `<= mpu::MAX_CHANNELS` and write a valid pointer to at least
+/// that many [`crate::mpu::MpuRegion`] entries into `out_ptr`.
 #[cfg(any(feature = "bringup-ecm-default", feature = "bringup-mpu-default"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _rustauto_safety_init() {
     unsafe extern "C" {
         fn _rustauto_safety_init_failed(error_code: u32);
+        #[cfg(feature = "bringup-mpu-default")]
+        fn _rustauto_mpu_board_regions(out_ptr: *mut *const crate::mpu::MpuRegion) -> usize;
     }
+
+    #[cfg(feature = "bringup-ecm-default")]
+    reset_ecm_init_status();
+    #[cfg(feature = "bringup-mpu-default")]
+    reset_mpu_init_status();
 
     #[cfg(feature = "bringup-ecm-default")]
     {
@@ -330,13 +377,48 @@ pub unsafe extern "C" fn _rustauto_safety_init() {
 
     #[cfg(feature = "bringup-mpu-default")]
     {
-        unsafe {
-            crate::mpu::enable(false);
-        }
-        record_safety_init_status(
-            &MPU_INIT_STATUS,
-            SafetyInitStatus::Ok,
-            _rustauto_safety_init_failed,
-        );
+        let mut regions_ptr: *const crate::mpu::MpuRegion = core::ptr::null();
+        let count = unsafe { _rustauto_mpu_board_regions(&raw mut regions_ptr) };
+
+        let status =
+            if count == 0 || regions_ptr.is_null() || count > usize::from(crate::mpu::MAX_CHANNELS)
+            {
+                SafetyInitStatus::InvalidConfig
+            } else {
+                let regions = unsafe { core::slice::from_raw_parts(regions_ptr, count) };
+                let mut valid = true;
+                let mut enabled_count = 0usize;
+                for region in regions {
+                    if region.validate().is_err() {
+                        valid = false;
+                        break;
+                    }
+                    if region.attributes.enabled {
+                        enabled_count += 1;
+                    }
+                }
+
+                if !valid || enabled_count == 0 {
+                    SafetyInitStatus::InvalidConfig
+                } else {
+                    let mut configured = true;
+                    for (channel, region) in regions.iter().enumerate() {
+                        if unsafe { crate::mpu::configure_region(channel as u8, region) }.is_err() {
+                            configured = false;
+                            break;
+                        }
+                    }
+                    if configured {
+                        unsafe {
+                            crate::mpu::enable(false);
+                        }
+                        SafetyInitStatus::Ok
+                    } else {
+                        SafetyInitStatus::InvalidConfig
+                    }
+                }
+            };
+
+        record_safety_init_status(&MPU_INIT_STATUS, status, _rustauto_safety_init_failed);
     }
 }

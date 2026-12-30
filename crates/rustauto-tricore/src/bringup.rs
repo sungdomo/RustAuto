@@ -176,11 +176,53 @@ pub fn cache_init_status() -> SafetyInitStatus {
     decode_safety_init_status(CACHE_INIT_STATUS.load(Ordering::Acquire))
 }
 
+/// Reset `SRAM_ECC_INIT_STATUS` to the magic-tagged [`SafetyInitStatus::NotRun`]
+/// value before running SRAM ECC initialization so stale warm-reset values
+/// cannot mislead callers.
+#[cfg(any(feature = "bringup-sram-ecc", test))]
+pub(crate) fn reset_sram_ecc_init_status() {
+    SRAM_ECC_INIT_STATUS.store(
+        encode_safety_init_status(SafetyInitStatus::NotRun),
+        Ordering::Release,
+    );
+}
+
+/// Reset `MBIST_INIT_STATUS` to the magic-tagged [`SafetyInitStatus::NotRun`]
+/// value before running MBIST initialization so stale warm-reset values cannot
+/// mislead callers.
+#[cfg(any(feature = "bringup-mbist", test))]
+pub(crate) fn reset_mbist_init_status() {
+    MBIST_INIT_STATUS.store(
+        encode_safety_init_status(SafetyInitStatus::NotRun),
+        Ordering::Release,
+    );
+}
+
+/// Reset `CACHE_INIT_STATUS` to the magic-tagged [`SafetyInitStatus::NotRun`]
+/// value before running cache initialization so stale warm-reset values cannot
+/// mislead callers.
+#[cfg(any(feature = "bringup-cache-default", test))]
+pub(crate) fn reset_cache_init_status() {
+    CACHE_INIT_STATUS.store(
+        encode_safety_init_status(SafetyInitStatus::NotRun),
+        Ordering::Release,
+    );
+}
+
 #[cfg(test)]
 pub(crate) fn store_raw_safety_init_words_for_test(ecc: u32, mbist: u32, cache: u32) {
     SRAM_ECC_INIT_STATUS.store(ecc, Ordering::Release);
     MBIST_INIT_STATUS.store(mbist, Ordering::Release);
     CACHE_INIT_STATUS.store(cache, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn load_raw_safety_init_words_for_test() -> (u32, u32, u32) {
+    (
+        SRAM_ECC_INIT_STATUS.load(Ordering::Acquire),
+        MBIST_INIT_STATUS.load(Ordering::Acquire),
+        CACHE_INIT_STATUS.load(Ordering::Acquire),
+    )
 }
 
 /// Record the outcome of an MTU-backed safety bring-up step into `cell` and
@@ -413,6 +455,8 @@ pub unsafe extern "C" fn _rustauto_sram_ecc_init() {
         fn _rustauto_safety_bringup_failed(error_code: u32);
     }
 
+    reset_sram_ecc_init_status();
+
     #[cfg(target_feature = "tc18")]
     let res = unsafe { crate::mtu::tc4xx::init_core0_srams_ecc(crate::mtu::DEFAULT_TIMEOUT_LOOPS) };
     #[cfg(not(target_feature = "tc18"))]
@@ -437,6 +481,8 @@ pub unsafe extern "C" fn _rustauto_mbist_init() {
     unsafe extern "C" {
         fn _rustauto_safety_bringup_failed(error_code: u32);
     }
+
+    reset_mbist_init_status();
 
     #[cfg(target_feature = "tc18")]
     let res = unsafe {
@@ -493,6 +539,8 @@ pub unsafe extern "C" fn _rustauto_mbist_init() {
 #[cfg(feature = "bringup-cache-default")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _rustauto_cache_init() {
+    reset_cache_init_status();
+
     unsafe {
         crate::cache::configure(&crate::cache::CacheConfig::DEFAULT_ENABLED);
     }
