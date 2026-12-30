@@ -17,3 +17,4 @@ name = "rustauto-up"
 path = "src/bin/rustauto-up.rs"
 
 [dependencies]
+rustauto-elf = { path = "../rustauto-elf" }

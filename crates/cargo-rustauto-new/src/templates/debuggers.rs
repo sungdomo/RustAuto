@@ -1,0 +1,510 @@
+use super::*;
+use crate::ResolvedAssets;
+use rustauto_targets::catalog::CatalogTarget;
+
+pub fn render_debug_cmm(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+) -> String {
+    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let default_elf = default_debug_elf(project_name, target, template);
+    let entry_sym = profile.entry_symbol;
+    let banner = profile.t32_banner;
+    let trap_bp_blocks = trap_breakpoints(target)
+        .iter()
+        .map(|sym| format!("IF sYmbol.EXIST({sym})\n(\n  Break.Set {sym} /Program\n)"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sfr_hint = sfr_peripherals(target).join(", ");
+
+    format!(
+        r#"; =============================================================================
+; RustAuto Lauterbach TRACE32 Script — {banner} ({project_name})
+; =============================================================================
+; Usage:
+;   DO debug.cmm [path/to/firmware.elf] [{t32_cpu}] [ram|flash]
+;
+; Target: {triple} (board: {board})
+; Starter SFR peripherals: {sfr_hint}
+; =============================================================================
+
+ENTRY &elf &cpu &mode
+
+IF "&elf"==""
+(
+  &elf="{default_elf}"
+)
+IF "&cpu"==""
+(
+  &cpu="{t32_cpu}"
+)
+IF "&mode"==""
+(
+  &mode="{t32_mode}"
+)
+
+RESet
+SYStem.CPU &cpu
+SYStem.Up
+
+IF STRing.LoWeR("&mode")=="flash"
+(
+  FLASH.ReProgram ALL /Erase
+  Data.LOAD.Elf "&elf"
+  FLASH.ReProgram off
+  SYStem.RESetTarget
+)
+ELSE
+(
+  Data.LOAD.Elf "&elf"
+)
+
+IF sYmbol.EXIST({entry_sym})
+(
+  Break.Set {entry_sym} /Program
+)
+IF sYmbol.EXIST(_halt)
+(
+  Break.Set _halt /Program
+)
+{trap_bp_blocks}
+
+; Starter source, register, SFR peripheral, call stack, and trace views
+WinCLEAR
+WinPOS 0% 0% 55% 60%
+List.auto
+WinPOS 55% 0% 45% 35%
+Register.view /SpotLight
+WinPOS 55% 35% 45% 25%
+PER.view
+WinPOS 0% 60% 55% 40%
+Frame.view /Locals /Caller
+WinPOS 55% 60% 45% 40%
+Trace.List
+
+ENDDO
+"#,
+        t32_cpu = profile.device_name,
+        t32_mode = profile.t32_default_mode,
+        triple = target.triple,
+        board = board.as_str(),
+    )
+}
+
+pub fn render_gdbinit(
+    project_name: &str,
+    target: &CatalogTarget,
+    template: TemplateKind,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+) -> String {
+    let profile = DebuggerProfile::resolve(target, target.default_cpu, template, board);
+    let entry_sym = profile.entry_symbol;
+    let arch_title = match target.cpu_profile {
+        CpuProfile::Tc162 => "TriCore TC1.6.2",
+        CpuProfile::Tc18 => "TriCore TC1.8",
+        CpuProfile::G3m | CpuProfile::G4mh => "RH850",
+    };
+    let (reg_cmd, reg_doc, tc18_init) = match target.arch {
+        Architecture::TriCore => (
+            "info registers d2 d14 d15 a0 a1 a8 a9 a10 a11 pc psw pcxi fcx lcx",
+            "Inspect TriCore return register (d2), trap class/TIN (d14/d15), SDA bases (a0/a1/a8/a9), stack (a10), return addr (a11), and CSA state.",
+            if target.cpu_profile == CpuProfile::Tc18 {
+                "set $rustauto_tc18 = 1\n"
+            } else {
+                "set $rustauto_tc18 = 0\n"
+            },
+        ),
+        Architecture::Rh850 => (
+            "info registers r3 r4 r5 r10 r30 r31 pc psw eiic feic eipc fepc",
+            "Inspect RH850 stack (r3/sp), gp (r4), tp (r5), return/vector ID (r10), ep (r30), lp (r31), pc, psw, and exception cause/PC registers (eiic, feic, eipc, fepc).",
+            "",
+        ),
+    };
+    let trap_bps = trap_breakpoints(target)
+        .iter()
+        .map(|sym| format!("break {sym}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let gdb_helper = escape_quoted(&resolved_gdb_helper_path(assets));
+
+    format!(
+        r#"# RustAuto GDB Init — {project_name} ({triple}, board: {board})
+set pagination off
+set confirm off
+set print pretty on
+set disassemble-next-line auto
+{tc18_init}
+target remote localhost:{port}
+
+break {entry_sym}
+break _halt
+{trap_bps}
+
+define rustauto-regs
+  printf "=== {arch_title} Key Registers ===\n"
+  {reg_cmd}
+end
+document rustauto-regs
+{reg_doc}
+end
+
+# Load RustAuto Python GDB decoders (rustauto-csa, rustauto-trap, rustauto-exc, rustauto-watch).
+# If gdb-multiarch is built without Python support, GDB prints a warning below while
+# rustauto-regs and the default breakpoints above remain active.
+python
+import os
+_helper = "{gdb_helper}"
+if os.path.isfile(_helper):
+    with open(_helper, "rb") as _fh:
+        exec(compile(_fh.read(), _helper, "exec"), globals())
+else:
+    print("WARNING: RustAuto GDB Python helper not found at " + _helper + " (rustauto-regs remains available)")
+end
+"#,
+        triple = target.triple,
+        board = board.as_str(),
+        port = profile.gdb_port,
+    )
+}
+
+pub fn render_pls_ude_wsx(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+) -> String {
+    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let default_elf = default_debug_elf(project_name, target, template);
+    let entry_sym = profile.entry_symbol;
+    let arch_name = profile.arch_label;
+    let device_name = profile.device_name;
+    let core_name = profile.ude_core;
+    let interface_hint = profile.ude_interface;
+    let trap_bps_xml = trap_breakpoints(target)
+        .iter()
+        .map(|sym| format!("    <Breakpoint Symbol=\"{sym}\" Enabled=\"true\" />"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sfr_views_xml = sfr_peripherals(target)
+        .iter()
+        .map(|periph| format!("    <SFRView Peripheral=\"{periph}\" OpenOnStart=\"true\" />"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let svd_xml = escape_xml(&resolved_svd_path(target, assets));
+    let trace_iface = trace_interface(target);
+
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<!--
+  RustAuto PLS UDE Starter Workspace — {project_comment}
+  Target: {triple_comment} (cpu: {cpu_comment}, board: {board_str})
+  Open in PLS UDE, select your hardware target interface ({interface_hint}),
+  and load the compiled ELF image to debug with full DWARF symbols.
+-->
+<UDEWorkspace version="1.0">
+  <Project Name="{project_xml}" TargetTriple="{triple_xml}" BoardMode="{board_str}" />
+  <Target>
+    <Architecture>{arch_name}</Architecture>
+    <Device>{device_name}</Device>
+    <CpuProfile>{cpu_xml}</CpuProfile>
+    <Core>{core_name}</Core>
+    <Interface>{interface_hint}</Interface>
+  </Target>
+  <Program>
+    <BinaryPath>{elf_xml}</BinaryPath>
+    <LoadSymbols>true</LoadSymbols>
+    <ResetOnConnect>true</ResetOnConnect>
+  </Program>
+  <Breakpoints>
+    <Breakpoint Symbol="{entry_sym}" Enabled="true" />
+    <Breakpoint Symbol="_halt" Enabled="true" />
+{trap_bps_xml}
+  </Breakpoints>
+  <Peripherals>
+    <SVDFile>{svd_xml}</SVDFile>
+{sfr_views_xml}
+  </Peripherals>
+  <Trace>
+    <Enabled>true</Enabled>
+    <Interface>{trace_iface}</Interface>
+    <OpenTraceWindow>true</OpenTraceWindow>
+  </Trace>
+</UDEWorkspace>
+"#,
+        project_comment = sanitize_xml_comment(project_name),
+        triple_comment = sanitize_xml_comment(target.triple),
+        cpu_comment = sanitize_xml_comment(cpu),
+        board_str = board.as_str(),
+        project_xml = escape_xml(project_name),
+        triple_xml = escape_xml(target.triple),
+        cpu_xml = escape_xml(cpu),
+        elf_xml = escape_xml(&default_elf),
+    )
+}
+
+pub fn render_winidea_xjrf(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+) -> String {
+    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let default_elf = default_debug_elf(project_name, target, template);
+    let entry_sym = profile.entry_symbol;
+    let arch_name = profile.arch_label;
+    let device_name = profile.device_name;
+    let core_name = profile.winidea_core;
+    let trap_bps_xml = trap_breakpoints(target)
+        .iter()
+        .map(|sym| format!("        <Breakpoint Symbol=\"{sym}\" Enabled=\"true\" />"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sfr_views_xml = sfr_peripherals(target)
+        .iter()
+        .map(|periph| format!("        <SFRView Peripheral=\"{periph}\" OpenOnStart=\"true\" />"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let svd_xml = escape_xml(&resolved_svd_path(target, assets));
+    let trace_iface = trace_interface(target);
+
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<!--
+  RustAuto TASKING winIDEA Starter Workspace — {project_comment}
+  Target: {triple_comment} (cpu: {cpu_comment}, board: {board_str})
+  Open in TASKING winIDEA (iC7mini / BlueBox) to download and debug the ELF image.
+-->
+<Root>
+  <Options>
+    <Project Name="{project_xml}" TargetTriple="{triple_xml}" BoardMode="{board_str}" />
+    <Hardware>
+      <Emulator>iC7mini</Emulator>
+      <Architecture>{arch_name}</Architecture>
+      <Device>{device_name}</Device>
+      <SubCPU>{device_name}</SubCPU>
+      <Core>{core_name}</Core>
+      <CpuProfile>{cpu_xml}</CpuProfile>
+    </Hardware>
+    <Debug>
+      <DownloadFiles>
+        <File Path="{elf_xml}" Format="ELF" LoadCode="true" LoadSymbols="true" />
+      </DownloadFiles>
+      <Breakpoints>
+        <Breakpoint Symbol="{entry_sym}" Enabled="true" />
+        <Breakpoint Symbol="_halt" Enabled="true" />
+{trap_bps_xml}
+      </Breakpoints>
+      <SFRViews>
+        <SVDFile>{svd_xml}</SVDFile>
+{sfr_views_xml}
+      </SFRViews>
+      <Trace>
+        <Enabled>true</Enabled>
+        <Interface>{trace_iface}</Interface>
+        <OpenAnalyzerWindow>true</OpenAnalyzerWindow>
+      </Trace>
+    </Debug>
+  </Options>
+</Root>
+"#,
+        project_comment = sanitize_xml_comment(project_name),
+        triple_comment = sanitize_xml_comment(target.triple),
+        cpu_comment = sanitize_xml_comment(cpu),
+        board_str = board.as_str(),
+        project_xml = escape_xml(project_name),
+        triple_xml = escape_xml(target.triple),
+        cpu_xml = escape_xml(cpu),
+        elf_xml = escape_xml(&default_elf),
+    )
+}
+
+pub fn render_csplus_mtpj(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+) -> String {
+    let default_elf = if template == TemplateKind::CmakeCpp {
+        format!("build/{project_name}.elf")
+    } else {
+        format!("target/{}/debug/{project_name}", target.triple)
+    };
+    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
+        "main"
+    } else {
+        "rust_main"
+    };
+    let (device_id, core_name) = match target.cpu_profile {
+        CpuProfile::G3m => ("R7F701587", "PE1"),
+        _ => ("R7F702544", "PE0"),
+    };
+    let debug_tool = if board == BoardMode::Iss {
+        "RH850 Simulator (ISS)"
+    } else {
+        "RH850 E2 Emulator"
+    };
+
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<!--
+  RustAuto Renesas CS+ Starter Project — {project_comment}
+  Target: {triple_comment} (cpu: {cpu_comment}, device: {device_id}, board: {board_str})
+  Open in Renesas CS+ for CC (with RH850 ISS or E2 Emulator) and run debug_csplus.py
+  or download {elf_comment} to debug with full DWARF symbols.
+-->
+<MicomToolCommonProjectFile Version="1.00">
+  <CreatorType Name="CubeSuite+" Version="V8.11.00" />
+  <Project Name="{project_xml}" TargetTriple="{triple_xml}" BoardMode="{board_str}">
+    <Device>{device_id}</Device>
+    <CpuCore>{core_name}</CpuCore>
+    <CpuProfile>{cpu_xml}</CpuProfile>
+    <DebugTool>{debug_tool}</DebugTool>
+    <DownloadFiles>
+      <File Path="{elf_xml}" Format="ELF" LoadCode="true" LoadSymbols="true" />
+    </DownloadFiles>
+    <Breakpoints>
+      <Breakpoint Symbol="{entry_sym}" Enabled="true" />
+      <Breakpoint Symbol="_halt" Enabled="true" />
+    </Breakpoints>
+  </Project>
+</MicomToolCommonProjectFile>
+"#,
+        project_comment = sanitize_xml_comment(project_name),
+        triple_comment = sanitize_xml_comment(target.triple),
+        cpu_comment = sanitize_xml_comment(cpu),
+        elf_comment = sanitize_xml_comment(&default_elf),
+        board_str = board.as_str(),
+        project_xml = escape_xml(project_name),
+        triple_xml = escape_xml(target.triple),
+        cpu_xml = escape_xml(cpu),
+        elf_xml = escape_xml(&default_elf),
+    )
+}
+
+pub fn render_csplus_debug_py(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+) -> String {
+    let default_elf = if template == TemplateKind::CmakeCpp {
+        format!("build/{project_name}.elf")
+    } else {
+        format!("target/{}/debug/{project_name}", target.triple)
+    };
+    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
+        "main"
+    } else {
+        "rust_main"
+    };
+    let device_id = match target.cpu_profile {
+        CpuProfile::G3m => "R7F701587",
+        _ => "R7F702544",
+    };
+    let tool_mode = if board == BoardMode::Iss {
+        "Simulator"
+    } else {
+        "E2"
+    };
+
+    format!(
+        r#"# RustAuto Renesas CS+ Python Debug Script — {project_comment}
+# Target: {triple_comment} (cpu: {cpu_comment}, device: {device_id}, board: {board_str})
+# Run inside CS+ Python Console (or CubeSuite+.exe /ps debug_csplus.py).
+
+ELF_PATH = "{elf_escaped}"
+DEVICE_ID = "{device_id}"
+DEBUG_TOOL = "{tool_mode}"
+ENTRY_SYMBOL = "{entry_sym}"
+HALT_SYMBOL = "_halt"
+
+
+def run_session():
+    debugger.Connect()
+    debugger.Download.LoadModule(ELF_PATH, DownloadOption.All)
+    debugger.Breakpoint.Set(ENTRY_SYMBOL)
+    debugger.Breakpoint.Set(HALT_SYMBOL)
+    debugger.Reset()
+    debugger.Go()
+    for reg in ("r3", "r4", "r5", "r10", "r30", "r31", "pc", "psw"):
+        print("{{}} = 0x{{:08X}}".format(reg, debugger.Register.GetValue(reg)))
+
+
+if __name__ == "__main__":
+    run_session()
+"#,
+        project_comment = sanitize_comment(project_name),
+        triple_comment = sanitize_comment(target.triple),
+        cpu_comment = sanitize_comment(cpu),
+        board_str = board.as_str(),
+        elf_escaped = escape_quoted(&default_elf),
+    )
+}
+
+pub fn render_e2studio_launch(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+) -> String {
+    let default_elf = if template == TemplateKind::CmakeCpp {
+        format!("build/{project_name}.elf")
+    } else {
+        format!("target/{}/debug/{project_name}", target.triple)
+    };
+    let entry_sym = if target.os == "rustauto" || template == TemplateKind::CmakeCpp {
+        "main"
+    } else {
+        "rust_main"
+    };
+    let device_id = match target.cpu_profile {
+        CpuProfile::G3m => "R7F701587",
+        _ => "R7F702544",
+    };
+    let gdb_server_target = if board == BoardMode::Iss {
+        "SIMULATOR"
+    } else {
+        "E2"
+    };
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!--
+  RustAuto Renesas e2 studio Launch Configuration — {project_comment}
+  Target: {triple_comment} (cpu: {cpu_comment}, device: {device_id}, board: {board_str})
+  Import into Renesas e2 studio (Run -> Debug Configurations -> Renesas GDB Hardware Debugging).
+-->
+<launchConfiguration type="com.renesas.cdt.launch.dsf.gdbremote.launchConfigurationType">
+    <stringAttribute key="com.renesas.cdt.core.targetDevice" value="{device_id}"/>
+    <stringAttribute key="com.renesas.cdt.core.targetFamily" value="RH850"/>
+    <stringAttribute key="com.renesas.cdt.core.cpuProfile" value="{cpu_xml}"/>
+    <stringAttribute key="com.renesas.cdt.core.debugTarget" value="{gdb_server_target}"/>
+    <stringAttribute key="org.eclipse.cdt.launch.PROGRAM_NAME" value="{elf_xml}"/>
+    <stringAttribute key="org.eclipse.cdt.launch.PROJECT_ATTR" value="{project_xml}"/>
+    <booleanAttribute key="org.eclipse.cdt.debug.gdbjtag.core.setStopAt" value="true"/>
+    <stringAttribute key="org.eclipse.cdt.debug.gdbjtag.core.stopAt" value="{entry_sym}"/>
+    <stringAttribute key="org.eclipse.cdt.debug.gdbjtag.core.initCommands" value="break {entry_sym}&#10;break _halt"/>
+    <stringAttribute key="org.eclipse.cdt.debug.gdbjtag.core.ipAddress" value="localhost"/>
+    <intAttribute key="org.eclipse.cdt.debug.gdbjtag.core.portNumber" value="61234"/>
+</launchConfiguration>
+"#,
+        project_comment = sanitize_xml_comment(project_name),
+        triple_comment = sanitize_xml_comment(target.triple),
+        cpu_comment = sanitize_xml_comment(cpu),
+        board_str = board.as_str(),
+        cpu_xml = escape_xml(cpu),
+        elf_xml = escape_xml(&default_elf),
+        project_xml = escape_xml(project_name),
+    )
+}

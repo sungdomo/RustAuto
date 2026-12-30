@@ -1,5 +1,10 @@
-use rustauto_targets::Architecture;
 use std::ops::ControlFlow;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Architecture {
+    TriCore,
+    Rh850,
+}
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -146,7 +151,7 @@ pub fn read_cstr(strtab: &[u8], off: usize) -> String {
     String::from_utf8_lossy(read_cstr_bytes(strtab, off)).into_owned()
 }
 
-pub fn parse_elf32(bytes: &[u8]) -> Result<(Elf32Header, Vec<Elf32Phdr>), String> {
+pub fn parse_elf32_header(bytes: &[u8]) -> Result<Elf32Header, String> {
     if bytes.len() < 52 {
         return Err(format!("ELF buffer too small: {} bytes", bytes.len()));
     }
@@ -182,6 +187,11 @@ pub fn parse_elf32(bytes: &[u8]) -> Result<(Elf32Header, Vec<Elf32Phdr>), String
     if hdr.e_ehsize != 52 {
         return Err(format!("unexpected e_ehsize: {}", hdr.e_ehsize));
     }
+    Ok(hdr)
+}
+
+pub fn parse_elf32(bytes: &[u8]) -> Result<(Elf32Header, Vec<Elf32Phdr>), String> {
+    let hdr = parse_elf32_header(bytes)?;
 
     let mut phdrs = Vec::new();
     if hdr.e_phnum > 0 {

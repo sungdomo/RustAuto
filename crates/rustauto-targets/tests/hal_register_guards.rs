@@ -1,16 +1,9 @@
+mod common;
+
+use common::repo_root;
 use rustauto_targets::temp_fs::PrivateTempDir;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::Command;
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates dir")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
-}
 
 fn has_clippy_driver() -> bool {
     Command::new("clippy-driver")

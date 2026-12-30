@@ -32,9 +32,6 @@ version = "0.1.0"
 [[package]]
 name = "rustauto-elf"
 version = "0.1.0"
-dependencies = [
- "rustauto-targets",
-]
 
 [[package]]
 name = "rustauto-image"
@@ -70,3 +67,6 @@ dependencies = [
 [[package]]
 name = "rustauto-targets"
 version = "0.1.0"
+dependencies = [
+ "rustauto-elf",
+]

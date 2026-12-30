@@ -1,0 +1,399 @@
+use super::*;
+use crate::ResolvedAssets;
+use rustauto_targets::Architecture;
+use rustauto_targets::catalog::CatalogTarget;
+use std::path::Path;
+
+pub fn render_clang_tidy() -> &'static str {
+    r#"# Starter RustAuto automotive safety clang-tidy configuration.
+# Derived from cmake/clang-tidy/cpp17-automotive.clang-tidy (clang-tidy
+# automatically scopes C++-only checks to C++ translation units).
+---
+Checks: >
+  -*,
+  cert-*,
+  bugprone-*,
+  clang-analyzer-*,
+  cppcoreguidelines-*,
+  hicpp-*,
+  -clang-analyzer-osx.*,
+  -clang-analyzer-fuchsia.*,
+  -clang-analyzer-webkit.*,
+  -clang-analyzer-optin.osx.*,
+  -clang-analyzer-optin.mpi.*,
+  -clang-analyzer-optin.performance.GCDAntipattern,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-reserved-identifier,
+  -cert-dcl37-c,
+  -cert-dcl51-cpp,
+  -cppcoreguidelines-avoid-c-arrays,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -cppcoreguidelines-avoid-non-const-global-variables,
+  -cppcoreguidelines-macro-usage,
+  -cppcoreguidelines-owning-memory,
+  -cppcoreguidelines-pro-bounds-array-to-pointer-decay,
+  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
+  -cppcoreguidelines-pro-type-reinterpret-cast,
+  -cppcoreguidelines-pro-type-vararg,
+  -hicpp-avoid-c-arrays,
+  -hicpp-braces-around-statements,
+  -hicpp-no-array-decay,
+  -hicpp-no-assembler,
+  -hicpp-uppercase-literal-suffix,
+  -hicpp-vararg
+WarningsAsErrors: '*'
+SystemHeaders: false
+FormatStyle: none
+...
+"#
+}
+
+pub(super) fn path_str(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+pub fn sanitize_cmake_ident(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for (idx, ch) in name.chars().enumerate() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if idx == 0 && ch.is_ascii_digit() {
+                out.push('_');
+            }
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "rustauto_app".to_string()
+    } else {
+        out
+    }
+}
+
+pub fn render_cargo_toml(
+    package_name: &str,
+    template: TemplateKind,
+    target: &CatalogTarget,
+    rustauto_cc_path: Option<&Path>,
+    rustauto_bmhd_path: Option<&Path>,
+) -> String {
+    let is_std = target.os == "rustauto";
+    let mut out = format!(
+        "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        escape_quoted(package_name)
+    );
+
+    if let Some(bmhd_path) = rustauto_bmhd_path {
+        out.push_str(&format!(
+            "\n[dependencies]\nrustauto-bmhd = {{ path = \"{}\" }}\n",
+            escape_quoted(&path_str(bmhd_path))
+        ));
+    }
+
+    if template == TemplateKind::CFfi
+        && let Some(cc_path) = rustauto_cc_path
+    {
+        out.push_str(&format!(
+            "\n[build-dependencies]\nrustauto-cc = {{ path = \"{}\" }}\n",
+            escape_quoted(&path_str(cc_path))
+        ));
+    }
+
+    if is_std {
+        out.push_str(
+            "\n[profile.dev]\npanic = \"unwind\"\n\n[profile.release]\nopt-level = \"z\"\npanic = \"unwind\"\nlto = \"fat\"\n",
+        );
+    } else {
+        let opt = if template == TemplateKind::CFfi {
+            "2"
+        } else {
+            "\"z\""
+        };
+        out.push_str(&format!(
+            "\n[profile.dev]\npanic = \"abort\"\n\n[profile.release]\nopt-level = {opt}\npanic = \"abort\"\nlto = false\noverflow-checks = true\n\n[lints.clippy]\npanic = \"deny\"\nunwrap_used = \"deny\"\nexpect_used = \"deny\"\nindexing_slicing = \"deny\"\nundocumented_unsafe_blocks = \"deny\"\n"
+        ));
+    }
+
+    out
+}
+
+pub fn render_rust_toolchain_toml(rustup_toolchain: &str) -> String {
+    format!(
+        "[toolchain]\nchannel = \"{}\"\n",
+        escape_quoted(rustup_toolchain)
+    )
+}
+
+pub fn render_cargo_config(
+    target: &CatalogTarget,
+    cpu: &str,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+) -> String {
+    let bsp = select_bsp(target, cpu, board);
+    let is_std = target.os == "rustauto";
+    let mut out = format!(
+        "[build]\ntarget = \"{}\"\n\n[target.{}]\n",
+        target.triple, target.triple
+    );
+
+    if board == BoardMode::Qemu && target.arch == Architecture::TriCore {
+        out.push_str(&format!("runner = \"rustauto-runner --cpu {cpu}\"\n"));
+    } else if board == BoardMode::Iss && target.arch == Architecture::Rh850 {
+        out.push_str(&format!(
+            "runner = \"rustauto-runner --backend renesas-iss --cpu {cpu}\"\n"
+        ));
+    }
+
+    if is_std {
+        if bsp.needs_custom_link {
+            let ld_path = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.linker_script);
+            out.push_str(&format!(
+                "# Custom {} linker script override (sysroot crt0/libc/libunwind linked automatically)\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n]\n",
+                board.as_str(),
+                escape_quoted(&path_str(&ld_path))
+            ));
+        } else {
+            out.push_str(
+                "# *-unknown-rustauto-eabi links sysroot crt0.o, libc/libm/libunwind, and default.ld automatically.\n",
+            );
+        }
+    } else if bsp.needs_custom_link {
+        let ld_path = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.linker_script);
+        let start_path = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.start_asm);
+        out.push_str(&format!(
+            "# {} board mode: links {} and startup assembled from {} via build.rs\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n  \"-Z\", \"emit-stack-sizes\",\n  \"--remap-path-prefix=.=/src\",\n]\n",
+            board.as_str(),
+            bsp.linker_script,
+            sanitize_comment(&path_str(&start_path)),
+            escape_quoted(&path_str(&ld_path))
+        ));
+    } else {
+        out.push_str(
+            "rustflags = [\n  \"-C\", \"link-arg=-Tdefault.ld\",\n  \"-C\", \"link-arg=-l:start.o\",\n  \"-Z\", \"emit-stack-sizes\",\n  \"--remap-path-prefix=.=/src\",\n]\n",
+        );
+    }
+
+    out
+}
+
+pub(crate) fn resolve_bsp_root(bsp_dir: &Path) -> Result<&Path, String> {
+    if bsp_dir.as_os_str().is_empty() {
+        return Err("invalid resolved bsp_dir: path is empty".to_string());
+    }
+    match bsp_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => Ok(parent),
+        Some(_) => Ok(Path::new(".")),
+        None => Err(format!(
+            "invalid resolved bsp_dir '{}': cannot determine parent directory",
+            bsp_dir.display()
+        )),
+    }
+}
+
+pub(super) struct BspAssemblySnippets {
+    locate_fn: String,
+    assemble_block: String,
+}
+
+pub(super) fn render_bsp_assembly_snippets(
+    target: &CatalogTarget,
+    cpu: &str,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+) -> BspAssemblySnippets {
+    let bsp = select_bsp(target, cpu, board);
+    let start_s = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.start_asm);
+    let bsp_root = resolve_bsp_root(&assets.bsp_dir).unwrap_or(Path::new("."));
+    let bsp_common = assets.bsp_dir.join("common");
+    let prefix_bin = assets.prefix_dir.join("bin");
+    let ccrh_flag = if target.abi == "ccrh" {
+        "    cmd.arg(\"-defsym=RH850_CCRH=1\");\n"
+    } else {
+        ""
+    };
+
+    let locate_fn = format!(
+        r#"fn locate_llvm_mc() -> PathBuf {{
+    if let Ok(explicit) = env::var("LLVM_MC")
+        && !explicit.is_empty()
+    {{
+        return PathBuf::from(explicit);
+    }}
+    if let Ok(tc_dir) = env::var("RUSTAUTO_TOOLCHAIN_DIR")
+        && !tc_dir.is_empty()
+    {{
+        let candidate = PathBuf::from(tc_dir).join("bin").join("llvm-mc");
+        if candidate.is_file() {{
+            return candidate;
+        }}
+    }}
+    if let Ok(rustc) = env::var("RUSTC")
+        && let Some(bin_dir) = PathBuf::from(rustc).parent()
+    {{
+        let candidate = bin_dir.join("llvm-mc");
+        if candidate.is_file() {{
+            return candidate;
+        }}
+    }}
+    let staged = PathBuf::from("{prefix_bin}").join("llvm-mc");
+    if staged.is_file() {{
+        return staged;
+    }}
+    PathBuf::from("llvm-mc")
+}}"#,
+        prefix_bin = escape_rust_string(&path_str(&prefix_bin)),
+    );
+
+    let assemble_block = format!(
+        r#"    let start_src = "{start_s}";
+    let bsp_root = "{bsp_root}";
+    let bsp_common = "{bsp_common}";
+    println!("cargo:rerun-if-changed={{start_src}}");
+    println!("cargo:rerun-if-changed={{bsp_common}}");
+    println!("cargo:rerun-if-env-changed=LLVM_MC");
+    println!("cargo:rerun-if-env-changed=RUSTAUTO_TOOLCHAIN_DIR");
+
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR not set")?);
+    let start_obj = out_dir.join("start_bsp.o");
+
+    let llvm_mc = locate_llvm_mc();
+    let mut cmd = Command::new(&llvm_mc);
+    cmd.arg("-triple={llvm_target}")
+        .arg("-mcpu={cpu}")
+        .arg("-I")
+        .arg(bsp_root)
+        .arg("-I")
+        .arg(bsp_common);
+{ccrh_flag}    cmd.arg("-filetype=obj")
+        .arg(start_src)
+        .arg("-o")
+        .arg(&start_obj);
+
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to run {{}}: {{e}}", llvm_mc.display()))?;
+    if !status.success() {{
+        return Err(
+            format!("llvm-mc failed assembling {{start_src}} with status {{status}}").into(),
+        );
+    }}
+
+    println!("cargo:rustc-link-arg={{}}", start_obj.display());"#,
+        start_s = escape_rust_string(&path_str(&start_s)),
+        bsp_root = escape_rust_string(&path_str(bsp_root)),
+        bsp_common = escape_rust_string(&path_str(&bsp_common)),
+        llvm_target = target.llvm_target,
+        cpu = cpu,
+        ccrh_flag = ccrh_flag,
+    );
+
+    BspAssemblySnippets {
+        locate_fn,
+        assemble_block,
+    }
+}
+
+pub fn render_bsp_build_rs(
+    target: &CatalogTarget,
+    cpu: &str,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+) -> String {
+    let snippets = render_bsp_assembly_snippets(target, cpu, board, assets);
+
+    format!(
+        r#"use std::env;
+use std::error::Error;
+use std::path::PathBuf;
+use std::process::Command;
+
+{locate_fn}
+
+fn main() -> Result<(), Box<dyn Error>> {{
+{assemble_block}
+    Ok(())
+}}
+"#,
+        locate_fn = snippets.locate_fn,
+        assemble_block = snippets.assemble_block,
+    )
+}
+
+pub fn render_c_ffi_build_rs(
+    target: &CatalogTarget,
+    cpu: &str,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+) -> String {
+    let bsp = select_bsp(target, cpu, board);
+    let is_std = target.os == "rustauto";
+    let (command_import, locate_fn_section, bsp_assembly) = if !is_std && bsp.needs_custom_link {
+        let start_s = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.start_asm);
+        let snippets = render_bsp_assembly_snippets(target, cpu, board, assets);
+        (
+            "use std::process::Command;\n",
+            format!("\n{}\n", snippets.locate_fn),
+            format!(
+                "\n    // Assemble physical BSP startup ({})\n{}\n",
+                sanitize_comment(&path_str(&start_s)),
+                snippets.assemble_block
+            ),
+        )
+    } else {
+        ("", String::new(), String::new())
+    };
+
+    format!(
+        r##"use std::env;
+use std::error::Error;
+use std::fs;
+use std::path::PathBuf;
+{command_import}
+const FALLBACK_BINDINGS: &str = r#"#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct SensorSample {{
+    pub raw: i32,
+    pub gain: i32,
+}}
+
+unsafe extern "C" {{
+    pub fn c_sensor_scale(s: SensorSample, bias_out: *mut i32) -> i32;
+    pub fn cpp_pid_eval(e0: i32, e1: i32) -> i32;
+}}
+"#;
+{locate_fn_section}
+fn main() -> Result<(), Box<dyn Error>> {{
+    let tc = rustauto_cc::Toolchain::from_env()?;
+
+    tc.build()
+        .file("csrc/native_c.c")
+        .cpp_file("csrc/native_cpp.cpp")
+        .include("csrc")
+        .header("csrc/native.h")
+        .export_compile_commands(true)
+        .compile("native_drivers")?;
+
+    match tc
+        .bindgen()
+        .header("csrc/native.h")
+        .include("csrc")
+        .allowlist_type("SensorSample")
+        .allowlist_function("c_sensor_scale")
+        .allowlist_function("cpp_pid_eval")
+        .generate_to_out_dir("bindings.rs")
+    {{
+        Ok(_) => {{}}
+        Err(rustauto_cc::Error::BindgenNotFound {{ .. }}) => {{
+            let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR not set")?);
+            fs::write(out_dir.join("bindings.rs"), FALLBACK_BINDINGS)?;
+        }}
+        Err(err) => return Err(err.into()),
+    }}
+{bsp_assembly}
+    Ok(())
+}}
+"##
+    )
+}

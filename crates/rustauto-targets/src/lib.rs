@@ -14,11 +14,7 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Architecture {
-    TriCore,
-    Rh850,
-}
+pub use rustauto_elf::Architecture;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuProfile {
