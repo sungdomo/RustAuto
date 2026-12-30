@@ -189,6 +189,9 @@ u2b24e_invoke_ram_target:
 	st.w r10, 52[r1]
 	stsr 4, r10, 1		/* INTBP */
 	st.w r10, 56[r1]
+	st.w r30, 60[r1]
+	stsr 5, r10, 0		/* PSW */
+	st.w r10, 64[r1]
 
 	mov LOADER_TRAP_INFO, r1
 	st.w r0, 0[r1]
@@ -231,6 +234,13 @@ _u2b24e_loader_return:
 	ldsr r10, 3, 1		/* EBASE */
 	ld.w 56[r1], r10
 	ldsr r10, 4, 1		/* INTBP */
+	ld.w 60[r1], r30
+	ld.w 64[r1], r10	/* saved PSW */
+	mov 0xFFFFFF3F, r11	/* clear PSW.EP (bit 6) and PSW.NP (bit 7) */
+	and r11, r10
+	ori 0x20, r10, r10	/* keep PSW.ID (bit 5) set */
+	ldsr r10, 5, 0
+	syncp
 	synci
 	jmp [r31]
 	.size _u2b24e_loader_return, . - _u2b24e_loader_return
@@ -239,7 +249,7 @@ _u2b24e_loader_return:
 	.p2align 2
 	.globl LOADER_SAVED_CTX
 LOADER_SAVED_CTX:
-	.space 64
+	.space 68
 	.globl LOADER_ACTIVE
 LOADER_ACTIVE:
 	.space 4

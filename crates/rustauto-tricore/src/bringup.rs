@@ -5,7 +5,7 @@
 //! `bsp/tricore-tc3xx/start.s` and `bsp/tricore-tc4xx/start.s` only when its
 //! Cargo feature is explicitly enabled.
 
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::clock::ClockError;
 use crate::mtu::MtuError;
@@ -14,6 +14,8 @@ use crate::mtu::MtuError;
 /// arbitrary uninitialized `.noinit` RAM contents at cold reset.
 const CLOCK_INIT_MAGIC_MASK: u32 = 0xFFFF_FF00;
 const CLOCK_INIT_MAGIC: u32 = 0x5241_4300;
+const SAFETY_INIT_MAGIC_MASK: u32 = 0xFFFF_FF00;
+const SAFETY_INIT_MAGIC: u32 = 0x5241_5300;
 
 /// Recorded outcome of the opt-in Flash startup clock initialization hook
 /// (`_rustauto_clock_init`).
@@ -130,47 +132,76 @@ impl SafetyInitStatus {
     }
 }
 
+#[cfg(any(
+    feature = "bringup-sram-ecc",
+    feature = "bringup-mbist",
+    feature = "bringup-cache-default",
+    test
+))]
+#[inline(always)]
+const fn encode_safety_init_status(status: SafetyInitStatus) -> u32 {
+    SAFETY_INIT_MAGIC | (status as u8 as u32)
+}
+
+#[inline(always)]
+const fn decode_safety_init_status(word: u32) -> SafetyInitStatus {
+    if (word & SAFETY_INIT_MAGIC_MASK) != SAFETY_INIT_MAGIC {
+        return SafetyInitStatus::NotRun;
+    }
+    SafetyInitStatus::from_raw((word & 0xFF) as u8)
+}
+
 #[unsafe(link_section = ".noinit")]
-static SRAM_ECC_INIT_STATUS: AtomicU8 = AtomicU8::new(SafetyInitStatus::NotRun as u8);
+static SRAM_ECC_INIT_STATUS: AtomicU32 = AtomicU32::new(0);
 #[unsafe(link_section = ".noinit")]
-static MBIST_INIT_STATUS: AtomicU8 = AtomicU8::new(SafetyInitStatus::NotRun as u8);
+static MBIST_INIT_STATUS: AtomicU32 = AtomicU32::new(0);
 #[unsafe(link_section = ".noinit")]
-static CACHE_INIT_STATUS: AtomicU8 = AtomicU8::new(SafetyInitStatus::NotRun as u8);
+static CACHE_INIT_STATUS: AtomicU32 = AtomicU32::new(0);
 
 /// Return the recorded outcome of `_rustauto_sram_ecc_init`.
 #[inline(always)]
 pub fn sram_ecc_init_status() -> SafetyInitStatus {
-    SafetyInitStatus::from_raw(SRAM_ECC_INIT_STATUS.load(Ordering::Acquire))
+    decode_safety_init_status(SRAM_ECC_INIT_STATUS.load(Ordering::Acquire))
 }
 
 /// Return the recorded outcome of `_rustauto_mbist_init`.
 #[inline(always)]
 pub fn mbist_init_status() -> SafetyInitStatus {
-    SafetyInitStatus::from_raw(MBIST_INIT_STATUS.load(Ordering::Acquire))
+    decode_safety_init_status(MBIST_INIT_STATUS.load(Ordering::Acquire))
 }
 
 /// Return the recorded outcome of `_rustauto_cache_init`.
 #[inline(always)]
 pub fn cache_init_status() -> SafetyInitStatus {
-    SafetyInitStatus::from_raw(CACHE_INIT_STATUS.load(Ordering::Acquire))
+    decode_safety_init_status(CACHE_INIT_STATUS.load(Ordering::Acquire))
+}
+
+#[cfg(test)]
+pub(crate) fn store_raw_safety_init_words_for_test(ecc: u32, mbist: u32, cache: u32) {
+    SRAM_ECC_INIT_STATUS.store(ecc, Ordering::Release);
+    MBIST_INIT_STATUS.store(mbist, Ordering::Release);
+    CACHE_INIT_STATUS.store(cache, Ordering::Release);
 }
 
 /// Record the outcome of an MTU-backed safety bring-up step into `cell` and
 /// invoke `on_failure` with the non-zero status code when `result` is `Err`.
 #[cfg(any(feature = "bringup-sram-ecc", feature = "bringup-mbist"))]
 pub(crate) fn record_mtu_init_result(
-    cell: &AtomicU8,
+    cell: &AtomicU32,
     result: Result<(), MtuError>,
     on_failure: unsafe extern "C" fn(u32),
 ) -> SafetyInitStatus {
     match result {
         Ok(()) => {
-            cell.store(SafetyInitStatus::Ok as u8, Ordering::Release);
+            cell.store(
+                encode_safety_init_status(SafetyInitStatus::Ok),
+                Ordering::Release,
+            );
             SafetyInitStatus::Ok
         }
         Err(err) => {
             let status = SafetyInitStatus::from_mtu_error(err);
-            cell.store(status as u8, Ordering::Release);
+            cell.store(encode_safety_init_status(status), Ordering::Release);
             unsafe {
                 on_failure(status.as_code());
             }
@@ -180,9 +211,12 @@ pub(crate) fn record_mtu_init_result(
 }
 
 /// Record the outcome of cache initialization into [`CACHE_INIT_STATUS`].
-#[cfg(feature = "bringup-cache-default")]
+#[cfg(any(feature = "bringup-cache-default", test))]
 pub(crate) fn record_cache_init_ok() -> SafetyInitStatus {
-    CACHE_INIT_STATUS.store(SafetyInitStatus::Ok as u8, Ordering::Release);
+    CACHE_INIT_STATUS.store(
+        encode_safety_init_status(SafetyInitStatus::Ok),
+        Ordering::Release,
+    );
     SafetyInitStatus::Ok
 }
 

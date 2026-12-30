@@ -356,40 +356,47 @@ inline bool operator<=(const string &a, const string &b) noexcept { return a.com
 inline bool operator>(const string &a, const string &b) noexcept { return a.compare(b) > 0; }
 inline bool operator>=(const string &a, const string &b) noexcept { return a.compare(b) >= 0; }
 
+inline size_t clamp_snprintf_len(int n, size_t buf_size) noexcept {
+  if (n <= 0)
+    return 0u;
+  size_t un = static_cast<size_t>(n);
+  return un < buf_size ? un : (buf_size > 0u ? buf_size - 1u : 0u);
+}
+
 inline string to_string(int v) {
   char buf[32];
   int n = std::snprintf(buf, sizeof(buf), "%d", v);
-  return string(buf, n > 0 ? static_cast<size_t>(n) : 0u);
+  return string(buf, clamp_snprintf_len(n, sizeof(buf)));
 }
 inline string to_string(long v) {
   char buf[32];
   int n = std::snprintf(buf, sizeof(buf), "%ld", v);
-  return string(buf, n > 0 ? static_cast<size_t>(n) : 0u);
+  return string(buf, clamp_snprintf_len(n, sizeof(buf)));
 }
 inline string to_string(long long v) {
   char buf[32];
   int n = std::snprintf(buf, sizeof(buf), "%lld", v);
-  return string(buf, n > 0 ? static_cast<size_t>(n) : 0u);
+  return string(buf, clamp_snprintf_len(n, sizeof(buf)));
 }
 inline string to_string(unsigned int v) {
   char buf[32];
   int n = std::snprintf(buf, sizeof(buf), "%u", v);
-  return string(buf, n > 0 ? static_cast<size_t>(n) : 0u);
+  return string(buf, clamp_snprintf_len(n, sizeof(buf)));
 }
 inline string to_string(unsigned long v) {
   char buf[32];
   int n = std::snprintf(buf, sizeof(buf), "%lu", v);
-  return string(buf, n > 0 ? static_cast<size_t>(n) : 0u);
+  return string(buf, clamp_snprintf_len(n, sizeof(buf)));
 }
 inline string to_string(unsigned long long v) {
   char buf[32];
   int n = std::snprintf(buf, sizeof(buf), "%llu", v);
-  return string(buf, n > 0 ? static_cast<size_t>(n) : 0u);
+  return string(buf, clamp_snprintf_len(n, sizeof(buf)));
 }
 inline string to_string(double v) {
   char buf[64];
   int n = std::snprintf(buf, sizeof(buf), "%f", v);
-  return string(buf, n > 0 ? static_cast<size_t>(n) : 0u);
+  return string(buf, clamp_snprintf_len(n, sizeof(buf)));
 }
 inline string to_string(float v) { return to_string(static_cast<double>(v)); }
 

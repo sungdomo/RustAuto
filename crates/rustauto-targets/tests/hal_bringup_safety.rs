@@ -128,6 +128,31 @@ mod bringup_tests {{
             ClockInitStatus::CcuBusyTimeout.as_code()
         );
         assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 3);
+
+        // Arbitrary uninitialized .noinit RAM contents must decode as NotRun for safety status cells.
+        for garbage in [0x0000_0000, 0xFFFF_FFFF, 0xDEAD_BEEF, 0x0000_0001, 0x5241_53FF] {{
+            crate::bringup::store_raw_safety_init_words_for_test(garbage, garbage, garbage);
+            assert_eq!(
+                crate::bringup::sram_ecc_init_status(),
+                crate::bringup::SafetyInitStatus::NotRun
+            );
+            assert_eq!(
+                crate::bringup::mbist_init_status(),
+                crate::bringup::SafetyInitStatus::NotRun
+            );
+            assert_eq!(
+                crate::bringup::cache_init_status(),
+                crate::bringup::SafetyInitStatus::NotRun
+            );
+        }}
+        assert_eq!(
+            crate::bringup::record_cache_init_ok(),
+            crate::bringup::SafetyInitStatus::Ok
+        );
+        assert_eq!(
+            crate::bringup::cache_init_status(),
+            crate::bringup::SafetyInitStatus::Ok
+        );
     }}
 }}
 "#,
@@ -254,6 +279,19 @@ mod bringup_tests {{
             assert_eq!(clock_init_status(), expected);
             assert_eq!(LAST_ERR_CODE.load(Ordering::SeqCst), expected.as_code());
             assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), calls);
+        }}
+
+        // Arbitrary uninitialized .shared_noinit RAM contents must decode as NotRun for safety status cells.
+        for garbage in [0x0000_0000, 0xFFFF_FFFF, 0xDEAD_BEEF, 0x0000_0001, 0x5241_53FF] {{
+            crate::bringup::store_raw_safety_init_word_for_test(garbage, garbage);
+            assert_eq!(
+                crate::bringup::ecm_init_status(),
+                crate::bringup::SafetyInitStatus::NotRun
+            );
+            assert_eq!(
+                crate::bringup::mpu_init_status(),
+                crate::bringup::SafetyInitStatus::NotRun
+            );
         }}
     }}
 }}
@@ -405,6 +443,20 @@ pub fn syncm() {{}}
 
 /// Stub syncp.
 pub fn syncp() {{}}
+
+/// Stub disable_and_save.
+///
+/// # Safety
+/// Stub for host compilation.
+pub unsafe fn disable_and_save() -> u32 {{
+    0
+}}
+
+/// Stub restore.
+///
+/// # Safety
+/// Stub for host compilation.
+pub unsafe fn restore(_prev: u32) {{}}
 
 /// Stub system register IDs.
 pub mod sr {{

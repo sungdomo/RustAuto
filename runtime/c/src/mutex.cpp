@@ -4,20 +4,37 @@
 
 extern "C" {
 
+extern uint32_t _rustauto_core_id(void);
+
 struct _rustauto_mutex_t {
   rustauto_spinlock_t lock;
   uint32_t irq_state;
 };
 
+static constexpr uint32_t kMaxCores = 8u;
+
+struct CoreIrqNest {
+  uint32_t depth;
+  uint32_t saved_irq;
+};
+
+static CoreIrqNest g_irq_nest[kMaxCores];
+
 __attribute__((weak)) void _rustauto_mutex_lock(_rustauto_mutex_t *m) {
   uint32_t irq = rustauto_spin_lock_irqsave(&m->lock);
-  m->irq_state = irq;
+  CoreIrqNest &nest = g_irq_nest[_rustauto_core_id() & (kMaxCores - 1u)];
+  if (nest.depth == 0u)
+    nest.saved_irq = irq;
+  ++nest.depth;
 }
 
 __attribute__((weak)) int _rustauto_mutex_trylock(_rustauto_mutex_t *m) {
   uint32_t irq = rustauto_irq_disable_save();
   if (__atomic_exchange_n(&m->lock.state, 1u, __ATOMIC_ACQUIRE) == 0u) {
-    m->irq_state = irq;
+    CoreIrqNest &nest = g_irq_nest[_rustauto_core_id() & (kMaxCores - 1u)];
+    if (nest.depth == 0u)
+      nest.saved_irq = irq;
+    ++nest.depth;
     return 1;
   }
   rustauto_irq_restore(irq);
@@ -25,8 +42,13 @@ __attribute__((weak)) int _rustauto_mutex_trylock(_rustauto_mutex_t *m) {
 }
 
 __attribute__((weak)) void _rustauto_mutex_unlock(_rustauto_mutex_t *m) {
-  uint32_t irq = m->irq_state;
-  rustauto_spin_unlock_irqrestore(&m->lock, irq);
+  rustauto_spin_unlock(&m->lock);
+  CoreIrqNest &nest = g_irq_nest[_rustauto_core_id() & (kMaxCores - 1u)];
+  if (nest.depth > 0u) {
+    --nest.depth;
+    if (nest.depth == 0u)
+      rustauto_irq_restore(nest.saved_irq);
+  }
 }
 
 } // extern "C"

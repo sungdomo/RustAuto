@@ -194,6 +194,7 @@ pub mod tc4xx {
     pub unsafe fn disable_cpu_watchdog(cpu: u8) {
         let con1 = cpu_wdtcon1_addr(cpu) as *mut u32;
         unsafe {
+            #[allow(deprecated)]
             prot::with_prot_config(WTU_PROTSE, || {
                 let val = read_volatile(con1);
                 write_volatile(con1, val | WDTCON1_DR_MASK);
@@ -212,6 +213,7 @@ pub mod tc4xx {
     pub unsafe fn disable_security_watchdog() {
         let con1 = WTU_WDTSEC_CON1 as *mut u32;
         unsafe {
+            #[allow(deprecated)]
             prot::with_prot_config(WTU_PROTSE, || {
                 let val = read_volatile(con1);
                 write_volatile(con1, val | WDTCON1_DR_MASK);
@@ -244,6 +246,7 @@ pub mod tc4xx {
     pub unsafe fn service_watchdog(con0_addr: usize, reload: u16) {
         let ptr = con0_addr as *mut u32;
         unsafe {
+            #[allow(deprecated)]
             prot::with_prot_config(WTU_PROTSE, || {
                 let con0 = read_volatile(ptr);
                 let next = (con0 & 0x0000_FFFF) | ((reload as u32) << 16);

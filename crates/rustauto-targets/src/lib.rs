@@ -2596,24 +2596,6 @@ impl AuditSidecarCache {
         }
         Some(entry.sha256.clone())
     }
-
-    fn merge_from(&mut self, other: Self) {
-        for (canonical_path, entry) in other.entries {
-            self.entries
-                .entry(canonical_path)
-                .and_modify(|existing| {
-                    if existing.fingerprint == entry.fingerprint {
-                        for (k, v) in &entry.versions {
-                            existing
-                                .versions
-                                .entry(k.clone())
-                                .or_insert_with(|| v.clone());
-                        }
-                    }
-                })
-                .or_insert(entry);
-        }
-    }
 }
 
 const AUDIT_LOCK_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
@@ -2636,6 +2618,10 @@ struct AuditFileLock {
 
 impl AuditFileLock {
     fn acquire(target_path: &Path) -> Option<Self> {
+        Self::acquire_with_timeout(target_path, AUDIT_LOCK_MAX_WAIT)
+    }
+
+    fn acquire_with_timeout(target_path: &Path, max_wait: std::time::Duration) -> Option<Self> {
         static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
         let mut lock_os = target_path.as_os_str().to_os_string();
@@ -2658,20 +2644,28 @@ impl AuditFileLock {
                         && let Ok(modified) = meta.modified()
                         && let Ok(age) = std::time::SystemTime::now().duration_since(modified)
                         && age > AUDIT_LOCK_STALE_AFTER
-                        && match fs::remove_file(&lock_path) {
-                            Ok(()) => true,
-                            Err(rm_err) => rm_err.kind() == std::io::ErrorKind::NotFound,
-                        }
-                        && start.elapsed() < AUDIT_LOCK_MAX_WAIT
                     {
-                        continue;
+                        let seq = JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+                        let mut stale_os = lock_path.as_os_str().to_os_string();
+                        stale_os.push(format!(".stale.{}.{seq}", std::process::id()));
+                        let stale_path = PathBuf::from(stale_os);
+                        let moved = match fs::rename(&lock_path, &stale_path) {
+                            Ok(()) => {
+                                let _ = fs::remove_file(&stale_path);
+                                true
+                            }
+                            Err(rn_err) => rn_err.kind() == std::io::ErrorKind::NotFound,
+                        };
+                        if moved && start.elapsed() < max_wait {
+                            continue;
+                        }
                     }
                     let elapsed = start.elapsed();
-                    if elapsed >= AUDIT_LOCK_MAX_WAIT {
+                    if elapsed >= max_wait {
                         return None;
                     }
                     let sleep_dur = lock_backoff_duration(attempt, jitter_seed)
-                        .min(AUDIT_LOCK_MAX_WAIT.saturating_sub(elapsed));
+                        .min(max_wait.saturating_sub(elapsed));
                     std::thread::sleep(sleep_dur);
                     attempt = attempt.saturating_add(1);
                 }
@@ -2792,11 +2786,7 @@ fn resolve_audit_metadata(compiler: &str, cache_path: Option<&Path>) -> (String,
         (None, _) => "unavailable".to_string(),
     };
 
-    if dirty {
-        if _cache_lock.is_none() {
-            let latest = AuditSidecarCache::load(cache_path);
-            cache.merge_from(latest);
-        }
+    if dirty && _cache_lock.is_some() {
         cache.save_best_effort(cache_path);
     }
 
@@ -2952,7 +2942,12 @@ pub fn write_audit_manifest_with_cache(
         return Ok(());
     }
 
-    let _manifest_lock = AuditFileLock::acquire(path);
+    let _manifest_lock = AuditFileLock::acquire(path).ok_or_else(|| {
+        format!(
+            "timed out waiting for audit manifest lock on '{}'",
+            path.display()
+        )
+    })?;
     if let Ok(existing) = fs::read(path)
         && existing == json_text.as_bytes()
     {
@@ -5290,6 +5285,18 @@ mod tests {
 
         drop(cache_lock);
         drop(manifest_lock);
+
+        // Lock acquisition timeout returns None cleanly instead of clobbering.
+        let held = AuditFileLock::acquire(&manifest_path).expect("hold manifest lock");
+        assert!(
+            AuditFileLock::acquire_with_timeout(
+                &manifest_path,
+                std::time::Duration::from_millis(30)
+            )
+            .is_none(),
+            "expected lock timeout when held by another owner"
+        );
+        drop(held);
     }
 
     #[test]

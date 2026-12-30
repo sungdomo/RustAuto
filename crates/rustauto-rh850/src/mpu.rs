@@ -257,6 +257,7 @@ pub unsafe fn configure_region(channel: u8, region: &MpuRegion) -> Result<(), Mp
         return Err(MpuError::InvalidChannel);
     }
     region.validate()?;
+    let irq = unsafe { crate::disable_and_save() };
     unsafe {
         write_sr::<{ sr::id::MPIDX }>(u32::from(channel));
         write_sr::<{ sr::id::MPLAN }>(region.lower);
@@ -264,6 +265,7 @@ pub unsafe fn configure_region(channel: u8, region: &MpuRegion) -> Result<(), Mp
         write_sr::<{ sr::id::MPATN }>(region.attributes.encode());
     }
     syncp();
+    unsafe { crate::restore(irq) };
     Ok(())
 }
 
@@ -277,11 +279,13 @@ pub unsafe fn disable_region(channel: u8) -> Result<(), MpuError> {
     if channel >= MAX_CHANNELS {
         return Err(MpuError::InvalidChannel);
     }
+    let irq = unsafe { crate::disable_and_save() };
     unsafe {
         write_sr::<{ sr::id::MPIDX }>(u32::from(channel));
         write_sr::<{ sr::id::MPATN }>(0);
     }
     syncp();
+    unsafe { crate::restore(irq) };
     Ok(())
 }
 

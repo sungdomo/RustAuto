@@ -385,6 +385,8 @@ def run_single_test(
     dwarfdump: str | None = None,
     host_cc_bin: str = "cc",
     host_cxx_bin: str = "c++",
+    clang_bin: str = CLANG,
+    lld_bin: str = LLD,
 ) -> tuple[str, list[str], int]:
     dwarfdump_bin = dwarfdump or get_dwarfdump()
     name = os.path.basename(src)
@@ -435,12 +437,12 @@ def run_single_test(
         tc_obj = os.path.join(td, f"{name}.tc.{opt[1:]}.o")
         tc_elf = os.path.join(td, f"{name}.tc.{opt[1:]}.elf")
         subprocess.check_call(
-            [CLANG, "--target=tricore-unknown-none-eabi", "-mcpu=tc37x"]
+            [clang_bin, "--target=tricore-unknown-none-eabi", "-mcpu=tc37x"]
             + lang_flags
             + [opt, "-g", "-c", src, "-o", tc_obj]
         )
         subprocess.check_call(
-            [LLD, "-flavor", "gnu", "--gc-sections", "-T", tc_lds, tc_start, tc_obj, tc_libc, tc_rt, "-o", tc_elf]
+            [lld_bin, "-flavor", "gnu", "--gc-sections", "-T", tc_lds, tc_start, tc_obj, tc_libc, tc_rt, "-o", tc_elf]
         )
         halt_pc = find_symbol(tc_elf, "_halt")
         got = run_qemu_tricore(tc_elf, halt_pc)
@@ -452,12 +454,12 @@ def run_single_test(
         rh_obj = os.path.join(td, f"{name}.rh.{opt[1:]}.o")
         rh_elf = os.path.join(td, f"{name}.rh.{opt[1:]}.elf")
         subprocess.check_call(
-            [CLANG, "--target=rh850-unknown-none-eabi", "-mcpu=rh850g4mh"]
+            [clang_bin, "--target=rh850-unknown-none-eabi", "-mcpu=rh850g4mh"]
             + lang_flags
             + [opt, "-g", "-c", src, "-o", rh_obj]
         )
         subprocess.check_call(
-            [LLD, "-flavor", "gnu", "--gc-sections", "-T", rh_lds, rh_start, rh_obj, rh_libc, rh_rt, "-o", rh_elf]
+            [lld_bin, "-flavor", "gnu", "--gc-sections", "-T", rh_lds, rh_start, rh_obj, rh_libc, rh_rt, "-o", rh_elf]
         )
         subprocess.check_call([dwarfdump_bin, "--verify", rh_elf], stdout=subprocess.DEVNULL)
         qemu_rh850 = find_qemu_rh850()
@@ -482,7 +484,7 @@ def run_single_test(
     tc49_obj = os.path.join(td, f"{name}.tc49.O2.o")
     tc49_elf = os.path.join(td, f"{name}.tc49.O2.elf")
     subprocess.check_call(
-        [CLANG, "--target=tricore-unknown-none-eabi", "-mcpu=tc49x"]
+        [clang_bin, "--target=tricore-unknown-none-eabi", "-mcpu=tc49x"]
         + lang_flags
         + ["-O2", "-g", "-c", src, "-o", tc49_obj]
     )
@@ -491,7 +493,7 @@ def run_single_test(
         raise RuntimeError(f"{name}: tc49x e_flags 0x{tc49_flags:x} missing TC1.8 bit 0x80000")
     subprocess.check_call(
         [
-            LLD, "-flavor", "gnu", "--gc-sections", "-T", tc49_lds,
+            lld_bin, "-flavor", "gnu", "--gc-sections", "-T", tc49_lds,
             tc49_start, tc49_obj, tc49_libc, tc49_rt, "-o", tc49_elf,
         ]
     )
@@ -500,7 +502,7 @@ def run_single_test(
     fxu_obj = os.path.join(td, f"{name}.fxu.O2.o")
     fxu_elf = os.path.join(td, f"{name}.fxu.O2.elf")
     subprocess.check_call(
-        [CLANG, "--target=rh850-unknown-none-eabi", "-mcpu=rh850g4mh-fxu"]
+        [clang_bin, "--target=rh850-unknown-none-eabi", "-mcpu=rh850g4mh-fxu"]
         + lang_flags
         + ["-O2", "-g", "-c", src, "-o", fxu_obj]
     )
@@ -509,7 +511,7 @@ def run_single_test(
         raise RuntimeError(f"{name}: rh850g4mh-fxu e_flags 0x{fxu_flags:x} != 0x301505")
     subprocess.check_call(
         [
-            LLD, "-flavor", "gnu", "--gc-sections", "-T", rh_lds,
+            lld_bin, "-flavor", "gnu", "--gc-sections", "-T", rh_lds,
             rh_start, fxu_obj, fxu_libc, fxu_rt, "-o", fxu_elf,
         ]
     )
@@ -627,6 +629,8 @@ def main(argv: list[str] | None = None) -> int:
                     dwarfdump_bin,
                     host_cc_bin,
                     host_cxx_bin,
+                    clang_bin,
+                    lld_bin,
                 )
                 for src in tests
             ]

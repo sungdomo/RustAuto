@@ -71,7 +71,7 @@ jobs:
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --name-only "${DIFF_BASE}" HEAD | grep -qE '^(llvm-targets/|patches/|targets/|crates/|bsp/|runtime/|cmake/|tests/|examples/|mk/|Makefile$|Cargo\.toml$|Cargo\.lock$|\.cargo/|\.github/|scripts/[^/]+\.(sh|py)$)'; then
+          if git diff --name-only "${DIFF_BASE}" HEAD | grep -qE '^(llvm-targets/|patches/|targets/|crates/|bsp/|runtime/|cmake/|tests/|examples/|qualification/|benchmarks/|mk/|Makefile$|Cargo\.toml$|Cargo\.lock$|\.cargo/|\.github/|scripts/[^/]+\.(sh|py)$)'; then
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_qualification=false" >> "$GITHUB_OUTPUT"
@@ -290,6 +290,8 @@ jobs:
           echo "RUSTAUTO_VERSION=${VERSION}" >> "$GITHUB_ENV"
 
       - name: Package Base Release & Self-Contained Toolchain Archives
+        env:
+          RUSTAUTO_USE_PIGZ: "1"
         run: |
           make -j"$(nproc)" LLC=build/llvm-rustc/bin/llc \
                build-safety-tools package-release package-toolchain

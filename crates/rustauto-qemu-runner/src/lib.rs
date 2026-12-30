@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -498,17 +499,54 @@ fn escape_json_str(s: &str) -> String {
     out
 }
 
+const QMP_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
 struct QmpSession {
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    line_rx: mpsc::Receiver<io::Result<String>>,
     dump_path: PathBuf,
 }
 
 impl QmpSession {
-    fn handshake(mut stdin: ChildStdin, stdout: ChildStdout, dump_path: PathBuf) -> Option<Self> {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 || !line.contains("QMP") {
+    fn spawn_reader(stdout: ChildStdout) -> mpsc::Receiver<io::Result<String>> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+        rx
+    }
+
+    fn handshake(stdin: ChildStdin, stdout: ChildStdout, dump_path: PathBuf) -> Option<Self> {
+        Self::handshake_with_timeout(stdin, stdout, dump_path, QMP_IO_TIMEOUT)
+    }
+
+    fn handshake_with_timeout(
+        mut stdin: ChildStdin,
+        stdout: ChildStdout,
+        dump_path: PathBuf,
+        timeout: Duration,
+    ) -> Option<Self> {
+        let line_rx = Self::spawn_reader(stdout);
+        let greeting = match line_rx.recv_timeout(timeout) {
+            Ok(Ok(line)) => line,
+            _ => return None,
+        };
+        if !greeting.contains("QMP") {
             return None;
         }
         stdin
@@ -517,22 +555,28 @@ impl QmpSession {
         stdin.flush().ok()?;
         let mut session = Self {
             stdin,
-            stdout: reader,
+            line_rx,
             dump_path,
         };
-        if !session.wait_for_return() {
+        if !session.wait_for_return_with_timeout(timeout) {
             return None;
         }
         Some(session)
     }
 
     fn wait_for_return(&mut self) -> bool {
-        let mut line = String::new();
+        self.wait_for_return_with_timeout(QMP_IO_TIMEOUT)
+    }
+
+    fn wait_for_return_with_timeout(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
         for _ in 0..MAX_QMP_EVENT_LINES {
-            line.clear();
-            match self.stdout.read_line(&mut line) {
-                Ok(0) | Err(_) => return false,
-                Ok(_) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            match self.line_rx.recv_timeout(remaining) {
+                Ok(Ok(line)) => {
                     if line.contains("\"return\"") {
                         return true;
                     }
@@ -540,6 +584,7 @@ impl QmpSession {
                         return false;
                     }
                 }
+                _ => return false,
             }
         }
         false
@@ -2079,5 +2124,34 @@ r8 =0x00000000 r9 =0x00000000 r10=0xdeadbeef r11=0x00000000
 ";
         assert_eq!(parse_rh850_r10_at_pc(log, 0x1646), Some(335));
         assert_eq!(parse_rh850_r10_at_pc(log, 0x9999), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qmp_handshake_times_out_on_stalled_pipe() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stalled qmp mock");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let start = Instant::now();
+        let res = QmpSession::handshake_with_timeout(
+            stdin,
+            stdout,
+            PathBuf::from("/tmp/unused_qmp.bin"),
+            Duration::from_millis(80),
+        );
+        assert!(res.is_none(), "expected QMP handshake timeout");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "QMP handshake blocked too long: {:?}",
+            start.elapsed()
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

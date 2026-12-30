@@ -212,6 +212,9 @@ pub fn decode_srec(text: &str) -> Result<DecodedSrec, String> {
         let Some(rest) = line.strip_prefix('S') else {
             return Err(format!("missing 'S' prefix on S-Record line {line_no}"));
         };
+        if !rest.is_ascii() {
+            return Err(format!("non-ASCII character in S-Record line {line_no}"));
+        }
         if rest.len() < 7 || !(rest.len() - 1).is_multiple_of(2) {
             return Err(format!("malformed S-Record line {line_no}"));
         }
@@ -331,4 +334,15 @@ pub fn decode_srec(text: &str) -> Result<DecodedSrec, String> {
         regions: merged,
         start_address,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_srec_rejects_even_length_non_ascii_without_panic() {
+        let err = decode_srec("S1éééé\n").expect_err("non-ASCII S-Record line must fail cleanly");
+        assert!(err.contains("non-ASCII"), "unexpected error: {err}");
+    }
 }

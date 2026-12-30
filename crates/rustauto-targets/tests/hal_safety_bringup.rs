@@ -236,6 +236,16 @@ fn rh850_safety_modules_compile_nostd_and_clippy() {
          #[inline(always)] pub fn syncp() {{}}\n\
          /// Mock synci.\n\
          #[inline(always)] pub fn synci() {{}}\n\
+         /// Mock disable_and_save.\n\
+         ///\n\
+         /// # Safety\n\
+         /// Mock only.\n\
+         #[inline(always)] pub unsafe fn disable_and_save() -> u32 {{ 0 }}\n\
+         /// Mock restore.\n\
+         ///\n\
+         /// # Safety\n\
+         /// Mock only.\n\
+         #[inline(always)] pub unsafe fn restore(_prev: u32) {{}}\n\
          pub mod bringup;\n\
          pub mod clock;\n\
          pub mod ecm;\n\
@@ -582,6 +592,10 @@ pub const fn pack_sr(reg: (u8, u8)) -> u16 {{
 pub fn syncm() {{}}
 pub fn syncp() {{}}
 pub fn synci() {{}}
+pub unsafe fn disable_and_save() -> u32 {{
+    0
+}}
+pub unsafe fn restore(_prev: u32) {{}}
 
 thread_local! {{
     static SRS: RefCell<BTreeMap<u16, u32>> = RefCell::new(BTreeMap::new());

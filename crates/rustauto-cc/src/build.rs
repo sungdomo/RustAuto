@@ -1052,6 +1052,179 @@ fn run_tool(program: &Path, args: &[String], tail: &[String]) -> Result<(), Erro
     Ok(())
 }
 
+struct CompileDbLock {
+    path: PathBuf,
+}
+
+impl CompileDbLock {
+    fn acquire(target_path: &Path) -> Option<Self> {
+        let mut lock_os = target_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        let start = std::time::Instant::now();
+        let max_wait = std::time::Duration::from_secs(10);
+        let stale_after = std::time::Duration::from_secs(30);
+        let mut attempt = 0u32;
+
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => return Some(Self { path: lock_path }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::metadata(&lock_path)
+                        && let Ok(modified) = meta.modified()
+                        && let Ok(age) = std::time::SystemTime::now().duration_since(modified)
+                        && age > stale_after
+                    {
+                        let seq = COMPILE_DB_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                        let mut stale_os = lock_path.as_os_str().to_os_string();
+                        stale_os.push(format!(".stale.{}.{seq}", std::process::id()));
+                        let stale_path = PathBuf::from(stale_os);
+                        if fs::rename(&lock_path, &stale_path).is_ok() {
+                            let _ = fs::remove_file(&stale_path);
+                            continue;
+                        }
+                    }
+                    if start.elapsed() >= max_wait {
+                        return None;
+                    }
+                    let wait_ms = (1u64 << attempt.min(4)).min(16);
+                    thread::sleep(std::time::Duration::from_millis(wait_ms));
+                    attempt = attempt.saturating_add(1);
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for CompileDbLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn split_json_array_objects(text: &str) -> Option<Vec<String>> {
+    let trimmed = text.trim();
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
+    let mut objects = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    let mut obj_start: Option<usize> = None;
+
+    for (idx, ch) in inner.char_indices() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    obj_start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    let start = obj_start.take()?;
+                    objects.push(inner[start..=idx].trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 || in_str {
+        return None;
+    }
+    Some(objects)
+}
+
+fn extract_json_string_field(obj: &str, field: &str) -> Option<String> {
+    let needle = format!("\"{field}\"");
+    let pos = obj.find(&needle)?;
+    let rest = obj[pos + needle.len()..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    let mut chars = rest.chars();
+    if chars.next()? != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escape = false;
+    for ch in chars {
+        if escape {
+            escape = false;
+            match ch {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' | '\\' | '/' => out.push(ch),
+                other => out.push(other),
+            }
+        } else if ch == '\\' {
+            escape = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn entry_key(obj: &str) -> Option<(String, String)> {
+    Some((
+        extract_json_string_field(obj, "file")?,
+        extract_json_string_field(obj, "output")?,
+    ))
+}
+
+fn merge_compile_commands_json(existing_text: &str, new_json: &str) -> String {
+    let (Some(mut existing), Some(incoming)) = (
+        split_json_array_objects(existing_text),
+        split_json_array_objects(new_json),
+    ) else {
+        return new_json.to_string();
+    };
+
+    for obj in incoming {
+        if let Some(key) = entry_key(&obj)
+            && let Some(slot) = existing
+                .iter_mut()
+                .find(|prev| entry_key(prev).as_ref() == Some(&key))
+        {
+            *slot = obj;
+            continue;
+        }
+        existing.push(obj);
+    }
+
+    let mut out = String::from("[\n");
+    for (idx, obj) in existing.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(obj);
+        if idx + 1 < existing.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("]\n");
+    out
+}
+
 fn write_compile_commands_atomic(
     dest_path: &Path,
     working_dir: &Path,
@@ -1066,7 +1239,19 @@ fn write_compile_commands_atomic(
         source,
     })?;
 
-    let json = render_compile_commands_json(working_dir, jobs);
+    let _lock = CompileDbLock::acquire(dest_path).ok_or_else(|| Error::Io {
+        context: format!(
+            "acquiring lock for compilation database '{}'",
+            dest_path.display()
+        ),
+        source: io::Error::new(io::ErrorKind::TimedOut, "compile_commands lock timeout"),
+    })?;
+
+    let new_json = render_compile_commands_json(working_dir, jobs);
+    let json = match fs::read_to_string(dest_path) {
+        Ok(existing) => merge_compile_commands_json(&existing, &new_json),
+        Err(_) => new_json,
+    };
     let seq = COMPILE_DB_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = dest_path
         .file_name()

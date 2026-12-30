@@ -56,24 +56,24 @@ public:
 
   void lock() {
     uint32_t core = _rustauto_core_id();
-    if (__atomic_load_n(&owner_, __ATOMIC_RELAXED) == core && depth_ > 0u) {
+    if (__atomic_load_n(&owner_, __ATOMIC_ACQUIRE) == core) {
       ++depth_;
       return;
     }
     _rustauto_mutex_lock(&m_);
-    __atomic_store_n(&owner_, core, __ATOMIC_RELAXED);
     depth_ = 1u;
+    __atomic_store_n(&owner_, core, __ATOMIC_RELEASE);
   }
 
   bool try_lock() noexcept {
     uint32_t core = _rustauto_core_id();
-    if (__atomic_load_n(&owner_, __ATOMIC_RELAXED) == core && depth_ > 0u) {
+    if (__atomic_load_n(&owner_, __ATOMIC_ACQUIRE) == core) {
       ++depth_;
       return true;
     }
     if (_rustauto_mutex_trylock(&m_) != 0) {
-      __atomic_store_n(&owner_, core, __ATOMIC_RELAXED);
       depth_ = 1u;
+      __atomic_store_n(&owner_, core, __ATOMIC_RELEASE);
       return true;
     }
     return false;
@@ -85,7 +85,7 @@ public:
       return;
     }
     depth_ = 0u;
-    __atomic_store_n(&owner_, 0xFFFFFFFFu, __ATOMIC_RELAXED);
+    __atomic_store_n(&owner_, 0xFFFFFFFFu, __ATOMIC_RELEASE);
     _rustauto_mutex_unlock(&m_);
   }
 };
@@ -180,9 +180,35 @@ template <typename... MutexTypes>
 class scoped_lock {
   tuple<MutexTypes &...> mutexes_;
 
+  struct LockEntry {
+    uintptr_t addr;
+    void *ptr;
+    void (*lock_fn)(void *);
+  };
+
+  template <typename M>
+  static void lock_thunk(void *p) {
+    static_cast<M *>(p)->lock();
+  }
+
   template <size_t... Is>
   void lock_all(index_sequence<Is...>) {
-    (std::get<Is>(mutexes_).lock(), ...);
+    LockEntry entries[sizeof...(MutexTypes)] = {
+        {reinterpret_cast<uintptr_t>(&std::get<Is>(mutexes_)),
+         static_cast<void *>(&std::get<Is>(mutexes_)),
+         &lock_thunk<typename tuple_element<Is, tuple<MutexTypes...>>::type>}...};
+    for (size_t i = 1u; i < sizeof...(MutexTypes); ++i) {
+      LockEntry key = entries[i];
+      size_t j = i;
+      while (j > 0u && entries[j - 1u].addr > key.addr) {
+        entries[j] = entries[j - 1u];
+        --j;
+      }
+      entries[j] = key;
+    }
+    for (size_t i = 0u; i < sizeof...(MutexTypes); ++i) {
+      entries[i].lock_fn(entries[i].ptr);
+    }
   }
 
   template <size_t... Is>

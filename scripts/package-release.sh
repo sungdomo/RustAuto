@@ -27,6 +27,15 @@ while (( $# > 0 )); do
       SBOM_OUT="$2"
       shift 2
       ;;
+    --)
+      shift
+      OUT_FILES+=("$@")
+      break
+      ;;
+    -*)
+      echo "ERROR: unknown option '$1'" >&2
+      exit 1
+      ;;
     *)
       OUT_FILES+=("$1")
       shift

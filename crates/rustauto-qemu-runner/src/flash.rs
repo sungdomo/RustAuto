@@ -419,29 +419,66 @@ pub fn validate_elf_for_flash(
             }
 
             if let Some(ref secs) = sections {
-                for sh in secs {
-                    if !ucb_segments
-                        .iter()
-                        .any(|seg| section_covered_by_segment(sh, seg))
-                    {
-                        continue;
+                for seg in &ucb_segments {
+                    let seg_len = seg.payload.len();
+                    let mut covered: Vec<(usize, usize)> = Vec::new();
+                    for sh in secs {
+                        if !section_covered_by_segment(sh, seg) {
+                            continue;
+                        }
+                        if u64::from(sh.sh_size) != BMHD_SIZE as u64 {
+                            return Err(format!(
+                                "refusing to flash TriCore ELF: UCB section '{}' at 0x{:08x} \
+                                 has size {} bytes (expected {BMHD_SIZE}B BMHD size)",
+                                sh.name, sh.sh_addr, sh.sh_size
+                            ));
+                        }
+                        let off = sh.sh_offset as usize;
+                        let sz = sh.sh_size as usize;
+                        let blob = off
+                            .checked_add(sz)
+                            .and_then(|end| elf_bytes.get(off..end))
+                            .ok_or_else(|| {
+                                format!("BMHD section '{}' extends past EOF", sh.name)
+                            })?;
+                        let confirmed = validate_tricore_bmhd_blob(
+                            &sh.name,
+                            sh.sh_addr,
+                            blob,
+                            hdr.e_flags,
+                            hdr.e_entry,
+                            opts,
+                        )?;
+                        confirmed_ucb_present |= confirmed;
+                        verified_bmhd_addrs.insert(sh.sh_addr);
+                        let rel_start = (sh.sh_offset - seg.p_offset) as usize;
+                        covered.push((rel_start, rel_start + sz));
                     }
-                    let off = sh.sh_offset as usize;
-                    let sz = sh.sh_size as usize;
-                    let blob = off
-                        .checked_add(sz)
-                        .and_then(|end| elf_bytes.get(off..end))
-                        .ok_or_else(|| format!("BMHD section '{}' extends past EOF", sh.name))?;
-                    let confirmed = validate_tricore_bmhd_blob(
-                        &sh.name,
-                        sh.sh_addr,
-                        blob,
-                        hdr.e_flags,
-                        hdr.e_entry,
-                        opts,
-                    )?;
-                    confirmed_ucb_present |= confirmed;
-                    verified_bmhd_addrs.insert(sh.sh_addr);
+                    if seg_len > BMHD_SIZE {
+                        covered.sort_unstable();
+                        let mut cursor = 0usize;
+                        for (start, end) in covered {
+                            if start > cursor && seg.payload[cursor..start].iter().any(|&b| b != 0)
+                            {
+                                return Err(format!(
+                                    "refusing to flash TriCore ELF: PT_LOAD(UCB) segment at \
+                                     0x{:08x} ({seg_len} bytes) has non-zero unverified bytes \
+                                     in 0x{cursor:x}..0x{start:x} outside {BMHD_SIZE}B BMHD sections",
+                                    seg.load_addr
+                                ));
+                            }
+                            cursor = cursor.max(end);
+                        }
+                        if cursor < seg_len && seg.payload[cursor..seg_len].iter().any(|&b| b != 0)
+                        {
+                            return Err(format!(
+                                "refusing to flash TriCore ELF: PT_LOAD(UCB) segment at \
+                                 0x{:08x} ({seg_len} bytes) has non-zero unverified bytes \
+                                 in 0x{cursor:x}..0x{seg_len:x} outside {BMHD_SIZE}B BMHD sections",
+                                seg.load_addr
+                            ));
+                        }
+                    }
                 }
             }
 
@@ -1145,5 +1182,42 @@ mod tests {
             err.contains("cannot be verified without section headers"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn rejects_unmapped_trailing_bytes_in_ucb_pt_load_with_sections() {
+        let tc3_orig = Tc3xxBmhd::new(BMI_TC3XX_DEFAULT, 0x8000_0000).to_bytes();
+        let confirmed_tail =
+            Tc3xxBmhd::with_confirmation(BMI_TC3XX_DEFAULT, 0x8000_0000, CONFIRMATION_CONFIRMED)
+                .to_bytes();
+        let mut oversized = vec![0u8; BMHD_SIZE * 2];
+        oversized[..BMHD_SIZE].copy_from_slice(&tc3_orig);
+        oversized[BMHD_SIZE..].copy_from_slice(&confirmed_tail);
+
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.entry(0x8000_0000)
+            .flags(EF_TRICORE_TC162)
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                0x8000_0000,
+                &[0x00, 0x00, 0x00, 0x3c],
+            ))
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                TC3XX_UCB_BMHD0_ORIG,
+                &oversized,
+            ));
+        let bytes_pre = b.build();
+        let (_, phdrs) = parse_elf32(&bytes_pre).unwrap();
+        let mut sec_orig = progbits_at(".bmhd_0", TC3XX_UCB_BMHD0_ORIG, &[]);
+        sec_orig.sh_offset_override = Some(phdrs[1].p_offset);
+        sec_orig.sh_size_override = Some(BMHD_SIZE as u32);
+        b.add_section(sec_orig);
+
+        let err = validate_elf_for_flash(
+            &b.build(),
+            Architecture::TriCore,
+            &FlashValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("unverified bytes"), "{err}");
     }
 }

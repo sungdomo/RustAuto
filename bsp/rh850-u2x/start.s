@@ -179,20 +179,6 @@ _rustauto_release_secondary_cores:
 .endif
 
 .ifdef RH850_CCRH
-	.weak __rustauto_putc
-	.p2align 2
-	.type __rustauto_putc,@function
-__rustauto_putc:
-	andi 0xFF, r6, r10
-	jmp [r31]
-
-	.weak __rustauto_write
-	.p2align 2
-	.type __rustauto_write,@function
-__rustauto_write:
-	mov r7, r10
-	jmp [r31]
-
 	.weak _rust_main_pe1
 	.weak _rust_main_pe2
 	.weak _rust_main_pe3

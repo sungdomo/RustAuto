@@ -1305,20 +1305,21 @@ fn parse_toml_string_literal(s: &str) -> Option<(String, &str)> {
     if quote != b'"' && quote != b'\'' {
         return None;
     }
-    let mut val = String::new();
+    let mut val = Vec::new();
     let mut i = 1;
     while i < bytes.len() {
         let b = bytes[i];
         if quote == b'"' && b == b'\\' && i + 1 < bytes.len() {
             i += 1;
-            val.push(bytes[i] as char);
+            val.push(bytes[i]);
             i += 1;
             continue;
         }
         if b == quote {
-            return Some((val, &s[i + 1..]));
+            let decoded = String::from_utf8(val).ok()?;
+            return Some((decoded, &s[i + 1..]));
         }
-        val.push(b as char);
+        val.push(b);
         i += 1;
     }
     None
@@ -2514,112 +2515,137 @@ fn extract_profile_qemu_with_bytes_and_timeout(
     let (halt_addr, buf_addr, len_source) =
         resolve_rsp_extraction_targets(elf, elf_bytes, cfg, profile, tc)?;
 
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("failed to allocate ephemeral port: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("failed to inspect local port: {e}"))?
-        .port();
-    drop(listener);
+    const MAX_PORT_ATTEMPTS: usize = 3;
+    let mut last_err = String::new();
+    for attempt in 0..MAX_PORT_ATTEMPTS {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("failed to allocate ephemeral port: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("failed to inspect local port: {e}"))?
+            .port();
+        drop(listener);
 
-    let (qemu_bin, qemu_args) = build_qemu_command_args(cfg, profile, elf, port);
-    let cmd_display = format_qemu_command(&qemu_bin, &qemu_args);
-    let mut child = Command::new(&qemu_bin)
-        .args(&qemu_args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
+        let (qemu_bin, qemu_args) = build_qemu_command_args(cfg, profile, elf, port);
+        let cmd_display = format_qemu_command(&qemu_bin, &qemu_args);
+        let mut child = Command::new(&qemu_bin)
+            .args(&qemu_args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    format!(
+                        "failed to spawn QEMU binary '{qemu_bin}' (executable not found): {e}\n\
+                         command: {cmd_display}\n\
+                         hint: install '{qemu_bin}' on PATH or pass --qemu-bin <path> to specify a QEMU executable"
+                    )
+                } else {
+                    format!(
+                        "failed to spawn QEMU binary '{qemu_bin}': {e}\n\
+                         command: {cmd_display}\n\
+                         hint: verify '{qemu_bin}' is executable or pass --qemu-bin <path>"
+                    )
+                }
+            })?;
+
+        let stderr_thread = child.stderr.take().map(spawn_stderr_drain);
+        let mut exited_early = false;
+        let connect_timeout_ms = poll_interval.as_millis() * connect_attempts as u128;
+
+        let result = (|| -> Result<usize, String> {
+            let mut stream = None;
+            for _ in 0..connect_attempts {
+                if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+                    stream = Some(s);
+                    break;
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exited_early = true;
+                        return Err(format!(
+                            "QEMU exited before GDB-RSP server became ready ({status})\ncommand: {cmd_display}"
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to poll QEMU process status: {e}\ncommand: {cmd_display}"
+                        ));
+                    }
+                }
+                thread::sleep(poll_interval);
+            }
+            let stream = match stream {
+                Some(s) => s,
+                None => {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        exited_early = true;
+                        return Err(format!(
+                            "QEMU exited before GDB-RSP server became ready ({status})\ncommand: {cmd_display}"
+                        ));
+                    }
+                    return Err(format!(
+                        "could not connect to QEMU GDB-RSP server on 127.0.0.1:{port} after {connect_timeout_ms}ms\ncommand: {cmd_display}"
+                    ));
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .map_err(|e| {
+                    format!("failed to set GDB-RSP timeout: {e}\ncommand: {cmd_display}")
+                })?;
+            stream.set_nodelay(true).map_err(|e| {
                 format!(
-                    "failed to spawn QEMU binary '{qemu_bin}' (executable not found): {e}\n\
-                     command: {cmd_display}\n\
-                     hint: install '{qemu_bin}' on PATH or pass --qemu-bin <path> to specify a QEMU executable"
+                    "failed to enable TCP_NODELAY on GDB-RSP socket: {e}\ncommand: {cmd_display}"
                 )
-            } else {
-                format!(
-                    "failed to spawn QEMU binary '{qemu_bin}': {e}\n\
-                     command: {cmd_display}\n\
-                     hint: verify '{qemu_bin}' is executable or pass --qemu-bin <path>"
-                )
-            }
-        })?;
+            })?;
+            let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, stream);
 
-    let stderr_thread = child.stderr.take().map(spawn_stderr_drain);
-    let mut exited_early = false;
-    let connect_timeout_ms = poll_interval.as_millis() * connect_attempts as u128;
+            let data = run_qemu_rsp_session(
+                &mut reader,
+                halt_addr,
+                buf_addr,
+                len_source,
+                profile.qemu_breakpoint_kind,
+            )
+            .map_err(|e| format!("{e}\ncommand: {cmd_display}"))?;
 
-    let result = (|| -> Result<usize, String> {
-        let mut stream = None;
-        for _ in 0..connect_attempts {
-            if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
-                stream = Some(s);
-                break;
+            if let Some(parent) = out_profraw.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
             }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    exited_early = true;
-                    return Err(format!(
-                        "QEMU exited before GDB-RSP server became ready ({status})\ncommand: {cmd_display}"
-                    ));
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    return Err(format!(
-                        "failed to poll QEMU process status: {e}\ncommand: {cmd_display}"
-                    ));
-                }
-            }
-            thread::sleep(poll_interval);
+            fs::write(out_profraw, &data)
+                .map_err(|e| format!("failed to write {}: {e}", out_profraw.display()))?;
+            Ok(data.len())
+        })();
+
+        if !exited_early {
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        let stream = match stream {
-            Some(s) => s,
-            None => {
-                if let Ok(Some(status)) = child.try_wait() {
-                    exited_early = true;
-                    return Err(format!(
-                        "QEMU exited before GDB-RSP server became ready ({status})\ncommand: {cmd_display}"
-                    ));
+        let stderr_capture = stderr_thread
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        match result {
+            Ok(n) => return Ok(n),
+            Err(err) => {
+                let lower = String::from_utf8_lossy(&stderr_capture.bytes).to_ascii_lowercase();
+                let port_in_use = exited_early
+                    && (lower.contains("address already in use")
+                        || lower.contains("failed to bind")
+                        || lower.contains("bind failed"));
+                last_err = append_qemu_stderr(err, &stderr_capture);
+                if port_in_use && attempt + 1 < MAX_PORT_ATTEMPTS {
+                    continue;
                 }
-                return Err(format!(
-                    "could not connect to QEMU GDB-RSP server on 127.0.0.1:{port} after {connect_timeout_ms}ms\ncommand: {cmd_display}"
-                ));
+                return Err(last_err);
             }
-        };
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .map_err(|e| format!("failed to set GDB-RSP timeout: {e}\ncommand: {cmd_display}"))?;
-        stream.set_nodelay(true).map_err(|e| {
-            format!("failed to enable TCP_NODELAY on GDB-RSP socket: {e}\ncommand: {cmd_display}")
-        })?;
-        let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, stream);
-
-        let data = run_qemu_rsp_session(
-            &mut reader,
-            halt_addr,
-            buf_addr,
-            len_source,
-            profile.qemu_breakpoint_kind,
-        )
-        .map_err(|e| format!("{e}\ncommand: {cmd_display}"))?;
-
-        if let Some(parent) = out_profraw.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
-        fs::write(out_profraw, &data)
-            .map_err(|e| format!("failed to write {}: {e}", out_profraw.display()))?;
-        Ok(data.len())
-    })();
-
-    if !exited_early {
-        let _ = child.kill();
-        let _ = child.wait();
     }
-    let stderr_capture = stderr_thread
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    result.map_err(|err| append_qemu_stderr(err, &stderr_capture))
+    Err(last_err)
 }
 
 fn in_ram_windows(addr: u32, size: u32, windows: &[(u32, u32)]) -> bool {
@@ -2765,7 +2791,7 @@ pub fn validate_winidea_elf32(
 }
 
 const WINIDEA_BRIDGE_PY: &str = r#"
-import struct, sys, time
+import os, struct, subprocess, sys, time
 from pathlib import Path
 import isystem.connect as ic
 
@@ -2800,6 +2826,9 @@ mbox_addr, timeout_ms = int(sys.argv[7], 16), int(sys.argv[8])
 reboot_flash = sys.argv[9] == "1"
 RAM_WINDOWS = parse_ram_windows(sys.argv[10])
 STARTUP_REGS = parse_startup_regs(sys.argv[11])
+workspace = os.path.expanduser(sys.argv[12]) if len(sys.argv) > 12 else ""
+winidea_bin = os.path.expanduser(sys.argv[13]) if len(sys.argv) > 13 else ""
+launch_winidea = (sys.argv[14] == "1") if len(sys.argv) > 14 else False
 
 def check_ram(addr, size, label):
     if addr < 0 or size < 0 or addr + size > 0x100000000:
@@ -2841,7 +2870,27 @@ for i in range(e_phnum):
 
 cmgr = ic.ConnectionMgr()
 try:
-    cmgr.connect(host, port)
+    try:
+        cmgr.connect(host, port)
+    except Exception:
+        if not launch_winidea or not winidea_bin:
+            raise
+        cmd = [winidea_bin]
+        if workspace:
+            cmd.append(workspace)
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + max(timeout_ms, 1000) / 1000.0
+        last_exc = None
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            try:
+                cmgr.connect(host, port)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
     sess = ic.CSessionCtrl(cmgr)
     exec_c = ic.CExecutionController(cmgr)
     data_c = ic.CDataController(cmgr)
@@ -2964,6 +3013,9 @@ fn extract_profile_winidea_with_python_bytes(
         if cfg.winidea.reboot_flash { "1" } else { "0" },
         &ram_windows_arg,
         &startup_regs_arg,
+        &cfg.winidea.workspace,
+        &cfg.winidea.winidea_bin,
+        if cfg.winidea.launch { "1" } else { "0" },
     ]);
     for &(k, v) in extra_env {
         cmd.env(k, v);
@@ -3082,7 +3134,9 @@ pub fn reassemble_chunks(inputs: &[PathBuf], out_profraw: &Path) -> Result<usize
     }
 
     validate_profraw_v10_header(&combined)?;
-    if let Some(parent) = out_profraw.parent() {
+    if let Some(parent) = out_profraw.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
@@ -7956,5 +8010,20 @@ printf '{{"type":"llvm.coverage.json.export","version":"2.0.1","data":[]}}\n'
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_toml_string_literal_preserves_utf8() {
+        let (val, rest) = parse_toml_string_literal("\"café-🦀\" # comment").expect("utf8 literal");
+        assert_eq!(val, "café-🦀");
+        assert_eq!(rest, " # comment");
+    }
+
+    #[test]
+    fn winidea_bridge_passes_workspace_bin_and_launch_args() {
+        assert!(WINIDEA_BRIDGE_PY.contains("sys.argv[12]"));
+        assert!(WINIDEA_BRIDGE_PY.contains("sys.argv[13]"));
+        assert!(WINIDEA_BRIDGE_PY.contains("sys.argv[14]"));
+        assert!(WINIDEA_BRIDGE_PY.contains("subprocess.Popen(cmd"));
     }
 }

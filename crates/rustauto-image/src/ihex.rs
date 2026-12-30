@@ -116,6 +116,11 @@ pub fn decode_ihex(text: &str) -> Result<DecodedIhex, String> {
         let Some(hex) = line.strip_prefix(':') else {
             return Err(format!("missing ':' prefix on Intel HEX line {line_no}"));
         };
+        if !hex.is_ascii() {
+            return Err(format!(
+                "non-ASCII character in Intel HEX record on line {line_no}"
+            ));
+        }
         if hex.len() < 10 || !hex.len().is_multiple_of(2) {
             return Err(format!("malformed Intel HEX record on line {line_no}"));
         }
@@ -206,4 +211,15 @@ pub fn decode_ihex(text: &str) -> Result<DecodedIhex, String> {
         regions: merged,
         start_address,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_ihex_rejects_even_length_non_ascii_without_panic() {
+        let err = decode_ihex(":ééééé\n").expect_err("non-ASCII hex line must fail cleanly");
+        assert!(err.contains("non-ASCII"), "unexpected error: {err}");
+    }
 }

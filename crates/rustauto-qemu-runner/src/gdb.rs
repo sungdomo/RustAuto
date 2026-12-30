@@ -446,6 +446,38 @@ pub fn resolve_rtt_entry_symbol(
     None
 }
 
+fn format_gdb_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    let needs_quote = raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+    if !needs_quote {
+        return raw;
+    }
+    let mut quoted = String::with_capacity(raw.len() + 2);
+    quoted.push('"');
+    for ch in raw.chars() {
+        if matches!(ch, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn format_mi_console_cmd(console_cmd: &str) -> String {
+    let mut escaped = String::with_capacity(console_cmd.len());
+    for ch in console_cmd.chars() {
+        if matches!(ch, '"' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    format!("-interpreter-exec console \"{escaped}\"")
+}
+
 fn build_gdb_script_preamble(
     target: &str,
     e_entry: u32,
@@ -465,13 +497,13 @@ fn build_gdb_script_preamble(
     if let Some((mb_addr, zero_bin)) = mailbox_zero {
         lines.push(format!(
             "restore {} binary 0x{mb_addr:08x}",
-            zero_bin.display()
+            format_gdb_path(zero_bin)
         ));
     }
     for (paddr, seg_path) in seg_files {
         lines.push(format!(
             "restore {} binary 0x{paddr:08x}",
-            seg_path.display()
+            format_gdb_path(seg_path)
         ));
     }
     lines.push(format!("set $pc = 0x{e_entry:08x}"));
@@ -513,7 +545,7 @@ fn append_rtt_down_inject_lines(
     lines.push("    if $rtt_down_n > 0".to_string());
     lines.push(format!(
         "      restore {} binary $rtt_down_buf 0 $rtt_down_n",
-        down_path.display()
+        format_gdb_path(down_path)
     ));
     lines.push("      set *(unsigned int *)($rtt_down0 + 12) = $rtt_down_n".to_string());
     lines.push("    end".to_string());
@@ -548,7 +580,7 @@ fn append_rtt_up_dump_lines(lines: &mut Vec<String>, cb_addr: u32, cb_out: &Path
     let up_sz_addr = cb_addr.wrapping_add(32);
     lines.push(format!(
         "dump binary memory {} 0x{cb_addr:08x} 0x{cb_end:08x}",
-        cb_out.display()
+        format_gdb_path(cb_out)
     ));
     lines.push(format!("set $rtt_num_up = *(int *)0x{num_up_addr:08x}"));
     lines.push("if $rtt_num_up >= 1".to_string());
@@ -563,7 +595,7 @@ fn append_rtt_up_dump_lines(lines: &mut Vec<String>, cb_addr: u32, cb_out: &Path
     ));
     lines.push(format!(
         "    dump binary memory {} $rtt_up_buf ($rtt_up_buf + $rtt_up_sz)",
-        up_out.display()
+        format_gdb_path(up_out)
     ));
     lines.push("  end".to_string());
     lines.push("end".to_string());
@@ -1335,6 +1367,10 @@ impl GdbMiSession {
                     if let Some(kind) = stopped_kind {
                         return Ok(kind);
                     }
+                    let lower = trimmed.to_ascii_lowercase();
+                    if lower.contains("not running") || lower.contains("no thread") {
+                        return Ok(MiStopKind::HaltOrExit);
+                    }
                     return Err(format!(
                         "GDB-MI command '-exec-interrupt' failed: {trimmed}"
                     ));
@@ -1396,22 +1432,12 @@ fn run_elf_gdb_mi(
         mi.send_cmd(&format!("-target-select remote {}", cfg.target), deadline)?;
 
         if let (Some(addr), Some(zpath)) = (syms.mb_addr, zero_bin) {
-            mi.send_cmd(
-                &format!(
-                    "-interpreter-exec console \"restore {} binary 0x{addr:08x}\"",
-                    zpath.display()
-                ),
-                deadline,
-            )?;
+            let cmd = format!("restore {} binary 0x{addr:08x}", format_gdb_path(zpath));
+            mi.send_cmd(&format_mi_console_cmd(&cmd), deadline)?;
         }
         for (paddr, seg_path) in seg_refs {
-            mi.send_cmd(
-                &format!(
-                    "-interpreter-exec console \"restore {} binary 0x{paddr:08x}\"",
-                    seg_path.display()
-                ),
-                deadline,
-            )?;
+            let cmd = format!("restore {} binary 0x{paddr:08x}", format_gdb_path(seg_path));
+            mi.send_cmd(&format_mi_console_cmd(&cmd), deadline)?;
         }
         mi.send_cmd(&format!("-gdb-set $pc = 0x{:08x}", syms.entry), deadline)?;
         match syms.halt_addr {
@@ -3474,6 +3500,22 @@ for raw in sys.stdin:
         assert_eq!(
             classify_mi_stopped("*stopped,reason=\"signal-received\",signal-name=\"SIGINT\""),
             MiStopKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn format_gdb_path_preserves_plain_and_quotes_spaces() {
+        assert_eq!(
+            format_gdb_path(Path::new("/tmp/seg_0.bin")),
+            "/tmp/seg_0.bin"
+        );
+        assert_eq!(
+            format_gdb_path(Path::new("/tmp/dir with spaces/seg 0.bin")),
+            "\"/tmp/dir with spaces/seg 0.bin\""
+        );
+        assert_eq!(
+            format_mi_console_cmd("restore \"/tmp/a b.bin\" binary 0x80000000"),
+            "-interpreter-exec console \"restore \\\"/tmp/a b.bin\\\" binary 0x80000000\""
         );
     }
 }

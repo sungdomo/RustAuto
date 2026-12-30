@@ -406,6 +406,7 @@ pub mod tc4xx {
     pub unsafe fn unlock_config() -> Result<(), SmuError> {
         let keys = SMU_KEYS as *mut u32;
         let readback = unsafe {
+            #[allow(deprecated)]
             prot::with_prot_config(SMU_PROTSE, || {
                 write_volatile(keys, KEYS_CFGLCK_UNLOCK);
                 dsync();
@@ -427,6 +428,7 @@ pub mod tc4xx {
     pub unsafe fn lock_config() {
         let keys = SMU_KEYS as *mut u32;
         unsafe {
+            #[allow(deprecated)]
             prot::with_prot_config(SMU_PROTSE, || {
                 write_volatile(keys, KEYS_CFGLCK_LOCK);
                 dsync();
@@ -506,6 +508,7 @@ pub mod tc4xx {
         let addr = ag_status_addr(alarm.group)? as *mut u32;
         unsafe {
             send_command(SmuCommand::Asce, 0);
+            #[allow(deprecated)]
             prot::with_prot_config(SMU_PROTSE, || {
                 write_volatile(addr, alarm.bit_mask());
                 dsync();
@@ -533,6 +536,7 @@ pub mod tc4xx {
         let mask = alarm.bit_mask();
         let (b0, b1, b2) = reaction.cf_bits();
         unsafe {
+            #[allow(deprecated)]
             prot::with_prot_config(SMU_PROTSE, || {
                 let p0 = cf0_addr as *mut u32;
                 let p1 = cf1_addr as *mut u32;

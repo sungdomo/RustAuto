@@ -251,6 +251,8 @@ def run_one(
     tgt_drv: str,
     fail_dir: str | None,
     host_cc: str = "cc",
+    clang_bin: str = CLANG,
+    lld_bin: str = LLD,
 ) -> tuple[int, int, str]:
     src_path = os.path.join(td, f"fuzz_{idx:04d}.c")
     code = gen_program(seed)
@@ -279,12 +281,12 @@ def run_one(
             tc_obj = os.path.join(td, f"fuzz_{idx:04d}.tc.{opt[1:]}.o")
             tc_elf = os.path.join(td, f"fuzz_{idx:04d}.tc.{opt[1:]}.elf")
             subprocess.check_call(
-                [CLANG, "--target=tricore-unknown-none-eabi", "-mcpu=tc37x", "-std=c11",
+                [clang_bin, "--target=tricore-unknown-none-eabi", "-mcpu=tc37x", "-std=c11",
                  "-ffreestanding", "-fno-builtin", opt, "-c", src_path, "-o", tc_obj],
                 stderr=subprocess.PIPE,
             )
             subprocess.check_call(
-                [LLD, "-flavor", "gnu", "--gc-sections", "-T", tc_lds,
+                [lld_bin, "-flavor", "gnu", "--gc-sections", "-T", tc_lds,
                  tc_start, tc_obj, tgt_drv, tc_libc, tc_rt, "-o", tc_elf],
                 stderr=subprocess.PIPE,
             )
@@ -302,12 +304,12 @@ def run_one(
         rh_obj = os.path.join(td, f"fuzz_{idx:04d}.rh.o")
         rh_elf = os.path.join(td, f"fuzz_{idx:04d}.rh.elf")
         subprocess.check_call(
-            [CLANG, "--target=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", "-std=c11",
+            [clang_bin, "--target=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", "-std=c11",
              "-ffreestanding", "-fno-builtin", "-O2", "-c", src_path, "-o", rh_obj],
             stderr=subprocess.PIPE,
         )
         subprocess.check_call(
-            [LLD, "-flavor", "gnu", "--gc-sections", "-T", rh_lds,
+            [lld_bin, "-flavor", "gnu", "--gc-sections", "-T", rh_lds,
              rh_start, rh_obj, os.path.join(td, "rh_drv.o"), rh_libc, rh_rt, "-o", rh_elf],
             stderr=subprocess.PIPE,
         )
@@ -394,11 +396,11 @@ def main(argv: list[str] | None = None) -> int:
         tc_drv = os.path.join(td, "tc_drv.o")
         rh_drv = os.path.join(td, "rh_drv.o")
         subprocess.check_call(
-            [CLANG, "--target=tricore-unknown-none-eabi", "-mcpu=tc37x", "-ffreestanding",
+            [clang_bin, "--target=tricore-unknown-none-eabi", "-mcpu=tc37x", "-ffreestanding",
              "-O2", "-c", tgt_drv_src, "-o", tc_drv]
         )
         subprocess.check_call(
-            [CLANG, "--target=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", "-ffreestanding",
+            [clang_bin, "--target=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", "-ffreestanding",
              "-O2", "-c", tgt_drv_src, "-o", rh_drv]
         )
 
@@ -437,6 +439,8 @@ def main(argv: list[str] | None = None) -> int:
                     tc_drv,
                     args.keep_fail_dir,
                     host_cc,
+                    clang_bin,
+                    lld_bin,
                 )
                 for i in range(args.count)
             ]

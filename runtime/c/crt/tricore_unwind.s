@@ -32,6 +32,10 @@ _Unwind_Resume:
 	ld.w d10, [a10]8    /* exc_ptr */
 	ld.w d11, [a10]12   /* selector */
 
+	/* Disable interrupts while manipulating FCX/PCXI/PSW; preserve ICR.IE in a4. */
+	disable d3
+	mov.a a4, d3
+
 	/* Free CSAs onto FCX until reaching target_csa_link. */
 	movh d7, 0x0010
 	addi d7, d7, -1
@@ -102,7 +106,11 @@ _Unwind_Resume:
 	mtcr 0xFE04, d1
 	mtcr 0xFE00, d0
 	isync
+	mov.d d3, a4
+	restore d3
 	ji a3
 
 .Ltc_abort:
+	mov.d d3, a4
+	restore d3
 	call abort

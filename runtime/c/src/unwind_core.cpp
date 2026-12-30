@@ -561,6 +561,7 @@ enum CfiRuleKind : uint8_t {
   RULE_SAME = 1,
   RULE_OFFSET = 2,
   RULE_REG = 3,
+  RULE_VAL_OFFSET = 4,
 };
 
 struct CfiRegRule {
@@ -606,6 +607,13 @@ static void exec_cfi_program(const uint8_t *p, const uint8_t *end, uintptr_t loc
       switch (op) {
       case 0x00u: /* DW_CFA_nop */
         break;
+      case 0x01u: { /* DW_CFA_set_loc */
+        uintptr_t new_loc = 0u;
+        if (!c.read_encoded_ptr(cie.fde_enc, new_loc, true))
+          return;
+        loc = new_loc;
+        break;
+      }
       case 0x02u: { /* DW_CFA_advance_loc1 */
         uint8_t d = 0u;
         if (!c.read_u8(d))
@@ -704,6 +712,24 @@ static void exec_cfi_program(const uint8_t *p, const uint8_t *end, uintptr_t loc
         st.cfa_off = static_cast<int32_t>(off);
         break;
       }
+      case 0x0Fu: { /* DW_CFA_def_cfa_expression */
+        uint64_t len = 0u;
+        if (!c.read_uleb128(len) || len > static_cast<uint64_t>(c.remaining()))
+          return;
+        c.cur += static_cast<size_t>(len);
+        break;
+      }
+      case 0x10u: { /* DW_CFA_expression */
+        uint64_t r = 0u;
+        uint64_t len = 0u;
+        if (!c.read_uleb128(r) || !c.read_uleb128(len) ||
+            len > static_cast<uint64_t>(c.remaining()))
+          return;
+        c.cur += static_cast<size_t>(len);
+        if (r < kCfiMaxRegs)
+          st.regs[r].kind = RULE_UNDEF;
+        break;
+      }
       case 0x11u: { /* DW_CFA_offset_extended_sf */
         uint64_t r = 0u;
         int64_t soff = 0;
@@ -729,6 +755,56 @@ static void exec_cfi_program(const uint8_t *p, const uint8_t *end, uintptr_t loc
         if (!c.read_sleb128(soff))
           return;
         st.cfa_off = static_cast<int32_t>(static_cast<uint64_t>(soff) * data_align_u);
+        break;
+      }
+      case 0x14u: { /* DW_CFA_val_offset */
+        uint64_t r = 0u;
+        uint64_t uoff = 0u;
+        if (!c.read_uleb128(r) || !c.read_uleb128(uoff))
+          return;
+        if (r < kCfiMaxRegs) {
+          st.regs[r].kind = RULE_VAL_OFFSET;
+          st.regs[r].off = static_cast<int32_t>(uoff * data_align_u);
+        }
+        break;
+      }
+      case 0x15u: { /* DW_CFA_val_offset_sf */
+        uint64_t r = 0u;
+        int64_t soff = 0;
+        if (!c.read_uleb128(r) || !c.read_sleb128(soff))
+          return;
+        if (r < kCfiMaxRegs) {
+          st.regs[r].kind = RULE_VAL_OFFSET;
+          st.regs[r].off = static_cast<int32_t>(static_cast<uint64_t>(soff) * data_align_u);
+        }
+        break;
+      }
+      case 0x16u: { /* DW_CFA_val_expression */
+        uint64_t r = 0u;
+        uint64_t len = 0u;
+        if (!c.read_uleb128(r) || !c.read_uleb128(len) ||
+            len > static_cast<uint64_t>(c.remaining()))
+          return;
+        c.cur += static_cast<size_t>(len);
+        if (r < kCfiMaxRegs)
+          st.regs[r].kind = RULE_UNDEF;
+        break;
+      }
+      case 0x2Eu: { /* DW_CFA_GNU_args_size */
+        uint64_t sz = 0u;
+        if (!c.read_uleb128(sz))
+          return;
+        break;
+      }
+      case 0x2Fu: { /* DW_CFA_GNU_negative_offset_extended */
+        uint64_t r = 0u;
+        uint64_t uoff = 0u;
+        if (!c.read_uleb128(r) || !c.read_uleb128(uoff))
+          return;
+        if (r < kCfiMaxRegs) {
+          st.regs[r].kind = RULE_OFFSET;
+          st.regs[r].off = -static_cast<int32_t>(uoff * data_align_u);
+        }
         break;
       }
       default:
@@ -761,6 +837,8 @@ static bool rh850_step_frame(const FdeInfo &fde, uintptr_t lookup_pc, RH850Unwin
       next.gpr[r] = dwarf_read_u32_unaligned(slot);
     } else if (st.regs[r].kind == RULE_REG) {
       next.gpr[r] = regs.gpr[st.regs[r].reg];
+    } else if (st.regs[r].kind == RULE_VAL_OFFSET) {
+      next.gpr[r] = cfa + static_cast<uint32_t>(st.regs[r].off);
     }
   }
   uint32_t ret_reg = fde.cie.ret_addr_reg;

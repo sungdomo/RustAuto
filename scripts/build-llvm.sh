@@ -10,8 +10,10 @@ if [[ -d /usr/lib/llvm-22/bin ]]; then
   export PATH="/usr/lib/llvm-22/bin:${PATH}"
 fi
 
-CC_BIN="${CC:-$(command -v clang || true)}"
-CXX_BIN="${CXX:-$(command -v clang++ || true)}"
+CC_RAW="${CC:-clang}"
+CXX_RAW="${CXX:-clang++}"
+CC_BIN="$(command -v "${CC_RAW}" 2>/dev/null || true)"
+CXX_BIN="$(command -v "${CXX_RAW}" 2>/dev/null || true)"
 if [[ -z "${CC_BIN}" || ! -x "${CC_BIN}" ]]; then
   echo "ERROR: clang not found (set CC or install LLVM 22)." >&2
   exit 1

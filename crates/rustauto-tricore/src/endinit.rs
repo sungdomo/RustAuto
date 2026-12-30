@@ -628,6 +628,7 @@ pub mod tc4xx {
         /// # Safety
         /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register and the
         /// current master must have permission to transition its state.
+        #[deprecated(note = "use ProtConfigGuard::try_unlock to verify PROT.STATE transitions")]
         #[inline]
         pub unsafe fn unlock(prot_addr: usize) -> Self {
             unsafe { unlock_config(prot_addr) };
@@ -693,9 +694,30 @@ pub mod tc4xx {
     /// # Safety
     /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register and the
     /// current master must have permission to transition its state.
+    #[deprecated(note = "use try_with_prot_config to verify PROT.STATE transitions")]
+    #[allow(deprecated)]
     #[inline]
     pub unsafe fn with_prot_config<R>(prot_addr: usize, f: impl FnOnce() -> R) -> R {
         let _guard = unsafe { ProtConfigGuard::unlock(prot_addr) };
         f()
+    }
+
+    /// Execute closure `f` with `prot_addr` unlocked in [`ProtState::Config`],
+    /// verifying `PROT.STATE` read-back and restoring [`ProtState::Run`] when
+    /// `f` returns or unwinds.
+    ///
+    /// Returns `Err(ProtError::StateTransitionDenied { .. })` without invoking
+    /// `f` if hardware refuses the transition.
+    ///
+    /// # Safety
+    /// `prot_addr` must point to a valid TC4xx `PROT` MMIO register and the
+    /// current master must have permission to transition its state.
+    #[inline]
+    pub unsafe fn try_with_prot_config<R>(
+        prot_addr: usize,
+        f: impl FnOnce() -> R,
+    ) -> Result<R, ProtError> {
+        let _guard = unsafe { ProtConfigGuard::try_unlock(prot_addr)? };
+        Ok(f())
     }
 }

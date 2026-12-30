@@ -427,9 +427,10 @@ fn main() {
         SafetyEndinitGuard, WDTCON0_ENDINIT_MASK, cpu_wdtcon0_addr, try_write_endinit,
         with_cpu_endinit_unlocked, with_safety_endinit_unlocked, write_endinit,
     };
+    #[allow(deprecated)]
     use endinit::tc4xx::{
         self, ProtConfigGuard, ProtError, ProtState, SMM_PROTSE, read_state, try_set_state,
-        with_prot_config,
+        try_with_prot_config, with_prot_config,
     };
     use clock::tc3xx::{
         CCUCON0_CLKSEL_PLL0, CCUCON0_LCK_MASK, CCUCON0_UP_MASK, PERPLLSTAT_LOCK_MASK, SCU_CCUCON0,
@@ -500,9 +501,10 @@ fn main() {
     assert!(res.is_err());
     assert_eq!(mock_mmio::get(SCU_WDTSCON0) & WDTCON0_ENDINIT_MASK, 1);
 
-    // 3. ProtConfigGuard & with_prot_config: normal return + unwinding panic.
+    // 3. ProtConfigGuard & with_prot_config (deprecated) + try_with_prot_config.
     mock_mmio::reset();
     mock_mmio::set(SMM_PROTSE, ProtState::Run as u32);
+    #[allow(deprecated)]
     let v = unsafe {
         with_prot_config(SMM_PROTSE, || {
             assert_eq!(read_state(SMM_PROTSE), ProtState::Config as u32);
@@ -512,7 +514,17 @@ fn main() {
     assert_eq!(v, 123);
     assert_eq!(unsafe { read_state(SMM_PROTSE) }, ProtState::Run as u32);
 
+    let v_try = unsafe {
+        try_with_prot_config(SMM_PROTSE, || {
+            assert_eq!(read_state(SMM_PROTSE), ProtState::Config as u32);
+            456u32
+        })
+    };
+    assert_eq!(v_try, Ok(456));
+    assert_eq!(unsafe { read_state(SMM_PROTSE) }, ProtState::Run as u32);
+
     let res = std::panic::catch_unwind(|| unsafe {
+        #[allow(deprecated)]
         with_prot_config(SMM_PROTSE, || {
             assert_eq!(read_state(SMM_PROTSE), ProtState::Config as u32);
             panic!("prot config unwind");
@@ -526,6 +538,7 @@ fn main() {
     );
 
     let res = std::panic::catch_unwind(|| unsafe {
+        #[allow(deprecated)]
         let guard = ProtConfigGuard::unlock(SMM_PROTSE);
         assert_eq!(guard.prot_addr(), SMM_PROTSE);
         assert_eq!(read_state(SMM_PROTSE), ProtState::Config as u32);

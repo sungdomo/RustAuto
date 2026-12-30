@@ -94,7 +94,7 @@ pub unsafe fn zero_sram_range_ecc(mut start: *mut u32, end: *mut u32) {
     while start < end {
         unsafe {
             write_volatile(start, 0);
-            start = start.add(1);
+            start = start.wrapping_add(1);
         }
     }
     dsync();
@@ -403,6 +403,7 @@ pub mod tc4xx {
     pub unsafe fn enable_mtu_clock(timeout_loops: u32) -> Result<(), MtuError> {
         let clc = MTU_CLC as *mut u32;
         unsafe {
+            #[allow(deprecated)]
             prot::with_prot_config(MTU_PROTSE, || {
                 write_volatile(clc, 0);
                 dsync();
@@ -433,6 +434,7 @@ pub mod tc4xx {
         let mstatus = (mc_base + MC_OFFSET_MSTATUS) as *const u16;
 
         unsafe {
+            #[allow(deprecated)]
             prot::with_prot_config(MTU_PROTSE, || {
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur | memtest_mask);
@@ -445,6 +447,7 @@ pub mod tc4xx {
             let mut status = read_volatile(mstatus);
             while (status & MSTATUS_DONE) == 0 {
                 if remaining == 0 {
+                    #[allow(deprecated)]
                     prot::with_prot_config(MTU_PROTSE, || {
                         let cur = read_volatile(memtest);
                         write_volatile(memtest, cur & !memtest_mask);
@@ -457,6 +460,7 @@ pub mod tc4xx {
                 status = read_volatile(mstatus);
             }
 
+            #[allow(deprecated)]
             prot::with_prot_config(MTU_PROTSE, || {
                 write_volatile(mcontrol, 0);
                 let cur = read_volatile(memtest);
@@ -492,6 +496,7 @@ pub mod tc4xx {
         let mstatus = (mc_base + MC_OFFSET_MSTATUS) as *const u16;
 
         unsafe {
+            #[allow(deprecated)]
             prot::with_prot_config(MTU_PROTSE, || {
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur | memtest_mask);
@@ -506,6 +511,7 @@ pub mod tc4xx {
             let mut raw = read_volatile(mstatus);
             while (raw & MSTATUS_DONE) == 0 {
                 if remaining == 0 {
+                    #[allow(deprecated)]
                     prot::with_prot_config(MTU_PROTSE, || {
                         let cur = read_volatile(memtest);
                         write_volatile(memtest, cur & !memtest_mask);
@@ -518,6 +524,7 @@ pub mod tc4xx {
                 raw = read_volatile(mstatus);
             }
 
+            #[allow(deprecated)]
             prot::with_prot_config(MTU_PROTSE, || {
                 write_volatile(mcontrol, 0);
                 let cur = read_volatile(memtest);

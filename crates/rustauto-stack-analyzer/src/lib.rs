@@ -450,7 +450,7 @@ fn validate_config_symbols(
         }
     }
     for (caller_key, callees) in &cfg.indirect_calls {
-        let (caller_name, _site_offset) = parse_indirect_key(caller_key);
+        let (caller_name, _site_offset) = resolve_indirect_key(caller_key, funcs);
         if !funcs.contains_key(caller_name) {
             missing.push((caller_name.to_string(), "indirect_calls caller".to_string()));
         }
@@ -2935,6 +2935,17 @@ fn parse_indirect_key(key: &str) -> (&str, Option<u32>) {
     (key.trim(), None)
 }
 
+fn resolve_indirect_key<'a>(
+    key: &'a str,
+    funcs: &BTreeMap<String, FuncInfo>,
+) -> (&'a str, Option<u32>) {
+    let trimmed = key.trim();
+    if funcs.contains_key(trimmed) {
+        return (trimmed, None);
+    }
+    parse_indirect_key(trimmed)
+}
+
 fn extract_elf_budgets(
     sections: &[Elf32Shdr],
     syms: &[Elf32Sym],
@@ -3376,7 +3387,9 @@ pub fn analyze_elf_with_config(
             sec_off_to_func
                 .entry((sec_idx, sym.st_value))
                 .or_insert_with(|| key.clone());
-            addr_to_func.entry(abs_addr).or_insert_with(|| key.clone());
+            if e_type != ET_REL {
+                addr_to_func.entry(abs_addr).or_insert_with(|| key.clone());
+            }
             func_shndx.entry(key.clone()).or_insert(sec_idx);
             funcs.entry(key.clone()).or_insert_with(|| FuncInfo {
                 name: key,
@@ -3586,7 +3599,7 @@ pub fn analyze_elf_with_config(
     let mut fn_level_indirect: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut site_level_indirect: BTreeMap<(String, u32), BTreeSet<String>> = BTreeMap::new();
     for (raw_key, callees) in &cfg.indirect_calls {
-        let (caller, site_off) = parse_indirect_key(raw_key);
+        let (caller, site_off) = resolve_indirect_key(raw_key, &funcs);
         if let Some(off) = site_off {
             site_level_indirect
                 .entry((caller.to_string(), off))
@@ -8073,5 +8086,38 @@ mod tests {
         assert_eq!(ok.stack_bytes, 24 + 3 * 32);
         assert_eq!(ok.total_csa(), 3);
         assert_eq!(ok.chain, vec!["ok_root", "ok_rec", "ok_rec", "ok_rec"]);
+    }
+
+    #[test]
+    fn resolve_indirect_key_preserves_disambiguated_sym_at_addr() {
+        let mut funcs = BTreeMap::new();
+        funcs.insert(
+            "helper@0x80001000".to_string(),
+            FuncInfo {
+                name: "helper@0x80001000".to_string(),
+                addr: 0x8000_1000,
+                size: 16,
+                frame_bytes: 0,
+                has_stack_size: false,
+                stack_size_source: StackSizeSource::Unknown,
+                has_svlcx: false,
+                direct_calls: BTreeSet::new(),
+                indirect_calls: 0,
+                indirect_call_sites: Vec::new(),
+                bound_indirect_callees: BTreeSet::new(),
+            },
+        );
+        assert_eq!(
+            resolve_indirect_key("helper@0x80001000", &funcs),
+            ("helper@0x80001000", None)
+        );
+        assert_eq!(
+            resolve_indirect_key("helper@0x80001000@0x10", &funcs),
+            ("helper@0x80001000", Some(0x10))
+        );
+        assert_eq!(
+            resolve_indirect_key("dispatch@0x20", &funcs),
+            ("dispatch", Some(0x20))
+        );
     }
 }

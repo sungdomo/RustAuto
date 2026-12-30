@@ -4,7 +4,7 @@
 //! Each hook overrides the corresponding `.weak` no-op stub in
 //! `bsp/rh850-u2x/start.s` only when its Cargo feature is explicitly enabled.
 
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::clock::ClockError;
 
@@ -12,6 +12,8 @@ use crate::clock::ClockError;
 /// arbitrary uninitialized `.shared_noinit` RAM contents at cold reset.
 const CLOCK_INIT_MAGIC_MASK: u32 = 0xFFFF_FF00;
 const CLOCK_INIT_MAGIC: u32 = 0x5241_4300;
+const SAFETY_INIT_MAGIC_MASK: u32 = 0xFFFF_FF00;
+const SAFETY_INIT_MAGIC: u32 = 0x5241_5300;
 
 /// Recorded outcome of the opt-in Flash startup clock initialization hook
 /// (`_rustauto_clock_init`).
@@ -116,32 +118,52 @@ impl SafetyInitStatus {
     }
 }
 
+#[cfg(any(feature = "bringup-ecm-default", feature = "bringup-mpu-default"))]
+#[inline(always)]
+const fn encode_safety_init_status(status: SafetyInitStatus) -> u32 {
+    SAFETY_INIT_MAGIC | (status as u8 as u32)
+}
+
+#[inline(always)]
+const fn decode_safety_init_status(word: u32) -> SafetyInitStatus {
+    if (word & SAFETY_INIT_MAGIC_MASK) != SAFETY_INIT_MAGIC {
+        return SafetyInitStatus::NotRun;
+    }
+    SafetyInitStatus::from_raw((word & 0xFF) as u8)
+}
+
 #[unsafe(link_section = ".shared_noinit")]
-static ECM_INIT_STATUS: AtomicU8 = AtomicU8::new(SafetyInitStatus::NotRun as u8);
+static ECM_INIT_STATUS: AtomicU32 = AtomicU32::new(0);
 #[unsafe(link_section = ".shared_noinit")]
-static MPU_INIT_STATUS: AtomicU8 = AtomicU8::new(SafetyInitStatus::NotRun as u8);
+static MPU_INIT_STATUS: AtomicU32 = AtomicU32::new(0);
 
 /// Return the recorded outcome of ECM initialization during `_rustauto_safety_init`.
 #[inline(always)]
 pub fn ecm_init_status() -> SafetyInitStatus {
-    SafetyInitStatus::from_raw(ECM_INIT_STATUS.load(Ordering::Acquire))
+    decode_safety_init_status(ECM_INIT_STATUS.load(Ordering::Acquire))
 }
 
 /// Return the recorded outcome of MPU initialization during `_rustauto_safety_init`.
 #[inline(always)]
 pub fn mpu_init_status() -> SafetyInitStatus {
-    SafetyInitStatus::from_raw(MPU_INIT_STATUS.load(Ordering::Acquire))
+    decode_safety_init_status(MPU_INIT_STATUS.load(Ordering::Acquire))
+}
+
+#[cfg(test)]
+pub(crate) fn store_raw_safety_init_word_for_test(ecm_word: u32, mpu_word: u32) {
+    ECM_INIT_STATUS.store(ecm_word, Ordering::Release);
+    MPU_INIT_STATUS.store(mpu_word, Ordering::Release);
 }
 
 /// Record the outcome of an RH850 safety bring-up step into `cell` and invoke
 /// `on_failure` when `status` is neither `NotRun` nor `Ok`.
 #[cfg(any(feature = "bringup-ecm-default", feature = "bringup-mpu-default"))]
 pub(crate) fn record_safety_init_status(
-    cell: &AtomicU8,
+    cell: &AtomicU32,
     status: SafetyInitStatus,
     on_failure: unsafe extern "C" fn(u32),
 ) -> SafetyInitStatus {
-    cell.store(status as u8, Ordering::Release);
+    cell.store(encode_safety_init_status(status), Ordering::Release);
     if status != SafetyInitStatus::Ok && status != SafetyInitStatus::NotRun {
         unsafe {
             on_failure(status.as_code());

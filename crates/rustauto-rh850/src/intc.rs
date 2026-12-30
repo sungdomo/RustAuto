@@ -382,12 +382,14 @@ pub const fn decode_eibd_pe(eibd: u32) -> Option<PeId> {
 pub unsafe fn configure_at(addr: usize, priority: u8, mode: VectorMode, masked: bool) {
     let ptr = addr as *mut u16;
     let encoded = encode_eic(priority, mode, masked);
+    let irq = unsafe { crate::disable_and_save() };
     unsafe {
         let cur = read_volatile(ptr) & EIC_EICT_MASK;
         write_volatile(ptr, cur | encoded);
     }
     syncm();
     syncp();
+    unsafe { crate::restore(irq) };
 }
 
 /// Update `EIP` (`0..=15`) in the low byte of the `EIC` register at `addr`
@@ -403,12 +405,14 @@ pub unsafe fn set_priority_at(addr: usize, priority: u8) {
         "RH850 EIP priority must be in 0..=15"
     );
     let ptr = addr as *mut u8;
+    let irq = unsafe { crate::disable_and_save() };
     unsafe {
         let cur = read_volatile(ptr);
         write_volatile(ptr, (cur & !(EIC_EIP_MASK as u8)) | priority);
     }
     syncm();
     syncp();
+    unsafe { crate::restore(irq) };
 }
 
 /// Update `EITB` (vector dispatch mode) in the low byte of the `EIC` register
@@ -420,6 +424,7 @@ pub unsafe fn set_priority_at(addr: usize, priority: u8) {
 #[inline]
 pub unsafe fn set_vector_mode_at(addr: usize, mode: VectorMode) {
     let ptr = addr as *mut u8;
+    let irq = unsafe { crate::disable_and_save() };
     unsafe {
         let cur = read_volatile(ptr);
         let next = match mode {
@@ -430,6 +435,7 @@ pub unsafe fn set_vector_mode_at(addr: usize, mode: VectorMode) {
     }
     syncm();
     syncp();
+    unsafe { crate::restore(irq) };
 }
 
 /// Unmask (enable) the interrupt at `EIC` register `addr` (`EIMK = 0`) using
@@ -442,12 +448,14 @@ pub unsafe fn set_vector_mode_at(addr: usize, mode: VectorMode) {
 #[inline]
 pub unsafe fn enable_at(addr: usize) {
     let ptr = addr as *mut u8;
+    let irq = unsafe { crate::disable_and_save() };
     unsafe {
         let cur = read_volatile(ptr);
         write_volatile(ptr, cur & !(EIC_EIMK_MASK as u8));
     }
     syncm();
     syncp();
+    unsafe { crate::restore(irq) };
 }
 
 /// Mask (disable) the interrupt at `EIC` register `addr` (`EIMK = 1`) using
@@ -459,12 +467,14 @@ pub unsafe fn enable_at(addr: usize) {
 #[inline]
 pub unsafe fn disable_at(addr: usize) {
     let ptr = addr as *mut u8;
+    let irq = unsafe { crate::disable_and_save() };
     unsafe {
         let cur = read_volatile(ptr);
         write_volatile(ptr, cur | (EIC_EIMK_MASK as u8));
     }
     syncm();
     syncp();
+    unsafe { crate::restore(irq) };
 }
 
 /// Return `true` if `EIMK == 1` (masked) at `EIC` register `addr`.

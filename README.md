@@ -102,8 +102,8 @@ In CMake projects using `cmake/rh850-rustauto.cmake`, pass `-DRUSTAUTO_ABI=ccrh`
 
 | Check | Status | Coverage |
 | :--- | :---: | :--- |
-| TableGen & Host Workspace | **PASS** | `TriCore.td` / `RH850.td` verification + **322** workspace unit/integration tests (+ 2 doctests) across all 10 workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`, `rustauto-profile`, `rustauto-bmhd`, `cargo-rustauto-cov`, `cargo-rustauto-new`, `rustauto-cc`; zero external crate deps) |
-| `llvm-lit` Regression Suite | **65/65 PASS** | Target ABI, interrupt attributes, iLLD ISA encodings (+11 16-bit ops), large-frame BOL subwords/diagnostics, `i64` stack arguments, `-Oz` commutative PHI binop folding, RH850 `LOOP32`/`isr-large-frame`/`dynamic-alloca-align`, loop density (`density-v2.ll`), aligned `R_TRICORE_16SM=5`, and `multilib.yaml` selection |
+| TableGen & Host Workspace | **PASS** | `TriCore.td` / `RH850.td` verification + **498** workspace unit/integration tests (+ 3 doctests) across all 11 workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`, `rustauto-profile`, `rustauto-bmhd`, `cargo-rustauto-cov`, `cargo-rustauto-new`, `rustauto-cc`, `rustauto-image`; zero external crate deps) |
+| `llvm-lit` Regression Suite | **85/85 PASS** | Target ABI, interrupt attributes, iLLD ISA encodings (+11 16-bit ops), large-frame BOL subwords/diagnostics, `i64` stack arguments, `-Oz` commutative PHI binop folding, RH850 `LOOP32`/`isr-large-frame`/`dynamic-alloca-align`, loop density (`density-v2.ll`), aligned `R_TRICORE_16SM=5`, and `multilib.yaml` selection |
 | Static Stack & Call-Graph | **PASS** | `make test-stack-analyzer` v2 (disasm fallback, ISR preemption-priority nesting + CSA, JSON `--config`/`--isr`/`stack_overrides`; TriCore `152 B`/`6` CSA, RH850 `160 B`, strict/negative checks) |
 | C/C++17 Differential Torture | **84/84 PASS** | 28 C11/C++17 tests × (`-O0`, `-O2`, `-Oz`) live on QEMU `tc37x` + `tc49x`/`fxu` ELF+DWARF |
 | Randomized C11 Fuzzer | **100/100 PASS** | Deterministic UB-free C11 (`-O2` & `-Oz`) bit-exact on QEMU `tc37x` + RH850 ELF |
@@ -144,7 +144,7 @@ rustauto-up archive 0.4.0 --output rustauto-0.4.0.tar.gz # Export verifiable off
 rustauto-up install rustauto-0.4.0.tar.gz --link       # Verify & install offline bundle into RUSTAUTO_HOME
 ```
 
-See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all seven shipped CLIs (`rustauto-up`, `rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`) and companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`).
+See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all eight shipped CLIs (`rustauto-up`, `rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`, `rustauto-image`) and companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`).
 
 ### 1. Host Verification (Offline)
 

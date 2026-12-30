@@ -118,12 +118,14 @@ mod src_ops {
     #[inline(always)]
     unsafe fn rmw_src(src: SrcReg, clear_bits: u32, set_bits: u32) {
         let ptr = src.as_mut_ptr();
+        let irq = unsafe { crate::disable_and_save() };
         unsafe {
             let cur = read_volatile(ptr) & !(SRC_WRITE_ACTION_MASK | clear_bits);
             write_volatile(ptr, cur | set_bits);
         }
         dsync();
         isync();
+        unsafe { crate::restore(irq) };
     }
 
     /// Decode `SRPN` (`0..=255`) from a raw TriCore `SRC` register value.

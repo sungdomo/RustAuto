@@ -907,6 +907,7 @@ pub mod tc4xx {
         cfg.validate()?;
         cfg.flash_wait.validate_tc4xx()?;
         unsafe {
+            #[allow(deprecated)]
             configure_sys_pll_with(&REGS, cfg, cfg.flash_wait.encode_flash0_fcon(), |f| {
                 prot::with_prot_config(SMM_PROTSE, f)
             })

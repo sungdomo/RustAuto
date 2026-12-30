@@ -62,6 +62,10 @@ longjmp:
 	addi d7, d7, -1
 	and d6, d5, d7
 
+	/* Disable interrupts while manipulating FCX/PCXI/PSW; preserve ICR.IE in a5. */
+	disable d3
+	mov.a a5, d3
+
 	/* Unwind CSA frames from current PCXI back onto FCX until match. */
 	mfcr d0, 0xFE00
 .Llj_loop:
@@ -108,4 +112,6 @@ longjmp:
 	ld.w d15, [a4]56
 
 	mov d2, d4
+	mov.d d3, a5
+	restore d3
 	ji a3

@@ -1036,6 +1036,14 @@ fn tricore_ir_module_compiles_with_deny_docs_clippy_and_passes_mmio_and_macro_te
          pub fn dsync() {{}}\n\
          /// Mock `isync`.\n\
          pub fn isync() {{}}\n\
+         /// Mock `disable_and_save`.\n\
+         /// # Safety\n\
+         /// Host mock.\n\
+         pub unsafe fn disable_and_save() -> u32 {{ 0 }}\n\
+         /// Mock `restore`.\n\
+         /// # Safety\n\
+         /// Host mock.\n\
+         pub unsafe fn restore(_prev: u32) {{}}\n\
          pub mod smp {{\n{smp_src}\n}}\n\
          pub mod ir {{\n{ir_src}\n}}\n"
     );
@@ -1122,6 +1130,12 @@ pub fn dsync() {{
 pub fn isync() {{
     ISYNC_COUNT.fetch_add(1, Ordering::SeqCst);
 }}
+
+pub unsafe fn disable_and_save() -> u32 {{
+    0
+}}
+
+pub unsafe fn restore(_prev: u32) {{}}
 
 pub mod smp {{
 {smp_src}
@@ -1272,6 +1286,14 @@ fn rh850_intc_module_compiles_with_deny_docs_clippy_and_passes_mmio_and_macro_te
          pub fn syncm() {{}}\n\
          /// Mock `syncp`.\n\
          pub fn syncp() {{}}\n\
+         /// Mock `disable_and_save`.\n\
+         /// # Safety\n\
+         /// Host mock.\n\
+         pub unsafe fn disable_and_save() -> u32 {{ 0 }}\n\
+         /// Mock `restore`.\n\
+         /// # Safety\n\
+         /// Host mock.\n\
+         pub unsafe fn restore(_prev: u32) {{}}\n\
          pub mod smp {{\n{smp_src}\n}}\n\
          pub mod intc {{\n{intc_src}\n}}\n"
     );
@@ -1357,6 +1379,12 @@ pub fn syncm() {{
 pub fn syncp() {{
     SYNCP_COUNT.fetch_add(1, Ordering::SeqCst);
 }}
+
+pub unsafe fn disable_and_save() -> u32 {{
+    0
+}}
+
+pub unsafe fn restore(_prev: u32) {{}}
 
 pub mod smp {{
 {smp_src}
@@ -1578,6 +1606,8 @@ pub mod sr {{
 pub unsafe fn read_sr<const REG: u16>() -> u32 {{ 0 }}
 pub fn syncm() {{}}
 pub fn syncp() {{}}
+pub unsafe fn disable_and_save() -> u32 {{ 0 }}
+pub unsafe fn restore(_prev: u32) {{}}
 
 mod mock_eic_mmio {{
     use super::*;

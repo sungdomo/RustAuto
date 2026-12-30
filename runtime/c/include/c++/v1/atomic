@@ -158,14 +158,31 @@ class atomic_storage<T, false> {
   mutable uint32_t lock_ = 0u;
   T val_{};
 
-  void acquire() const noexcept {
+  uint32_t acquire() const noexcept {
+#if defined(__TRICORE__)
+    uint32_t irq = __builtin_tricore_disable_and_save();
+#elif defined(__RH850__)
+    uint32_t irq = __builtin_rh850_stsr(5, 0);
+    __builtin_rh850_di();
+#else
+    uint32_t irq = 0u;
+#endif
     while (__atomic_exchange_n(&lock_, 1u, __ATOMIC_ACQUIRE) != 0u) {
       __asm__ volatile("" ::: "memory");
     }
+    return irq;
   }
 
-  void release() const noexcept {
+  void release(uint32_t irq) const noexcept {
     __atomic_store_n(&lock_, 0u, __ATOMIC_RELEASE);
+#if defined(__TRICORE__)
+    __builtin_tricore_restore(irq);
+#elif defined(__RH850__)
+    if ((irq & 0x20u) == 0u)
+      __builtin_rh850_ei();
+#else
+    (void)irq;
+#endif
   }
 
 public:
@@ -177,23 +194,23 @@ public:
   bool is_lock_free() const noexcept { return false; }
 
   void store(T desired, memory_order = memory_order::seq_cst) noexcept {
-    acquire();
+    uint32_t irq = acquire();
     val_ = desired;
-    release();
+    release(irq);
   }
 
   T load(memory_order = memory_order::seq_cst) const noexcept {
-    acquire();
+    uint32_t irq = acquire();
     T out = val_;
-    release();
+    release(irq);
     return out;
   }
 
   T exchange(T desired, memory_order = memory_order::seq_cst) noexcept {
-    acquire();
+    uint32_t irq = acquire();
     T out = val_;
     val_ = desired;
-    release();
+    release(irq);
     return out;
   }
 
@@ -203,58 +220,58 @@ public:
   }
 
   bool compare_exchange_strong(T &expected, T desired, memory_order, memory_order) noexcept {
-    acquire();
+    uint32_t irq = acquire();
     bool eq = (std::memcmp(&val_, &expected, sizeof(T)) == 0);
     if (eq)
       val_ = desired;
     else
       expected = val_;
-    release();
+    release(irq);
     return eq;
   }
 
   template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
   T fetch_add(T arg, memory_order = memory_order::seq_cst) noexcept {
-    acquire();
+    uint32_t irq = acquire();
     T old = val_;
     val_ = static_cast<T>(old + arg);
-    release();
+    release(irq);
     return old;
   }
 
   template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
   T fetch_sub(T arg, memory_order = memory_order::seq_cst) noexcept {
-    acquire();
+    uint32_t irq = acquire();
     T old = val_;
     val_ = static_cast<T>(old - arg);
-    release();
+    release(irq);
     return old;
   }
 
   template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
   T fetch_and(T arg, memory_order = memory_order::seq_cst) noexcept {
-    acquire();
+    uint32_t irq = acquire();
     T old = val_;
     val_ = static_cast<T>(old & arg);
-    release();
+    release(irq);
     return old;
   }
 
   template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
   T fetch_or(T arg, memory_order = memory_order::seq_cst) noexcept {
-    acquire();
+    uint32_t irq = acquire();
     T old = val_;
     val_ = static_cast<T>(old | arg);
-    release();
+    release(irq);
     return old;
   }
 
   template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
   T fetch_xor(T arg, memory_order = memory_order::seq_cst) noexcept {
-    acquire();
+    uint32_t irq = acquire();
     T old = val_;
     val_ = static_cast<T>(old ^ arg);
-    release();
+    release(irq);
     return old;
   }
 };

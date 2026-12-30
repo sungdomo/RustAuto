@@ -81,12 +81,14 @@ pub unsafe fn is_pe_released(pe: PeId) -> bool {
 #[inline]
 pub unsafe fn release_pe(pe: PeId) {
     let reg = BOOTCTRL as *mut u32;
+    let irq = unsafe { crate::disable_and_save() };
     unsafe {
         let cur = read_volatile(reg);
         write_volatile(reg, cur | u32::from(pe.bit_mask()));
     }
     syncm();
     syncp();
+    unsafe { crate::restore(irq) };
 }
 
 /// Release all secondary Processor Elements (`PE1..PE3`) selected by `pe_mask`
@@ -104,10 +106,12 @@ pub unsafe fn release_secondary_pes(pe_mask: u8) {
         return;
     }
     let reg = BOOTCTRL as *mut u32;
+    let irq = unsafe { crate::disable_and_save() };
     unsafe {
         let cur = read_volatile(reg);
         write_volatile(reg, cur | bits);
     }
     syncm();
     syncp();
+    unsafe { crate::restore(irq) };
 }

@@ -112,16 +112,22 @@ public:
   ostringstream &operator<<(double v) {
     char tmp[64];
     int n = std::snprintf(tmp, sizeof(tmp), "%.6f", v);
-    if (n > 0)
-      buf_.append(tmp, static_cast<size_t>(n));
+    if (n > 0) {
+      size_t un = static_cast<size_t>(n);
+      size_t len = un < sizeof(tmp) ? un : sizeof(tmp) - 1u;
+      buf_.append(tmp, len);
+    }
     return *this;
   }
   ostringstream &operator<<(float v) { return (*this) << static_cast<double>(v); }
   ostringstream &operator<<(const void *p) {
     char tmp[32];
     int n = std::snprintf(tmp, sizeof(tmp), "%p", p);
-    if (n > 0)
-      buf_.append(tmp, static_cast<size_t>(n));
+    if (n > 0) {
+      size_t un = static_cast<size_t>(n);
+      size_t len = un < sizeof(tmp) ? un : sizeof(tmp) - 1u;
+      buf_.append(tmp, len);
+    }
     return *this;
   }
 };
