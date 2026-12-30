@@ -88,7 +88,7 @@ make LLC=build/llvm-rustc/bin/llc \
      test-codegen test-rustc test-core test-link test-alloc test-abi test-fpu \
      test-opt-levels test-opt-size test-safety \
      test-validation test-isa-ext test-rh850-isa test-tricore-isa \
-     build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv \
+     build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv build-u2b24e-ram-loader \
      test-qual-negative test-fls-validation test-clause12-audit test-compiletest test-core-alloc test-abi-torture test-rust-fuzz test-qkit
 ```
 
