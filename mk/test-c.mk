@@ -555,7 +555,7 @@ build/clang-lto/ffi_$(1)_thinlto.elf: $$(STAMP_DIR)/install-toolchain.stamp $(6)
 endef
 $(foreach s,$(LTO_FFI_SPECS),$(eval $(call LTO_FFI_RULE,$(word 1,$(subst :, ,$(s))),$(word 2,$(subst :, ,$(s))),$(word 3,$(subst :, ,$(s))),$(word 4,$(subst :, ,$(s))),$(word 5,$(subst :, ,$(s))),$(word 6,$(subst :, ,$(s))),$(word 7,$(subst :, ,$(s))))))
 
-test-lto: test-link install-toolchain $(LTO_ELFS) $(LTO_HOST_BINS) ## Verify Full LTO, ThinLTO, and cross-lang ThinLTO
+test-lto: install-toolchain $(LTO_ELFS) $(LTO_HOST_BINS) ## Verify Full LTO, ThinLTO, and cross-lang ThinLTO
 	python3 scripts/run-qemu-check.py \
 		"build/clang-lto/c_tc37_flto.elf=@exit:build/clang-lto/host_c:C11 Full LTO" \
 		"build/clang-lto/c_tc37_fltothin.elf=@exit:build/clang-lto/host_c:C11 ThinLTO" \
