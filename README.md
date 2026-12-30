@@ -289,15 +289,17 @@ RustAuto/
 | Category | Document | Description |
 | :--- | :--- | :--- |
 | Architecture | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Compiler pipeline, direct ELF32/DWARF emission & LLD design |
-| CLI Reference | [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) | Shipped host CLIs (`rustauto-up`, `rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`), `scripts/clang-tidy-report.py`, & companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`) |
-| IDE & Linting | [docs/IDE_SETUP.md](docs/IDE_SETUP.md) | VS Code (`rust-analyzer`, `clangd`), `rust-src`, formatting & automotive safety Clippy presets |
+| CLI Reference | [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) | Shipped host CLIs (`rustauto-up`, `rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `rustauto-image`, `rustauto-size`, `rustauto-prof`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`), helper scripts (`run-qkit.py`, `rlink-to-ld.py`, `lsl-to-ld.py`, `clang-tidy-report.py`, `cargo-stack-check.sh`, `verify-tricore-flash-elf.py`), & companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`) |
+| IDE & Linting | [docs/IDE_SETUP.md](docs/IDE_SETUP.md) | VS Code (`rust-analyzer`, `clangd`), `rust-src`, formatting, automotive safety Clippy presets & vendor debugger setup (TRACE32, GDB, UDE, winIDEA, Renesas CS+, e2 studio) |
 | Roadmap | [docs/ROADMAP.md](docs/ROADMAP.md) | Engineering milestones and qualification roadmap |
 | TriCore ABI | [docs/abi/TRICORE_EABI.md](docs/abi/TRICORE_EABI.md) | Split register file, CSA, EABI, DWARF & atomics |
 | RH850 ABI | [docs/abi/RH850_ABI.md](docs/abi/RH850_ABI.md) | ELF-EABI (default) & opt-in native CC-RH (`-mabi=ccrh`) ABI, direct `lld` interop, G3M/G4MH |
 | ABI Interop | [qualification/ABI_INTEROP.md](qualification/ABI_INTEROP.md) | Verified 3-way TriCore vendor interop & RH850 CC-RH vs ELF-EABI matrix |
 | Qualification | [qualification/TCL_PLAN.md](qualification/TCL_PLAN.md) | ISO 26262-8 Clause 11 qualification plan |
+| Tool Classification | [qualification/TOOL_CLASSIFICATION.md](qualification/TOOL_CLASSIFICATION.md) | ISO 26262-8 Clause 11/12 v1 qualified scope freeze, TI/TD/TCL matrix & I3 checklist |
 | Qualification Report | [qualification/QUALIFICATION_REPORT.md](qualification/QUALIFICATION_REPORT.md) | Consolidated `v0.4.0` ISO 26262-8 evidence summary & RH850 blocker status |
 | Safety Manual | [qualification/SAFETY_MANUAL.md](qualification/SAFETY_MANUAL.md) | Mandatory flags, constraints & TC4D9XP silicon summary |
 | Traceability | [qualification/TRACEABILITY_MATRIX.md](qualification/TRACEABILITY_MATRIX.md) | Requirements-to-verification traceability matrix |
+| Upstream Errata | [qualification/UPSTREAM_ERRATA.md](qualification/UPSTREAM_ERRATA.md) | Baseline Safety Impact Analysis (SIA) triage ledger for `rustc 1.101.0` & `llvmorg-22.1.8` |
 | Known Bugs | [qualification/KNOWN_BUGS.md](qualification/KNOWN_BUGS.md) | Errata, mitigations & open hardware-pending items |
 | Benchmarks | [qualification/BENCHMARKS.md](qualification/BENCHMARKS.md) | Live TC4D9XP vs AURIX GCC 11.3.1 & G4MH size vs Renesas CC-RH V2.08.00 |
