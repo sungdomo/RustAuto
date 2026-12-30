@@ -21,13 +21,15 @@ mod tests;
 use mi::{GdbElfSymbols, run_elf_gdb_mi};
 use script::decode_rtt_dump;
 pub use script::{
+    build_gdb_attach_batch_script_with_rtt, build_gdb_attach_interactive_script,
     build_gdb_batch_script, build_gdb_batch_script_with_rtt, build_gdb_flash_batch_script,
     build_gdb_flash_interactive_script, build_gdb_interactive_script,
-    build_gdb_interactive_script_with_rtt, parse_gdb_return_value, parse_gdb_rtt_dropped,
-    verify_gdb_flash_output,
+    build_gdb_interactive_script_with_rtt, build_gdb_timeout_diag_script, parse_gdb_return_value,
+    parse_gdb_rtt_dropped, verify_gdb_flash_output,
 };
 
 pub(super) const MAX_RTT_UP_BUFFERS: usize = 64;
+const GDB_TIMEOUT_DIAG_GRACE_MS: u64 = 2000;
 pub const HIL_MAILBOX_SIZE: usize = 64;
 /// Maximum allowed `p_memsz` for a single `PT_LOAD` segment (64 MiB).
 pub const MAX_LOAD_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
@@ -114,6 +116,7 @@ pub struct GdbConfig {
     pub stream_rtt: bool,
     pub stdin_data: Vec<u8>,
     pub flash: bool,
+    pub no_load: bool,
     pub rtt_entry_symbol: Option<String>,
     pub rtt_poll_interval_ms: u64,
 }
@@ -157,6 +160,92 @@ pub fn return_register_for_arch(arch: Architecture) -> &'static str {
         Architecture::TriCore => "d2",
         Architecture::Rh850 => "r10",
     }
+}
+
+pub(super) fn trap_registers_for_arch(arch: Architecture) -> &'static [&'static str] {
+    match arch {
+        Architecture::TriCore => &["pc", "psw", "fcx", "pcxi"],
+        Architecture::Rh850 => &["pc", "psw", "feic", "eiic", "fepc", "eipc"],
+    }
+}
+
+fn capture_batch_timeout_diagnostics(
+    gdb_bin: &str,
+    elf_path: &Path,
+    target: &str,
+    arch: Architecture,
+    temp_dir: &Path,
+) -> Result<String, String> {
+    let diag_script = build_gdb_timeout_diag_script(target, arch)?;
+    let diag_script_path = temp_dir.join("timeout_diag.gdb");
+    write_private_file(&diag_script_path, diag_script.as_bytes()).map_err(|e| {
+        format!(
+            "failed to write timeout diagnostic script {}: {e}",
+            diag_script_path.display()
+        )
+    })?;
+
+    let mut diag_child = Command::new(gdb_bin)
+        .arg("-nx")
+        .arg("-batch")
+        .arg("-x")
+        .arg(&diag_script_path)
+        .arg(elf_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn diagnostic GDB '{gdb_bin}': {e}"))?;
+
+    let stdout_handle = diag_child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = diag_child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let diag_status = wait_child_with_timeout(
+        &mut diag_child,
+        Duration::from_millis(GDB_TIMEOUT_DIAG_GRACE_MS),
+    )
+    .map_err(|e| format!("failed while waiting for diagnostic GDB '{gdb_bin}': {e}"))?;
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let diag_stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let diag_stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    let Some(status) = diag_status else {
+        return Err(format!(
+            "diagnostic GDB probe timed out after {GDB_TIMEOUT_DIAG_GRACE_MS}ms"
+        ));
+    };
+
+    if !diag_stdout.trim().is_empty() {
+        return Ok(diag_stdout.trim_end().to_string());
+    }
+
+    let stderr_trimmed = diag_stderr.trim();
+    if !stderr_trimmed.is_empty() {
+        return Err(format!(
+            "diagnostic GDB probe exited with {status}: {stderr_trimmed}"
+        ));
+    }
+    Err(format!(
+        "diagnostic GDB probe exited with {status} with no register or backtrace output"
+    ))
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -565,7 +654,7 @@ pub fn run_elf_gdb_with_stream(
     }
     validate_for_arch(elf_bytes, arch)?;
     let (hdr, _) = parse_elf32(elf_bytes)?;
-    let segments = if cfg.flash {
+    let segments = if cfg.flash || cfg.no_load {
         Vec::new()
     } else {
         extract_load_segments(elf_bytes)?
@@ -591,7 +680,7 @@ pub fn run_elf_gdb_with_stream(
     };
     let ret_reg = return_register_for_arch(arch);
 
-    let rtt_entry_addr = if rtt_addr.is_some() && !cfg.stdin_data.is_empty() {
+    let rtt_entry_addr = if !cfg.no_load && rtt_addr.is_some() && !cfg.stdin_data.is_empty() {
         match resolve_rtt_entry_symbol(elf_bytes, cfg.rtt_entry_symbol.as_deref()) {
             Some((_sym, addr)) => Some(addr),
             None => {
@@ -634,7 +723,8 @@ pub fn run_elf_gdb_with_stream(
 
     let script_path = temp_dir.path().join("run.gdb");
     let rtt_down_in_path = temp_dir.path().join("rtt_down_in.bin");
-    let rtt_down_in = if let Some(addr) = rtt_addr
+    let rtt_down_in = if !cfg.no_load
+        && let Some(addr) = rtt_addr
         && !cfg.stdin_data.is_empty()
     {
         write_private_file(&rtt_down_in_path, &cfg.stdin_data).map_err(|e| {
@@ -659,6 +749,8 @@ pub fn run_elf_gdb_with_stream(
         });
         let script = if cfg.flash {
             build_gdb_flash_interactive_script(&cfg.target, &cfg.halt_symbol, halt_addr, cfg.probe)?
+        } else if cfg.no_load {
+            build_gdb_attach_interactive_script(&cfg.target, &cfg.halt_symbol, halt_addr)?
         } else {
             build_gdb_interactive_script_with_rtt(
                 &cfg.target,
@@ -711,12 +803,14 @@ pub fn run_elf_gdb_with_stream(
     let zero_bin = temp_dir.path().join("mailbox_zero.bin");
     let out_bin = temp_dir.path().join("mailbox_out.bin");
     let mailbox_paths = if let Some(addr) = mb_addr {
-        write_private_file(&zero_bin, &[0u8; HIL_MAILBOX_SIZE]).map_err(|e| {
-            format!(
-                "failed to write mailbox zero file {}: {e}",
-                zero_bin.display()
-            )
-        })?;
+        if !cfg.no_load {
+            write_private_file(&zero_bin, &[0u8; HIL_MAILBOX_SIZE]).map_err(|e| {
+                format!(
+                    "failed to write mailbox zero file {}: {e}",
+                    zero_bin.display()
+                )
+            })?;
+        }
         Some((addr, zero_bin.as_path(), out_bin.as_path()))
     } else {
         None
@@ -731,13 +825,18 @@ pub fn run_elf_gdb_with_stream(
             rtt_entry_addr,
             rtt_dropped_addr,
         };
+        let mi_zero_bin = if cfg.no_load {
+            None
+        } else {
+            mb_addr.map(|_| zero_bin.as_path())
+        };
         return run_elf_gdb_mi(
             elf_path,
             arch,
             syms,
             ret_reg,
             &seg_refs,
-            mb_addr.map(|_| zero_bin.as_path()),
+            mi_zero_bin,
             &gdb_bin,
             cfg,
             stream_to,
@@ -757,6 +856,15 @@ pub fn run_elf_gdb_with_stream(
 
     let script = if cfg.flash {
         build_gdb_flash_batch_script(&cfg.target, cfg.probe)?
+    } else if cfg.no_load {
+        build_gdb_attach_batch_script_with_rtt(
+            &cfg.target,
+            &cfg.halt_symbol,
+            halt_addr,
+            ret_reg,
+            mb_addr.map(|addr| (addr, out_bin.as_path())),
+            rtt_script_cfg,
+        )?
     } else {
         build_gdb_batch_script_with_rtt(
             &cfg.target,
@@ -773,10 +881,11 @@ pub fn run_elf_gdb_with_stream(
         .map_err(|e| format!("failed to write GDB script {}: {e}", script_path.display()))?;
 
     let mut cmd = Command::new(&gdb_bin);
-    cmd.arg("-nx").arg("-batch").arg("-x").arg(&script_path);
-    if cfg.flash {
-        cmd.arg(elf_path);
-    }
+    cmd.arg("-nx")
+        .arg("-batch")
+        .arg("-x")
+        .arg(&script_path)
+        .arg(elf_path);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -812,12 +921,30 @@ pub fn run_elf_gdb_with_stream(
     let raw_stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
     let Some(status) = exit_status else {
-        return Err(format!(
+        let mut err_msg = format!(
             "GDB ({gdb_bin}) timed out after {}ms connecting to {} for {}",
             cfg.timeout_ms,
             cfg.target,
             elf_path.display()
-        ));
+        );
+        match capture_batch_timeout_diagnostics(
+            &gdb_bin,
+            elf_path,
+            &cfg.target,
+            arch,
+            temp_dir.path(),
+        ) {
+            Ok(diag) => {
+                err_msg.push_str("\nTIMEOUT_DIAGNOSTICS:\n");
+                err_msg.push_str(&diag);
+            }
+            Err(diag_err) => {
+                err_msg.push_str(&format!(
+                    "\n(timeout diagnostic register/backtrace capture failed: {diag_err})"
+                ));
+            }
+        }
+        return Err(err_msg);
     };
 
     if !status.success() {

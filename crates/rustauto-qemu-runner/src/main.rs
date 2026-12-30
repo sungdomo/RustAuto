@@ -108,6 +108,7 @@ struct RunnerConfig {
     gdb_poll_ms: u64,
     sim_cmd: Option<String>,
     flash: bool,
+    no_load: bool,
     flasher: Option<FlasherBackend>,
     flash_cmd: Option<String>,
     allow_confirmed_ucb: bool,
@@ -148,6 +149,9 @@ Options:
   --gdb-probe <PROBE>    GDB server probe profile for --flash reset commands: openocd (default),
                          jlink, or generic (env: RUSTAUTO_GDB_PROBE).
   --gdb-stream           Use GDB-MI memory reads/writes for _SEGGER_RTT console streaming in --backend gdb.
+  --attach, --no-load    Attach to a running or pre-flashed target with ELF symbols only (skip RAM
+                         restore, $pc reset, HIL_MAILBOX zeroing, and RTT down-buffer injection).
+                         Supported with --backend gdb and --backend e2-gdb; incompatible with --flash.
   --rtt-entry-symbol <S> Post-startup entry symbol for deferred RTT stdin injection in --backend gdb
                          (default: rust_main, then main; env: RUSTAUTO_RTT_ENTRY_SYMBOL).
   --gdb-poll-ms <MS>     GDB-MI RTT polling interval in milliseconds for --gdb-stream
@@ -312,6 +316,7 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
     };
     let mut sim_cmd = non_empty_trimmed(env_vars.sim_cmd);
     let mut flash = false;
+    let mut no_load = false;
     let mut flasher = match env_vars.flasher.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(FlasherBackend::parse(raw, "RUSTAUTO_FLASHER")?),
         None => None,
@@ -439,6 +444,13 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
             } => {
                 ArgParser::reject_value("--gdb-stream", inline_value)?;
                 gdb_stream = true;
+            }
+            ArgToken::Flag {
+                name: name @ ("--attach" | "--no-load"),
+                inline_value,
+            } => {
+                ArgParser::reject_value(name, inline_value)?;
+                no_load = true;
             }
             ArgToken::Flag {
                 name: "--rtt-entry-symbol",
@@ -581,6 +593,7 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
         gdb_poll_ms,
         sim_cmd,
         flash,
+        no_load,
         flasher,
         flash_cmd,
         allow_confirmed_ucb,
@@ -731,7 +744,7 @@ fn run_gdb_backend_for_target(
     target: &str,
     backend_label: &str,
 ) -> Result<i32, String> {
-    let stdin_data = if cfg.gdb_mode == GdbMode::Batch {
+    let stdin_data = if cfg.gdb_mode == GdbMode::Batch && !cfg.no_load {
         read_piped_stdin_for_rtt(elf_bytes)
     } else {
         Vec::new()
@@ -747,6 +760,7 @@ fn run_gdb_backend_for_target(
         stream_rtt: cfg.gdb_stream,
         stdin_data,
         flash: false,
+        no_load: cfg.no_load,
         rtt_entry_symbol: cfg.rtt_entry_symbol.clone(),
         rtt_poll_interval_ms: cfg.gdb_poll_ms,
     };
@@ -1074,6 +1088,7 @@ fn run_flash_backend(
                 stream_rtt: false,
                 stdin_data: Vec::new(),
                 flash: true,
+                no_load: false,
                 rtt_entry_symbol: None,
                 rtt_poll_interval_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
             };
@@ -1118,6 +1133,10 @@ fn run_flash_backend(
 }
 
 fn run(cfg: &RunnerConfig) -> Result<i32, String> {
+    if cfg.no_load && cfg.flash {
+        return Err("--attach / --no-load cannot be combined with --flash".to_string());
+    }
+
     let elf_bytes = fs::read(&cfg.elf_path)
         .map_err(|e| format!("failed to read ELF {}: {e}", cfg.elf_path.display()))?;
     let (hdr, _) = parse_elf32(&elf_bytes)?;
@@ -1156,6 +1175,13 @@ fn run(cfg: &RunnerConfig) -> Result<i32, String> {
             return Err(format_rh850_diagnostic(&cfg.elf_path));
         }
     };
+
+    if cfg.no_load && !matches!(backend, RunnerBackend::Gdb | RunnerBackend::E2Gdb) {
+        return Err(
+            "--attach / --no-load is only supported with --backend gdb or --backend e2-gdb"
+                .to_string(),
+        );
+    }
 
     match backend {
         RunnerBackend::Qemu => run_qemu_backend(cfg, &elf_bytes, hdr.e_entry),
@@ -1255,6 +1281,7 @@ mod tests {
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
+                no_load: false,
                 flasher: None,
                 flash_cmd: None,
                 allow_confirmed_ucb: false,
@@ -1283,6 +1310,7 @@ mod tests {
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
+                no_load: false,
                 flasher: None,
                 flash_cmd: None,
                 allow_confirmed_ucb: false,
@@ -1310,6 +1338,7 @@ mod tests {
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
+                no_load: false,
                 flasher: None,
                 flash_cmd: None,
                 allow_confirmed_ucb: false,
@@ -1338,6 +1367,7 @@ mod tests {
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
+                no_load: false,
                 flasher: None,
                 flash_cmd: None,
                 allow_confirmed_ucb: false,
@@ -1366,6 +1396,7 @@ mod tests {
                     gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                     sim_cmd: None,
                     flash: false,
+                    no_load: false,
                     flasher: None,
                     flash_cmd: None,
                     allow_confirmed_ucb: false,
@@ -1409,6 +1440,7 @@ mod tests {
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
+                no_load: false,
                 flasher: None,
                 flash_cmd: None,
                 allow_confirmed_ucb: false,
@@ -1444,6 +1476,7 @@ mod tests {
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
+                no_load: false,
                 flasher: None,
                 flash_cmd: None,
                 allow_confirmed_ucb: false,
@@ -1478,6 +1511,7 @@ mod tests {
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
+                no_load: false,
                 flasher: None,
                 flash_cmd: None,
                 allow_confirmed_ucb: false,
@@ -1523,6 +1557,7 @@ mod tests {
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: None,
                 flash: false,
+                no_load: false,
                 flasher: None,
                 flash_cmd: None,
                 allow_confirmed_ucb: false,
@@ -1558,6 +1593,7 @@ mod tests {
                 gdb_poll_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
                 sim_cmd: Some("tsim --cpu={cpu} {elf}".to_string()),
                 flash: false,
+                no_load: false,
                 flasher: None,
                 flash_cmd: None,
                 allow_confirmed_ucb: false,
@@ -2030,5 +2066,93 @@ mod tests {
             select_flasher(&ambient_gdb_cfg).unwrap(),
             FlasherBackend::GdbLoad
         );
+    }
+
+    #[test]
+    fn parses_attach_and_no_load_flags_and_rejects_flash_or_non_gdb_backends() {
+        use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec};
+        use rustauto_targets::temp_fs::{PrivateTempDir, write_private_file};
+
+        for flag in ["--attach", "--no-load"] {
+            let ParseOutcome::Run(cfg) = parse_args_with_env(
+                &s(&[
+                    "--backend",
+                    "gdb",
+                    "--gdb-target",
+                    "localhost:2331",
+                    flag,
+                    "ecu.elf",
+                ]),
+                RunnerEnv::default(),
+            )
+            .unwrap() else {
+                panic!("expected Run for {flag}");
+            };
+            assert!(cfg.no_load, "expected no_load=true for {flag}");
+            assert!(!cfg.flash);
+        }
+
+        // Inline values are rejected for boolean flags.
+        assert!(parse_args_with_env(&s(&["--attach=1", "ecu.elf"]), RunnerEnv::default()).is_err());
+        assert!(
+            parse_args_with_env(&s(&["--no-load=true", "ecu.elf"]), RunnerEnv::default()).is_err()
+        );
+
+        // --attach / --no-load combined with --flash is rejected by run().
+        let ParseOutcome::Run(flash_attach) = parse_args_with_env(
+            &s(&[
+                "--backend",
+                "gdb",
+                "--gdb-target",
+                "localhost:2331",
+                "--flash",
+                "--attach",
+                "ecu.elf",
+            ]),
+            RunnerEnv::default(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        let err = run(&flash_attach).unwrap_err();
+        assert!(
+            err.contains("--attach") && err.contains("--flash"),
+            "unexpected error: {err}"
+        );
+
+        // Create a valid minimal TriCore ELF and verify non-GDB backends reject --attach/--no-load.
+        let temp_dir = PrivateTempDir::new("rustauto-runner-attach-test").unwrap();
+        let elf_path = temp_dir.path().join("tc.elf");
+        let code = [0x00u8, 0x90, 0x00, 0x00];
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+        builder
+            .entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+        write_private_file(&elf_path, &builder.build()).unwrap();
+        let elf_str = elf_path.display().to_string();
+
+        for args in [
+            vec!["--attach", &elf_str],
+            vec!["--backend", "qemu", "--no-load", &elf_str],
+            vec![
+                "--backend",
+                "external",
+                "--sim-cmd",
+                "true {elf}",
+                "--attach",
+                &elf_str,
+            ],
+        ] {
+            let ParseOutcome::Run(cfg) =
+                parse_args_with_env(&s(&args), RunnerEnv::default()).unwrap()
+            else {
+                panic!("expected Run");
+            };
+            let err = run(&cfg).unwrap_err();
+            assert!(
+                err.contains("--attach / --no-load is only supported with --backend gdb"),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
     }
 }

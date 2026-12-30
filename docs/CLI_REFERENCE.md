@@ -160,6 +160,8 @@ cargo run --offline --release [-- [OPTIONS]]
 | `--gdb-target <H:P>` | Remote GDB server address for `--backend gdb` |
 | `--gdb-bin <PATH>` | GDB executable path or name for `--backend gdb` |
 | `--gdb-mode <MODE>` | GDB execution mode: `batch` (default) or `interactive` |
+| `--attach` | Attach to a running or pre-flashed target with symbols only (`--backend gdb`; skips `restore`, `set $pc`, mailbox zeroing, and RTT stdin injection) |
+| `--no-load` | Alias for `--attach` |
 | `--gdb-probe <PROBE>` | GDB server probe profile for `--flash` reset commands: `openocd` (default), `jlink`, or `generic` (env: `RUSTAUTO_GDB_PROBE`) |
 | `--gdb-stream` | Use GDB-MI memory reads/writes for `_SEGGER_RTT` console streaming in `--backend gdb` |
 | `--rtt-entry-symbol <NAME>` | Post-startup entry symbol for deferred RTT stdin injection in `--backend gdb` (default: `rust_main`, then `main`) |
