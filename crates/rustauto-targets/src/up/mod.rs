@@ -182,25 +182,7 @@ fn next_temp_suffix() -> String {
 }
 
 fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tmpfile");
-    let tmp = parent.join(format!(".{file_name}.tmp.{}", next_temp_suffix()));
-    fs::write(&tmp, data)
-        .map_err(|e| format!("failed to write temporary file '{}': {e}", tmp.display()))?;
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "failed to move '{}' to '{}': {err}",
-            tmp.display(),
-            path.display()
-        ));
-    }
-    Ok(())
+    crate::temp_fs::write_atomic_file(path, data)
 }
 
 fn atomic_copy_file(src: &Path, dst: &Path) -> Result<(), String> {

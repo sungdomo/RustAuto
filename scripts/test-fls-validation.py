@@ -23,6 +23,17 @@ import tempfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from rustauto_tools.toolchain import (  # noqa: E402
+    find_host_rustc as _ra_find_host_rustc,
+    find_rustc as _ra_find_rustc,
+    find_sysroot as _ra_find_sysroot,
+)
+
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -108,56 +119,13 @@ def _load_qemu_runner():
 
 
 def _find_rustc(prefix: Path | None) -> Path:
-    candidates: list[Path] = []
-    if prefix is not None:
-        candidates.append(prefix / "bin" / "rustc")
-    candidates.extend(
-        [
-            ROOT_DIR / "build" / "toolchain" / "bin" / "rustc",
-            ROOT_DIR
-            / "upstream"
-            / "rust"
-            / "build"
-            / "x86_64-unknown-linux-gnu"
-            / "stage1"
-            / "bin"
-            / "rustc",
-        ]
-    )
-    for c in candidates:
-        if c.is_file() and os.access(c, os.X_OK):
-            return c
-    raise RuntimeError(f"Could not locate RustAuto rustc (checked: {candidates})")
-
+    return _ra_find_rustc(ROOT_DIR, prefix)
 
 def _find_host_rustc() -> str:
-    env_rustc = os.environ.get("RUSTC")
-    if env_rustc and shutil.which(env_rustc):
-        return env_rustc
-    found = shutil.which("rustc")
-    if found:
-        return found
-    alt = Path.home() / ".cargo" / "bin" / "rustc"
-    if alt.is_file():
-        return str(alt)
-    raise RuntimeError("Could not locate host rustc for differential oracle")
-
+    return _ra_find_host_rustc("for differential oracle")
 
 def _find_sysroot(target: str, prefix: Path | None) -> Path:
-    candidates: list[Path] = []
-    if prefix is not None:
-        candidates.append(prefix / "lib" / "rustlib" / target / "lib")
-    candidates.extend(
-        [
-            ROOT_DIR / "build" / "toolchain" / "lib" / "rustlib" / target / "lib",
-            ROOT_DIR / "build" / "sysroot" / target,
-        ]
-    )
-    for c in candidates:
-        if (c / "libcore.rlib").is_file() and (c / "libcompiler_builtins.rlib").is_file():
-            return c
-    raise RuntimeError(f"Could not locate sysroot for {target} (checked: {candidates})")
-
+    return _ra_find_sysroot(ROOT_DIR, target, prefix)
 
 def _find_llvm_nm(prefix: Path | None) -> str:
     candidates: list[Path] = []

@@ -25,6 +25,16 @@ import tempfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from rustauto_tools.toolchain import (  # noqa: E402
+    find_sysroot as _ra_find_sysroot,
+    verify_dwarf as _ra_verify_dwarf,
+)
+
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -102,26 +112,10 @@ def _find_host_tool(env_key: str, fallbacks: tuple[str, ...]) -> str:
 
 
 def _find_sysroot(target: str) -> Path:
-    for c in (
-        ROOT_DIR / "build" / "toolchain" / "lib" / "rustlib" / target / "lib",
-        ROOT_DIR / "build" / "sysroot" / target,
-    ):
-        if (c / "libcore.rlib").is_file() and (c / "libcompiler_builtins.rlib").is_file():
-            return c
-    raise RuntimeError(f"Could not locate sysroot for {target}")
-
+    return _ra_find_sysroot(ROOT_DIR, target)
 
 def _verify_dwarf(dwarfdump: str, elf_path: Path) -> str | None:
-    proc = subprocess.run(
-        [dwarfdump, "--verify", str(elf_path)],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return f"llvm-dwarfdump --verify failed: {(proc.stdout + proc.stderr).strip()[:300]}"
-    return None
-
+    return _ra_verify_dwarf(dwarfdump, elf_path)
 
 def _run_self_test() -> int:
     assert build_opt_matrix(["0", "2", "z"]) == [

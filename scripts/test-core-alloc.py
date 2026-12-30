@@ -19,13 +19,24 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from rustauto_tools.toolchain import (  # noqa: E402
+    find_host_rustc as _ra_find_host_rustc,
+    find_rustc as _ra_find_rustc,
+    find_sysroot as _ra_find_sysroot,
+    verify_dwarf as _ra_verify_dwarf,
+)
+
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -108,53 +119,16 @@ def _load_cdiff():
 
 
 def _find_rustc() -> Path:
-    for c in (
-        ROOT_DIR / "build" / "toolchain" / "bin" / "rustc",
-        ROOT_DIR / "upstream" / "rust" / "build" / "x86_64-unknown-linux-gnu" / "stage1" / "bin" / "rustc",
-    ):
-        if c.is_file() and os.access(c, os.X_OK):
-            return c
-    raise RuntimeError("Could not locate RustAuto rustc; run 'make install-toolchain' first.")
-
+    return _ra_find_rustc(ROOT_DIR)
 
 def _find_host_rustc() -> str:
-    env_rustc = os.environ.get("RUSTC")
-    if env_rustc and shutil.which(env_rustc):
-        return env_rustc
-    found = shutil.which("rustc")
-    if found:
-        return found
-    alt = Path.home() / ".cargo" / "bin" / "rustc"
-    if alt.is_file():
-        return str(alt)
-    raise RuntimeError("Could not locate host rustc.")
-
+    return _ra_find_host_rustc()
 
 def _find_sysroot(target: str) -> Path:
-    for c in (
-        ROOT_DIR / "build" / "toolchain" / "lib" / "rustlib" / target / "lib",
-        ROOT_DIR / "build" / "sysroot" / target,
-    ):
-        if (
-            (c / "libcore.rlib").is_file()
-            and (c / "libcompiler_builtins.rlib").is_file()
-            and (c / "liballoc.rlib").is_file()
-        ):
-            return c
-    raise RuntimeError(f"Could not locate core/alloc sysroot for {target}.")
-
+    return _ra_find_sysroot(ROOT_DIR, target, require_alloc=True)
 
 def _verify_dwarf(dwarfdump: str, elf_path: Path) -> str | None:
-    proc = subprocess.run(
-        [dwarfdump, "--verify", str(elf_path)],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return f"llvm-dwarfdump --verify failed: {(proc.stdout + proc.stderr).strip()[:300]}"
-    return None
-
+    return _ra_verify_dwarf(dwarfdump, elf_path)
 
 def _run_self_test() -> int:
     assert decode_harness_code(0xA0000018) == (True, 24, None)

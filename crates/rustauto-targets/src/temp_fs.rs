@@ -148,6 +148,70 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     file.write_all(contents)
 }
 
+/// Write `contents` atomically to `dest` via a unique private sibling temp file and rename.
+/// Creates missing parent directories if needed and removes the temp file on failure.
+pub fn write_atomic_file(dest: &Path, contents: &[u8]) -> Result<(), String> {
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("failed to create directory '{}': {err}", parent.display()))?;
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmpfile");
+    let pid = std::process::id();
+
+    let mut tmp_path = None;
+    for _ in 0..MAX_TEMP_DIR_ATTEMPTS {
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rand_hex = random_hex_128(pid, seq);
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{seq}.{rand_hex}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&candidate) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(contents).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!(
+                        "failed to write temporary file '{}': {err}",
+                        candidate.display()
+                    ));
+                }
+                tmp_path = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to create temporary file '{}': {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+
+    let tmp_path = tmp_path.ok_or_else(|| {
+        format!(
+            "failed to create unique temporary file under '{}' after {MAX_TEMP_DIR_ATTEMPTS} attempts",
+            parent.display()
+        )
+    })?;
+
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to finalize '{}' via atomic rename: {err}",
+            dest.display()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,5 +404,24 @@ mod tests {
         );
 
         fs::remove_dir_all(&preserved).expect("cleanup preserved directory");
+    }
+
+    #[test]
+    fn write_atomic_file_creates_parent_and_overwrites_cleanly() {
+        let dir = PrivateTempDir::new("rustauto_atomic_write_test").expect("create temp dir");
+        let dest = dir.path().join("nested/sub/output.json");
+
+        write_atomic_file(&dest, b"first-payload").expect("initial atomic write");
+        assert_eq!(fs::read(&dest).unwrap(), b"first-payload");
+
+        write_atomic_file(&dest, b"second").expect("overwrite atomic write");
+        assert_eq!(fs::read(&dest).unwrap(), b"second");
+
+        // No leftover sibling temp files remain.
+        let siblings: Vec<_> = fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(siblings, vec!["output.json".to_string()]);
     }
 }

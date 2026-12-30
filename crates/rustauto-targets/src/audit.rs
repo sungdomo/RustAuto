@@ -53,16 +53,6 @@ pub fn audit_cache_path(manifest_path: &Path) -> PathBuf {
     manifest_path.with_file_name(format!(".{file_name}.cache.json"))
 }
 
-pub(super) fn unique_temp_path(target: &Path, fallback_name: &str) -> PathBuf {
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let file_name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(fallback_name);
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    target.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FileFingerprint {
     canonical_path: String,
@@ -288,14 +278,7 @@ impl AuditSidecarCache {
 
     fn save_best_effort(&self, cache_path: &Path) {
         let json_text = self.to_json_value().to_json_pretty();
-        let tmp_path = unique_temp_path(cache_path, "audit.json.cache.json");
-        if fs::write(&tmp_path, json_text.as_bytes()).is_err() {
-            let _ = fs::remove_file(&tmp_path);
-            return;
-        }
-        if fs::rename(&tmp_path, cache_path).is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
+        let _ = crate::temp_fs::write_atomic_file(cache_path, json_text.as_bytes());
     }
 
     fn lookup_compiler(&self, fp: &FileFingerprint, compiler: &str) -> Option<(String, String)> {
@@ -678,20 +661,8 @@ pub fn write_audit_manifest_with_cache(
         return Ok(());
     }
 
-    let tmp_path = unique_temp_path(path, "audit.json");
-    fs::write(&tmp_path, json_text.as_bytes()).map_err(|err| {
-        format!(
-            "failed to write temporary audit manifest '{}': {err}",
-            tmp_path.display()
-        )
-    })?;
-    fs::rename(&tmp_path, path).map_err(|err| {
-        let _ = fs::remove_file(&tmp_path);
-        format!(
-            "failed to finalize audit manifest '{}': {err}",
-            path.display()
-        )
-    })
+    crate::temp_fs::write_atomic_file(path, json_text.as_bytes())
+        .map_err(|err| format!("failed to write audit manifest '{}': {err}", path.display()))
 }
 
 /// Write a deterministic ISO 26262-8 build audit manifest JSON file atomically.

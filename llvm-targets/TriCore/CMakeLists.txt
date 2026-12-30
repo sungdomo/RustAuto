@@ -1,5 +1,8 @@
 add_llvm_component_group(TriCore)
 
+file(REAL_PATH "${CMAKE_CURRENT_SOURCE_DIR}" _rustauto_tricore_real_dir)
+include_directories("${_rustauto_tricore_real_dir}/../Common")
+
 set(LLVM_TARGET_DEFINITIONS TriCore.td)
 
 tablegen(LLVM TriCoreGenAsmWriter.inc -gen-asm-writer)

@@ -20,6 +20,15 @@ import tempfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from rustauto_tools.toolchain import (  # noqa: E402
+    find_sysroot as _ra_find_sysroot,
+)
+
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -130,14 +139,7 @@ def _find_tool(name: str, candidates: list[Path]) -> Path:
 
 
 def _find_sysroot(target: str) -> Path:
-    for c in (
-        ROOT_DIR / "build" / "toolchain" / "lib" / "rustlib" / target / "lib",
-        ROOT_DIR / "build" / "sysroot" / target,
-    ):
-        if (c / "libcore.rlib").is_file() and (c / "libcompiler_builtins.rlib").is_file():
-            return c
-    raise RuntimeError(f"Could not locate sysroot for {target}")
-
+    return _ra_find_sysroot(ROOT_DIR, target)
 
 def _run_self_test() -> int:
     sample_ok = (

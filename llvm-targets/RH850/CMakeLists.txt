@@ -1,5 +1,8 @@
 add_llvm_component_group(RH850)
 
+file(REAL_PATH "${CMAKE_CURRENT_SOURCE_DIR}" _rustauto_rh850_real_dir)
+include_directories("${_rustauto_rh850_real_dir}/../Common")
+
 set(LLVM_TARGET_DEFINITIONS RH850.td)
 
 tablegen(LLVM RH850GenAsmWriter.inc -gen-asm-writer)

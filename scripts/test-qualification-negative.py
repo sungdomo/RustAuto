@@ -21,6 +21,15 @@ import tempfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from rustauto_tools.toolchain import (  # noqa: E402
+    find_rustc as _ra_find_rustc,
+)
+
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -53,25 +62,7 @@ def _find_host_bin(name: str, prefix: Path | None) -> Path | None:
 
 
 def _find_rustc(prefix: Path | None) -> Path | None:
-    candidates: list[Path] = []
-    if prefix is not None:
-        candidates.append(prefix / "bin" / "rustc")
-    candidates.append(
-        ROOT_DIR
-        / "upstream"
-        / "rust"
-        / "build"
-        / "x86_64-unknown-linux-gnu"
-        / "stage1"
-        / "bin"
-        / "rustc"
-    )
-    candidates.append(ROOT_DIR / "build" / "toolchain" / "bin" / "rustc")
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-    return None
-
+    return _ra_find_rustc(ROOT_DIR, prefix, prefer_stage1=True, required=False)
 
 def _find_sysroot_dir(target: str, prefix: Path | None) -> Path | None:
     candidates: list[Path] = []
