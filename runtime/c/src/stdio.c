@@ -25,17 +25,60 @@ static void out_ch(OutBuf *o, char ch) {
     o->buf[o->chunk_len++] = ch;
     if (o->chunk_len == o->size)
       out_flush(o);
-  } else if (o->pos + 1u < o->size) {
+  } else if (o->size > 1u && o->pos < o->size - 1u) {
     o->buf[o->pos] = ch;
   }
   ++o->pos;
 }
 
-static void out_pad(OutBuf *o, char ch, int count) {
-  while (count > 0) {
-    out_ch(o, ch);
-    --count;
+static void out_bytes(OutBuf *o, const char *src, size_t len) {
+  if (len == 0u)
+    return;
+  if (o->flush) {
+    o->pos += len;
+    while (len > 0u) {
+      size_t avail = o->size - o->chunk_len;
+      size_t n = (len < avail) ? len : avail;
+      memcpy(o->buf + o->chunk_len, src, n);
+      o->chunk_len += n;
+      src += n;
+      len -= n;
+      if (o->chunk_len == o->size)
+        out_flush(o);
+    }
+    return;
   }
+  if (o->size > 1u && o->pos < o->size - 1u) {
+    size_t avail = (o->size - 1u) - o->pos;
+    size_t n = (len < avail) ? len : avail;
+    memcpy(o->buf + o->pos, src, n);
+  }
+  o->pos += len;
+}
+
+static void out_pad(OutBuf *o, char ch, int count) {
+  if (count <= 0)
+    return;
+  size_t rem = (size_t)count;
+  if (o->flush) {
+    o->pos += rem;
+    while (rem > 0u) {
+      size_t avail = o->size - o->chunk_len;
+      size_t n = (rem < avail) ? rem : avail;
+      memset(o->buf + o->chunk_len, (unsigned char)ch, n);
+      o->chunk_len += n;
+      rem -= n;
+      if (o->chunk_len == o->size)
+        out_flush(o);
+    }
+    return;
+  }
+  if (o->size > 1u && o->pos < o->size - 1u) {
+    size_t avail = (o->size - 1u) - o->pos;
+    size_t n = (rem < avail) ? rem : avail;
+    memset(o->buf + o->pos, (unsigned char)ch, n);
+  }
+  o->pos += rem;
 }
 
 static int fmt_hex(char *tmp, unsigned long long val, int upper) {
@@ -126,8 +169,7 @@ static void fmt_float_special(OutBuf *o, double aval, char sign, int width,
     out_pad(o, ' ', pad);
   if (sign)
     out_ch(o, sign);
-  for (int i = 0; i < 3; ++i)
-    out_ch(o, s[i]);
+  out_bytes(o, s, 3u);
   if (left)
     out_pad(o, ' ', pad);
 }
@@ -224,70 +266,67 @@ static void fmt_float(OutBuf *o, double val, int width, int prec, int left,
     return;
   }
 
-  char ibuf[320];
-  int ilen = 0;
-  char fbuf[16];
+  int has_dot = (prec > 0 || alt);
   if (aval >= 18446744073709551616.0) {
-    /* Extract integer digits without (unsigned long long)aval overflow UB. */
-    double rem = aval;
-    double p10 = 1.0;
+    enum { BIG_SIG_DIGITS = 16 };
+    char digits[20];
     int exp10 = 0;
-    while (p10 * 10.0 <= rem && exp10 < 308) {
-      p10 *= 10.0;
-      ++exp10;
-    }
-    while (exp10 >= 0 && ilen < (int)sizeof(ibuf)) {
-      int digit = 0;
-      while (rem >= p10 && digit < 9) {
-        rem -= p10;
-        ++digit;
-      }
-      ibuf[ilen++] = (char)('0' + digit);
-      p10 /= 10.0;
-      --exp10;
-    }
-    for (int l = 0, r = ilen - 1; l < r; ++l, --r) {
-      char tmp_c = ibuf[l];
-      ibuf[l] = ibuf[r];
-      ibuf[r] = tmp_c;
-    }
-    for (int i = 0; i < prec; ++i)
-      fbuf[i] = '0';
-  } else {
-    unsigned long long ipart = (unsigned long long)aval;
-    double frac = aval - (double)ipart;
-    double scale = 1.0;
-    for (int i = 0; i < prec; ++i)
-      scale *= 10.0;
-    unsigned long long fpart = (unsigned long long)(frac * scale + 0.5);
-    unsigned long long fmax = (unsigned long long)scale;
-    if (fpart >= fmax && prec > 0) {
-      fpart -= fmax;
-      ++ipart;
-    } else if (prec == 0 && frac >= 0.5) {
-      ++ipart;
-    }
+    fmt_dec_sci_digits(aval, BIG_SIG_DIGITS, digits, &exp10);
+    int int_width = exp10 + 1;
+    int sig = (int_width < BIG_SIG_DIGITS) ? int_width : BIG_SIG_DIGITS;
+    int int_zeros = int_width - sig;
+    int total = (sign ? 1 : 0) + int_width + (has_dot ? 1 : 0) + prec;
+    int pad = width - total;
+    if (!left && !zero)
+      out_pad(o, ' ', pad);
+    if (sign)
+      out_ch(o, sign);
+    if (!left && zero)
+      out_pad(o, '0', pad);
+    out_bytes(o, digits, (size_t)sig);
+    out_pad(o, '0', int_zeros);
+    if (has_dot)
+      out_ch(o, '.');
+    out_pad(o, '0', prec);
+    if (left)
+      out_pad(o, ' ', pad);
+    return;
+  }
 
-    ilen = fmt_u64_dec(ibuf, ipart);
-    if (prec <= 9) {
-      uint32_t f32 = (uint32_t)fpart;
-      for (int i = prec - 1; i >= 0; --i) {
-        uint32_t q = f32 / 10u;
-        uint32_t r = f32 - q * 10u;
-        fbuf[i] = (char)('0' + (int)r);
-        f32 = q;
-      }
-    } else {
-      for (int i = prec - 1; i >= 0; --i) {
-        unsigned long long q = fpart / 10ULL;
-        unsigned int r = (unsigned int)(fpart - q * 10ULL);
-        fbuf[i] = (char)('0' + (int)r);
-        fpart = q;
-      }
+  char ibuf[24];
+  char fbuf[16];
+  unsigned long long ipart = (unsigned long long)aval;
+  double frac = aval - (double)ipart;
+  double scale = 1.0;
+  for (int i = 0; i < prec; ++i)
+    scale *= 10.0;
+  unsigned long long fpart = (unsigned long long)(frac * scale + 0.5);
+  unsigned long long fmax = (unsigned long long)scale;
+  if (fpart >= fmax && prec > 0) {
+    fpart -= fmax;
+    ++ipart;
+  } else if (prec == 0 && frac >= 0.5) {
+    ++ipart;
+  }
+
+  int ilen = fmt_u64_dec(ibuf, ipart);
+  if (prec <= 9) {
+    uint32_t f32 = (uint32_t)fpart;
+    for (int i = prec - 1; i >= 0; --i) {
+      uint32_t q = f32 / 10u;
+      uint32_t r = f32 - q * 10u;
+      fbuf[i] = (char)('0' + (int)r);
+      f32 = q;
+    }
+  } else {
+    for (int i = prec - 1; i >= 0; --i) {
+      unsigned long long q = fpart / 10ULL;
+      unsigned int r = (unsigned int)(fpart - q * 10ULL);
+      fbuf[i] = (char)('0' + (int)r);
+      fpart = q;
     }
   }
 
-  int has_dot = (prec > 0 || alt);
   int total = (sign ? 1 : 0) + ilen + (has_dot ? 1 : 0) + prec;
   int pad = width - total;
   if (!left && !zero)
@@ -300,8 +339,7 @@ static void fmt_float(OutBuf *o, double val, int width, int prec, int left,
     out_ch(o, ibuf[i]);
   if (has_dot)
     out_ch(o, '.');
-  for (int i = 0; i < prec; ++i)
-    out_ch(o, fbuf[i]);
+  out_bytes(o, fbuf, (size_t)prec);
   if (left)
     out_pad(o, ' ', pad);
 }
@@ -346,11 +384,9 @@ static void fmt_float_exp(OutBuf *o, double val, int width, int prec, int left,
   out_ch(o, digits[0]);
   if (has_dot)
     out_ch(o, '.');
-  for (int i = 1; i <= eff_prec; ++i)
-    out_ch(o, digits[i]);
+  out_bytes(o, digits + 1, (size_t)eff_prec);
   out_pad(o, '0', extra_zeros);
-  for (int i = 0; i < elen; ++i)
-    out_ch(o, ebuf[i]);
+  out_bytes(o, ebuf, (size_t)elen);
   if (left)
     out_pad(o, ' ', pad);
 }
@@ -404,11 +440,9 @@ static void fmt_float_gen(OutBuf *o, double val, int width, int prec, int left,
     out_ch(o, digits[0]);
     if (has_dot)
       out_ch(o, '.');
-    for (int i = 1; i <= frac_len; ++i)
-      out_ch(o, digits[i]);
+    out_bytes(o, digits + 1, (size_t)frac_len);
     out_pad(o, '0', trailing_zeros);
-    for (int i = 0; i < elen; ++i)
-      out_ch(o, ebuf[i]);
+    out_bytes(o, ebuf, (size_t)elen);
     if (left)
       out_pad(o, ' ', pad);
     return;
@@ -436,13 +470,11 @@ static void fmt_float_gen(OutBuf *o, double val, int width, int prec, int left,
       out_ch(o, sign);
     if (!left && zero)
       out_pad(o, '0', pad);
-    for (int i = 0; i < int_from_d; ++i)
-      out_ch(o, digits[i]);
+    out_bytes(o, digits, (size_t)int_from_d);
     out_pad(o, '0', int_zeros);
     if (has_dot)
       out_ch(o, '.');
-    for (int i = 0; i < frac_from_d; ++i)
-      out_ch(o, digits[frac_start + i]);
+    out_bytes(o, digits + frac_start, (size_t)frac_from_d);
     out_pad(o, '0', frac_zeros);
     if (left)
       out_pad(o, ' ', pad);
@@ -469,8 +501,7 @@ static void fmt_float_gen(OutBuf *o, double val, int width, int prec, int left,
   if (has_dot)
     out_ch(o, '.');
   out_pad(o, '0', lead_zeros);
-  for (int i = 0; i < frac_from_d; ++i)
-    out_ch(o, digits[i]);
+  out_bytes(o, digits, (size_t)frac_from_d);
   out_pad(o, '0', frac_zeros);
   if (left)
     out_pad(o, ' ', pad);
@@ -568,18 +599,15 @@ static void fmt_float_hex(OutBuf *o, double val, int width, int prec, int left,
     out_pad(o, ' ', pad);
   if (sign)
     out_ch(o, sign);
-  out_ch(o, '0');
-  out_ch(o, upper ? 'X' : 'x');
+  out_bytes(o, upper ? "0X" : "0x", 2u);
   if (!left && zero)
     out_pad(o, '0', pad);
   out_ch(o, hex_digits[lead]);
   if (has_dot)
     out_ch(o, '.');
-  for (int i = 0; i < hlen; ++i)
-    out_ch(o, hbuf[i]);
+  out_bytes(o, hbuf, (size_t)hlen);
   out_pad(o, '0', extra_zeros);
-  for (int i = 0; i < elen; ++i)
-    out_ch(o, ebuf[i]);
+  out_bytes(o, ebuf, (size_t)elen);
   if (left)
     out_pad(o, ' ', pad);
 }
@@ -587,8 +615,12 @@ static void fmt_float_hex(OutBuf *o, double val, int width, int prec, int left,
 static int vformat_out(OutBuf *op, const char *fmt, va_list ap) {
   for (const char *p = fmt; *p != '\0'; ++p) {
     if (*p != '%') {
-      out_ch(op, *p);
-      continue;
+      const char *pct = strchr(p, '%');
+      size_t span = pct ? (size_t)(pct - p) : strlen(p);
+      out_bytes(op, p, span);
+      if (!pct)
+        break;
+      p = pct;
     }
     ++p;
     if (*p == '\0')
@@ -707,14 +739,11 @@ static int vformat_out(OutBuf *op, const char *fmt, va_list ap) {
       const char *s = va_arg(ap, const char *);
       if (!s)
         s = "(null)";
-      int slen = (int)strlen(s);
-      if (prec >= 0 && prec < slen)
-        slen = prec;
-      int pad = width - slen;
+      size_t slen = (prec >= 0) ? strnlen(s, (size_t)prec) : strlen(s);
+      int pad = (slen < (size_t)width) ? (width - (int)slen) : 0;
       if (!left)
         out_pad(op, ' ', pad);
-      for (int i = 0; i < slen; ++i)
-        out_ch(op, s[i]);
+      out_bytes(op, s, slen);
       if (left)
         out_pad(op, ' ', pad);
       continue;
@@ -821,8 +850,7 @@ static int vformat_out(OutBuf *op, const char *fmt, va_list ap) {
       out_pad(op, ' ', pad);
     if (sign)
       out_ch(op, sign);
-    for (int i = 0; i < prefix_len; ++i)
-      out_ch(op, prefix[i]);
+    out_bytes(op, prefix, (size_t)prefix_len);
     if (!left && zero)
       out_pad(op, '0', pad);
     out_pad(op, '0', zprec);
