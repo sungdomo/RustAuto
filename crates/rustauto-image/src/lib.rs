@@ -8,6 +8,7 @@
 pub mod bin;
 pub mod crc;
 pub mod ihex;
+pub mod manifest;
 pub mod srec;
 
 use rustauto_elf::{EM_TRICORE, EM_V800, ET_EXEC, PT_LOAD, find_symbol_value_elf32, parse_elf32};
@@ -15,6 +16,7 @@ use rustauto_elf::{EM_TRICORE, EM_V800, ET_EXEC, PT_LOAD, find_symbol_value_elf3
 pub use bin::{BinOptions, DEFAULT_MAX_BIN_BYTES, encode_bin};
 pub use crc::{Crc16Profile, Crc32Profile, CrcEndianness, CrcProfile};
 pub use ihex::{DEFAULT_IHEX_WIDTH, DecodedIhex, IhexOptions, decode_ihex, encode_ihex};
+pub use manifest::{ImageFormat, ImageManifest, ManifestCrc};
 pub use srec::{
     DEFAULT_SREC_WIDTH, DecodedSrec, SrecOptions, SrecVariant, decode_srec, encode_srec,
 };
