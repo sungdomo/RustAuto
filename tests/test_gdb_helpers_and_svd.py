@@ -10,6 +10,7 @@ import struct
 import sys
 import types
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -315,6 +316,99 @@ class TestGdbDecoders(unittest.TestCase):
         self.assertIn("0x00001200", report)
         self.assertIn("0x00002400", report)
 
+    def test_decode_last_trap_and_exception_records(self) -> None:
+        trap_raw = struct.pack(
+            "<11I",
+            4,            # trap_class (System Bus)
+            2,            # tin (DSE)
+            0x80001234,   # return_addr (a11)
+            0x00470001,   # pcxi
+            0x00000B80,   # psw
+            0x00000008,   # dstr
+            0xF003C000,   # deadd
+            0x00000010,   # datr
+            0x00000001,   # pstr
+            0x80001200,   # piear
+            0x00000002,   # core_id
+        )
+        trap = rustauto_gdb.decode_last_trap_record(trap_raw)
+        self.assertEqual(trap["trap_class"], 4)
+        self.assertEqual(trap["tin"], 2)
+        self.assertEqual(trap["return_addr"], 0x80001234)
+        self.assertEqual(trap["dstr"], 0x00000008)
+        self.assertEqual(trap["deadd"], 0xF003C000)
+        self.assertEqual(trap["datr"], 0x00000010)
+        self.assertEqual(trap["pstr"], 0x00000001)
+        self.assertEqual(trap["piear"], 0x80001200)
+        self.assertEqual(trap["core_id"], 2)
+
+        trap_report = rustauto_gdb.format_tricore_trap_report(
+            trap["trap_class"],
+            trap["tin"],
+            trap["return_addr"],
+            trap["psw"],
+            trap["pcxi"],
+            dstr=trap["dstr"],
+            deadd=trap["deadd"],
+            datr=trap["datr"],
+            pstr=trap["pstr"],
+            piear=trap["piear"],
+            core_id=trap["core_id"],
+        )
+        for token in (
+            "DSTR",
+            "0x00000008",
+            "DEADD",
+            "0xf003c000",
+            "DATR",
+            "0x00000010",
+            "PSTR",
+            "PIEAR",
+            "0x80001200",
+            "CPU 2",
+        ):
+            self.assertIn(token, trap_report)
+
+        with self.assertRaises(ValueError):
+            rustauto_gdb.decode_last_trap_record(b"\x00" * 16)
+
+        exc_raw = struct.pack(
+            "<9I",
+            9,            # vector_slot (MIP/MDP)
+            0x0091,       # feic (MDP)
+            0x0000,       # eiic
+            0x00004100,   # fepc
+            0x00000000,   # eipc
+            0x000080A0,   # psw (NP=1)
+            0xFE001234,   # mea
+            0x00000005,   # mei
+            0x00000001,   # peid
+        )
+        exc = rustauto_gdb.decode_last_exception_record(exc_raw)
+        self.assertEqual(exc["vector_slot"], 9)
+        self.assertEqual(exc["feic"], 0x0091)
+        self.assertEqual(exc["fepc"], 0x00004100)
+        self.assertEqual(exc["mea"], 0xFE001234)
+        self.assertEqual(exc["mei"], 0x00000005)
+        self.assertEqual(exc["peid"], 1)
+
+        exc_report = rustauto_gdb.format_rh850_exception_report(
+            exc["feic"],
+            exc["eiic"],
+            exc["fepc"],
+            exc["eipc"],
+            exc["psw"],
+            exc["vector_slot"],
+            mea=exc["mea"],
+            mei=exc["mei"],
+            peid=exc["peid"],
+        )
+        for token in ("MEA", "0xfe001234", "MEI", "0x00000005", "PE 1"):
+            self.assertIn(token, exc_report)
+
+        with self.assertRaises(ValueError):
+            rustauto_gdb.decode_last_exception_record(b"\x00" * 8)
+
     def test_build_watchpoint_command(self) -> None:
         self.assertEqual(
             rustauto_gdb.build_watchpoint_command("g_counter", "write"),
@@ -429,6 +523,28 @@ class TestGdbDecoders(unittest.TestCase):
         executed.clear()
         registered["rustauto-watch"].invoke("0x70030000 access", False)
         self.assertIn("awatch *(unsigned int *)0x70030000", executed)
+
+        # Explicit arguments must NOT leak stale CSFR fields from _rustauto_last_trap/_exception.
+        with mock.patch.object(
+            mod,
+            "_gdb_read_symbol_bytes",
+            side_effect=lambda sym, sz: (
+                struct.pack("<11I", 4, 2, 0x80001000, 0x00470001, 0, 0xDEAD, 0xBEEF, 1, 2, 3, 5)
+                if sym == "_rustauto_last_trap"
+                else struct.pack("<9I", 1, 0x10, 0x20, 0x100, 0x200, 0, 0xAAAA, 0xBBBB, 3)
+            ),
+        ):
+            written.clear()
+            registered["rustauto-trap"].invoke("1 2", False)
+            explicit_trap = "".join(written)
+            self.assertNotIn("DSTR", explicit_trap)
+            self.assertNotIn("CORE_ID", explicit_trap)
+
+            written.clear()
+            registered["rustauto-exc"].invoke("0x0010 0x0020", False)
+            explicit_exc = "".join(written)
+            self.assertNotIn("MEA", explicit_exc)
+            self.assertNotIn("PEID", explicit_exc)
 
 
 if __name__ == "__main__":

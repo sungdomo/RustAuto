@@ -364,6 +364,52 @@ def format_csa_report(
     return "\n".join(lines)
 
 
+TRICORE_LAST_TRAP_SIZE = 44
+RH850_LAST_EXCEPTION_SIZE = 36
+
+
+def decode_last_trap_record(raw: bytes) -> dict[str, int]:
+    """Decode a 44-byte little-endian `_rustauto_last_trap` (`TrapInfo`) record."""
+    if len(raw) != TRICORE_LAST_TRAP_SIZE:
+        raise ValueError(
+            f"expected {TRICORE_LAST_TRAP_SIZE} bytes for TrapInfo, got {len(raw)}"
+        )
+    fields = struct.unpack("<11I", raw)
+    return {
+        "trap_class": fields[0],
+        "tin": fields[1],
+        "return_addr": fields[2],
+        "pcxi": fields[3],
+        "psw": fields[4],
+        "dstr": fields[5],
+        "deadd": fields[6],
+        "datr": fields[7],
+        "pstr": fields[8],
+        "piear": fields[9],
+        "core_id": fields[10],
+    }
+
+
+def decode_last_exception_record(raw: bytes) -> dict[str, int]:
+    """Decode a 36-byte little-endian `_rustauto_last_exception` (`ExceptionInfo`) record."""
+    if len(raw) != RH850_LAST_EXCEPTION_SIZE:
+        raise ValueError(
+            f"expected {RH850_LAST_EXCEPTION_SIZE} bytes for ExceptionInfo, got {len(raw)}"
+        )
+    fields = struct.unpack("<9I", raw)
+    return {
+        "vector_slot": fields[0],
+        "feic": fields[1],
+        "eiic": fields[2],
+        "fepc": fields[3],
+        "eipc": fields[4],
+        "psw": fields[5],
+        "mea": fields[6],
+        "mei": fields[7],
+        "peid": fields[8],
+    }
+
+
 def format_tricore_trap_report(
     trap_class: int,
     tin: int,
@@ -371,6 +417,12 @@ def format_tricore_trap_report(
     psw: int,
     pcxi: int | None = None,
     *,
+    dstr: int | None = None,
+    deadd: int | None = None,
+    datr: int | None = None,
+    pstr: int | None = None,
+    piear: int | None = None,
+    core_id: int | None = None,
     resolve_symbol: Callable[[int], str | None] | None = None,
 ) -> str:
     """Format a human-readable TriCore trap diagnosis report."""
@@ -394,6 +446,20 @@ def format_tricore_trap_report(
             f"  PCXI       : 0x{pcxi & 0xFFFFFFFF:08x} "
             f"(CSA @ 0x{decode_csa_addr(pcxi):08x})"
         )
+    if dstr is not None:
+        lines.append(f"  DSTR       : 0x{dstr & 0xFFFFFFFF:08x}")
+    if deadd is not None:
+        lines.append(f"  DEADD      : 0x{deadd & 0xFFFFFFFF:08x}")
+    if datr is not None:
+        lines.append(f"  DATR       : 0x{datr & 0xFFFFFFFF:08x}")
+    if pstr is not None:
+        lines.append(f"  PSTR       : 0x{pstr & 0xFFFFFFFF:08x}")
+    if piear is not None:
+        lines.append(f"  PIEAR      : 0x{piear & 0xFFFFFFFF:08x}")
+    if core_id is not None:
+        lines.append(
+            f"  CORE_ID    : 0x{core_id & 0xFFFFFFFF:08x} (CPU {core_id & 0x7})"
+        )
     return "\n".join(lines)
 
 
@@ -405,6 +471,9 @@ def format_rh850_exception_report(
     psw: int | None = None,
     r10: int | None = None,
     *,
+    mea: int | None = None,
+    mei: int | None = None,
+    peid: int | None = None,
     resolve_symbol: Callable[[int], str | None] | None = None,
 ) -> str:
     """Format a human-readable RH850 exception diagnosis report."""
@@ -430,6 +499,12 @@ def format_rh850_exception_report(
         )
     if r10 is not None:
         lines.append(f"  R10  : 0x{r10 & 0xFFFFFFFF:08x} (default vector slot ID / return reg)")
+    if mea is not None:
+        lines.append(f"  MEA  : 0x{mea & 0xFFFFFFFF:08x}")
+    if mei is not None:
+        lines.append(f"  MEI  : 0x{mei & 0xFFFFFFFF:08x}")
+    if peid is not None:
+        lines.append(f"  PEID : 0x{peid & 0xFFFFFFFF:08x} (PE {peid & 0x7})")
     return "\n".join(lines)
 
 
@@ -451,6 +526,17 @@ def _gdb_resolve_symbol(addr: int) -> str | None:
         if not out or out.startswith("No symbol matches"):
             return None
         return out.splitlines()[0].strip()
+    except Exception:
+        return None
+
+
+def _gdb_read_symbol_bytes(symbol: str, size: int) -> bytes | None:
+    """Read `size` bytes from an inferior global symbol if present."""
+    if gdb is None:
+        return None
+    try:
+        addr = int(gdb.parse_and_eval(f"&{symbol}")) & 0xFFFFFFFF
+        return bytes(gdb.selected_inferior().read_memory(addr, size))
     except Exception:
         return None
 
@@ -537,6 +623,38 @@ if gdb is not None:
                     gdb.write("ERROR: could not read TriCore $d14/$d15 registers.\n")
                     return
 
+            dstr: int | None = None
+            deadd: int | None = None
+            datr: int | None = None
+            pstr: int | None = None
+            piear: int | None = None
+            core_id: int | None = None
+            raw_rec = _gdb_read_symbol_bytes("_rustauto_last_trap", TRICORE_LAST_TRAP_SIZE)
+            if raw_rec is not None and not tokens:
+                rec = decode_last_trap_record(raw_rec)
+                if rec["return_addr"] != 0 or rec["pcxi"] != 0:
+                    trap_class = rec["trap_class"]
+                    tin = rec["tin"]
+                    a11 = rec["return_addr"]
+                    psw = rec["psw"]
+                    pcxi = rec["pcxi"]
+                    report = format_tricore_trap_report(
+                        trap_class,
+                        tin,
+                        a11,
+                        psw,
+                        pcxi,
+                        dstr=rec["dstr"],
+                        deadd=rec["deadd"],
+                        datr=rec["datr"],
+                        pstr=rec["pstr"],
+                        piear=rec["piear"],
+                        core_id=rec["core_id"],
+                        resolve_symbol=_gdb_resolve_symbol,
+                    )
+                    gdb.write(report + "\n")
+                    return
+
             a11 = _gdb_read_u32("a11", default=0) or 0
             psw = _gdb_read_u32("psw", default=0) or 0
             pcxi = _gdb_read_u32("pcxi", default=None)
@@ -546,6 +664,12 @@ if gdb is not None:
                 a11,
                 psw,
                 pcxi,
+                dstr=dstr,
+                deadd=deadd,
+                datr=datr,
+                pstr=pstr,
+                piear=piear,
+                core_id=core_id,
                 resolve_symbol=_gdb_resolve_symbol,
             )
             gdb.write(report + "\n")
@@ -577,6 +701,32 @@ if gdb is not None:
                 feic = feic or 0
                 eiic = eiic or 0
 
+            mea: int | None = None
+            mei: int | None = None
+            peid: int | None = None
+            raw_rec = _gdb_read_symbol_bytes(
+                "_rustauto_last_exception", RH850_LAST_EXCEPTION_SIZE
+            ) or _gdb_read_symbol_bytes(
+                "__rustauto_last_exception", RH850_LAST_EXCEPTION_SIZE
+            )
+            if raw_rec is not None and not tokens:
+                rec = decode_last_exception_record(raw_rec)
+                if rec["vector_slot"] != 0 or rec["feic"] != 0 or rec["eiic"] != 0:
+                    report = format_rh850_exception_report(
+                        rec["feic"],
+                        rec["eiic"],
+                        rec["fepc"],
+                        rec["eipc"],
+                        rec["psw"],
+                        rec["vector_slot"],
+                        mea=rec["mea"],
+                        mei=rec["mei"],
+                        peid=rec["peid"],
+                        resolve_symbol=_gdb_resolve_symbol,
+                    )
+                    gdb.write(report + "\n")
+                    return
+
             fepc = _gdb_read_u32("fepc", default=0) or 0
             eipc = _gdb_read_u32("eipc", default=0) or 0
             psw = _gdb_read_u32("psw", default=None)
@@ -588,6 +738,9 @@ if gdb is not None:
                 eipc,
                 psw,
                 r10,
+                mea=mea,
+                mei=mei,
+                peid=peid,
                 resolve_symbol=_gdb_resolve_symbol,
             )
             gdb.write(report + "\n")
