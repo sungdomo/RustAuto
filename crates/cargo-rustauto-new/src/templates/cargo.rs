@@ -77,6 +77,7 @@ pub fn render_cargo_toml(
     target: &CatalogTarget,
     rustauto_cc_path: Option<&Path>,
     rustauto_bmhd_path: Option<&Path>,
+    rustauto_hal_dep: Option<(&str, &Path)>,
 ) -> String {
     let is_std = target.os == "rustauto";
     let mut out = format!(
@@ -84,11 +85,20 @@ pub fn render_cargo_toml(
         escape_quoted(package_name)
     );
 
-    if let Some(bmhd_path) = rustauto_bmhd_path {
-        out.push_str(&format!(
-            "\n[dependencies]\nrustauto-bmhd = {{ path = \"{}\" }}\n",
-            escape_quoted(&path_str(bmhd_path))
-        ));
+    if rustauto_bmhd_path.is_some() || rustauto_hal_dep.is_some() {
+        out.push_str("\n[dependencies]\n");
+        if let Some(bmhd_path) = rustauto_bmhd_path {
+            out.push_str(&format!(
+                "rustauto-bmhd = {{ path = \"{}\" }}\n",
+                escape_quoted(&path_str(bmhd_path))
+            ));
+        }
+        if let Some((hal_crate, hal_path)) = rustauto_hal_dep {
+            out.push_str(&format!(
+                "{hal_crate} = {{ path = \"{}\", features = [\"bringup-flash-smp\"] }}\n",
+                escape_quoted(&path_str(hal_path))
+            ));
+        }
     }
 
     if template == TemplateKind::CFfi

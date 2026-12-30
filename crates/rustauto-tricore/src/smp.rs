@@ -1,5 +1,7 @@
-//! Multi-core (SMP) secondary-core release helpers for AURIX TC3xx (`SYSCON`/`PC`)
-//! and AURIX TC4xx (`BOOTCON`/`PC`).
+//! Multi-core (SMP) secondary-core release helpers and boot synchronization
+//! barriers for AURIX TC3xx (`SYSCON`/`PC`) and AURIX TC4xx (`BOOTCON`/`PC`).
+
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// TriCore CPU core identifier (`CPU0..CPU5`).
 #[repr(u8)]
@@ -41,6 +43,8 @@ impl CoreId {
     }
 }
 
+/// Bitmask selecting `CPU0`.
+pub const MASK_CPU0: u8 = 1 << 0;
 /// Bitmask selecting `CPU1`.
 pub const MASK_CPU1: u8 = 1 << 1;
 /// Bitmask selecting `CPU2`.
@@ -53,6 +57,166 @@ pub const MASK_CPU4: u8 = 1 << 4;
 pub const MASK_CPU5: u8 = 1 << 5;
 /// Bitmask selecting all secondary cores (`CPU1..CPU5`).
 pub const MASK_ALL_SECONDARY: u8 = MASK_CPU1 | MASK_CPU2 | MASK_CPU3 | MASK_CPU4 | MASK_CPU5;
+/// Bitmask selecting all TriCore cores (`CPU0..CPU5`).
+pub const MASK_ALL_CORES: u8 = MASK_CPU0 | MASK_ALL_SECONDARY;
+
+/// Error returned by [`SyncBarrier`] synchronization operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarrierError {
+    /// The expected core bitmask is empty (`0`) or selects bits outside `CPU0..CPU5`.
+    InvalidMask,
+    /// The calling core's bit is not set in `expected_mask`.
+    CoreNotInMask(CoreId),
+    /// Timed out waiting for peer cores to arrive at the barrier.
+    Timeout {
+        /// Bitmask of expected cores (`1 << core`) that had not arrived when `max_spins` elapsed.
+        missing_mask: u8,
+    },
+}
+
+/// Multi-core boot and phase synchronization barrier for AURIX TriCore (`CPU0..CPU5`).
+///
+/// Tracks arrived cores using an atomic bitmask and enforces global data
+/// visibility with `dsync` before publishing arrival and after all participating
+/// cores have arrived.
+///
+/// # Non-Cached Segment Requirement (`0x7000_xxxx` / `0xB000_xxxx`)
+///
+/// Shared `SyncBarrier` statics **must** reside in non-cached shared LMU/DLMU
+/// RAM (e.g., `0xB000_xxxx` uncached LMU or `0x7000_xxxx` DSPR global alias)
+/// so peer cores observe atomic updates immediately without stale D-cache lines.
+///
+/// `SyncBarrier::new()` is zero-initialized, so statics may reside directly in
+/// `.bss` (such as shared LMU/DLMU RAM visible to all participating cores).
+pub struct SyncBarrier {
+    arrived: AtomicU32,
+    generation: AtomicU32,
+}
+
+impl SyncBarrier {
+    /// Create a new, zero-initialized [`SyncBarrier`] with no cores arrived.
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self {
+            arrived: AtomicU32::new(0),
+            generation: AtomicU32::new(0),
+        }
+    }
+
+    /// Return the current barrier phase generation counter.
+    #[inline(always)]
+    pub fn generation(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Return the bitmask of cores that have currently arrived at this barrier.
+    #[inline(always)]
+    pub fn arrived_mask(&self) -> u8 {
+        (self.arrived.load(Ordering::Acquire) & u32::from(MASK_ALL_CORES)) as u8
+    }
+
+    /// Clear all recorded core arrivals and advance the barrier generation so
+    /// the barrier can be reused for a subsequent synchronization phase without
+    /// stranding peer cores still polling the previous phase.
+    #[inline]
+    pub fn reset(&self) {
+        crate::dsync();
+        self.arrived.store(0, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
+        crate::dsync();
+    }
+
+    /// Record `core`'s arrival and spin until every core in `expected_mask`
+    /// has arrived.
+    ///
+    /// Returns [`BarrierError::InvalidMask`] if `expected_mask` is `0` or has
+    /// bits set outside [`MASK_ALL_CORES`], or [`BarrierError::CoreNotInMask`]
+    /// if `core` is not included in `expected_mask`.
+    #[inline]
+    pub fn arrive_and_wait(&self, core: CoreId, expected_mask: u8) -> Result<(), BarrierError> {
+        let (expected, bit) = validate_mask_and_core(core, expected_mask)?;
+        crate::dsync();
+        let phase = self.generation.load(Ordering::Acquire);
+        let prev = self.arrived.fetch_or(bit, Ordering::AcqRel);
+        crate::dsync();
+
+        let mut arrived = prev | bit;
+        while (arrived & expected) != expected && self.generation.load(Ordering::Acquire) == phase {
+            core::hint::spin_loop();
+            arrived = self.arrived.load(Ordering::Acquire);
+        }
+        crate::dsync();
+        Ok(())
+    }
+
+    /// Record `core`'s arrival and spin up to `max_spins` iterations waiting
+    /// for every core in `expected_mask` to arrive.
+    ///
+    /// If all expected cores have already arrived when `core` publishes its
+    /// bit, this method returns `Ok(())` immediately even when `max_spins == 0`.
+    /// Otherwise, if the spin budget expires before all peer cores arrive,
+    /// returns [`BarrierError::Timeout`] with `missing_mask` identifying the
+    /// cores that have not yet arrived.
+    #[inline]
+    pub fn wait_with_timeout(
+        &self,
+        core: CoreId,
+        expected_mask: u8,
+        max_spins: u32,
+    ) -> Result<(), BarrierError> {
+        let (expected, bit) = validate_mask_and_core(core, expected_mask)?;
+        crate::dsync();
+        let phase = self.generation.load(Ordering::Acquire);
+        let prev = self.arrived.fetch_or(bit, Ordering::AcqRel);
+        crate::dsync();
+
+        let mut arrived = prev | bit;
+        if (arrived & expected) == expected || self.generation.load(Ordering::Acquire) != phase {
+            crate::dsync();
+            return Ok(());
+        }
+
+        let mut spins = 0u32;
+        while spins < max_spins {
+            core::hint::spin_loop();
+            if self.generation.load(Ordering::Acquire) != phase {
+                crate::dsync();
+                return Ok(());
+            }
+            arrived = self.arrived.load(Ordering::Acquire);
+            if (arrived & expected) == expected {
+                crate::dsync();
+                return Ok(());
+            }
+            spins += 1;
+        }
+
+        let missing_mask = (expected & !arrived) as u8;
+        Err(BarrierError::Timeout { missing_mask })
+    }
+}
+
+impl Default for SyncBarrier {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline(always)]
+const fn validate_mask_and_core(
+    core: CoreId,
+    expected_mask: u8,
+) -> Result<(u32, u32), BarrierError> {
+    if expected_mask == 0 || (expected_mask & !MASK_ALL_CORES) != 0 {
+        return Err(BarrierError::InvalidMask);
+    }
+    let bit = core.bit_mask();
+    if (expected_mask & bit) == 0 {
+        return Err(BarrierError::CoreNotInMask(core));
+    }
+    Ok((expected_mask as u32, bit as u32))
+}
 
 /// AURIX TC3xx (`TC1.6.2`) secondary-core release helpers using `CPUx_PC` and `CPUx_SYSCON`.
 pub mod tc3xx {
@@ -213,5 +377,84 @@ pub mod tc4xx {
             }
             idx += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_core_barrier_completes_immediately() {
+        let barrier = SyncBarrier::new();
+        assert_eq!(barrier.arrived_mask(), 0);
+        assert_eq!(
+            barrier.wait_with_timeout(CoreId::Cpu0, MASK_CPU0, 0),
+            Ok(())
+        );
+        assert_eq!(barrier.arrived_mask(), MASK_CPU0);
+        assert_eq!(barrier.arrive_and_wait(CoreId::Cpu0, MASK_CPU0), Ok(()));
+    }
+
+    #[test]
+    fn multi_core_partial_arrival_times_out_then_completes() {
+        let barrier = SyncBarrier::new();
+        let mask = MASK_CPU0 | MASK_CPU1 | MASK_CPU2;
+
+        assert_eq!(
+            barrier.wait_with_timeout(CoreId::Cpu0, mask, 4),
+            Err(BarrierError::Timeout {
+                missing_mask: MASK_CPU1 | MASK_CPU2,
+            })
+        );
+        assert_eq!(barrier.arrived_mask(), MASK_CPU0);
+
+        assert_eq!(
+            barrier.wait_with_timeout(CoreId::Cpu1, mask, 2),
+            Err(BarrierError::Timeout {
+                missing_mask: MASK_CPU2,
+            })
+        );
+        assert_eq!(barrier.arrived_mask(), MASK_CPU0 | MASK_CPU1);
+
+        // Final peer arrives and completes immediately even with max_spins == 0.
+        assert_eq!(barrier.wait_with_timeout(CoreId::Cpu2, mask, 0), Ok(()));
+        assert_eq!(barrier.arrived_mask(), mask);
+
+        // Subsequent reset clears arrival state for reuse.
+        barrier.reset();
+        assert_eq!(barrier.arrived_mask(), 0);
+        assert_eq!(
+            barrier.wait_with_timeout(CoreId::Cpu0, mask, 0),
+            Err(BarrierError::Timeout {
+                missing_mask: MASK_CPU1 | MASK_CPU2,
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_and_empty_masks_are_rejected() {
+        let barrier = SyncBarrier::default();
+        assert_eq!(
+            barrier.arrive_and_wait(CoreId::Cpu0, 0),
+            Err(BarrierError::InvalidMask)
+        );
+        assert_eq!(
+            barrier.wait_with_timeout(CoreId::Cpu0, 0, 10),
+            Err(BarrierError::InvalidMask)
+        );
+        assert_eq!(
+            barrier.wait_with_timeout(CoreId::Cpu0, 0x40, 10),
+            Err(BarrierError::InvalidMask)
+        );
+        assert_eq!(
+            barrier.wait_with_timeout(CoreId::Cpu0, 0xFF, 10),
+            Err(BarrierError::InvalidMask)
+        );
+        assert_eq!(
+            barrier.wait_with_timeout(CoreId::Cpu3, MASK_CPU0 | MASK_CPU1, 10),
+            Err(BarrierError::CoreNotInMask(CoreId::Cpu3))
+        );
+        assert_eq!(barrier.arrived_mask(), 0);
     }
 }

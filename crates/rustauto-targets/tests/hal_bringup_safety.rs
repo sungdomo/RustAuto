@@ -548,6 +548,12 @@ pub unsafe fn disable_and_save() -> u32 {{
 /// Stub for host compilation.
 pub unsafe fn restore(_prev: u32) {{}}
 
+/// Stub snooze.
+///
+/// # Safety
+/// Stub for host compilation.
+pub unsafe fn snooze() {{}}
+
 /// Stub system register IDs.
 pub mod sr {{
     /// Packed IDs.
@@ -1615,6 +1621,237 @@ fn main() {{
     assert!(
         run.status.success(),
         "rh850 safety behavioral test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn tricore_smp_sync_barrier_unit_tests_pass_on_host() {
+    let root = repo_root();
+    let smp_path = root.join("crates/rustauto-tricore/src/smp.rs");
+
+    let tmp = PrivateTempDir::new("rustauto_tricore_smp_unit").expect("create temp dir");
+    let harness_src = tmp.path().join("harness.rs");
+    let harness_bin = tmp.path().join("harness_bin");
+
+    let code = format!(
+        r#"
+#![deny(missing_docs)]
+//! Host test harness for rustauto-tricore::smp::SyncBarrier.
+
+use std::sync::atomic::{{AtomicU32, Ordering}};
+
+static DSYNC_CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// Host stub for TriCore `dsync`.
+pub fn dsync() {{
+    DSYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::SeqCst);
+}}
+
+/// Host stub for TriCore `isync`.
+pub fn isync() {{}}
+
+#[path = {smp:?}]
+pub mod smp;
+
+#[cfg(test)]
+mod concurrent_tests {{
+    use std::sync::Arc;
+    use std::thread;
+
+    use crate::DSYNC_CALLS;
+    use crate::smp::{{CoreId, MASK_ALL_CORES, SyncBarrier}};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn six_core_concurrent_rendezvous_succeeds_and_issues_dsync() {{
+        let barrier = Arc::new(SyncBarrier::new());
+        let before = DSYNC_CALLS.load(Ordering::Relaxed);
+        let cores = [
+            CoreId::Cpu0,
+            CoreId::Cpu1,
+            CoreId::Cpu2,
+            CoreId::Cpu3,
+            CoreId::Cpu4,
+            CoreId::Cpu5,
+        ];
+        let handles: Vec<_> = cores
+            .into_iter()
+            .map(|core| {{
+                let b = Arc::clone(&barrier);
+                thread::spawn(move || b.arrive_and_wait(core, MASK_ALL_CORES))
+            }})
+            .collect();
+        for handle in handles {{
+            assert_eq!(handle.join().expect("thread panicked"), Ok(()));
+        }}
+        assert_eq!(barrier.arrived_mask(), MASK_ALL_CORES);
+        assert!(DSYNC_CALLS.load(Ordering::Relaxed) > before);
+    }}
+}}
+"#,
+        smp = smp_path.display().to_string(),
+    );
+    fs::write(&harness_src, code).expect("write TriCore SMP harness");
+
+    let compile = Command::new("rustc")
+        .args(["--edition=2024", "--test", "-D", "warnings", "-o"])
+        .arg(&harness_bin)
+        .arg(&harness_src)
+        .output()
+        .expect("compile TriCore SMP harness");
+    assert!(
+        compile.status.success(),
+        "failed to compile TriCore SMP harness:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&harness_bin)
+        .output()
+        .expect("run TriCore SMP harness");
+    assert!(
+        run.status.success(),
+        "TriCore SMP unit tests failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn rh850_smp_sync_barrier_unit_tests_pass_on_host() {
+    let root = repo_root();
+    let smp_path = root.join("crates/rustauto-rh850/src/smp.rs");
+
+    let tmp = PrivateTempDir::new("rustauto_rh850_smp_unit").expect("create temp dir");
+    let harness_src = tmp.path().join("harness.rs");
+    let harness_bin = tmp.path().join("harness_bin");
+
+    let code = format!(
+        r#"
+#![deny(missing_docs)]
+//! Host test harness for rustauto-rh850::smp::SyncBarrier.
+
+use std::sync::atomic::{{AtomicU32, Ordering}};
+
+static SYNCM_CALLS: AtomicU32 = AtomicU32::new(0);
+static SNOOZE_CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// Host stub for RH850 `sr` descriptors.
+pub mod sr {{
+    /// Packed descriptors.
+    pub mod id {{
+        /// PEID descriptor.
+        pub const PEID: u16 = 0x0200;
+    }}
+}}
+
+/// Host stub for RH850 `read_sr`.
+///
+/// # Safety
+/// Stubbed for host tests.
+pub unsafe fn read_sr<const REG: u16>() -> u32 {{
+    0
+}}
+
+/// Host stub for RH850 `syncm`.
+pub fn syncm() {{
+    SYNCM_CALLS.fetch_add(1, Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::SeqCst);
+}}
+
+/// Host stub for RH850 `syncp`.
+pub fn syncp() {{}}
+
+/// Host stub for RH850 `snooze`.
+///
+/// # Safety
+/// Stubbed for host tests.
+pub unsafe fn snooze() {{
+    SNOOZE_CALLS.fetch_add(1, Ordering::Relaxed);
+    core::hint::spin_loop();
+}}
+
+/// Host stub for RH850 `disable_and_save`.
+///
+/// # Safety
+/// Stubbed for host tests.
+pub unsafe fn disable_and_save() -> u32 {{
+    0
+}}
+
+/// Host stub for RH850 `restore`.
+///
+/// # Safety
+/// Stubbed for host tests.
+pub unsafe fn restore(_prev: u32) {{}}
+
+#[path = {smp:?}]
+pub mod smp;
+
+#[cfg(test)]
+mod concurrent_tests {{
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+
+    use crate::{{SNOOZE_CALLS, SYNCM_CALLS}};
+    use crate::smp::{{BarrierError, MASK_ALL_PES, MASK_PE0, MASK_PE1, PeId, SyncBarrier}};
+
+    #[test]
+    fn four_pe_concurrent_rendezvous_succeeds_and_issues_syncm_and_snooze() {{
+        let barrier = Arc::new(SyncBarrier::new());
+        let syncm_before = SYNCM_CALLS.load(Ordering::Relaxed);
+        let pes = [PeId::Pe0, PeId::Pe1, PeId::Pe2, PeId::Pe3];
+        let handles: Vec<_> = pes
+            .into_iter()
+            .map(|pe| {{
+                let b = Arc::clone(&barrier);
+                thread::spawn(move || b.arrive_and_wait(pe, MASK_ALL_PES))
+            }})
+            .collect();
+        for handle in handles {{
+            assert_eq!(handle.join().expect("thread panicked"), Ok(()));
+        }}
+        assert_eq!(barrier.arrived_mask(), MASK_ALL_PES);
+        assert!(SYNCM_CALLS.load(Ordering::Relaxed) > syncm_before);
+
+        // Verify snooze is issued while spinning on a timed-out barrier.
+        let snooze_before = SNOOZE_CALLS.load(Ordering::Relaxed);
+        let stalled = SyncBarrier::new();
+        assert_eq!(
+            stalled.wait_with_timeout(PeId::Pe0, MASK_PE0 | MASK_PE1, 5),
+            Err(BarrierError::Timeout {{
+                missing_mask: MASK_PE1,
+            }})
+        );
+        assert!(SNOOZE_CALLS.load(Ordering::Relaxed) >= snooze_before + 5);
+    }}
+}}
+"#,
+        smp = smp_path.display().to_string(),
+    );
+    fs::write(&harness_src, code).expect("write RH850 SMP harness");
+
+    let compile = Command::new("rustc")
+        .args(["--edition=2024", "--test", "-D", "warnings", "-o"])
+        .arg(&harness_bin)
+        .arg(&harness_src)
+        .output()
+        .expect("compile RH850 SMP harness");
+    assert!(
+        compile.status.success(),
+        "failed to compile RH850 SMP harness:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&harness_bin)
+        .output()
+        .expect("run RH850 SMP harness");
+    assert!(
+        run.status.success(),
+        "RH850 SMP unit tests failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );

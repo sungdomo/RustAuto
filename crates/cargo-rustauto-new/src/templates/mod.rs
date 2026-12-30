@@ -426,6 +426,8 @@ pub fn render_gitignore(template: TemplateKind) -> &'static str {
     match template {
         TemplateKind::CmakeCpp => "/build\n/build-release\n/build-analyze\n/rust_dsp/target\n",
         TemplateKind::AutosarSwc => "/build\n/build-release\n/build-analyze\n/rust_swc/target\n",
-        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi => "/target\n",
+        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi | TemplateKind::MultiCore => {
+            "/target\n"
+        }
     }
 }

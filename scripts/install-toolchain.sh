@@ -67,6 +67,8 @@ COMPANION_CRATES=(
   rustauto-cc
   rustauto-bmhd
   rustauto-profile
+  rustauto-tricore
+  rustauto-rh850
 )
 
 OPTIONAL_SYSROOT_RLIBS=(

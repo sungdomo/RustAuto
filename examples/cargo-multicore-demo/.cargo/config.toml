@@ -1,0 +1,57 @@
+[target.tricore-tc162-unknown-none-eabi]
+runner = "rustauto-runner"
+rustflags = [
+  "-C", "link-arg=-Tdefault.ld",
+  "-C", "link-arg=-l:start.o",
+  "-C", "link-arg=-lc",
+  "-Z", "emit-stack-sizes",
+  "--remap-path-prefix=.=/src",
+]
+
+[target.tricore-tc18-unknown-none-eabi]
+runner = "rustauto-runner"
+rustflags = [
+  "-C", "link-arg=-Tdefault.ld",
+  "-C", "link-arg=-l:start.o",
+  "-C", "link-arg=-lc",
+  "-Z", "emit-stack-sizes",
+  "--remap-path-prefix=.=/src",
+]
+
+[target.rh850-g3m-unknown-none-eabi]
+runner = "rustauto-runner"
+rustflags = [
+  "-C", "link-arg=-Tdefault.ld",
+  "-C", "link-arg=-l:start.o",
+  "-C", "link-arg=-lc",
+  "-Z", "emit-stack-sizes",
+  "--remap-path-prefix=.=/src",
+]
+
+[target.rh850-g4mh-unknown-none-eabi]
+runner = "rustauto-runner"
+rustflags = [
+  "-C", "link-arg=-Tdefault.ld",
+  "-C", "link-arg=-l:start.o",
+  "-C", "link-arg=-lc",
+  "-Z", "emit-stack-sizes",
+  "--remap-path-prefix=.=/src",
+]
+
+[target.rh850-g3m-unknown-none-ccrh]
+runner = "rustauto-runner"
+rustflags = [
+  "-C", "link-arg=-Tdefault.ld",
+  "-C", "link-arg=-l:start.o",
+  "-Z", "emit-stack-sizes",
+  "--remap-path-prefix=.=/src",
+]
+
+[target.rh850-g4mh-unknown-none-ccrh]
+runner = "rustauto-runner"
+rustflags = [
+  "-C", "link-arg=-Tdefault.ld",
+  "-C", "link-arg=-l:start.o",
+  "-Z", "emit-stack-sizes",
+  "--remap-path-prefix=.=/src",
+]

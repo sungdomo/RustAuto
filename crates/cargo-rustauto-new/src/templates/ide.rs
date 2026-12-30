@@ -6,7 +6,9 @@ use rustauto_targets::catalog::CatalogTarget;
 pub fn render_clangd(_target: &CatalogTarget, _cpu: &str, template: TemplateKind) -> String {
     let db_dir = match template {
         TemplateKind::CmakeCpp | TemplateKind::AutosarSwc => "build",
-        TemplateKind::CFfi | TemplateKind::NoStd | TemplateKind::Std => "target/rustauto",
+        TemplateKind::CFfi | TemplateKind::NoStd | TemplateKind::Std | TemplateKind::MultiCore => {
+            "target/rustauto"
+        }
     };
     format!("CompileFlags:\n  CompilationDatabase: {db_dir}\n")
 }
@@ -23,7 +25,7 @@ pub fn render_vscode_settings(
     let tc = escape_quoted(rustup_toolchain);
 
     match template {
-        TemplateKind::NoStd | TemplateKind::Std => format!(
+        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::MultiCore => format!(
             r#"{{
   "rust-analyzer.cargo.target": "{triple}",
   "rust-analyzer.cargo.allTargets": false,
@@ -119,7 +121,7 @@ pub fn render_vscode_extensions(template: TemplateKind) -> String {
             recs.push("llvm-vs-code-extensions.vscode-clangd");
             recs.push("ms-vscode.cmake-tools");
         }
-        TemplateKind::NoStd | TemplateKind::Std => {}
+        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::MultiCore => {}
     }
     let items = recs
         .iter()
@@ -153,7 +155,7 @@ pub fn render_vscode_tasks(
     let release_elf = artifacts.vscode_release_elf();
 
     match template {
-        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi => {
+        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi | TemplateKind::MultiCore => {
             tasks.push(format!(
                 r#"    {{
       "label": "{TASK_BUILD_DEBUG}",

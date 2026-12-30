@@ -42,6 +42,7 @@ STANDALONE_CARGO_MANIFESTS := \
 	crates/rustauto-rh850/Cargo.toml \
 	crates/rustauto-tricore/Cargo.toml \
 	examples/cargo-c-ffi-demo/Cargo.toml \
+	examples/cargo-multicore-demo/Cargo.toml \
 	examples/cargo-nostd-demo/Cargo.toml \
 	examples/cargo-std-demo/Cargo.toml \
 	examples/cmake-cpp-demo/rust_dsp/Cargo.toml \
@@ -79,6 +80,8 @@ check-docs: ## Verify documentation consistency checks
 check-examples: ## Verify Cargo example portability (no parent-relative paths)
 	@set -e; \
 	for f in \
+		examples/cargo-multicore-demo/.cargo/config.toml \
+		examples/cargo-multicore-demo/Cargo.toml \
 		examples/cargo-nostd-demo/.cargo/config.toml \
 		examples/cargo-nostd-demo/Cargo.toml \
 		examples/cargo-c-ffi-demo/.cargo/config.toml \

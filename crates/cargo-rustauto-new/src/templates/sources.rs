@@ -106,6 +106,140 @@ pub fn render_c_ffi_main_rs_for(target: &CatalogTarget, board: BoardMode) -> Str
     }
 }
 
+pub fn render_multicore_main_rs(target: &CatalogTarget) -> &'static str {
+    match target.arch {
+        Architecture::TriCore => {
+            r#"#![no_std]
+#![no_main]
+
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU32, Ordering};
+use rustauto_tricore::smp::{BarrierError, CoreId, MASK_ALL_CORES, SyncBarrier};
+
+const BARRIER_TIMEOUT_SPINS: u32 = 1_000_000;
+
+static BOOT_BARRIER: SyncBarrier = SyncBarrier::new();
+static ACTIVE_CORES: AtomicU32 = AtomicU32::new(0);
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn run_core(core: CoreId) -> u32 {
+    match BOOT_BARRIER.wait_with_timeout(core, MASK_ALL_CORES, BARRIER_TIMEOUT_SPINS) {
+        Ok(()) => {
+            ACTIVE_CORES.fetch_or(u32::from(core.bit_mask()), Ordering::AcqRel);
+            ACTIVE_CORES.load(Ordering::Acquire)
+        }
+        Err(BarrierError::Timeout { missing_mask }) => 0x8000_0000 | u32::from(missing_mask),
+        Err(BarrierError::InvalidMask | BarrierError::CoreNotInMask(_)) => 0xFFFF_FFFF,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main() -> u32 {
+    run_core(CoreId::Cpu0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main_core1() -> u32 {
+    run_core(CoreId::Cpu1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main_core2() -> u32 {
+    run_core(CoreId::Cpu2)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main_core3() -> u32 {
+    run_core(CoreId::Cpu3)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main_core4() -> u32 {
+    run_core(CoreId::Cpu4)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main_core5() -> u32 {
+    run_core(CoreId::Cpu5)
+}
+"#
+        }
+        Architecture::Rh850 => {
+            r#"#![no_std]
+#![no_main]
+
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU32, Ordering};
+use rustauto_rh850::smp::{BarrierError, MASK_ALL_PES, PeId, SyncBarrier};
+
+const BARRIER_TIMEOUT_SPINS: u32 = 1_000_000;
+
+/// Placed in `.shared_bss` (`CLUSTER_RAM`) so `PE0..PE3` observe the same
+/// barrier instance (default `.bss` maps to private per-PE `LOCAL_RAM`).
+#[unsafe(link_section = ".shared_bss")]
+static BOOT_BARRIER: SyncBarrier = SyncBarrier::new();
+
+#[unsafe(link_section = ".shared_bss")]
+static ACTIVE_PES: AtomicU32 = AtomicU32::new(0);
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn run_pe(pe: PeId) -> u32 {
+    match BOOT_BARRIER.wait_with_timeout(pe, MASK_ALL_PES, BARRIER_TIMEOUT_SPINS) {
+        Ok(()) => {
+            ACTIVE_PES.fetch_or(u32::from(pe.bit_mask()), Ordering::AcqRel);
+            ACTIVE_PES.load(Ordering::Acquire)
+        }
+        Err(BarrierError::Timeout { missing_mask }) => 0x8000_0000 | u32::from(missing_mask),
+        Err(BarrierError::InvalidMask | BarrierError::PeNotInMask(_)) => 0xFFFF_FFFF,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main() -> u32 {
+    run_pe(PeId::Pe0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main_pe1() -> u32 {
+    run_pe(PeId::Pe1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main_pe2() -> u32 {
+    run_pe(PeId::Pe2)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main_pe3() -> u32 {
+    run_pe(PeId::Pe3)
+}
+"#
+        }
+    }
+}
+
+pub fn render_multicore_main_rs_for(target: &CatalogTarget, board: BoardMode) -> String {
+    let base = render_multicore_main_rs(target);
+    let header = render_silicon_boot_header(target, board);
+    if header.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}{header}")
+    }
+}
+
 pub fn render_std_main_rs() -> &'static str {
     r#"use std::panic::catch_unwind;
 use std::process::ExitCode;

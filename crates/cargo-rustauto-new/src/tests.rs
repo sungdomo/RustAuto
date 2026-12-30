@@ -51,6 +51,23 @@ fn make_mock_prefix(root: &Path) -> PathBuf {
         "// mock\n",
     )
     .unwrap();
+    for hal_crate in ["rustauto-tricore", "rustauto-rh850"] {
+        fs::create_dir_all(share.join("crates").join(hal_crate).join("src")).unwrap();
+        fs::write(
+            share.join("crates").join(hal_crate).join("Cargo.toml"),
+            format!("[package]\nname = \"{hal_crate}\"\nversion = \"0.4.0\"\nedition = \"2024\"\n\n[features]\nbringup-flash-smp = []\n"),
+        )
+        .unwrap();
+        fs::write(
+            share
+                .join("crates")
+                .join(hal_crate)
+                .join("src")
+                .join("lib.rs"),
+            "// mock\n",
+        )
+        .unwrap();
+    }
     fs::write(
         share.join("bsp").join("tricore-tc3xx").join("start.s"),
         ".globl _start\n",
@@ -1795,7 +1812,11 @@ fn std_templates_do_not_add_nostd_safety_release_flags() {
 fn bundled_nostd_demos_and_cli_reference_clang_example_pass_safety_check() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
 
-    for demo in ["examples/cargo-nostd-demo", "examples/cargo-c-ffi-demo"] {
+    for demo in [
+        "examples/cargo-nostd-demo",
+        "examples/cargo-c-ffi-demo",
+        "examples/cargo-multicore-demo",
+    ] {
         let demo_dir = repo_root.join(demo);
         let cargo_toml = fs::read_to_string(demo_dir.join("Cargo.toml")).unwrap();
         let config_toml = fs::read_to_string(demo_dir.join(".cargo/config.toml")).unwrap();
@@ -4535,4 +4556,217 @@ exclude = [
         templates::render_rust_swc_cbindgen_toml("ecu-demo"),
         expected_swc
     );
+}
+
+#[test]
+fn multicore_template_cli_parsing_and_std_target_rejection() {
+    assert_eq!(
+        TemplateKind::parse("multicore").unwrap(),
+        TemplateKind::MultiCore
+    );
+    assert_eq!(TemplateKind::MultiCore.as_str(), "multicore");
+    assert_eq!(
+        TemplateKind::MultiCore.default_target(),
+        "tricore-tc162-unknown-none-eabi"
+    );
+    assert!(!TemplateKind::MultiCore.is_cmake());
+    assert!(usage_text().contains("multicore"));
+
+    let CliAction::Run(cfg) = parse_cli_args(&svec(&[
+        "rustauto-new",
+        "my-ecu",
+        "--template",
+        "multicore",
+        "--target",
+        "tricore-tc162-unknown-none-eabi",
+    ]))
+    .unwrap() else {
+        panic!("expected Run action");
+    };
+    assert_eq!(cfg.template, TemplateKind::MultiCore);
+
+    // Every *-unknown-rustauto-eabi std target must be rejected for --template multicore.
+    for std_target in TARGET_CATALOG.iter().filter(|t| t.os == "rustauto") {
+        let bad_cfg = CliConfig {
+            project_dir: PathBuf::from("bad-std-mc"),
+            package_name: None,
+            target: Some(std_target.triple.to_string()),
+            template: TemplateKind::MultiCore,
+            board: None,
+            cpu: None,
+            prefix: None,
+            allow_missing_prefix: true,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::none(),
+            vendor_crates: false,
+            force: false,
+        };
+        let err = resolve_target_and_cpu(&bad_cfg).unwrap_err();
+        assert!(
+            err.contains("multicore") && err.contains("no_std"),
+            "expected clear no_std error for {}, got: {err}",
+            std_target.triple
+        );
+    }
+}
+
+#[test]
+fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
+    let root_guard =
+        PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "multicore").unwrap();
+    let root = root_guard.path().to_path_buf();
+    let prefix = make_mock_prefix(&root);
+
+    // 1. TriCore TC3xx multicore (prefix path dep)
+    let tc_dir = root.join("aurix-mc");
+    let tc_cfg = CliConfig {
+        project_dir: tc_dir.clone(),
+        package_name: None,
+        target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+        template: TemplateKind::MultiCore,
+        board: Some(BoardMode::Silicon),
+        cpu: None,
+        prefix: Some(prefix.clone()),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+    };
+    let tc_summary = scaffold_project(&tc_cfg).unwrap();
+    assert_eq!(tc_summary.template, TemplateKind::MultiCore);
+    assert_eq!(tc_summary.board, BoardMode::Silicon);
+
+    let tc_cargo = fs::read_to_string(tc_dir.join("Cargo.toml")).unwrap();
+    assert_eq!(
+        tc_cargo.matches("[dependencies]").count(),
+        1,
+        "Cargo.toml must have exactly one [dependencies] table:\n{tc_cargo}"
+    );
+    assert!(tc_cargo.contains("rustauto-tricore = { path = \""));
+    assert!(tc_cargo.contains("features = [\"bringup-flash-smp\"]"));
+    assert!(tc_cargo.contains("rustauto-bmhd = { path = \""));
+    assert!(tc_cargo.contains("panic = \"deny\""));
+    assert!(tc_cargo.contains("unwrap_used = \"deny\""));
+    assert!(tc_cargo.contains("undocumented_unsafe_blocks = \"deny\""));
+
+    let tc_main = fs::read_to_string(tc_dir.join("src/main.rs")).unwrap();
+    assert!(tc_main.contains("SyncBarrier::new()"));
+    assert!(tc_main.contains("wait_with_timeout"));
+    for sym in [
+        "fn rust_main()",
+        "fn rust_main_core1()",
+        "fn rust_main_core2()",
+        "fn rust_main_core3()",
+        "fn rust_main_core4()",
+        "fn rust_main_core5()",
+    ] {
+        assert!(tc_main.contains(sym), "TriCore main.rs missing {sym}");
+    }
+
+    let tc_config = fs::read_to_string(tc_dir.join(".cargo/config.toml")).unwrap();
+    let tc_release_args = effective_rustc_args(
+        &tc_cargo,
+        &tc_config,
+        "tricore-tc162-unknown-none-eabi",
+        true,
+    );
+    let tc_report = rustauto_targets::validate_rustc_args_detailed(
+        &tc_release_args,
+        &rustauto_targets::SafetyCheckConfig::default(),
+    );
+    assert!(
+        tc_report.errors.is_empty(),
+        "TriCore multicore safety check failed: {:?}",
+        tc_report.errors
+    );
+
+    // 2. RH850/U2x multicore with --vendor-crates
+    let rh_dir = root.join("rh850-mc");
+    let rh_cfg = CliConfig {
+        project_dir: rh_dir.clone(),
+        package_name: None,
+        target: Some("rh850-g4mh-unknown-none-eabi".to_string()),
+        template: TemplateKind::MultiCore,
+        board: None,
+        cpu: None,
+        prefix: Some(prefix.clone()),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: true,
+        force: false,
+    };
+    let rh_summary = scaffold_project(&rh_cfg).unwrap();
+    assert_eq!(rh_summary.template, TemplateKind::MultiCore);
+    assert_eq!(rh_summary.board, BoardMode::Silicon);
+
+    let rh_cargo = fs::read_to_string(rh_dir.join("Cargo.toml")).unwrap();
+    assert_eq!(
+        rh_cargo.matches("[dependencies]").count(),
+        1,
+        "RH850 Cargo.toml must have exactly one [dependencies] table:\n{rh_cargo}"
+    );
+    assert!(
+        rh_cargo.contains(
+            "rustauto-rh850 = { path = \"vendor/rustauto-rh850\", features = [\"bringup-flash-smp\"] }"
+        ),
+        "unexpected RH850 Cargo.toml:\n{rh_cargo}"
+    );
+    assert!(rh_cargo.contains("rustauto-bmhd = { path = \"vendor/rustauto-bmhd\" }"));
+    assert!(rh_dir.join("vendor/rustauto-rh850/Cargo.toml").is_file());
+    assert!(rh_dir.join("vendor/rustauto-bmhd/Cargo.toml").is_file());
+
+    let rh_main = fs::read_to_string(rh_dir.join("src/main.rs")).unwrap();
+    assert!(
+        rh_main.contains("#[unsafe(link_section = \".shared_bss\")]"),
+        "RH850 multicore main.rs must place SyncBarrier in .shared_bss"
+    );
+    assert!(rh_main.contains("SyncBarrier::new()"));
+    assert!(rh_main.contains("wait_with_timeout"));
+    for sym in [
+        "fn rust_main()",
+        "fn rust_main_pe1()",
+        "fn rust_main_pe2()",
+        "fn rust_main_pe3()",
+    ] {
+        assert!(rh_main.contains(sym), "RH850 main.rs missing {sym}");
+    }
+
+    let rh_config = fs::read_to_string(rh_dir.join(".cargo/config.toml")).unwrap();
+    let rh_release_args =
+        effective_rustc_args(&rh_cargo, &rh_config, "rh850-g4mh-unknown-none-eabi", true);
+    let rh_report = rustauto_targets::validate_rustc_args_detailed(
+        &rh_release_args,
+        &rustauto_targets::SafetyCheckConfig::default(),
+    );
+    assert!(
+        rh_report.errors.is_empty(),
+        "RH850 multicore safety check failed: {:?}",
+        rh_report.errors
+    );
+
+    // 3. TriCore --vendor-crates copies rustauto-tricore into vendor/
+    let tc_vendor_dir = root.join("aurix-mc-vendor");
+    let tc_vendor_cfg = CliConfig {
+        project_dir: tc_vendor_dir.clone(),
+        vendor_crates: true,
+        board: Some(BoardMode::Qemu),
+        ..tc_cfg
+    };
+    scaffold_project(&tc_vendor_cfg).unwrap();
+    let tc_vendor_cargo = fs::read_to_string(tc_vendor_dir.join("Cargo.toml")).unwrap();
+    assert!(tc_vendor_cargo.contains(
+        "rustauto-tricore = { path = \"vendor/rustauto-tricore\", features = [\"bringup-flash-smp\"] }"
+    ));
+    assert!(
+        tc_vendor_dir
+            .join("vendor/rustauto-tricore/Cargo.toml")
+            .is_file()
+    );
+    assert!(!tc_vendor_dir.join("vendor/rustauto-bmhd").exists());
+
+    // 4. Next steps include cargo build
+    let next_steps = render_next_steps(&tc_summary);
+    assert!(next_steps.contains("cargo build"));
 }
