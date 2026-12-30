@@ -156,6 +156,8 @@ Options:
                          (env: RUSTAUTO_SIM_CMD). Placeholders: {{elf}}, {{cpu}}, {{halt_symbol}}, {{timeout_ms}}.
   --flash                Opt-in Flash programming mode (default: RAM-only execution). Validates Flash
                          address windows, AURIX BMHD CRC-32/UCB state, and RH850 Option Bytes first.
+                         Works with --backend gdb, --backend e2-gdb (RH850), or --backend external;
+                         simulator backends (qemu, renesas-iss) do not support --flash.
   --flasher <FLASHER>    Flash programming backend for --flash: gdb-load or external
                          (env: RUSTAUTO_FLASHER).
   --flash-cmd <TEMPLATE> External vendor flasher CLI template for --flash --flasher external
@@ -172,7 +174,7 @@ Environment:
   RUSTAUTO_RUNNER_BACKEND  Default execution backend (qemu, gdb, external, renesas-iss, or e2-gdb).
   RUSTAUTO_RENESAS_ISS_BIN Override Renesas CS+ / ISS executable path for --backend renesas-iss.
   RUSTAUTO_E2_SERVER_BIN   Override Renesas e2-server-gdb executable path for --backend e2-gdb.
-  RUSTAUTO_E2_GDB_TARGET   Default remote GDB target (<HOST:PORT>) for --backend e2-gdb.
+  RUSTAUTO_E2_GDB_TARGET   Default remote GDB target (<HOST:PORT>) for --backend e2-gdb (run and --flash).
   RUSTAUTO_GDB             Set to 1/true/yes (port {DEFAULT_GDB_PORT}) or a TCP port number for QEMU GDB stub.
   RUSTAUTO_GDB_PORT        Override default QEMU GDB TCP port when RUSTAUTO_GDB is enabled.
   RUSTAUTO_GDB_TARGET      Default remote GDB target (<HOST:PORT>) for --backend gdb.
@@ -831,93 +833,130 @@ fn run_renesas_iss_backend(
     Ok(code)
 }
 
-fn run_e2_gdb_backend(cfg: &RunnerConfig, elf_bytes: &[u8]) -> Result<i32, String> {
-    validate_for_arch(elf_bytes, Architecture::Rh850)?;
+struct E2GdbSession {
+    target: String,
+    server_child: Option<process::Child>,
+}
 
-    let env_e2_target = env::var("RUSTAUTO_E2_GDB_TARGET").ok();
-    let explicit_target = cfg.gdb_target.as_deref().or_else(|| {
-        env_e2_target
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    });
+impl E2GdbSession {
+    fn connect_or_spawn(cfg: &RunnerConfig) -> Result<Self, String> {
+        let env_e2_target = env::var("RUSTAUTO_E2_GDB_TARGET").ok();
+        let explicit_target = cfg.gdb_target.as_deref().or_else(|| {
+            env_e2_target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
 
-    if let Some(target) = explicit_target {
-        validate_gdb_target(target).map_err(|e| format!("invalid E2 GDB target: {e}"))?;
-        return run_gdb_backend_for_target(cfg, elf_bytes, Architecture::Rh850, target, "e2-gdb");
-    }
-
-    let explicit_server = env::var("RUSTAUTO_E2_SERVER_BIN").ok();
-    let server_bin = resolve_vendor_bin(
-        explicit_server.as_deref(),
-        E2_GDB_SERVER_CANDIDATES,
-        "RUSTAUTO_E2_SERVER_BIN",
-        "Install Renesas e2 studio (with E2 GDB Server `e2-server-gdb`), set RUSTAUTO_E2_SERVER_BIN, or start e2-server-gdb and pass --gdb-target localhost:61234.",
-    )?;
-    let port = cfg.gdb_port.unwrap_or(DEFAULT_E2_GDB_PORT);
-    let server_argv = build_e2_server_argv(&server_bin, &cfg.cpu, port)?;
-
-    let mut server_child = process::Command::new(&server_argv[0])
-        .args(&server_argv[1..])
-        .stdin(process::Stdio::null())
-        .stdout(process::Stdio::null())
-        .stderr(process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn E2 GDB server '{}': {e}", server_argv[0]))?;
-
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let mut ready = false;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut early_status = None;
-    while std::time::Instant::now() < deadline {
-        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50)).is_ok()
-        {
-            ready = true;
-            break;
+        if let Some(target) = explicit_target {
+            validate_gdb_target(target).map_err(|e| format!("invalid E2 GDB target: {e}"))?;
+            return Ok(Self {
+                target: target.to_string(),
+                server_child: None,
+            });
         }
-        if let Some(status) = server_child
-            .try_wait()
-            .map_err(|e| format!("failed to poll E2 GDB server '{}': {e}", server_argv[0]))?
-        {
-            early_status = Some(status);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
 
-    if !ready {
-        if early_status.is_none() {
-            let _ = server_child.kill();
-            let _ = server_child.wait();
-        }
-        let mut stderr_buf = String::new();
-        if let Some(mut stderr) = server_child.stderr.take() {
-            use std::io::Read;
-            let _ = stderr.read_to_string(&mut stderr_buf);
-        }
-        let stderr_trimmed = stderr_buf.trim();
-        let detail = if stderr_trimmed.is_empty() {
-            String::new()
-        } else {
-            format!("\nSTDERR:\n{stderr_trimmed}")
+        let explicit_server = env::var("RUSTAUTO_E2_SERVER_BIN").ok();
+        let server_bin = resolve_vendor_bin(
+            explicit_server.as_deref(),
+            E2_GDB_SERVER_CANDIDATES,
+            "RUSTAUTO_E2_SERVER_BIN",
+            "Install Renesas e2 studio (with E2 GDB Server `e2-server-gdb`), set RUSTAUTO_E2_SERVER_BIN, or start e2-server-gdb and pass --gdb-target localhost:61234.",
+        )?;
+        let port = cfg.gdb_port.unwrap_or(DEFAULT_E2_GDB_PORT);
+        let server_argv = build_e2_server_argv(&server_bin, &cfg.cpu, port)?;
+
+        let server_child = process::Command::new(&server_argv[0])
+            .args(&server_argv[1..])
+            .stdin(process::Stdio::null())
+            .stdout(process::Stdio::null())
+            .stderr(process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn E2 GDB server '{}': {e}", server_argv[0]))?;
+
+        let mut session = Self {
+            target: format!("localhost:{port}"),
+            server_child: Some(server_child),
         };
-        if let Some(status) = early_status {
+
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let mut ready = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut early_status = None;
+        while std::time::Instant::now() < deadline {
+            if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50))
+                .is_ok()
+            {
+                ready = true;
+                break;
+            }
+            if let Some(child) = session.server_child.as_mut()
+                && let Some(status) = child.try_wait().map_err(|e| {
+                    format!("failed to poll E2 GDB server '{}': {e}", server_argv[0])
+                })?
+            {
+                early_status = Some(status);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        if !ready {
+            let mut stderr_buf = String::new();
+            if let Some(mut child) = session.server_child.take() {
+                if early_status.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = stderr.read_to_string(&mut stderr_buf);
+                }
+            }
+            let stderr_trimmed = stderr_buf.trim();
+            let detail = if stderr_trimmed.is_empty() {
+                String::new()
+            } else {
+                format!("\nSTDERR:\n{stderr_trimmed}")
+            };
+            if let Some(status) = early_status {
+                return Err(format!(
+                    "E2 GDB server '{}' exited early ({status}) before listening on 127.0.0.1:{port}{detail}",
+                    server_argv[0]
+                ));
+            }
             return Err(format!(
-                "E2 GDB server '{}' exited early ({status}) before listening on 127.0.0.1:{port}{detail}",
+                "timed out after 5s waiting for E2 GDB server '{}' to listen on 127.0.0.1:{port}{detail}",
                 server_argv[0]
             ));
         }
-        return Err(format!(
-            "timed out after 5s waiting for E2 GDB server '{}' to listen on 127.0.0.1:{port}{detail}",
-            server_argv[0]
-        ));
+
+        Ok(session)
     }
 
-    let target = format!("localhost:{port}");
-    let res = run_gdb_backend_for_target(cfg, elf_bytes, Architecture::Rh850, &target, "e2-gdb");
-    let _ = server_child.kill();
-    let _ = server_child.wait();
-    res
+    fn target(&self) -> &str {
+        &self.target
+    }
+}
+
+impl Drop for E2GdbSession {
+    fn drop(&mut self) {
+        if let Some(ref mut child) = self.server_child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn run_e2_gdb_backend(cfg: &RunnerConfig, elf_bytes: &[u8]) -> Result<i32, String> {
+    validate_for_arch(elf_bytes, Architecture::Rh850)?;
+    let session = E2GdbSession::connect_or_spawn(cfg)?;
+    run_gdb_backend_for_target(
+        cfg,
+        elf_bytes,
+        Architecture::Rh850,
+        session.target(),
+        "e2-gdb",
+    )
 }
 
 fn run_external_backend(
@@ -939,18 +978,65 @@ fn run_external_backend(
     run_elf_external(&cfg.elf_path, elf_bytes, arch, &ext_cfg)
 }
 
+fn validate_backend_for_arch(
+    arch: Architecture,
+    backend: Option<RunnerBackend>,
+) -> Result<(), String> {
+    match (arch, backend) {
+        (Architecture::TriCore, Some(RunnerBackend::RenesasIss | RunnerBackend::E2Gdb)) => Err(
+            "backends 'renesas-iss' and 'e2-gdb' are only supported for RH850 ELF32 images (use --backend qemu, gdb, or external for TriCore)"
+                .to_string(),
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn reject_simulator_backend_for_flash(backend: Option<RunnerBackend>) -> Result<(), String> {
+    let Some(backend) = backend else {
+        return Ok(());
+    };
+    match backend {
+        RunnerBackend::Qemu => Err(
+            "--flash is not supported with --backend qemu; use --flasher gdb-load with --gdb-target \
+             or --flasher external with --flash-cmd"
+                .to_string(),
+        ),
+        RunnerBackend::RenesasIss => Err(
+            "--flash is not supported with --backend renesas-iss (simulator-only); use --backend e2-gdb, \
+             --flasher gdb-load with --gdb-target, or --flasher external with --flash-cmd"
+                .to_string(),
+        ),
+        RunnerBackend::Gdb | RunnerBackend::External | RunnerBackend::E2Gdb => Ok(()),
+    }
+}
+
+fn select_flasher(cfg: &RunnerConfig) -> Result<FlasherBackend, String> {
+    reject_simulator_backend_for_flash(cfg.backend)?;
+    match cfg.flasher {
+        Some(f) => Ok(f),
+        None => match cfg.backend {
+            Some(RunnerBackend::Gdb | RunnerBackend::E2Gdb) => Ok(FlasherBackend::GdbLoad),
+            Some(RunnerBackend::External) => Ok(FlasherBackend::External),
+            Some(RunnerBackend::Qemu | RunnerBackend::RenesasIss) => {
+                unreachable!("simulator backends rejected before flasher selection")
+            }
+            None if cfg.flash_cmd.is_some() => Ok(FlasherBackend::External),
+            None if cfg.gdb_target.is_some() => Ok(FlasherBackend::GdbLoad),
+            None => Err(
+                "--flash requires --flasher gdb-load (with --gdb-target / RUSTAUTO_GDB_TARGET) \
+                 or --flasher external (with --flash-cmd / RUSTAUTO_FLASH_CMD)"
+                    .to_string(),
+            ),
+        },
+    }
+}
+
 fn run_flash_backend(
     cfg: &RunnerConfig,
     elf_bytes: &[u8],
     arch: Architecture,
 ) -> Result<i32, String> {
-    if cfg.backend == Some(RunnerBackend::Qemu) {
-        return Err(
-            "--flash is not supported with --backend qemu; use --flasher gdb-load with --gdb-target \
-             or --flasher external with --flash-cmd"
-                .to_string(),
-        );
-    }
+    reject_simulator_backend_for_flash(cfg.backend)?;
 
     let report = validate_elf_for_flash(
         elf_bytes,
@@ -960,33 +1046,25 @@ fn run_flash_backend(
         },
     )?;
 
-    let flasher = match cfg.flasher {
-        Some(f) => f,
-        None => match cfg.backend {
-            Some(RunnerBackend::Gdb | RunnerBackend::E2Gdb) => FlasherBackend::GdbLoad,
-            Some(RunnerBackend::External) => FlasherBackend::External,
-            _ if cfg.flash_cmd.is_some() => FlasherBackend::External,
-            _ if cfg.gdb_target.is_some() => FlasherBackend::GdbLoad,
-            _ => {
-                return Err(
-                    "--flash requires --flasher gdb-load (with --gdb-target / RUSTAUTO_GDB_TARGET) \
-                     or --flasher external (with --flash-cmd / RUSTAUTO_FLASH_CMD)"
-                        .to_string(),
-                );
-            }
-        },
-    };
+    let flasher = select_flasher(cfg)?;
 
     match flasher {
         FlasherBackend::GdbLoad => {
-            let Some(target) = cfg.gdb_target.as_deref() else {
-                return Err(
-                    "--flash --flasher gdb-load requires --gdb-target <HOST:PORT> or RUSTAUTO_GDB_TARGET"
-                        .to_string(),
-                );
+            let (target, _e2_session) = if cfg.backend == Some(RunnerBackend::E2Gdb) {
+                let session = E2GdbSession::connect_or_spawn(cfg)?;
+                let target = session.target().to_string();
+                (target, Some(session))
+            } else {
+                let Some(target) = cfg.gdb_target.as_deref() else {
+                    return Err(
+                        "--flash --flasher gdb-load requires --gdb-target <HOST:PORT> or RUSTAUTO_GDB_TARGET"
+                            .to_string(),
+                    );
+                };
+                (target.to_string(), None)
             };
             let gdb_cfg = GdbConfig {
-                target: target.to_string(),
+                target: target.clone(),
                 gdb_bin: cfg.gdb_bin.clone(),
                 mode: cfg.gdb_mode,
                 probe: cfg.gdb_probe,
@@ -1058,6 +1136,7 @@ fn run(cfg: &RunnerConfig) -> Result<i32, String> {
     };
 
     validate_for_arch(&elf_bytes, arch)?;
+    validate_backend_for_arch(arch, cfg.backend)?;
 
     if cfg.flash {
         return run_flash_backend(cfg, &elf_bytes, arch);
@@ -1066,10 +1145,7 @@ fn run(cfg: &RunnerConfig) -> Result<i32, String> {
     let backend = match (arch, cfg.backend) {
         (Architecture::TriCore, None) => RunnerBackend::Qemu,
         (Architecture::TriCore, Some(RunnerBackend::RenesasIss | RunnerBackend::E2Gdb)) => {
-            return Err(
-                "backends 'renesas-iss' and 'e2-gdb' are only supported for RH850 ELF32 images (use --backend qemu, gdb, or external for TriCore)"
-                    .to_string(),
-            );
+            unreachable!("RH850-only backends rejected by validate_backend_for_arch")
         }
         (Architecture::TriCore, Some(b)) => b,
         (Architecture::Rh850, Some(RunnerBackend::Gdb)) => RunnerBackend::Gdb,
@@ -1857,5 +1933,102 @@ mod tests {
         assert!(msg.contains("--backend e2-gdb"), "{msg}");
         assert!(msg.contains("RUSTAUTO_RENESAS_ISS_BIN"), "{msg}");
         assert!(msg.contains("RUSTAUTO_E2_SERVER_BIN"), "{msg}");
+    }
+
+    #[test]
+    fn validates_backend_for_arch_and_rejects_simulator_backends_in_flash_mode() {
+        // RH850-only backends are rejected for TriCore before flash or run dispatch.
+        for backend in [RunnerBackend::RenesasIss, RunnerBackend::E2Gdb] {
+            let err = validate_backend_for_arch(Architecture::TriCore, Some(backend)).unwrap_err();
+            assert!(err.contains("RH850"), "{err}");
+            assert!(validate_backend_for_arch(Architecture::Rh850, Some(backend)).is_ok());
+        }
+        for backend in [
+            None,
+            Some(RunnerBackend::Qemu),
+            Some(RunnerBackend::Gdb),
+            Some(RunnerBackend::External),
+        ] {
+            assert!(validate_backend_for_arch(Architecture::TriCore, backend).is_ok());
+        }
+
+        // Simulator backends are rejected in flash mode even when ambient flash env vars are set.
+        for sim_backend in ["qemu", "renesas-iss"] {
+            let ParseOutcome::Run(cfg) = parse_args_with_env(
+                &s(&["--backend", sim_backend, "--flash", "ecu.elf"]),
+                RunnerEnv {
+                    flasher: Some("external"),
+                    flash_cmd: Some("rfp-cli -file {elf}"),
+                    gdb_target: Some("localhost:2331"),
+                    ..RunnerEnv::default()
+                },
+            )
+            .unwrap() else {
+                panic!("expected Run");
+            };
+            let err = select_flasher(&cfg).unwrap_err();
+            assert!(
+                err.contains("--flash is not supported"),
+                "expected flash rejection for {sim_backend}, got: {err}"
+            );
+            assert!(err.contains(sim_backend), "{err}");
+        }
+
+        // Explicit --backend e2-gdb selects GdbLoad and is not overridden by ambient flash_cmd.
+        let ParseOutcome::Run(e2_cfg) = parse_args_with_env(
+            &s(&["--backend", "e2-gdb", "--flash", "rh850.elf"]),
+            RunnerEnv {
+                flash_cmd: Some("rfp-cli -file {elf}"),
+                ..RunnerEnv::default()
+            },
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(select_flasher(&e2_cfg).unwrap(), FlasherBackend::GdbLoad);
+
+        // Explicit --backend external selects External and is not overridden by ambient gdb_target.
+        let ParseOutcome::Run(ext_cfg) = parse_args_with_env(
+            &s(&["--backend", "external", "--flash", "rh850.elf"]),
+            RunnerEnv {
+                gdb_target: Some("localhost:2331"),
+                ..RunnerEnv::default()
+            },
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(select_flasher(&ext_cfg).unwrap(), FlasherBackend::External);
+
+        // When no backend is set, ambient flash_cmd / gdb_target still determine the flasher.
+        let ParseOutcome::Run(ambient_cmd_cfg) = parse_args_with_env(
+            &s(&["--flash", "rh850.elf"]),
+            RunnerEnv {
+                flash_cmd: Some("rfp-cli -file {elf}"),
+                ..RunnerEnv::default()
+            },
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            select_flasher(&ambient_cmd_cfg).unwrap(),
+            FlasherBackend::External
+        );
+
+        let ParseOutcome::Run(ambient_gdb_cfg) = parse_args_with_env(
+            &s(&["--flash", "rh850.elf"]),
+            RunnerEnv {
+                gdb_target: Some("localhost:2331"),
+                ..RunnerEnv::default()
+            },
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            select_flasher(&ambient_gdb_cfg).unwrap(),
+            FlasherBackend::GdbLoad
+        );
     }
 }
