@@ -19,6 +19,61 @@ pub fn render_debug_cmm(
         .collect::<Vec<_>>()
         .join("\n");
     let sfr_hint = sfr_peripherals(target).join(", ");
+    let ram_load_block = match profile.t32_mailbox_range {
+        Some(mailbox_range) => format!(
+            "  ; Clear RAM-HIL mailbox before loading\n  Data.Set D:{mailbox_range} %Long 0x0\n  Data.LOAD.Elf \"&elf\""
+        ),
+        None => "  Data.LOAD.Elf \"&elf\"".to_string(),
+    };
+    let lower_views_block = match profile.t32_mailbox_range {
+        Some(mailbox_range) => format!(
+            r#"IF sYmbol.EXIST(_SEGGER_RTT)
+(
+  WinPOS 0% 60% 25% 40%
+  Frame.view /Locals /Caller
+  WinPOS 25% 60% 25% 40%
+  Data.dump D:{mailbox_range} /Long
+  WinPOS 50% 60% 25% 40%
+  Trace.List
+  ; Attach TRACE32 SEGGER RTT console to _SEGGER_RTT (fallback: Var.View _SEGGER_RTT)
+  TERM.RESet
+  TERM.METHOD SEGGER _SEGGER_RTT
+  TERM.MODE STRING
+  WinPOS 75% 60% 25% 40%
+  TERM.view
+)
+ELSE
+(
+  WinPOS 0% 60% 34% 40%
+  Frame.view /Locals /Caller
+  WinPOS 34% 60% 33% 40%
+  Data.dump D:{mailbox_range} /Long
+  WinPOS 67% 60% 33% 40%
+  Trace.List
+)"#
+        ),
+        None => r#"IF sYmbol.EXIST(_SEGGER_RTT)
+(
+  WinPOS 0% 60% 35% 40%
+  Frame.view /Locals /Caller
+  WinPOS 35% 60% 30% 40%
+  Trace.List
+  ; Attach TRACE32 SEGGER RTT console to _SEGGER_RTT (fallback: Var.View _SEGGER_RTT)
+  TERM.RESet
+  TERM.METHOD SEGGER _SEGGER_RTT
+  TERM.MODE STRING
+  WinPOS 65% 60% 35% 40%
+  TERM.view
+)
+ELSE
+(
+  WinPOS 0% 60% 55% 40%
+  Frame.view /Locals /Caller
+  WinPOS 55% 60% 45% 40%
+  Trace.List
+)"#
+        .to_string(),
+    };
 
     format!(
         r#"; =============================================================================
@@ -32,6 +87,7 @@ pub fn render_debug_cmm(
 ; =============================================================================
 
 ENTRY &elf &cpu &mode
+LOCAL &mode_lc &confirm
 
 IF "&elf"==""
 (
@@ -46,20 +102,40 @@ IF "&mode"==""
   &mode="{t32_mode}"
 )
 
+&mode_lc=STRing.LoWeR("&mode")
+IF "&mode_lc"!="ram"&&"&mode_lc"!="flash"
+(
+  PRINT %ERROR "Invalid mode '&mode' (expected 'ram' or 'flash')"
+  ENDDO FALSE()
+)
+
 RESet
 SYStem.CPU &cpu
 SYStem.Up
 
-IF STRing.LoWeR("&mode")=="flash"
+IF "&mode_lc"=="flash"
 (
+  DIALOG.YESNO "{flash_guard_prompt}"
+  ENTRY &confirm
+  IF !&confirm
+  (
+    PRINT %ERROR "{flash_abort_msg}"
+    ENDDO FALSE()
+  )
+
   FLASH.ReProgram ALL /Erase
   Data.LOAD.Elf "&elf"
   FLASH.ReProgram off
   SYStem.RESetTarget
 )
+ELSE IF "&mode_lc"=="ram"
+(
+{ram_load_block}
+)
 ELSE
 (
-  Data.LOAD.Elf "&elf"
+  PRINT %ERROR "Invalid mode '&mode' (expected 'ram' or 'flash')"
+  ENDDO FALSE()
 )
 
 IF sYmbol.EXIST({entry_sym})
@@ -72,7 +148,7 @@ IF sYmbol.EXIST(_halt)
 )
 {trap_bp_blocks}
 
-; Starter source, register, SFR peripheral, call stack, and trace views
+; Starter source, register, SFR peripheral, call stack, trace, and RTT console views
 WinCLEAR
 WinPOS 0% 0% 55% 60%
 List.auto
@@ -80,15 +156,14 @@ WinPOS 55% 0% 45% 35%
 Register.view /SpotLight
 WinPOS 55% 35% 45% 25%
 PER.view
-WinPOS 0% 60% 55% 40%
-Frame.view /Locals /Caller
-WinPOS 55% 60% 45% 40%
-Trace.List
+{lower_views_block}
 
 ENDDO
 "#,
         t32_cpu = profile.device_name,
         t32_mode = profile.t32_default_mode,
+        flash_guard_prompt = profile.t32_flash_guard_prompt,
+        flash_abort_msg = profile.t32_flash_abort_msg,
         triple = target.triple,
         board = board.as_str(),
     )
