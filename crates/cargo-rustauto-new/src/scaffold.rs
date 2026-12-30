@@ -752,6 +752,18 @@ where
             )?;
             write_project_file(
                 &cfg.project_dir,
+                "include/Swc_MemMap.h",
+                templates::render_autosar_swc_memmap_h(),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "include/Rte_Swc.h",
+                templates::render_autosar_rte_swc_h(),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
                 "include/bsw_stub.h",
                 templates::render_autosar_bsw_stub_h(),
                 &mut written,
@@ -778,6 +790,12 @@ where
                 &cfg.project_dir,
                 "rust_swc/rust-toolchain.toml",
                 &rust_toolchain_toml,
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "include/rust_swc.h",
+                templates::render_rust_swc_fallback_h(),
                 &mut written,
             )?;
             write_project_file(

@@ -1,14 +1,17 @@
-// RUN: %clang --target=tricore-unknown-none-eabi -mcpu=tc37x -std=c11 -ffreestanding -isystem %repo/runtime/c/include/autosar -Wall -Werror -O2 -S %s -o - | %FileCheck %s --check-prefixes=CHECK,TC
-// RUN: %clang --target=tricore-unknown-none-eabi -mcpu=tc49x -std=c11 -ffreestanding -isystem %repo/runtime/c/include/autosar -DRUSTAUTO_MEMMAP_STYLE_HIGHTEC -Wall -Werror -O2 -S %s -o - | %FileCheck %s --check-prefixes=CHECK,TC
-// RUN: %clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -std=c11 -ffreestanding -isystem %repo/runtime/c/include/autosar -Wall -Werror -O2 -S %s -o - | %FileCheck %s --check-prefixes=CHECK,RH
-// RUN: %clang --target=rh850-unknown-none-ccrh -mcpu=rh850g4mh -std=c11 -ffreestanding -isystem %repo/runtime/c/include/autosar -Wall -Werror -O2 -S %s -o - | %FileCheck %s --check-prefixes=CHECK,RH-CCRH
-// RUN: %clang --target=rh850-unknown-none-eabi -mcpu=rh850g3m -std=c11 -ffreestanding -isystem %repo/runtime/c/include/autosar -DRUSTAUTO_MEMMAP_STYLE_HIGHTEC -Wall -Werror -O2 -S %s -o - | %FileCheck %s --check-prefixes=CHECK,RH
+// RUN: %clang --target=tricore-unknown-none-eabi -mcpu=tc37x -std=c11 -ffreestanding -isystem %repo/runtime/c/include/autosar -Wall -Werror -O2 -S %s -o - | %FileCheck %s --check-prefixes=CHECK,TC,NOINIT-TASKING
+// RUN: %clang --target=tricore-unknown-none-eabi -mcpu=tc49x -std=c11 -ffreestanding -isystem %repo/runtime/c/include/autosar -DRUSTAUTO_MEMMAP_STYLE_HIGHTEC -Wall -Werror -O2 -S %s -o - | %FileCheck %s --check-prefixes=CHECK,TC,NOINIT-NAMED
+// RUN: %clang --target=rh850-unknown-none-eabi -mcpu=rh850g4mh -std=c11 -ffreestanding -isystem %repo/runtime/c/include/autosar -Wall -Werror -O2 -S %s -o - | %FileCheck %s --check-prefixes=CHECK,RH,NOINIT-NAMED
+// RUN: %clang --target=rh850-unknown-none-ccrh -mcpu=rh850g4mh -std=c11 -ffreestanding -isystem %repo/runtime/c/include/autosar -Wall -Werror -O2 -S %s -o - | %FileCheck %s --check-prefixes=CHECK,RH-CCRH,NOINIT-NAMED
+// RUN: %clang --target=rh850-unknown-none-eabi -mcpu=rh850g3m -std=c11 -ffreestanding -isystem %repo/runtime/c/include/autosar -DRUSTAUTO_MEMMAP_STYLE_HIGHTEC -Wall -Werror -O2 -S %s -o - | %FileCheck %s --check-prefixes=CHECK,RH,NOINIT-NAMED
 // RUN: %not %clang --target=tricore-unknown-none-eabi -mcpu=tc37x -std=c11 -ffreestanding -isystem %repo/runtime/c/include/autosar -fsyntax-only -DTEST_MEMMAP_ERROR %s 2>&1 | %FileCheck %s --check-prefix=ERR-MEMMAP
 // RUN: %not %clang --target=tricore-unknown-none-eabi -mcpu=tc37x -std=c11 -ffreestanding -fsyntax-only %s 2>&1 | %FileCheck %s --check-prefix=ERR-OPTIN
 
 // ERR-OPTIN: fatal error: 'Std_Types.h' file not found
 
 #include <Std_Types.h>
+#include <Rte_Type.h>
+#include <Det.h>
+#include <Os.h>
 
 #if defined(TEST_MEMMAP_ERROR)
 // ERR-MEMMAP: error: "MemMap.h: unknown or missing AUTOSAR memory section macro"
@@ -42,25 +45,27 @@ _Static_assert(sizeof(float32) == 4, "float32 must be 4 bytes");
 _Static_assert(sizeof(float64) == 8, "float64 must be 8 bytes");
 _Static_assert(sizeof(Std_ReturnType) == 1, "Std_ReturnType must be uint8");
 _Static_assert(sizeof(VoidPtr) == 4 && sizeof(ConstVoidPtr) == 4, "32-bit pointers");
+_Static_assert(RTE_E_OK == E_OK, "RTE_E_OK must equal E_OK");
+_Static_assert(sizeof(TaskType) == 2 && sizeof(TickType) == 4, "OS types");
 
-/* Verify MemMap.h section placement for const, data, bss, noinit, and code */
+/* Verify MemMap.h and <Mip>_MemMap.h section placement for const, data, bss, noinit, and code */
 #define BSW_START_SEC_CONST_32
-#include <MemMap.h>
+#include <Bsw_MemMap.h>
 CONST(uint32, BSW_CONST) autosar_calib_gain = 42U;
 #define BSW_STOP_SEC_CONST_32
-#include <MemMap.h>
+#include <Bsw_MemMap.h>
 
-#define BSW_START_SEC_VAR_INIT_32
-#include <MemMap.h>
-VAR(uint32, BSW_VAR_INIT) autosar_state_init = 7U;
-#define BSW_STOP_SEC_VAR_INIT_32
-#include <MemMap.h>
+#define RTE_START_SEC_VAR_INIT_32
+#include <Rte_MemMap.h>
+VAR(uint32, RTE_VAR_INIT) autosar_state_init = 7U;
+#define RTE_STOP_SEC_VAR_INIT_32
+#include <Rte_MemMap.h>
 
-#define BSW_START_SEC_VAR_CLEARED_32
-#include <MemMap.h>
-VAR(uint32, BSW_VAR_CLEARED) autosar_state_bss = 0U;
-#define BSW_STOP_SEC_VAR_CLEARED_32
-#include <MemMap.h>
+#define SWC_START_SEC_VAR_CLEARED_32
+#include <Swc_MemMap.h>
+VAR(uint32, SWC_VAR_CLEARED) autosar_state_bss = 0U;
+#define SWC_STOP_SEC_VAR_CLEARED_32
+#include <Swc_MemMap.h>
 
 #define BSW_START_SEC_VAR_NO_INIT_UNSPECIFIED
 #include <MemMap.h>
@@ -117,7 +122,8 @@ FUNC(Std_ReturnType, BSW_CODE) autosar_runnable(
 // TC: autosar_state_bss:
 // RH: autosar_state_bss:
 // RH-CCRH: _autosar_state_bss:
-// CHECK: .section .noinit.autosar_noinit,"aw",@nobits
+// NOINIT-TASKING: .section .noinit,"aw",@nobits
+// NOINIT-NAMED: .section .noinit.autosar_noinit,"aw",@nobits
 // TC: autosar_state_noinit:
 // RH: autosar_state_noinit:
 // RH-CCRH: _autosar_state_noinit:
