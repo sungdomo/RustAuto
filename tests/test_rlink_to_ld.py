@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import re
 import shutil
@@ -275,7 +276,7 @@ class TestRlinkToLd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             sub_path = Path(td) / "bad.sub"
             sub_path.write_text(
-                "; header comment\n-start=RESET/00000000\n-compress=lzss\n-form=hex\n",
+                "; header comment\n-start=RESET/00000000\n-compress=lzss\n-unknown_opt=1\n",
                 encoding="utf-8",
             )
             proc = subprocess.run(
@@ -648,6 +649,304 @@ class TestRlinkToLd(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn(f"{sub_path}:3: error: [RLINK_DUPLICATE_RAM_ADDRESS]", proc.stderr)
             self.assertIn("hint:", proc.stderr)
+
+
+
+    def test_all_14_production_directives_ld_and_manifest(self) -> None:
+        prod_sub = """\
+; Production CC-RH rlink .sub probe containing all 14 directives
+-cpu=u2b6
+-entry=_start
+-input=main.obj,startup.obj
+-library=libm.a,vendor_hal.lib
+-binary=cal_table.bin(.cal_data,4)
+-define=APP_MAGIC=0xA55A,BUILD_REV=100H
+-vect=00000000
+-vectn=10=00000200,20=00000240
+-start=RESET,EIINTTBL/00000000,.text,.const,.data/00004000,.data.R,.bss,.stack/FDE00000
+-rom=.data=.data.R
+-crc=0000FFFC=00000000-0000FFFB/32-MPEG-2:big
+-space=FF=00000000-0000FFFB
+-padding
+-form=stype
+-s9
+-list=prod.map
+-show=symbol,reference,total_size
+-fsymbol=.text,.const,RESET
+-output=prod.mot
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            sub_path = td_path / "prod.sub"
+            ld_path = td_path / "prod.ld"
+            manifest_path = td_path / "prod.manifest.json"
+            sub_path.write_text(prod_sub, encoding="utf-8")
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(RLINK_SCRIPT),
+                    str(sub_path),
+                    "--output",
+                    str(ld_path),
+                    "--manifest",
+                    str(manifest_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertNotIn("RLINK_UNSUPPORTED_DIRECTIVE", proc.stderr)
+
+            ld_text = ld_path.read_text(encoding="utf-8")
+            # Header comments with LLD flag recommendations
+            self.assertIn("/* Source CC-RH -input: main.obj, startup.obj */", ld_text)
+            self.assertIn(
+                "/* Source CC-RH -library: libm.a, vendor_hal.lib (LLD: -lm -l:vendor_hal.lib) */",
+                ld_text,
+            )
+            self.assertIn(
+                "/* Source CC-RH -binary: cal_table.bin(.cal_data) (LLD: --format=binary cal_table.bin --format=default) */",
+                ld_text,
+            )
+            self.assertIn("/* Source CC-RH -list: prod.map (LLD: -Map=prod.map) */", ld_text)
+            self.assertIn(
+                "/* Source CC-RH -show: symbol, reference, total_size (LLD: --cref) */",
+                ld_text,
+            )
+            # -define -> PROVIDE
+            self.assertIn("PROVIDE(APP_MAGIC = 0xA55A);", ld_text)
+            self.assertIn("PROVIDE(BUILD_REV = 0x100);", ld_text)
+            # -vect / -vectn -> vector anchors & KEEP rules
+            self.assertIn("PROVIDE(__VECT_ADDR = 0x00000000);", ld_text)
+            self.assertIn("KEEP(*(.vect .vect.*))", ld_text)
+            self.assertIn("PROVIDE(__VECT_10 = 0x00000200);", ld_text)
+            self.assertIn("KEEP(*(.vect.10 .eiint_table.10))", ld_text)
+            self.assertIn("PROVIDE(__VECT_20 = 0x00000240);", ld_text)
+            self.assertIn("KEEP(*(.vect.20 .eiint_table.20))", ld_text)
+            # -padding -> FILL & ALIGN
+            self.assertIn("FILL(0xFF);", ld_text)
+            self.assertIn(". = ALIGN(4);", ld_text)
+            # -fsymbol -> __s.<sec> / __e.<sec>
+            self.assertIn("PROVIDE(__s.text = .);", ld_text)
+            self.assertIn("PROVIDE(__e.text = .);", ld_text)
+            self.assertIn("PROVIDE(__s.const = .);", ld_text)
+            self.assertIn("PROVIDE(__e.const = .);", ld_text)
+            self.assertIn("PROVIDE(__s.RESET = .);", ld_text)
+            self.assertIn("PROVIDE(__e.RESET = .);", ld_text)
+
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], 1)
+            self.assertEqual(manifest["source"], "prod.sub")
+            self.assertEqual(manifest["output"], "prod.mot")
+            self.assertEqual(manifest["image"]["format"], "srec")
+            self.assertEqual(manifest["image"]["srec_variant"], "s19")
+            self.assertEqual(manifest["image"]["fill_byte"], "0xFF")
+            self.assertEqual(manifest["image"]["gap_fills"], ["0x00000000..0x0000FFFC"])
+            self.assertEqual(
+                manifest["image"]["crc"],
+                {
+                    "range": "0x00000000..0x0000FFFC",
+                    "addr": "0x0000FFFC",
+                    "algo": "mpeg2",
+                    "endian": "big",
+                },
+            )
+            self.assertEqual(manifest["lld"]["inputs"], ["main.obj", "startup.obj"])
+            self.assertEqual(manifest["lld"]["libraries"], ["libm.a", "vendor_hal.lib"])
+            self.assertEqual(
+                manifest["lld"]["binaries"],
+                [{"file": "cal_table.bin", "section": ".cal_data", "align": 4}],
+            )
+            self.assertEqual(manifest["lld"]["map_file"], "prod.map")
+            self.assertEqual(manifest["lld"]["show"], ["symbol", "reference", "total_size"])
+            self.assertEqual(
+                manifest["lld"]["flags"],
+                [
+                    "main.obj",
+                    "startup.obj",
+                    "-lm",
+                    "-l:vendor_hal.lib",
+                    "--format=binary",
+                    "cal_table.bin",
+                    "--format=default",
+                    "-Map=prod.map",
+                    "--cref",
+                ],
+            )
+
+    def test_space_separated_syntax_for_all_new_directives(self) -> None:
+        sub = """\
+-cpu u2b6
+-entry _start
+-input a.obj
+-library libfoo.a
+-binary blob.bin(.blob)
+-define FLAG_A=0x10
+-vect 00000000
+-vectn 5=00000400
+-start RESET/00000000,.text/00001000
+-crc 0000FFFC=00000000-0000FFFB/ieee:little
+-space AA=00000000-0000FFFF
+-padding
+-form hex
+-s9
+-list
+-show reference
+-fsymbol .text
+-output app.hex
+"""
+        model = self.mod.parse_rlink_sub(sub, source_name="spaced.sub")
+        manifest = self.mod.emit_manifest(model, "spaced.sub")
+        self.assertEqual(manifest["image"]["format"], "hex")
+        self.assertEqual(manifest["image"]["srec_variant"], "s19")
+        self.assertEqual(manifest["image"]["fill_byte"], "0xAA")
+        self.assertEqual(manifest["image"]["gap_fills"], ["0x00000000..0x00010000"])
+        self.assertEqual(manifest["image"]["crc"]["algo"], "ieee")
+        self.assertEqual(manifest["image"]["crc"]["endian"], "little")
+        self.assertEqual(manifest["lld"]["map_file"], "app.map")
+        self.assertIn("-lfoo", manifest["lld"]["flags"])
+        self.assertIn("-Map=app.map", manifest["lld"]["flags"])
+        self.assertIn("--cref", manifest["lld"]["flags"])
+
+    def test_error_diagnostics_for_new_directives(self) -> None:
+        cases = [
+            ("-crc=0000FFFC=00000000-0000FFFB/16-ccitt\n", "RLINK_UNSUPPORTED_CRC_ALGO"),
+            ("-crc=0000FFFC=0000FFFF-00000000/mpeg2\n", "RLINK_BAD_CRC"),
+            ("-crc=00000010=00000000-000000FF/mpeg2\n", "RLINK_BAD_CRC"),
+            ("-space=RANDOM\n", "RLINK_BAD_SPACE"),
+            ("-space=FF=0000FFFF-00000000\n", "RLINK_BAD_SPACE"),
+            ("-space=1FF\n", "RLINK_BAD_SPACE"),
+            ("-define=BAD_NO_EQ\n", "RLINK_BAD_DEFINE"),
+            ('-define="FOO=1;bar"\n', "RLINK_BAD_DEFINE"),
+            ("-vect=ZZZZ\n", "RLINK_BAD_VECT"),
+            ("-vectn=abc=00000200\n", "RLINK_BAD_VECTN"),
+            ("-form=bogus_fmt\n", "RLINK_BAD_FORM"),
+            ("-s9=s99\n", "RLINK_BAD_S9"),
+            ("-padding=1FF\n", "RLINK_BAD_PADDING"),
+            ("-fsymbol=\n", "RLINK_BAD_FSYMBOL"),
+        ]
+        for sub_text, expected_code in cases:
+            with self.subTest(sub_text=sub_text.strip()):
+                with self.assertRaises(self.mod.RlinkParseError) as ctx:
+                    self.mod.parse_rlink_sub(sub_text, source_name="err.sub")
+                msg = str(ctx.exception)
+                self.assertIn(f"err.sub:1: error: [{expected_code}]", msg)
+
+    def test_all_14_directives_link_cleanly_with_lld(self) -> None:
+        lld = self.mod._find_lld()
+        clang = shutil.which("clang")
+        if not (lld and clang):
+            self.skipTest("clang or ld.lld not available")
+
+        prod_sub = """\
+-cpu=u2b6
+-entry=_start
+-input=probe.o
+-library=libm.a
+-binary=cal.bin(.cal,4)
+-define=APP_MAGIC=0x1234
+-vect=00000000
+-vectn=1=00000200
+-start=RESET,EIINTTBL/00000000,.text,.const,.data/00004000,.data.R,.bss,.stack/FDE00000
+-rom=.data=.data.R
+-crc=0000FFFC=00000000-0000FFFB/mpeg2:little
+-space=FF=00000000-0000FFFB
+-padding
+-form=stype
+-s9
+-list=probe.map
+-show=symbol,reference
+-fsymbol=.text,.const,RESET
+-output=probe.mot
+"""
+        model = self.mod.parse_rlink_sub(prod_sub, source_name="probe.sub")
+        ld_out = self.mod.emit_gnu_ld(model, "probe.sub")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ld_path = td_path / "probe.ld"
+            c_path = td_path / "probe.c"
+            o_path = td_path / "probe.o"
+            elf_path = td_path / "probe.elf"
+            ld_path.write_text(ld_out, encoding="utf-8")
+            c_path.write_text(
+                '__attribute__((section(".vectortable"), used)) const unsigned int vt[4] = {1,2,3,4};\n'
+                '__attribute__((section(".eiint_table"), used)) const unsigned int ei[4] = {5,6,7,8};\n'
+                '__attribute__((section(".const"), used)) const unsigned int k_val = 0xCAFEBABE;\n'
+                "extern char APP_MAGIC[];\n"
+                "int g_data = 9;\n"
+                "int g_bss;\n"
+                '__attribute__((section(".text._start"))) void _start(void) { g_bss = g_data + (int)(unsigned long)APP_MAGIC; }\n',
+                encoding="utf-8",
+            )
+            cc = subprocess.run(
+                [clang, "--target=i686-unknown-none-elf", "-ffreestanding", "-c", str(c_path), "-o", str(o_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cc.returncode, 0, msg=cc.stderr)
+            lld_cmd = [str(lld)]
+            if lld.name == "lld":
+                lld_cmd.extend(["-flavor", "gnu"])
+            lld_cmd.extend(["-T", str(ld_path), str(o_path), "-o", str(elf_path)])
+            link = subprocess.run(lld_cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(link.returncode, 0, msg=link.stderr)
+            elf = elf32_util.Elf32(elf_path.read_bytes(), path=str(elf_path))
+            self.assertEqual(elf.e_entry, 0x00004000)
+            sec_map = {s.name: s for s in elf.section_headers()}
+            self.assertIn(".vectortable", sec_map)
+            self.assertIn(".text", sec_map)
+            self.assertIn(".rodata", sec_map)
+
+    def test_sanitizes_new_header_comments_rejects_bare_hex_and_dedups_fsymbols(self) -> None:
+        # Reject comment delimiters in -input, -library, -binary, -list paths and bare hex in -define.
+        bad_directives = [
+            ("-input=a*/b.obj\n", "RLINK_BAD_INPUT"),
+            ("-library=a/*b.lib\n", "RLINK_BAD_LIBRARY"),
+            ("-binary=cal*/evil.bin(.cal_data)\n", "RLINK_BAD_BINARY"),
+            ("-list=out*/map.map\n", "RLINK_BAD_LIST"),
+            ("-define=BAD_BARE=1A2B\n", "RLINK_BAD_DEFINE"),
+        ]
+        for line, code in bad_directives:
+            with self.assertRaises(self.mod.RlinkParseError, msg=line) as ctx:
+                self.mod.parse_rlink_sub(line, source_name="bad.sub")
+            self.assertIn(code, str(ctx.exception), msg=line)
+
+        # Defense-in-depth: emit_gnu_ld sanitizes all new header comment fields.
+        dirty = self.mod.RlinkModel()
+        dirty.inputs.append("main.obj*/PROVIDE(__INJ_IN=1);/*")
+        dirty.libraries.append("libm.a*/PROVIDE(__INJ_LIB=1);/*")
+        dirty.binaries.append(
+            self.mod.BinarySpec("cal.bin*/PROVIDE(__INJ_BIN=1);/*", ".cal", 4, "<mem>", 1)
+        )
+        dirty.list_enabled = True
+        dirty.list_map = "app.map*/PROVIDE(__INJ_MAP=1);/*"
+        dirty.show_items.append("symbol*/PROVIDE(__INJ_SHOW=1);/*")
+        ld = self.mod.emit_gnu_ld(dirty, "<mem>")
+        for hdr_line in ld.splitlines():
+            if hdr_line.startswith("/* Source CC-RH "):
+                self.assertTrue(hdr_line.endswith(" */"), hdr_line)
+                self.assertNotIn("*/", hdr_line[2:-2], hdr_line)
+                self.assertNotIn("/*", hdr_line[2:-2], hdr_line)
+
+        # Deduplicate unmatched -fsymbol entries case-insensitively and emit on custom sections.
+        sub = (
+            "-start=.my_sec/00008000,.data/FDE00000\n"
+            "-fsymbol=.my_sec,.data,.unmatched,.UNMATCHED\n"
+            "-padding=AA\n"
+        )
+        model = self.mod.parse_rlink_sub(sub, source_name="fsym.sub")
+        out_ld = self.mod.emit_gnu_ld(model, "fsym.sub")
+        self.assertIn("PROVIDE(__s.my_sec = .);", out_ld)
+        self.assertIn("PROVIDE(__e.my_sec = .);", out_ld)
+        self.assertIn("PROVIDE(__s.data = .);", out_ld)
+        self.assertIn("PROVIDE(__e.data = .);", out_ld)
+        self.assertEqual(out_ld.count("PROVIDE(__s.unmatched = .);"), 1)
+        self.assertEqual(out_ld.count("PROVIDE(__s.UNMATCHED = .);"), 0)
+        self.assertIn("FILL(0xAA);", out_ld)
 
 
 if __name__ == "__main__":

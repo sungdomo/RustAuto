@@ -667,3 +667,223 @@ fn cli_bin_with_crc_spec_defaults_gap_fill_to_0xff_and_matches_crc() {
     let expected_crc = ieee802_3_crc32(&bin_bytes[0..0xFC]);
     assert_eq!(&bin_bytes[0xFC..0x100], &expected_crc.to_le_bytes());
 }
+
+#[test]
+fn cli_manifest_produces_byte_identical_output_to_equivalent_cli_flags() {
+    let code = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+    b.entry(0x0000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &code));
+    b.add_text_section(".text", 0x0000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+    let elf = b.build();
+
+    let td = PrivateTempDir::new("rustauto-image-manifest").unwrap();
+    let elf_path = td.path().join("rh850_prod.elf");
+    fs::write(&elf_path, &elf).unwrap();
+
+    // Manifest mirroring CC-RH: -form=stype -s9 -space=FF=00000000-000000FB -crc=000000FC=00000000-000000FB/32-MPEG-2:big
+    let manifest_path = td.path().join("prod.manifest.json");
+    fs::write(
+        &manifest_path,
+        r#"{
+  "schema_version": 1,
+  "source": "prod.sub",
+  "output": "prod.mot",
+  "image": {
+    "format": "srec",
+    "form_raw": "stype",
+    "srec_variant": "s19",
+    "fill_byte": "0xFF",
+    "gap_fills": ["0x00000000..0x000000FC"],
+    "crc": {
+      "range": "0x00000000..0x000000FC",
+      "addr": "0x000000FC",
+      "algo": "mpeg2",
+      "endian": "big"
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Run with --manifest only (output format & path derived from manifest + elf_path).
+    let out_manifest_auto = Command::new(BIN)
+        .arg(&elf_path)
+        .args(["--manifest", &manifest_path.display().to_string(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out_manifest_auto.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_manifest_auto.stderr)
+    );
+    let auto_srec_path = elf_path.with_extension("srec");
+    let auto_srec = fs::read_to_string(&auto_srec_path).unwrap();
+    assert!(auto_srec.contains("\nS1"), "{auto_srec}");
+    assert!(auto_srec.ends_with("S9030000FC\n"), "{auto_srec}");
+
+    // 2. Run with equivalent explicit CLI flags and compare byte-for-byte.
+    let cli_srec_path = td.path().join("cli_equiv.srec");
+    let out_cli = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--srec",
+            &cli_srec_path.display().to_string(),
+            "--srec-format",
+            "s19",
+            "--gap-fill",
+            "0x00000000..0x000000FC",
+            "--fill-byte",
+            "0xFF",
+            "--crc-range",
+            "0x00000000..0x000000FC",
+            "--crc-addr",
+            "0x000000FC",
+            "--crc-algo",
+            "mpeg2",
+            "--crc-endian",
+            "big",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_cli.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_cli.stderr)
+    );
+    let cli_srec = fs::read_to_string(&cli_srec_path).unwrap();
+    assert_eq!(auto_srec, cli_srec);
+
+    // 3. Verify Intel HEX and raw BIN manifests also produce byte-identical output vs CLI.
+    let hex_manifest = td.path().join("hex.manifest.json");
+    fs::write(
+        &hex_manifest,
+        r#"{"schema_version":1,"image":{"format":"hex","fill_byte":"0xAA","gap_fills":["0x00000000..0x00000020"],"crc":null}}"#,
+    )
+    .unwrap();
+    let hex_from_manifest = td.path().join("m.hex");
+    let hex_from_cli = td.path().join("c.hex");
+    let out_m_hex = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--manifest",
+            &hex_manifest.display().to_string(),
+            "--hex",
+            &hex_from_manifest.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_m_hex.status.success());
+    let out_c_hex = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--hex",
+            &hex_from_cli.display().to_string(),
+            "--gap-fill",
+            "0x00000000..0x00000020",
+            "--fill-byte",
+            "0xAA",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_c_hex.status.success());
+    assert_eq!(
+        fs::read_to_string(&hex_from_manifest).unwrap(),
+        fs::read_to_string(&hex_from_cli).unwrap()
+    );
+
+    // 4. Verify CLI override takes precedence over manifest srec_variant.
+    let override_srec = td.path().join("override_s37.srec");
+    let out_override = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--manifest",
+            &manifest_path.display().to_string(),
+            "--srec",
+            &override_srec.display().to_string(),
+            "--srec-format",
+            "s37",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_override.status.success());
+    let override_text = fs::read_to_string(&override_srec).unwrap();
+    assert!(override_text.contains("\nS3"), "{override_text}");
+    assert!(
+        override_text.ends_with("S70500000000FA\n"),
+        "{override_text}"
+    );
+
+    // 5. Verify invalid manifest returns error exit code 1.
+    let bad_manifest = td.path().join("bad.manifest.json");
+    fs::write(&bad_manifest, r#"{"schema_version": 99, "image": {}}"#).unwrap();
+    let out_bad = Command::new(BIN)
+        .arg(&elf_path)
+        .args(["--manifest", &bad_manifest.display().to_string()])
+        .output()
+        .unwrap();
+    assert_eq!(out_bad.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_bad.stderr).contains("schema_version"),
+        "{}",
+        String::from_utf8_lossy(&out_bad.stderr)
+    );
+}
+
+#[test]
+fn cli_end_to_end_rlink_to_ld_manifest_handoff() {
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/rlink-to-ld.py");
+    let td = PrivateTempDir::new("rustauto-image-e2e").unwrap();
+    let sub_path = td.path().join("e2e.sub");
+    let ld_path = td.path().join("e2e.ld");
+    let manifest_path = td.path().join("e2e.manifest.json");
+
+    fs::write(
+        &sub_path,
+        "-cpu=u2b6\n-entry=_start\n-start=RESET/00000000,.text/00004000\n-space=FF=00000000-000000FB\n-crc=000000FC=00000000-000000FB/32-MPEG-2:little\n-form=stype\n-s9\n",
+    )
+    .unwrap();
+
+    let py = Command::new("python3")
+        .args([
+            script.to_str().unwrap(),
+            sub_path.to_str().unwrap(),
+            "--output",
+            ld_path.to_str().unwrap(),
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        py.status.success(),
+        "rlink-to-ld.py failed: {}",
+        String::from_utf8_lossy(&py.stderr)
+    );
+
+    let code = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+    b.entry(0x0000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &code));
+    let elf_path = td.path().join("e2e.elf");
+    fs::write(&elf_path, b.build()).unwrap();
+
+    let img_out = Command::new(BIN)
+        .arg(&elf_path)
+        .args(["--manifest", manifest_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        img_out.status.success(),
+        "rustauto-image failed: {}",
+        String::from_utf8_lossy(&img_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&img_out.stdout);
+    assert!(stdout.contains("\"profile\":\"mpeg2\""), "{stdout}");
+    assert!(stdout.contains("\"endianness\":\"little\""), "{stdout}");
+    assert!(stdout.contains("\"target\":\"0x000000fc\""), "{stdout}");
+    let srec = fs::read_to_string(elf_path.with_extension("srec")).unwrap();
+    assert!(srec.ends_with("S9030000FC\n"), "{srec}");
+}
