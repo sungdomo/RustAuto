@@ -13,6 +13,14 @@ extern "C" {
 #define M_PI 3.14159265358979323846
 #define M_E  2.71828182845904523536
 
+#define FP_NAN       0
+#define FP_INFINITE  1
+#define FP_ZERO      2
+#define FP_SUBNORMAL 3
+#define FP_NORMAL    4
+
+#define fpclassify(x) \
+  __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, x)
 #define isnan(x)    __builtin_isnan(x)
 #define isinf(x)    __builtin_isinf(x)
 #define isfinite(x) __builtin_isfinite(x)
@@ -80,6 +88,34 @@ double cosh(double x);
 float coshf(float x);
 double tanh(double x);
 float tanhf(float x);
+double cbrt(double x);
+float cbrtf(float x);
+double expm1(double x);
+float expm1f(float x);
+double log1p(double x);
+float log1pf(float x);
+double asinh(double x);
+float asinhf(float x);
+double acosh(double x);
+float acoshf(float x);
+double atanh(double x);
+float atanhf(float x);
+double rint(double x);
+float rintf(float x);
+long lrint(double x);
+long lrintf(float x);
+long lround(double x);
+long lroundf(float x);
+double remainder(double x, double y);
+float remainderf(float x, float y);
+double scalbn(double x, int n);
+float scalbnf(float x, int n);
+double nextafter(double x, double y);
+float nextafterf(float x, float y);
+double erf(double x);
+float erff(float x);
+double erfc(double x);
+float erfcf(float x);
 
 #ifdef __cplusplus
 }

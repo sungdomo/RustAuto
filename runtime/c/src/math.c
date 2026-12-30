@@ -1,3 +1,4 @@
+#include <fenv.h>
 #include <math.h>
 #include <stdint.h>
 
@@ -1567,7 +1568,10 @@ float acosf(float x) {
 
 static double expm1_small_d(double x) {
   /* Accurate exp(x) - 1 for |x| <= 0.5. */
-  double p = 2.08767569878680989792e-9;     /* 1/12! */
+  double p = 7.64716373181981647590e-13;    /* 1/15! */
+  p = p * x + 1.14707455977297247139e-11;   /* 1/14! */
+  p = p * x + 1.60590438368216145994e-10;   /* 1/13! */
+  p = p * x + 2.08767569878680989792e-9;    /* 1/12! */
   p = p * x + 2.50521083854417187751e-8;    /* 1/11! */
   p = p * x + 2.75573192239858906526e-7;    /* 1/10! */
   p = p * x + 2.75573192239858906526e-6;    /* 1/9!  */
@@ -1583,7 +1587,9 @@ static double expm1_small_d(double x) {
 
 static float expm1_small_f(float x) {
   /* Accurate expf(x) - 1 for |x| <= 0.5f. */
-  float p = 1.98412698e-4f;   /* 1/7! */
+  float p = 2.75573192e-6f;   /* 1/9! */
+  p = p * x + 2.48015873e-5f; /* 1/8! */
+  p = p * x + 1.98412698e-4f; /* 1/7! */
   p = p * x + 1.38888889e-3f; /* 1/6! */
   p = p * x + 8.33333333e-3f; /* 1/5! */
   p = p * x + 4.16666667e-2f; /* 1/4! */
@@ -1712,4 +1718,515 @@ float tanhf(float x) {
     res = (e - 1.0f) / (e + 1.0f);
   }
   return copysignf(res, x);
+}
+
+/* ---------- C99 libm extensions ---------- */
+
+double cbrt(double x) {
+  if (isnan(x) || isinf(x) || x == 0.0)
+    return x;
+  double ax = fabs(x);
+  int e = 0;
+  double m = frexp(ax, &e);
+  int q = e / 3;
+  int r = e % 3;
+  if (r < 0) {
+    r += 3;
+    --q;
+  }
+  if (r == 1)
+    m *= 2.0;
+  else if (r == 2)
+    m *= 4.0;
+
+  /* Initial guess on [0.5, 4.0) followed by Halley's cubic-convergence steps. */
+  double y = 0.65 + 0.35 * m;
+  for (int i = 0; i < 5; ++i) {
+    double y3 = y * y * y;
+    y = y * (y3 + 2.0 * m) / (2.0 * y3 + m);
+  }
+  return copysign(ldexp(y, q), x);
+}
+
+float cbrtf(float x) {
+  if (isnan(x) || isinf(x) || x == 0.0f)
+    return x;
+  float ax = fabsf(x);
+  int e = 0;
+  float m = frexpf(ax, &e);
+  int q = e / 3;
+  int r = e % 3;
+  if (r < 0) {
+    r += 3;
+    --q;
+  }
+  if (r == 1)
+    m *= 2.0f;
+  else if (r == 2)
+    m *= 4.0f;
+
+  float y = 0.65f + 0.35f * m;
+  for (int i = 0; i < 4; ++i) {
+    float y3 = y * y * y;
+    y = y * (y3 + 2.0f * m) / (2.0f * y3 + m);
+  }
+  return copysignf(ldexpf(y, q), x);
+}
+
+double expm1(double x) {
+  if (isnan(x) || x == 0.0)
+    return x;
+  if (isinf(x))
+    return (x > 0.0) ? x : -1.0;
+  if (x > 709.782712893384)
+    return (double)INFINITY;
+  if (x < -37.5)
+    return -1.0;
+  if (fabs(x) <= 0.5)
+    return expm1_small_d(x);
+  return exp(x) - 1.0;
+}
+
+float expm1f(float x) {
+  if (isnan(x) || x == 0.0f)
+    return x;
+  if (isinf(x))
+    return (x > 0.0f) ? x : -1.0f;
+  if (x > 88.722839f)
+    return INFINITY;
+  if (x < -18.0f)
+    return -1.0f;
+  if (fabsf(x) <= 0.5f)
+    return expm1_small_f(x);
+  return expf(x) - 1.0f;
+}
+
+double log1p(double x) {
+  if (isnan(x) || x < -1.0)
+    return (double)NAN;
+  if (x == -1.0)
+    return -(double)INFINITY;
+  if (isinf(x) || x == 0.0)
+    return x;
+  if (fabs(x) <= 0.25) {
+    double t = x / (2.0 + x);
+    double t2 = t * t;
+    double p = 5.26315789473684210526e-2;   /* 1/19 */
+    p = p * t2 + 5.88235294117647058824e-2; /* 1/17 */
+    p = p * t2 + 6.66666666666666666667e-2; /* 1/15 */
+    p = p * t2 + 7.69230769230769230769e-2; /* 1/13 */
+    p = p * t2 + 9.09090909090909090909e-2; /* 1/11 */
+    p = p * t2 + 1.11111111111111111111e-1; /* 1/9  */
+    p = p * t2 + 1.42857142857142857143e-1; /* 1/7  */
+    p = p * t2 + 2.00000000000000000000e-1; /* 1/5  */
+    p = p * t2 + 3.33333333333333333333e-1; /* 1/3  */
+    return 2.0 * (t + t * (t2 * p));
+  }
+  return log(1.0 + x);
+}
+
+float log1pf(float x) {
+  if (isnan(x) || x < -1.0f)
+    return NAN;
+  if (x == -1.0f)
+    return -INFINITY;
+  if (isinf(x) || x == 0.0f)
+    return x;
+  if (fabsf(x) <= 0.25f) {
+    float t = x / (2.0f + x);
+    float t2 = t * t;
+    float p = 1.11111111e-1f;   /* 1/9 */
+    p = p * t2 + 1.42857143e-1f; /* 1/7 */
+    p = p * t2 + 2.00000000e-1f; /* 1/5 */
+    p = p * t2 + 3.33333333e-1f; /* 1/3 */
+    return 2.0f * (t + t * (t2 * p));
+  }
+  return logf(1.0f + x);
+}
+
+double asinh(double x) {
+  const double ln2 = 0.69314718055994530942;
+  if (isnan(x) || isinf(x) || x == 0.0)
+    return x;
+  double ax = fabs(x);
+  double res;
+  if (ax < 0x1.0p-28) {
+    res = ax;
+  } else if (ax < 2.0) {
+    res = log1p(ax + (ax * ax) / (1.0 + sqrt(1.0 + ax * ax)));
+  } else if (ax < 0x1.0p28) {
+    res = log(ax + sqrt(ax * ax + 1.0));
+  } else {
+    res = log(ax) + ln2;
+  }
+  return copysign(res, x);
+}
+
+float asinhf(float x) {
+  const float ln2 = 0.69314718f;
+  if (isnan(x) || isinf(x) || x == 0.0f)
+    return x;
+  float ax = fabsf(x);
+  float res;
+  if (ax < 0x1.0p-12f) {
+    res = ax;
+  } else if (ax < 2.0f) {
+    res = log1pf(ax + (ax * ax) / (1.0f + sqrtf(1.0f + ax * ax)));
+  } else if (ax < 0x1.0p14f) {
+    res = logf(ax + sqrtf(ax * ax + 1.0f));
+  } else {
+    res = logf(ax) + ln2;
+  }
+  return copysignf(res, x);
+}
+
+double acosh(double x) {
+  const double ln2 = 0.69314718055994530942;
+  if (isnan(x) || x < 1.0)
+    return (double)NAN;
+  if (x == 1.0)
+    return 0.0;
+  if (isinf(x))
+    return x;
+  if (x < 2.0) {
+    double t = x - 1.0;
+    return log1p(t + sqrt(t * (t + 2.0)));
+  }
+  if (x < 0x1.0p28)
+    return log(x + sqrt(x * x - 1.0));
+  return log(x) + ln2;
+}
+
+float acoshf(float x) {
+  const float ln2 = 0.69314718f;
+  if (isnan(x) || x < 1.0f)
+    return NAN;
+  if (x == 1.0f)
+    return 0.0f;
+  if (isinf(x))
+    return x;
+  if (x < 2.0f) {
+    float t = x - 1.0f;
+    return log1pf(t + sqrtf(t * (t + 2.0f)));
+  }
+  if (x < 0x1.0p14f)
+    return logf(x + sqrtf(x * x - 1.0f));
+  return logf(x) + ln2;
+}
+
+double atanh(double x) {
+  if (isnan(x) || x == 0.0)
+    return x;
+  double ax = fabs(x);
+  if (ax > 1.0)
+    return (double)NAN;
+  if (ax == 1.0)
+    return copysign((double)INFINITY, x);
+  double res;
+  if (ax < 0.5)
+    res = 0.5 * log1p(2.0 * ax + (2.0 * ax * ax) / (1.0 - ax));
+  else
+    res = 0.5 * log1p((2.0 * ax) / (1.0 - ax));
+  return copysign(res, x);
+}
+
+float atanhf(float x) {
+  if (isnan(x) || x == 0.0f)
+    return x;
+  float ax = fabsf(x);
+  if (ax > 1.0f)
+    return NAN;
+  if (ax == 1.0f)
+    return copysignf(INFINITY, x);
+  float res;
+  if (ax < 0.5f)
+    res = 0.5f * log1pf(2.0f * ax + (2.0f * ax * ax) / (1.0f - ax));
+  else
+    res = 0.5f * log1pf((2.0f * ax) / (1.0f - ax));
+  return copysignf(res, x);
+}
+
+double rint(double x) {
+  if (isnan(x) || isinf(x) || x == 0.0)
+    return x;
+  int mode = fegetround();
+  if (mode == FE_DOWNWARD)
+    return floor(x);
+  if (mode == FE_UPWARD)
+    return ceil(x);
+  if (mode == FE_TOWARDZERO)
+    return trunc(x);
+
+  /* FE_TONEAREST: round to nearest, ties to even. */
+  uint64_t bits = f64_to_u64(x);
+  int exp = (int)((bits >> 52) & 0x7FFu) - 1023;
+  if (exp >= 52)
+    return x;
+  if (exp < -1)
+    return copysign(0.0, x);
+  double t = trunc(x);
+  double diff = fabs(x - t);
+  if (diff > 0.5)
+    return (bits & 0x8000000000000000ULL) ? (t - 1.0) : (t + 1.0);
+  if (diff == 0.5) {
+    if (((uint64_t)fabs(t) & 1ULL) != 0ULL)
+      return (bits & 0x8000000000000000ULL) ? (t - 1.0) : (t + 1.0);
+  }
+  return t;
+}
+
+float rintf(float x) {
+  if (isnan(x) || isinf(x) || x == 0.0f)
+    return x;
+  int mode = fegetround();
+  if (mode == FE_DOWNWARD)
+    return floorf(x);
+  if (mode == FE_UPWARD)
+    return ceilf(x);
+  if (mode == FE_TOWARDZERO)
+    return truncf(x);
+
+  /* FE_TONEAREST: round to nearest, ties to even. */
+  uint32_t bits = f32_to_u32(x);
+  int exp = (int)((bits >> 23) & 0xFFu) - 127;
+  if (exp >= 23)
+    return x;
+  if (exp < -1)
+    return copysignf(0.0f, x);
+  float t = truncf(x);
+  float diff = fabsf(x - t);
+  if (diff > 0.5f)
+    return (bits & 0x80000000u) ? (t - 1.0f) : (t + 1.0f);
+  if (diff == 0.5f) {
+    if (((uint32_t)fabsf(t) & 1u) != 0u)
+      return (bits & 0x80000000u) ? (t - 1.0f) : (t + 1.0f);
+  }
+  return t;
+}
+
+static long f64_to_long_clamped(double r) {
+  const long lmax = (long)((~(unsigned long)0UL) >> 1);
+  const long lmin = -lmax - 1L;
+  double dmin = (double)lmin;
+  double dmax_plus_1 = -dmin;
+  if (isnan(r) || r < dmin)
+    return lmin;
+  if (r >= dmax_plus_1)
+    return lmax;
+  return (long)r;
+}
+
+static long f32_to_long_clamped(float r) {
+  const long lmax = (long)((~(unsigned long)0UL) >> 1);
+  const long lmin = -lmax - 1L;
+  float fmin_v = (float)lmin;
+  float fmax_plus_1 = -fmin_v;
+  if (isnan(r) || r < fmin_v)
+    return lmin;
+  if (r >= fmax_plus_1)
+    return lmax;
+  return (long)r;
+}
+
+long lrint(double x) {
+  return f64_to_long_clamped(rint(x));
+}
+
+long lrintf(float x) {
+  return f32_to_long_clamped(rintf(x));
+}
+
+long lround(double x) {
+  return f64_to_long_clamped(round(x));
+}
+
+long lroundf(float x) {
+  return f32_to_long_clamped(roundf(x));
+}
+
+double remainder(double x, double y) {
+  uint64_t ux = f64_to_u64(x);
+  uint64_t uy = f64_to_u64(y);
+  uint64_t sx = ux & 0x8000000000000000ULL;
+  uint64_t ax_bits = ux & 0x7FFFFFFFFFFFFFFFULL;
+  uint64_t ay_bits = uy & 0x7FFFFFFFFFFFFFFFULL;
+
+  if (ay_bits == 0ULL || ax_bits >= 0x7FF0000000000000ULL ||
+      ay_bits > 0x7FF0000000000000ULL)
+    return (double)NAN;
+  if (ay_bits == 0x7FF0000000000000ULL || ax_bits == 0ULL)
+    return x;
+
+  double ax = u64_to_f64(ax_bits);
+  double ay = u64_to_f64(ay_bits);
+  if (ay_bits < 0x7FE0000000000000ULL)
+    ax = fmod(ax, ay + ay);
+  if (ax == ay)
+    return u64_to_f64(sx);
+
+  if (ay_bits < 0x0020000000000000ULL) {
+    if (ax + ax > ay) {
+      ax -= ay;
+      if (ax + ax >= ay)
+        ax -= ay;
+    }
+  } else {
+    double half_y = 0.5 * ay;
+    if (ax > half_y) {
+      ax -= ay;
+      if (ax >= half_y)
+        ax -= ay;
+    }
+  }
+  if (ax == 0.0)
+    return u64_to_f64(sx);
+  return sx ? -ax : ax;
+}
+
+float remainderf(float x, float y) {
+  uint32_t ux = f32_to_u32(x);
+  uint32_t uy = f32_to_u32(y);
+  uint32_t sx = ux & 0x80000000u;
+  uint32_t ax_bits = ux & 0x7FFFFFFFu;
+  uint32_t ay_bits = uy & 0x7FFFFFFFu;
+
+  if (ay_bits == 0u || ax_bits >= 0x7F800000u || ay_bits > 0x7F800000u)
+    return NAN;
+  if (ay_bits == 0x7F800000u || ax_bits == 0u)
+    return x;
+
+  float ax = u32_to_f32(ax_bits);
+  float ay = u32_to_f32(ay_bits);
+  if (ay_bits < 0x7F000000u)
+    ax = fmodf(ax, ay + ay);
+  if (ax == ay)
+    return u32_to_f32(sx);
+
+  if (ay_bits < 0x01000000u) {
+    if (ax + ax > ay) {
+      ax -= ay;
+      if (ax + ax >= ay)
+        ax -= ay;
+    }
+  } else {
+    float half_y = 0.5f * ay;
+    if (ax > half_y) {
+      ax -= ay;
+      if (ax >= half_y)
+        ax -= ay;
+    }
+  }
+  if (ax == 0.0f)
+    return u32_to_f32(sx);
+  return sx ? -ax : ax;
+}
+
+double scalbn(double x, int n) {
+  if (n > 2100)
+    n = 2100;
+  else if (n < -2100)
+    n = -2100;
+  return ldexp(x, n);
+}
+
+float scalbnf(float x, int n) {
+  return ldexpf(x, n);
+}
+
+double nextafter(double x, double y) {
+  if (isnan(x) || isnan(y))
+    return x + y;
+  if (x == y)
+    return y;
+  if (x == 0.0)
+    return (y > 0.0) ? u64_to_f64(1ULL) : u64_to_f64(0x8000000000000001ULL);
+  uint64_t ux = f64_to_u64(x);
+  if ((x > 0.0 && y > x) || (x < 0.0 && y < x))
+    ++ux;
+  else
+    --ux;
+  return u64_to_f64(ux);
+}
+
+float nextafterf(float x, float y) {
+  if (isnan(x) || isnan(y))
+    return x + y;
+  if (x == y)
+    return y;
+  if (x == 0.0f)
+    return (y > 0.0f) ? u32_to_f32(1u) : u32_to_f32(0x80000001u);
+  uint32_t ux = f32_to_u32(x);
+  if ((x > 0.0f && y > x) || (x < 0.0f && y < x))
+    ++ux;
+  else
+    --ux;
+  return u32_to_f32(ux);
+}
+
+static double erf_taylor_d(double ax) {
+  const double two_over_sqrt_pi = 1.12837916709551257390;
+  double x2 = ax * ax;
+  double term = ax;
+  double sum = ax;
+  for (int k = 1; k <= 30; ++k) {
+    term *= -x2 / (double)k;
+    double add = term / (double)(2 * k + 1);
+    sum += add;
+    if (fabs(add) <= fabs(sum) * 0x1.0p-55)
+      break;
+  }
+  return two_over_sqrt_pi * sum;
+}
+
+static double erfc_cf_d(double ax) {
+  const double inv_sqrt_pi = 0.56418958354775628695;
+  /* Laplace continued fraction: erfc(x) = (exp(-x^2)/sqrt(pi)) * 1/(x + (1/2)/(x + 1/(x + ...))) */
+  int steps = (ax < 2.0) ? 90 : ((ax < 4.0) ? 45 : 24);
+  double cf = 0.0;
+  for (int k = steps; k >= 1; --k)
+    cf = (0.5 * (double)k) / (ax + cf);
+  /* Split x into exact high/low parts so exp(-x^2) avoids rounding loss for large x. */
+  double z = trunc(ax * 16.0) * 0.0625;
+  double e = exp(-z * z) * exp(-(ax - z) * (ax + z));
+  return (e * inv_sqrt_pi) / (ax + cf);
+}
+
+double erf(double x) {
+  if (isnan(x) || x == 0.0)
+    return x;
+  if (isinf(x))
+    return copysign(1.0, x);
+  double ax = fabs(x);
+  double res;
+  if (ax >= 6.0)
+    res = 1.0;
+  else if (ax <= 1.25)
+    res = erf_taylor_d(ax);
+  else
+    res = 1.0 - erfc_cf_d(ax);
+  return copysign(res, x);
+}
+
+float erff(float x) {
+  return (float)erf((double)x);
+}
+
+double erfc(double x) {
+  if (isnan(x))
+    return x;
+  if (x == 0.0)
+    return 1.0;
+  if (isinf(x))
+    return (x > 0.0) ? 0.0 : 2.0;
+  if (x < -6.0)
+    return 2.0;
+  if (x >= 28.0)
+    return 0.0;
+  double ax = fabs(x);
+  double pos_erfc = (ax <= 1.25) ? (1.0 - erf_taylor_d(ax)) : erfc_cf_d(ax);
+  return (x < 0.0) ? (2.0 - pos_erfc) : pos_erfc;
+}
+
+float erfcf(float x) {
+  return (float)erfc((double)x);
 }

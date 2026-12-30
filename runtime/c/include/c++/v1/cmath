@@ -1,6 +1,9 @@
 #ifndef _RUSTAUTO_CXX_CMATH
 #define _RUSTAUTO_CXX_CMATH
 #include <math.h>
+#ifdef fpclassify
+#undef fpclassify
+#endif
 #ifdef isnan
 #undef isnan
 #endif
@@ -32,6 +35,13 @@ using ::acos; using ::acosf; using ::atan; using ::atanf;
 using ::atan2; using ::atan2f;
 using ::sinh; using ::sinhf; using ::cosh; using ::coshf;
 using ::tanh; using ::tanhf;
+using ::cbrt; using ::cbrtf; using ::expm1; using ::expm1f;
+using ::log1p; using ::log1pf; using ::asinh; using ::asinhf;
+using ::acosh; using ::acoshf; using ::atanh; using ::atanhf;
+using ::rint; using ::rintf; using ::lrint; using ::lrintf;
+using ::lround; using ::lroundf; using ::remainder; using ::remainderf;
+using ::scalbn; using ::scalbnf; using ::nextafter; using ::nextafterf;
+using ::erf; using ::erff; using ::erfc; using ::erfcf;
 inline float abs(float x) { return ::fabsf(x); }
 inline double abs(double x) { return ::fabs(x); }
 inline float fabs(float x) { return ::fabsf(x); }
@@ -65,6 +75,26 @@ inline float atan2(float y, float x) { return ::atan2f(y, x); }
 inline float sinh(float x) { return ::sinhf(x); }
 inline float cosh(float x) { return ::coshf(x); }
 inline float tanh(float x) { return ::tanhf(x); }
+inline float cbrt(float x) { return ::cbrtf(x); }
+inline float expm1(float x) { return ::expm1f(x); }
+inline float log1p(float x) { return ::log1pf(x); }
+inline float asinh(float x) { return ::asinhf(x); }
+inline float acosh(float x) { return ::acoshf(x); }
+inline float atanh(float x) { return ::atanhf(x); }
+inline float rint(float x) { return ::rintf(x); }
+inline long lrint(float x) { return ::lrintf(x); }
+inline long lround(float x) { return ::lroundf(x); }
+inline float remainder(float x, float y) { return ::remainderf(x, y); }
+inline float scalbn(float x, int n) { return ::scalbnf(x, n); }
+inline float nextafter(float x, float y) { return ::nextafterf(x, y); }
+inline float erf(float x) { return ::erff(x); }
+inline float erfc(float x) { return ::erfcf(x); }
+inline int fpclassify(float x) {
+  return __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, x);
+}
+inline int fpclassify(double x) {
+  return __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, x);
+}
 inline bool isnan(float x) { return __builtin_isnan(x); }
 inline bool isnan(double x) { return __builtin_isnan(x); }
 inline bool isinf(float x) { return __builtin_isinf(x); }

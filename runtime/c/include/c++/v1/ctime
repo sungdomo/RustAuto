@@ -4,6 +4,7 @@
 namespace std {
 using ::clock_t; using ::time_t; using ::timespec; using ::tm;
 using ::clock; using ::time; using ::difftime; using ::timespec_get;
-using ::mktime; using ::gmtime;
+using ::mktime; using ::gmtime; using ::gmtime_r;
+using ::localtime; using ::localtime_r; using ::strftime;
 }
 #endif

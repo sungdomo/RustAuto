@@ -41,6 +41,10 @@ double difftime(time_t time1, time_t time0);
 int timespec_get(struct timespec *ts, int base);
 time_t mktime(struct tm *tm);
 struct tm *gmtime(const time_t *timer);
+struct tm *gmtime_r(const time_t *timer, struct tm *result);
+struct tm *localtime(const time_t *timer);
+struct tm *localtime_r(const time_t *timer, struct tm *result);
+size_t strftime(char *s, size_t maxsize, const char *format, const struct tm *tm);
 
 #ifdef __cplusplus
 }
