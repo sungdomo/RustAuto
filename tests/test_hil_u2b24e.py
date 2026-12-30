@@ -452,6 +452,94 @@ class TestHilU2b24eRamValidation(unittest.TestCase):
             ic.IConnectDebug.fRealTime, "PC", 0xFE000000
         )
 
+    def test_run_serial_protocol_happy_path_and_errors(self) -> None:
+        import zlib
+
+        passing_mb = struct.pack(
+            "<11I", 0x52483835, 1, 0, 55, 1, 0, 0, 0, 0, 0x1234, 1
+        ) + (b"\x00" * 20)
+
+        class MockSerial:
+            def __init__(self, *, corrupt_result_crc: bool = False, reject_write: bool = False):
+                self.corrupt_result_crc = corrupt_result_crc
+                self.reject_write = reject_write
+                self.mem: dict[int, int] = {}
+                self.replies: list[str] = []
+                self.cmds: list[str] = []
+
+            def write_line(self, line: str, timeout_s: float = 5.0) -> None:
+                self.cmds.append(line)
+                parts = line.split()
+                op = parts[0]
+                if op == "PING":
+                    self.replies.append("PONG U2B24E-LOADER v1")
+                elif op == "WRITE":
+                    if self.reject_write:
+                        self.replies.append("ERR RANGE")
+                        return
+                    addr = int(parts[1], 16)
+                    data = bytes.fromhex(parts[3])
+                    want = int(parts[4], 16)
+                    assert (zlib.crc32(data) & 0xFFFFFFFF) == want
+                    for i, b in enumerate(data):
+                        self.mem[addr + i] = b
+                    self.replies.append("OK")
+                elif op == "ZERO":
+                    addr = int(parts[1], 16)
+                    length = int(parts[2], 16)
+                    for i in range(length):
+                        self.mem[addr + i] = 0
+                    self.replies.append("OK")
+                elif op == "RUN":
+                    crc = zlib.crc32(passing_mb) & 0xFFFFFFFF
+                    if self.corrupt_result_crc:
+                        crc ^= 0xFF
+                    self.replies.append(f"RESULT {passing_mb.hex()} {crc:08x}")
+
+            def read_line(self, timeout_s: float = 5.0) -> str:
+                return self.replies.pop(0)
+
+        payload = b"\xAB" * 300  # forces 2 chunks (256B + 44B)
+        segs = [(0xFE000000, payload, 320)]
+        syms = {"_halt": 0xFE000008, "HIL_MAILBOX": 0xFDE00000}
+
+        mock_ok = MockSerial()
+        self.assertTrue(hil_u2b24e.run_serial_protocol(mock_ok, "base", 0xFE000000, segs, syms))
+        self.assertEqual(sum(1 for c in mock_ok.cmds if c.startswith("WRITE ")), 2)
+        self.assertEqual(sum(1 for c in mock_ok.cmds if c.startswith("ZERO ")), 1)
+        self.assertEqual(mock_ok.cmds[-1], "RUN fe000000 fe000008 fde00000")
+
+        with self.assertRaisesRegex(RuntimeError, "CRC mismatch"):
+            hil_u2b24e.run_serial_protocol(
+                MockSerial(corrupt_result_crc=True), "base", 0xFE000000, segs, syms
+            )
+        with self.assertRaisesRegex(RuntimeError, "ERR RANGE"):
+            hil_u2b24e.run_serial_protocol(
+                MockSerial(reject_write=True), "base", 0xFE000000, segs, syms
+            )
+
+    def test_build_rfp_flash_cmd_and_flash_guard(self) -> None:
+        cmd = hil_u2b24e.build_rfp_flash_cmd("/opt/rfp-cli", "/tmp/fw.mot")
+        self.assertEqual(cmd[0], "/opt/rfp-cli")
+        self.assertIn("RH850/U2x", cmd)
+        self.assertIn("e2l", cmd)
+        self.assertIn("uart", cmd)
+        self.assertIn("20", cmd)
+        self.assertNotIn("-erase-chip", cmd)
+        self.assertEqual(cmd[-2:], ["-a", "/tmp/fw.mot"])
+
+        with tempfile.TemporaryDirectory() as td:
+            elf_path = Path(td) / "ram.elf"
+            elf_path.write_bytes(build_u2b24e_elf32())
+            proc = subprocess.run(
+                [sys.executable, str(HIL_SCRIPT), "--elf", str(elf_path), "--backend", "rfp"],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("requires --flash", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

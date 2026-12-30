@@ -17,6 +17,7 @@ pub mod ecm;
 pub mod intc;
 pub mod mpu;
 pub mod smp;
+pub mod uart;
 pub mod watchdog;
 
 /// `PSW.ID` (bit 5): EI-level interrupt disable flag (`1` = disabled, `0` = enabled).

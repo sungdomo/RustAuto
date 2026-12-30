@@ -190,3 +190,56 @@ hil-u2b24e-hv: build-u2b24e-hil-hv ## Run U2B24E +hv HIL test
 
 hil-u2b24e-std: build-u2b24e-hil-std ## Run U2B24E Rust std HIL test
 	python3 scripts/hil-u2b24e.py --elf build/rustc-std/rh850_u2b24e_hil_std.elf --mode std $(RH850_HIL_FLAGS)
+
+RH850_SERIAL_PORT ?= /dev/ttyUSB0
+RH850_SERIAL_BAUD ?= 115200
+RH850_RFP_TOOL ?= e2l
+
+.PHONY: build-u2b24e-ram-loader flash-u2b24e-ram-loader hil-u2b24e-serial test-u2b24e-ram-loader-qemu
+
+build-u2b24e-ram-loader: build-sysroot build-rh850-hal install-toolchain ## Build RH850/U2B24-E resident UART RAM-loader (real board + QEMU)
+	@mkdir -p build/hil
+	$(LLVM_MC) -triple=rh850-unknown-none-eabi -mcpu=rh850g4mh -filetype=obj \
+		bsp/rh850-u2x/ram-loader/start_loader.s -o build/hil/u2b24e_start_loader.o
+	$(call RUSTC_NOSTD_HAL,rh850-g4mh-unknown-none-eabi,rustauto_rh850) \
+		-g -C opt-level=z --check-cfg 'cfg(board, values("qemu_u2b", "u2b24e_tb"))' \
+		--cfg 'board="u2b24e_tb"' \
+		-C link-arg=-Tbsp/rh850-u2x/ram-loader/ram-loader.x \
+		-C link-arg=build/hil/u2b24e_start_loader.o \
+		bsp/rh850-u2x/ram-loader/ram_loader.rs -o build/hil/u2b24e_ram_loader.elf
+	$(TOOLCHAIN_BIN)/llvm-objcopy -O srec build/hil/u2b24e_ram_loader.elf build/hil/u2b24e_ram_loader.mot
+	$(LLVM_DWARFDUMP) --verify build/hil/u2b24e_ram_loader.elf
+	python3 scripts/hil-u2b24e.py --elf build/hil/u2b24e_ram_loader.elf --flash --backend dry-run
+	$(call RUSTC_NOSTD_HAL,rh850-g4mh-unknown-none-eabi,rustauto_rh850) \
+		-g -C opt-level=z --check-cfg 'cfg(board, values("qemu_u2b", "u2b24e_tb"))' \
+		--cfg 'board="qemu_u2b"' \
+		-C link-arg=-Tbsp/rh850-u2x/ram-loader/ram-loader.x \
+		-C link-arg=build/hil/u2b24e_start_loader.o \
+		bsp/rh850-u2x/ram-loader/ram_loader.rs -o build/hil/u2b24e_ram_loader_qemu.elf
+	$(LLVM_DWARFDUMP) --verify build/hil/u2b24e_ram_loader_qemu.elf
+	@echo "RH850/U2B24-E resident RAM-loader built (real board .elf/.mot + QEMU .elf)."
+
+flash-u2b24e-ram-loader: build-u2b24e-ram-loader ## One-time flash of U2B24-E resident RAM-loader via rfp-cli (e2l/e2)
+	python3 scripts/hil-u2b24e.py --elf build/hil/u2b24e_ram_loader.elf \
+		--flash --backend rfp --rfp-tool $(RH850_RFP_TOOL)
+
+hil-u2b24e-serial: build-u2b24e-hil build-u2b24e-hil-ext build-u2b24e-hil-hv build-u2b24e-hil-std ## Run U2B24-E HIL suites over USB-C UART RAM-loader
+	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil.elf --mode base \
+		--backend serial --serial-port $(RH850_SERIAL_PORT) --serial-baud $(RH850_SERIAL_BAUD)
+	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_ext_O2.elf --mode ext \
+		--backend serial --serial-port $(RH850_SERIAL_PORT) --serial-baud $(RH850_SERIAL_BAUD)
+	python3 scripts/hil-u2b24e.py --elf build/rustc/rh850_u2b24e_hil_hv.elf --mode hv \
+		--backend serial --serial-port $(RH850_SERIAL_PORT) --serial-baud $(RH850_SERIAL_BAUD)
+	python3 scripts/hil-u2b24e.py --elf build/rustc-std/rh850_u2b24e_hil_std.elf --mode std \
+		--backend serial --serial-port $(RH850_SERIAL_PORT) --serial-baud $(RH850_SERIAL_BAUD)
+
+test-u2b24e-ram-loader-qemu: build-u2b24e-ram-loader build-u2b24e-hil ## Verify U2B24-E serial RAM-loader end-to-end on qemu-system-rh850
+	@QEMU_BIN=$$(command -v qemu-system-rh850 || { test -x "$$HOME/bin/qemu-system-rh850" && echo "$$HOME/bin/qemu-system-rh850"; } || true); \
+	if [ -z "$$QEMU_BIN" ]; then \
+		echo "[ram-loader-qemu] SKIP: qemu-system-rh850 not found"; \
+		exit 0; \
+	fi; \
+	python3 -c 'import re, subprocess, sys, time; \
+p = subprocess.Popen([sys.argv[1], "-M", "rh850-u2b", "-cpu", "g4mh2", "-nographic", "-serial", "pty", "-kernel", "build/hil/u2b24e_ram_loader_qemu.elf"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); \
+pty = None; deadline = time.monotonic() + 5.0; \
+exec("try:\n while time.monotonic() < deadline and pty is None:\n  m = re.search(r\"(/dev/pts/[0-9]+)\", p.stdout.readline()); pty = m.group(1) if m else None\n assert pty, \"No PTY from qemu-system-rh850\"\n subprocess.run([sys.executable, \"scripts/hil-u2b24e.py\", \"--elf\", \"build/rustc/rh850_u2b24e_hil.elf\", \"--mode\", \"base\", \"--backend\", \"serial\", \"--serial-port\", pty, \"--serial-baud\", \"115200\", \"--serial-timeout\", \"20\"], check=True)\nfinally:\n p.terminate(); p.wait(timeout=5)")' "$$QEMU_BIN"

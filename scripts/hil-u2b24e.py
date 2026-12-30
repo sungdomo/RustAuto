@@ -4,11 +4,15 @@
 import argparse
 import os
 import re
+import select
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import termios
+import time
+import zlib
 
 _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPTS_DIR not in sys.path:
@@ -19,6 +23,13 @@ import elf32_util  # noqa: E402
 MAILBOX_ADDR = 0xFDE00000
 MAILBOX_SIZE = 64
 DEFAULT_GDB_TIMEOUT_S = 30
+DEFAULT_SERIAL_PORT = "/dev/ttyUSB0"
+DEFAULT_SERIAL_BAUD = 115200
+DEFAULT_SERIAL_TIMEOUT_S = 30
+DEFAULT_RFP_TOOL = "e2l"
+DEFAULT_RFP_IF = "uart"
+DEFAULT_RFP_OSC = "20"
+SERIAL_WRITE_CHUNK_BYTES = 256
 REQUIRED_SYMBOLS = ("_start", "_halt", "rust_main", "HIL_MAILBOX")
 
 
@@ -568,11 +579,284 @@ def run_gdb_flash(
     return decode_mailbox(mode, raw[:MAILBOX_SIZE])
 
 
+_BAUD_MAP = {
+    9600: termios.B9600,
+    19200: termios.B19200,
+    38400: termios.B38400,
+    57600: termios.B57600,
+    115200: termios.B115200,
+    230400: termios.B230400,
+    460800: termios.B460800,
+    921600: termios.B921600,
+}
+
+
+class SerialPort:
+    """Minimal POSIX serial/PTY line transport using stdlib termios + select."""
+
+    def __init__(self, port: str, baud: int = DEFAULT_SERIAL_BAUD) -> None:
+        if baud not in _BAUD_MAP:
+            raise ValueError(f"Unsupported serial baud rate: {baud}")
+        self.port = port
+        self.fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        self._buf = bytearray()
+        try:
+            attrs = termios.tcgetattr(self.fd)
+            attrs[0] = 0
+            attrs[1] = 0
+            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            attrs[3] = 0
+            attrs[4] = _BAUD_MAP[baud]
+            attrs[5] = _BAUD_MAP[baud]
+            attrs[6][termios.VMIN] = 0
+            attrs[6][termios.VTIME] = 0
+            termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+        except termios.error:
+            # Allow PTY/non-termios character devices if tcsetattr fails.
+            pass
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def __enter__(self) -> "SerialPort":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def write_line(self, line: str, timeout_s: float = 5.0) -> None:
+        data = (line + "\n").encode("ascii")
+        view = memoryview(data)
+        sent = 0
+        deadline = time.monotonic() + timeout_s
+        while sent < len(data):
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"Timed out writing to serial port {self.port}")
+            _, w, _ = select.select([], [self.fd], [], min(rem, 0.2))
+            if not w:
+                continue
+            try:
+                n = os.write(self.fd, view[sent:])
+            except BlockingIOError:
+                continue
+            sent += n
+
+    def read_line(self, timeout_s: float = 5.0) -> str:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl >= 0:
+                raw = bytes(self._buf[:nl]).rstrip(b"\r")
+                del self._buf[: nl + 1]
+                return raw.decode("ascii", errors="replace")
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"Timed out reading line from serial port {self.port}")
+            r, _, _ = select.select([self.fd], [], [], min(rem, 0.2))
+            if not r:
+                continue
+            try:
+                chunk = os.read(self.fd, 4096)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                raise RuntimeError(f"EOF while reading from serial port {self.port}")
+            self._buf.extend(chunk)
+
+
+def run_serial_protocol(
+    transport,
+    mode: str,
+    e_entry: int,
+    segs,
+    syms,
+    *,
+    timeout_s: float = DEFAULT_SERIAL_TIMEOUT_S,
+) -> bool:
+    """Upload a RAM-only RH850/U2B24E ELF via the resident UART RAM-loader protocol."""
+    mb_addr, halt_addr = validate_u2b24e_ram_addresses(
+        e_entry, syms, require_all_symbols=False
+    )
+    for paddr, payload, memsz in segs:
+        validate_ram_addr("PT_LOAD segment", paddr, max(len(payload), memsz, 1))
+
+    # Drain any boot banner and synchronize with PING -> PONG.
+    deadline = time.monotonic() + timeout_s
+    pong_ok = False
+    while time.monotonic() < deadline:
+        transport.write_line("PING", timeout_s=min(2.0, max(0.2, deadline - time.monotonic())))
+        try:
+            reply = transport.read_line(timeout_s=min(1.5, max(0.2, deadline - time.monotonic())))
+        except TimeoutError:
+            continue
+        if reply.startswith("PONG U2B24E-LOADER"):
+            pong_ok = True
+            break
+    if not pong_ok:
+        raise RuntimeError("Timed out waiting for PONG U2B24E-LOADER from target")
+
+    for paddr, payload, memsz in segs:
+        off = 0
+        while off < len(payload):
+            chunk = payload[off : off + SERIAL_WRITE_CHUNK_BYTES]
+            crc = zlib.crc32(chunk) & 0xFFFFFFFF
+            cmd = f"WRITE {paddr + off:x} {len(chunk):x} {chunk.hex()} {crc:08x}"
+            transport.write_line(cmd, timeout_s=timeout_s)
+            reply = transport.read_line(timeout_s=timeout_s)
+            if reply != "OK":
+                raise RuntimeError(
+                    f"RAM-loader WRITE rejected at 0x{paddr + off:08x} "
+                    f"({len(chunk)}B): {reply!r}"
+                )
+            off += len(chunk)
+        if memsz > len(payload):
+            z_addr = paddr + len(payload)
+            z_len = memsz - len(payload)
+            transport.write_line(f"ZERO {z_addr:x} {z_len:x}", timeout_s=timeout_s)
+            reply = transport.read_line(timeout_s=timeout_s)
+            if reply != "OK":
+                raise RuntimeError(
+                    f"RAM-loader ZERO rejected at 0x{z_addr:08x} ({z_len}B): {reply!r}"
+                )
+
+    transport.write_line(f"RUN {e_entry:x} {halt_addr:x} {mb_addr:x}", timeout_s=timeout_s)
+    reply = transport.read_line(timeout_s=timeout_s)
+    if not reply.startswith("RESULT "):
+        raise RuntimeError(f"RAM-loader RUN failed: {reply!r}")
+    parts = reply.split()
+    if len(parts) != 3:
+        raise RuntimeError(f"Malformed RAM-loader RESULT line: {reply!r}")
+    try:
+        raw = bytes.fromhex(parts[1])
+        want_crc = int(parts[2], 16)
+    except ValueError as exc:
+        raise RuntimeError(f"Malformed hex in RAM-loader RESULT line: {reply!r}") from exc
+    if len(raw) != MAILBOX_SIZE:
+        raise RuntimeError(f"Expected {MAILBOX_SIZE}B mailbox in RESULT, got {len(raw)}B")
+    got_crc = zlib.crc32(raw) & 0xFFFFFFFF
+    if got_crc != want_crc:
+        raise RuntimeError(
+            f"RAM-loader RESULT CRC mismatch: got=0x{got_crc:08x} want=0x{want_crc:08x}"
+        )
+    return decode_mailbox(mode, raw)
+
+
+def run_serial(
+    port: str,
+    baud: int,
+    mode: str,
+    e_entry: int,
+    segs,
+    syms,
+    *,
+    timeout_s: float = DEFAULT_SERIAL_TIMEOUT_S,
+) -> bool:
+    """Run a RAM-only RH850/U2B24E ELF over a serial/PTY port via the resident RAM-loader."""
+    with SerialPort(port, baud) as sp:
+        return run_serial_protocol(sp, mode, e_entry, segs, syms, timeout_s=timeout_s)
+
+
+def resolve_rfp_bin(explicit: str = "") -> str:
+    """Resolve Renesas Flash Programmer CLI (`rfp-cli`) path."""
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    env_bin = os.environ.get("RUSTAUTO_RFP_CLI_BIN", "")
+    if env_bin:
+        candidates.append(env_bin)
+    path_bin = shutil.which("rfp-cli")
+    if path_bin:
+        candidates.append(path_bin)
+    candidates.append(
+        os.path.join(os.path.expanduser("~"), "BSPs/Renesas/rfp-cli-linux-x64/rfp-cli")
+    )
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise SystemExit(
+        "[hil-u2b24e] rfp-cli not found; pass --rfp-bin or set RUSTAUTO_RFP_CLI_BIN"
+    )
+
+
+def resolve_objcopy_bin() -> str:
+    """Resolve llvm-objcopy for converting Flash ELFs to Motorola SREC."""
+    repo_root = os.path.dirname(_SCRIPTS_DIR)
+    for cand in (
+        os.path.join(repo_root, "build/toolchain/bin/llvm-objcopy"),
+        os.path.join(repo_root, "build/llvm-rustc/bin/llvm-objcopy"),
+        shutil.which("llvm-objcopy") or "",
+    ):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise SystemExit("[hil-u2b24e] llvm-objcopy not found")
+
+
+def build_rfp_flash_cmd(
+    rfp_bin: str,
+    srec_path: str,
+    *,
+    tool: str = DEFAULT_RFP_TOOL,
+    iface: str = DEFAULT_RFP_IF,
+    osc: str = DEFAULT_RFP_OSC,
+) -> list[str]:
+    """Build a safe rfp-cli command for RH850/U2x Code Flash (never passes -erase-chip)."""
+    if tool not in ("e2", "e2l"):
+        raise ValueError(f"Unsupported rfp-cli tool for RH850/U2x: {tool!r}")
+    if iface not in ("uart", "csi"):
+        raise ValueError(f"Unsupported rfp-cli interface for RH850/U2x: {iface!r}")
+    return [
+        rfp_bin,
+        "-d",
+        "RH850/U2x",
+        "-t",
+        tool,
+        "-if",
+        iface,
+        "-osc",
+        str(osc),
+        "-noprogress",
+        "-noquery",
+        "-a",
+        srec_path,
+    ]
+
+
+def run_rfp_flash(
+    elf_path: str,
+    *,
+    rfp_bin: str = "",
+    tool: str = DEFAULT_RFP_TOOL,
+    iface: str = DEFAULT_RFP_IF,
+    osc: str = DEFAULT_RFP_OSC,
+) -> bool:
+    """Opt-in: program a validated RH850/U2x Code Flash ELF via rfp-cli (-t e2l / e2)."""
+    rfp = resolve_rfp_bin(rfp_bin)
+    objcopy = resolve_objcopy_bin()
+    with tempfile.TemporaryDirectory(prefix="rustauto-hil-rfp-") as tmpdir:
+        srec_path = os.path.join(tmpdir, "firmware.mot")
+        subprocess.run([objcopy, "-O", "srec", elf_path, srec_path], check=True)
+        cmd = build_rfp_flash_cmd(rfp, srec_path, tool=tool, iface=iface, osc=osc)
+        proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        if proc.returncode != 0:
+            raise SystemExit(
+                f"[hil-u2b24e] rfp-cli failed (exit {proc.returncode}):\n"
+                f"CMD: {' '.join(cmd)}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser(description="RAM-only RH850/U2B24E HIL runner")
     ap.add_argument("--elf", required=True, help="Path to RAM-only RH850/U2B24E ELF")
     ap.add_argument("--mode", choices=["base", "ext", "hv", "std"], default="base")
-    ap.add_argument("--backend", choices=["dry-run", "winidea", "gdb"], default="dry-run")
+    ap.add_argument(
+        "--backend",
+        choices=["dry-run", "winidea", "gdb", "serial", "rfp"],
+        default="dry-run",
+    )
     ap.add_argument("--workspace", default="", help="winIDEA workspace (.xjrf)")
     ap.add_argument("--gdb-target", default="localhost:2331", help="GDB server host:port")
     ap.add_argument(
@@ -587,12 +871,56 @@ def main():
         help=f"GDB batch timeout in seconds (default: {DEFAULT_GDB_TIMEOUT_S})",
     )
     ap.add_argument(
+        "--serial-port",
+        default=DEFAULT_SERIAL_PORT,
+        help=f"Serial/PTY device for --backend serial (default: {DEFAULT_SERIAL_PORT})",
+    )
+    ap.add_argument(
+        "--serial-baud",
+        type=int,
+        default=DEFAULT_SERIAL_BAUD,
+        help=f"Baud rate for --backend serial (default: {DEFAULT_SERIAL_BAUD})",
+    )
+    ap.add_argument(
+        "--serial-timeout",
+        type=int,
+        default=DEFAULT_SERIAL_TIMEOUT_S,
+        help=f"Serial protocol timeout in seconds (default: {DEFAULT_SERIAL_TIMEOUT_S})",
+    )
+    ap.add_argument(
+        "--rfp-bin",
+        default="",
+        help="Renesas Flash Programmer CLI path (overrides RUSTAUTO_RFP_CLI_BIN)",
+    )
+    ap.add_argument(
+        "--rfp-tool",
+        choices=["e2", "e2l"],
+        default=DEFAULT_RFP_TOOL,
+        help=f"Renesas emulator tool for rfp-cli (default: {DEFAULT_RFP_TOOL})",
+    )
+    ap.add_argument(
+        "--rfp-if",
+        choices=["uart", "csi"],
+        default=DEFAULT_RFP_IF,
+        help=f"Serial programming interface for rfp-cli (default: {DEFAULT_RFP_IF})",
+    )
+    ap.add_argument(
+        "--rfp-osc",
+        default=DEFAULT_RFP_OSC,
+        help=f"Main oscillator frequency in MHz for rfp-cli (default: {DEFAULT_RFP_OSC})",
+    )
+    ap.add_argument(
         "--flash",
         action="store_true",
         default=False,
         help="Opt-in: program RH850 Code Flash instead of RAM-only upload (default: RAM-only)",
     )
     args = ap.parse_args()
+
+    if args.backend == "rfp" and not args.flash:
+        raise SystemExit("[hil-u2b24e] --backend rfp requires --flash (Code Flash image)")
+    if args.backend == "serial" and args.flash:
+        raise SystemExit("[hil-u2b24e] --backend serial only supports RAM-only ELF upload")
 
     if args.backend == "gdb":
         try:
@@ -672,6 +1000,30 @@ def main():
         if not ok:
             raise SystemExit("[hil-u2b24e] FAIL: mailbox verification failed")
         print("[hil-u2b24e] PASS")
+        return
+    if args.backend == "serial":
+        ok = run_serial(
+            args.serial_port,
+            args.serial_baud,
+            args.mode,
+            e_entry,
+            segs,
+            syms,
+            timeout_s=args.serial_timeout,
+        )
+        if not ok:
+            raise SystemExit("[hil-u2b24e] FAIL: mailbox verification failed")
+        print("[hil-u2b24e] PASS")
+        return
+    if args.backend == "rfp":
+        run_rfp_flash(
+            args.elf,
+            rfp_bin=args.rfp_bin,
+            tool=args.rfp_tool,
+            iface=args.rfp_if,
+            osc=args.rfp_osc,
+        )
+        print("[hil-u2b24e] RFP FLASH PASS")
         return
 
 

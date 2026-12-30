@@ -60,3 +60,25 @@ cargo rustauto-new my-rh850-app \
 3. Verify `prepare`/`dispose` frame unwinding (using emitted `.cfi_def_cfa_offset`/`.cfi_offset` DWARF CFI) and `EIINT`/`FEINT` interrupt return (`eiret`/`feret`).
 4. Run the RAM-only C++17 HIL target (`make build-u2b24e-hil-c` → `build/clang-hil/u2b24e_hil_c.elf`, strictly inside `CLUSTER_RAM`/`LOCAL_RAM`) to validate G4MH DFPU, RTTI, `.eh_frame` C++17 exception unwinding, `setjmp`/`longjmp`, spinlock heap, per-core `errno`, and `gp`-relative `.sdata` on silicon once a debug probe is attached.
 5. Starter debugger configurations shipped in this directory: `debug.cmm` (Lauterbach TRACE32 RAM-only load), `.gdbinit` (`gdb-multiarch` for E2/J-Link GDB server), and `launch.json` (VS Code). Automated GDB HIL runs via `python3 scripts/hil-u2b24e.py --elf <elf> --backend gdb --gdb-target localhost:2331`.
+
+## Probe-Free Daily HIL (`Y-RH850-U2B24E-TB-RAA271084` USB-C + Resident RAM-Loader)
+
+On the `Y-RH850-U2B24E-TB-RAA271084` target board (`R20UT5696ED0100`), the onboard USB-C `CP2102N` bridge (`/dev/ttyUSB0`) connects exclusively to user UART **`RLIN33`** (`0xFF89_B300`, `P20_0` = `RLIN33TX`, `P20_3` = `RLIN33RX`, `20 MHz` main crystal) and is not wired to `FLMD0`/`FPDR`/`FPDT`. Moreover, `rfp-cli -d RH850/U2x` requires an **E2** (`-t e2`) or **E2 Lite** (`-t e2l`) programmer to emit the `FLMD0` pulse train (`R01UH1046EJ0150` §63.7.4).
+
+To avoid needing a debug probe for daily HIL runs, flash the tiny resident RAM-loader (`bsp/rh850-u2x/ram-loader/`) into Code Flash (`0x0000_0000`, strictly excluding `OPBT`) **once**, then run all RAM-only HIL suites directly over USB-C `/dev/ttyUSB0`:
+
+```bash
+# 1. Build real-board (.elf/.mot) and QEMU (-M rh850-u2b) RAM-loader images
+make build-u2b24e-ram-loader
+
+# 2. Verify end-to-end serial RAM-loader protocol live on qemu-system-rh850
+make test-u2b24e-ram-loader-qemu
+
+# 3. One-time Code Flash programming via Renesas Flash Programmer CLI (never uses -erase-chip)
+make flash-u2b24e-ram-loader RH850_RFP_TOOL=e2l
+
+# 4. Run base/ext/hv/std HIL tests over onboard USB-C /dev/ttyUSB0 (no debug probe required)
+make hil-u2b24e-serial RH850_SERIAL_PORT=/dev/ttyUSB0 RH850_SERIAL_BAUD=115200
+```
+
+> **Note:** Before flashing physical `Y-RH850-U2B24E-TB-RAA271084` silicon, confirm the exact `P20_0` (`RLIN33TX`) and `P20_3` (`RLIN33RX`) alternate-function indices in Renesas Appendix `E02-02_List of Port Functions.xlsx` and override via `RUSTAUTO_U2B24E_RLIN33_TX_ALT` / `RUSTAUTO_U2B24E_RLIN33_RX_ALT` at build time if they differ from `1`.
