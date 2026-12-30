@@ -207,7 +207,8 @@ impl FlashImage {
             ));
         }
 
-        let mut raw_regions = Vec::new();
+        let mut validated_segments: Vec<(u32, &[u8])> = Vec::new();
+        let mut total_bytes: u64 = 0;
         for (idx, ph) in phdrs.iter().enumerate() {
             if ph.p_type != PT_LOAD || ph.p_filesz == 0 {
                 continue;
@@ -233,14 +234,32 @@ impl FlashImage {
                 ));
             }
 
-            raw_regions.push(Region {
-                start: ph.p_paddr,
-                data: payload.to_vec(),
-            });
+            total_bytes = total_bytes
+                .checked_add(u64::from(ph.p_filesz))
+                .ok_or_else(|| {
+                    format!(
+                        "cumulative PT_LOAD size overflows u64 at segment {idx} (limit: {DEFAULT_MAX_BIN_BYTES} bytes)"
+                    )
+                })?;
+            if total_bytes > DEFAULT_MAX_BIN_BYTES {
+                return Err(format!(
+                    "cumulative PT_LOAD size ({total_bytes} bytes) exceeds limit: {DEFAULT_MAX_BIN_BYTES} bytes"
+                ));
+            }
+
+            validated_segments.push((ph.p_paddr, payload));
         }
 
-        if raw_regions.is_empty() {
+        if validated_segments.is_empty() {
             return Err("ELF32 image contains zero non-empty PT_LOAD segments".to_string());
+        }
+
+        let mut raw_regions = Vec::with_capacity(validated_segments.len());
+        for (start, payload) in validated_segments {
+            raw_regions.push(Region {
+                start,
+                data: payload.to_vec(),
+            });
         }
 
         let regions = merge_regions(raw_regions)?;
@@ -326,8 +345,9 @@ impl FlashImage {
                 range.len()
             ));
         }
-        let mut additions = Vec::new();
+        let mut gaps: Vec<(u32, usize)> = Vec::new();
         let mut cursor = u64::from(range.start);
+        let mut total_bytes = self.total_bytes();
 
         for region in &self.regions {
             let r_start = u64::from(region.start);
@@ -339,28 +359,50 @@ impl FlashImage {
                 break;
             }
             if r_start > cursor {
-                let gap_len = usize::try_from(r_start - cursor)
+                let gap_u64 = r_start - cursor;
+                total_bytes = total_bytes.checked_add(gap_u64).ok_or_else(|| {
+                    format!(
+                        "cumulative image size overflows u64 during gap fill (limit: {DEFAULT_MAX_BIN_BYTES} bytes)"
+                    )
+                })?;
+                if total_bytes > DEFAULT_MAX_BIN_BYTES {
+                    return Err(format!(
+                        "cumulative image size after gap fill ({total_bytes} bytes) exceeds limit: {DEFAULT_MAX_BIN_BYTES} bytes"
+                    ));
+                }
+                let gap_len = usize::try_from(gap_u64)
                     .map_err(|_| "gap-fill size exceeds host address space".to_string())?;
-                additions.push(Region {
-                    start: cursor as u32,
-                    data: vec![fill_byte; gap_len],
-                });
+                gaps.push((cursor as u32, gap_len));
             }
             cursor = cursor.max(r_end).min(range.end);
         }
 
         if cursor < range.end {
-            let gap_len = usize::try_from(range.end - cursor)
+            let gap_u64 = range.end - cursor;
+            total_bytes = total_bytes.checked_add(gap_u64).ok_or_else(|| {
+                format!(
+                    "cumulative image size overflows u64 during gap fill (limit: {DEFAULT_MAX_BIN_BYTES} bytes)"
+                )
+            })?;
+            if total_bytes > DEFAULT_MAX_BIN_BYTES {
+                return Err(format!(
+                    "cumulative image size after gap fill ({total_bytes} bytes) exceeds limit: {DEFAULT_MAX_BIN_BYTES} bytes"
+                ));
+            }
+            let gap_len = usize::try_from(gap_u64)
                 .map_err(|_| "gap-fill size exceeds host address space".to_string())?;
-            additions.push(Region {
-                start: cursor as u32,
-                data: vec![fill_byte; gap_len],
-            });
+            gaps.push((cursor as u32, gap_len));
         }
 
-        if !additions.is_empty() {
+        if !gaps.is_empty() {
             let mut combined = std::mem::take(&mut self.regions);
-            combined.extend(additions);
+            combined.reserve(gaps.len());
+            for (start, gap_len) in gaps {
+                combined.push(Region {
+                    start,
+                    data: vec![fill_byte; gap_len],
+                });
+            }
             self.regions = merge_regions(combined)?;
         }
         Ok(())
@@ -536,9 +578,30 @@ impl FlashImage {
 }
 
 /// Sort regions by start address, merge adjacent regions, and reject conflicting overlaps.
-pub(crate) fn merge_regions(mut regions: Vec<Region>) -> Result<Vec<Region>, String> {
+pub(crate) fn merge_regions(regions: Vec<Region>) -> Result<Vec<Region>, String> {
+    merge_regions_with_limit(regions, DEFAULT_MAX_BIN_BYTES)
+}
+
+fn merge_regions_with_limit(
+    mut regions: Vec<Region>,
+    max_bytes: u64,
+) -> Result<Vec<Region>, String> {
     regions.retain(|r| !r.data.is_empty());
     regions.sort_by_key(|r| r.start);
+
+    let mut total_bytes: u64 = 0;
+    for region in &regions {
+        total_bytes = total_bytes
+            .checked_add(region.data.len() as u64)
+            .ok_or_else(|| {
+                format!("cumulative image size overflows u64 (limit: {max_bytes} bytes)")
+            })?;
+        if total_bytes > max_bytes {
+            return Err(format!(
+                "cumulative image size ({total_bytes} bytes) exceeds limit: {max_bytes} bytes"
+            ));
+        }
+    }
 
     let mut merged: Vec<Region> = Vec::with_capacity(regions.len());
     for region in regions {
@@ -926,5 +989,89 @@ mod tests {
         let our_bin = img.to_bin(&BinOptions::default()).unwrap();
         let ref_bin_bytes = std::fs::read(&ref_bin).unwrap();
         assert_eq!(our_bin, ref_bin_bytes);
+    }
+
+    #[test]
+    fn rejects_aliased_pt_load_headers_exceeding_cumulative_limit() {
+        let file_size: u32 = 128 * 1024;
+        let num_phdrs: u16 = 2176; // 2176 * 128 KiB = 272 MiB > 256 MiB DEFAULT_MAX_BIN_BYTES
+        let e_phoff: u32 = 52;
+        let e_phentsize: u16 = 32;
+
+        let mut elf = Vec::with_capacity(file_size as usize);
+        // ELF32 little-endian header (52 bytes)
+        elf.extend_from_slice(&[
+            0x7F, b'E', b'L', b'F', // e_ident[0..4]
+            1,    // ELFCLASS32
+            1,    // ELFDATA2LSB
+            1,    // EV_CURRENT
+            0, 0, 0, 0, 0, 0, 0, 0, 0, // padding
+        ]);
+        elf.extend_from_slice(&ET_EXEC.to_le_bytes()); // e_type
+        elf.extend_from_slice(&EM_TRICORE.to_le_bytes()); // e_machine
+        elf.extend_from_slice(&1u32.to_le_bytes()); // e_version
+        elf.extend_from_slice(&0x1000_0000u32.to_le_bytes()); // e_entry
+        elf.extend_from_slice(&e_phoff.to_le_bytes()); // e_phoff
+        elf.extend_from_slice(&0u32.to_le_bytes()); // e_shoff
+        elf.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+        elf.extend_from_slice(&52u16.to_le_bytes()); // e_ehsize
+        elf.extend_from_slice(&e_phentsize.to_le_bytes()); // e_phentsize
+        elf.extend_from_slice(&num_phdrs.to_le_bytes()); // e_phnum
+        elf.extend_from_slice(&0u16.to_le_bytes()); // e_shentsize
+        elf.extend_from_slice(&0u16.to_le_bytes()); // e_shnum
+        elf.extend_from_slice(&0u16.to_le_bytes()); // e_shstrndx
+
+        for i in 0..u32::from(num_phdrs) {
+            let addr = 0x1000_0000u32 + i * 0x0003_0000;
+            elf.extend_from_slice(&PT_LOAD.to_le_bytes()); // p_type
+            elf.extend_from_slice(&0u32.to_le_bytes()); // p_offset (aliased)
+            elf.extend_from_slice(&addr.to_le_bytes()); // p_vaddr
+            elf.extend_from_slice(&addr.to_le_bytes()); // p_paddr
+            elf.extend_from_slice(&file_size.to_le_bytes()); // p_filesz
+            elf.extend_from_slice(&file_size.to_le_bytes()); // p_memsz
+            elf.extend_from_slice(&4u32.to_le_bytes()); // p_flags (PF_R)
+            elf.extend_from_slice(&4u32.to_le_bytes()); // p_align
+        }
+        assert!(elf.len() <= file_size as usize);
+        elf.resize(file_size as usize, 0);
+
+        let err = FlashImage::from_elf32(&elf).unwrap_err();
+        assert!(err.contains("exceeds limit:"), "{err}");
+    }
+
+    #[test]
+    fn merge_regions_enforces_cumulative_byte_limit() {
+        let within = merge_regions_with_limit(
+            vec![
+                Region {
+                    start: 0x8000_0000,
+                    data: vec![0xAA; 6],
+                },
+                Region {
+                    start: 0x8000_0006,
+                    data: vec![0xBB; 6],
+                },
+            ],
+            12,
+        )
+        .unwrap();
+        assert_eq!(within.len(), 1);
+        assert_eq!(within[0].data.len(), 12);
+
+        let err = merge_regions_with_limit(
+            vec![
+                Region {
+                    start: 0x8000_0000,
+                    data: vec![0xAA; 8],
+                },
+                Region {
+                    start: 0x8000_0008,
+                    data: vec![0xBB; 5],
+                },
+            ],
+            12,
+        )
+        .unwrap_err();
+        assert!(err.contains("exceeds limit:"), "{err}");
     }
 }
