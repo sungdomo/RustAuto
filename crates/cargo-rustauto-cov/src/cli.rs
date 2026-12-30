@@ -1093,9 +1093,30 @@ pub struct ToolchainPaths {
     pub toolchain_dir: Option<PathBuf>,
 }
 
+fn is_coverage_toolchain_root(
+    path: &Path,
+    source: rustauto_targets::toolchain::ToolchainSource,
+) -> bool {
+    let bin = path.join("bin");
+    let has_cov_tools = bin.join("llvm-profdata").is_file() && bin.join("llvm-cov").is_file();
+    let is_explicit = matches!(
+        source,
+        rustauto_targets::toolchain::ToolchainSource::CliFlag
+            | rustauto_targets::toolchain::ToolchainSource::EnvVar(_)
+    );
+    if is_explicit {
+        has_cov_tools
+    } else {
+        rustauto_targets::toolchain::is_toolchain_root(path) && has_cov_tools
+    }
+}
+
 pub fn discover_toolchain(explicit: Option<&Path>) -> Result<ToolchainPaths, String> {
-    let resolved = rustauto_targets::toolchain::discover_toolchain_root(explicit)
-        .map_err(|err| err.to_string())?;
+    let resolved = rustauto_targets::toolchain::discover_toolchain_root_with_predicate(
+        explicit,
+        is_coverage_toolchain_root,
+    )
+    .map_err(|err| err.to_string())?;
     Ok(toolchain_paths_from_root(resolved.root))
 }
 
@@ -1106,11 +1127,12 @@ pub fn discover_toolchain_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let resolved =
-        rustauto_targets::toolchain::discover_toolchain_root_with_env(ctx, get_env, |path, _| {
-            rustauto_targets::toolchain::is_toolchain_root(path)
-        })
-        .map_err(|err| err.to_string())?;
+    let resolved = rustauto_targets::toolchain::discover_toolchain_root_with_env(
+        ctx,
+        get_env,
+        is_coverage_toolchain_root,
+    )
+    .map_err(|err| err.to_string())?;
     Ok(toolchain_paths_from_root(resolved.root))
 }
 

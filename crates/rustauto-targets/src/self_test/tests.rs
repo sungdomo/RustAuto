@@ -866,15 +866,24 @@ fn resolve_default_prefix_fails_closed_for_nonexistent_explicit_and_exe_paths() 
     );
 }
 
+fn make_mock_toolchain_prefix(dir: &Path) -> PathBuf {
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(dir.join("lib/rustlib")).unwrap();
+    fs::write(bin.join("rustc"), "").unwrap();
+    fs::write(bin.join("clang"), "").unwrap();
+    dir.to_path_buf()
+}
+
 #[test]
 fn resolve_default_prefix_uses_rustauto_home_without_falling_back_to_home() {
     let base = crate::temp_fs::PrivateTempDir::new("resolve_prefix_rustauto_home").unwrap();
     let conflicting_home = base.path().join("home");
-    fs::create_dir_all(conflicting_home.join(".local/rustauto/current")).unwrap();
+    make_mock_toolchain_prefix(&conflicting_home.join(".local/rustauto/current"));
 
     let custom_home = base.path().join("custom_rustauto_home");
-    let custom_current = custom_home.join("current");
-    fs::create_dir_all(&custom_current).unwrap();
+    let custom_current = make_mock_toolchain_prefix(&custom_home.join("current"));
+    make_mock_toolchain_prefix(&custom_home);
 
     let outside = base.path().join("outside");
     fs::create_dir_all(&outside).unwrap();
@@ -1036,4 +1045,109 @@ fn generate_manifest_supports_relative_output_path_without_parent_dir() {
     assert_eq!(fs::read_to_string(rel_path).unwrap(), expected);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_default_prefix_skips_standalone_exe_prefix_and_keeps_explicit_diagnostic_mode() {
+    let base = crate::temp_fs::PrivateTempDir::new("resolve_prefix_standalone").unwrap();
+
+    // Mock ~/.cargo/bin containing standalone rustauto-self-test plus rustup shims.
+    let cargo_prefix = base.path().join("cargo");
+    fs::create_dir_all(cargo_prefix.join("bin")).unwrap();
+    fs::write(cargo_prefix.join("bin/rustc"), "").unwrap();
+    fs::write(cargo_prefix.join("bin/cargo"), "").unwrap();
+    let cargo_exe = cargo_prefix.join("bin/rustauto-self-test");
+    fs::write(&cargo_exe, "").unwrap();
+
+    let home = base.path().join("home");
+    let home_current = make_mock_toolchain_prefix(&home.join(".local/rustauto/current"));
+
+    let custom_home = base.path().join("custom_rustauto_home");
+    let custom_current = make_mock_toolchain_prefix(&custom_home.join("current"));
+
+    let staged_prefix = make_mock_toolchain_prefix(&base.path().join("staged_rc"));
+    let staged_exe = staged_prefix.join("bin/rustauto-self-test");
+    fs::write(&staged_exe, "").unwrap();
+
+    let outside = base.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+
+    // 1. Standalone install in ~/.cargo/bin skips ~/.cargo and resolves ${RUSTAUTO_HOME}/current.
+    let ctx_cargo = ToolchainDiscoveryContext {
+        explicit: None,
+        current_exe: Some(&cargo_exe),
+        current_dir: Some(&outside),
+        home_dir: Some(&home),
+    };
+    let resolved = resolve_default_prefix_with_env(&ctx_cargo, |k| match k {
+        "RUSTAUTO_HOME" => Some(custom_home.display().to_string()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(resolved, custom_current);
+
+    // 2. Without RUSTAUTO_HOME, standalone install resolves ~/.local/rustauto/current.
+    let resolved = resolve_default_prefix_with_env(&ctx_cargo, |_| None).unwrap();
+    assert_eq!(resolved, home_current);
+
+    // 3. Staged rustauto-self-test inside a valid RustAuto prefix beats ${RUSTAUTO_HOME}/current.
+    let ctx_staged = ToolchainDiscoveryContext {
+        explicit: None,
+        current_exe: Some(&staged_exe),
+        current_dir: Some(&outside),
+        home_dir: Some(&home),
+    };
+    let resolved = resolve_default_prefix_with_env(&ctx_staged, |k| match k {
+        "RUSTAUTO_HOME" => Some(custom_home.display().to_string()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(resolved, fs::canonicalize(&staged_prefix).unwrap());
+
+    // 4. Explicit --prefix or RUSTAUTO_TOOLCHAIN_DIR pointing at an empty existing dir is accepted
+    //    so run_self_test can report missing binaries.
+    let empty_dir = base.path().join("broken_toolchain");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let ctx_explicit = ToolchainDiscoveryContext {
+        explicit: Some(&empty_dir),
+        current_exe: Some(&cargo_exe),
+        current_dir: Some(&outside),
+        home_dir: Some(&home),
+    };
+    let explicit_resolved = resolve_default_prefix_with_env(&ctx_explicit, |_| None).unwrap();
+    assert_eq!(explicit_resolved, empty_dir);
+    let report = run_self_test(&SelfTestOptions {
+        prefix: explicit_resolved,
+        manifest_override: None,
+        rustup_toolchain: None,
+        skip_compile_check: true,
+    });
+    assert_eq!(report.exit_code, EXIT_BINARY_FAILURE);
+
+    let env_resolved = resolve_default_prefix_with_env(&ctx_cargo, |k| match k {
+        "RUSTAUTO_TOOLCHAIN_DIR" => Some(empty_dir.display().to_string()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(env_resolved, empty_dir);
+
+    // 5. Standalone install with no managed toolchain records skipped CurrentExe in error.checked.
+    let empty_home = base.path().join("empty_home");
+    fs::create_dir_all(&empty_home).unwrap();
+    let ctx_missing = ToolchainDiscoveryContext {
+        explicit: None,
+        current_exe: Some(&cargo_exe),
+        current_dir: Some(&outside),
+        home_dir: Some(&empty_home),
+    };
+    let err = resolve_default_prefix_with_env(&ctx_missing, |_| None).unwrap_err();
+    let canonical_cargo = fs::canonicalize(&cargo_prefix).unwrap();
+    assert!(
+        err.checked.iter().any(|entry| {
+            entry.contains(&canonical_cargo.display().to_string())
+                && entry.contains("skipped: missing RustAuto toolchain markers")
+        }),
+        "expected skipped CurrentExe context in checked: {:?}",
+        err.checked
+    );
 }
