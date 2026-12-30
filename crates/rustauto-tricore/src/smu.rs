@@ -13,6 +13,8 @@ pub enum SmuError {
     InvalidAlarmIndex,
     /// SMU configuration registers are permanently locked or failed to unlock.
     Locked,
+    /// A TC4xx `SMU_PROTSE` state transition was denied by hardware.
+    ProtDenied(crate::endinit::tc4xx::ProtError),
 }
 
 /// Identifies a specific SMU alarm by `(group, index)` where `index` is `0..=31`.
@@ -406,12 +408,12 @@ pub mod tc4xx {
     pub unsafe fn unlock_config() -> Result<(), SmuError> {
         let keys = SMU_KEYS as *mut u32;
         let readback = unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(SMU_PROTSE, || {
+            prot::try_with_prot_config(SMU_PROTSE, || {
                 write_volatile(keys, KEYS_CFGLCK_UNLOCK);
                 dsync();
                 read_volatile(keys)
             })
+            .map_err(SmuError::ProtDenied)?
         };
         if (readback & KEYS_CFGLCK_MASK) != KEYS_CFGLCK_UNLOCK {
             return Err(SmuError::Locked);
@@ -420,20 +422,35 @@ pub mod tc4xx {
     }
 
     /// Lock TC4xx SMU configuration registers by clearing `SMU_KEYS.CFGLCK`
+    /// under `SMU_PROTSE`, returning an error if hardware denies the `PROT`
+    /// transition.
+    ///
+    /// # Safety
+    /// Requires TC4xx silicon and bus-master permission on `SMU_PROTSE`.
+    #[inline]
+    pub unsafe fn try_lock_config() -> Result<(), SmuError> {
+        let keys = SMU_KEYS as *mut u32;
+        unsafe {
+            prot::try_with_prot_config(SMU_PROTSE, || {
+                write_volatile(keys, KEYS_CFGLCK_LOCK);
+                dsync();
+            })
+            .map_err(SmuError::ProtDenied)?;
+        }
+        Ok(())
+    }
+
+    /// Lock TC4xx SMU configuration registers by clearing `SMU_KEYS.CFGLCK`
     /// under `SMU_PROTSE`.
+    ///
+    /// Silently ignores denied `SMU_PROTSE` transitions; prefer
+    /// [`try_lock_config`] when error detection is required.
     ///
     /// # Safety
     /// Requires TC4xx silicon and bus-master permission on `SMU_PROTSE`.
     #[inline]
     pub unsafe fn lock_config() {
-        let keys = SMU_KEYS as *mut u32;
-        unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(SMU_PROTSE, || {
-                write_volatile(keys, KEYS_CFGLCK_LOCK);
-                dsync();
-            });
-        }
+        let _ = unsafe { try_lock_config() };
     }
 
     /// Scoped RAII guard that unlocks TC4xx SMU configuration registers on entry
@@ -508,11 +525,11 @@ pub mod tc4xx {
         let addr = ag_status_addr(alarm.group)? as *mut u32;
         unsafe {
             send_command(SmuCommand::Asce, 0);
-            #[allow(deprecated)]
-            prot::with_prot_config(SMU_PROTSE, || {
+            prot::try_with_prot_config(SMU_PROTSE, || {
                 write_volatile(addr, alarm.bit_mask());
                 dsync();
-            });
+            })
+            .map_err(SmuError::ProtDenied)?;
         }
         Ok(())
     }
@@ -536,8 +553,7 @@ pub mod tc4xx {
         let mask = alarm.bit_mask();
         let (b0, b1, b2) = reaction.cf_bits();
         unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(SMU_PROTSE, || {
+            prot::try_with_prot_config(SMU_PROTSE, || {
                 let p0 = cf0_addr as *mut u32;
                 let p1 = cf1_addr as *mut u32;
                 let p2 = cf2_addr as *mut u32;
@@ -545,7 +561,8 @@ pub mod tc4xx {
                 write_volatile(p1, update_bit(read_volatile(p1), mask, b1));
                 write_volatile(p2, update_bit(read_volatile(p2), mask, b2));
                 dsync();
-            });
+            })
+            .map_err(SmuError::ProtDenied)?;
         }
         Ok(())
     }

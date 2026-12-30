@@ -122,6 +122,16 @@ mod bringup_tests {{
         );
         assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 3);
 
+        let prot_status =
+            record_clock_init_result(Err(ClockError::ProtDenied), mock_clock_failed);
+        assert_eq!(prot_status, ClockInitStatus::ProtDenied);
+        assert_eq!(clock_init_status(), ClockInitStatus::ProtDenied);
+        assert_eq!(
+            LAST_ERR_CODE.load(Ordering::SeqCst),
+            ClockInitStatus::ProtDenied.as_code()
+        );
+        assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 4);
+
         // Arbitrary uninitialized .noinit RAM contents must decode as NotRun for safety status cells.
         for garbage in [0x0000_0000, 0xFFFF_FFFF, 0xDEAD_BEEF, 0x0000_0001, 0x5241_53FF] {{
             crate::bringup::store_raw_safety_init_words_for_test(garbage, garbage, garbage);

@@ -16,6 +16,8 @@ pub enum MtuError {
     MbistTimeout,
     /// Hardware MBIST reported a memory fault with the captured `MC_MSTATUS` value.
     MbistFault(u16),
+    /// A TC4xx `MTU_PROTSE` state transition was denied by hardware.
+    ProtDenied(crate::endinit::tc4xx::ProtError),
 }
 
 /// Decoded MBIST completion status from an SSH `MC_MSTATUS` register.
@@ -403,11 +405,11 @@ pub mod tc4xx {
     pub unsafe fn enable_mtu_clock(timeout_loops: u32) -> Result<(), MtuError> {
         let clc = MTU_CLC as *mut u32;
         unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
+            prot::try_with_prot_config(MTU_PROTSE, || {
                 write_volatile(clc, 0);
                 dsync();
-            });
+            })
+            .map_err(MtuError::ProtDenied)?;
             let mut remaining = timeout_loops;
             while (read_volatile(clc) & CLC_DISS_MASK) != 0 {
                 if remaining == 0 {
@@ -434,25 +436,25 @@ pub mod tc4xx {
         let mstatus = (mc_base + MC_OFFSET_MSTATUS) as *const u16;
 
         unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
+            prot::try_with_prot_config(MTU_PROTSE, || {
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur | memtest_mask);
                 dsync();
                 write_volatile(mcontrol, encode_ecc_init_mcontrol());
                 dsync();
-            });
+            })
+            .map_err(MtuError::ProtDenied)?;
 
             let mut remaining = timeout_loops;
             let mut status = read_volatile(mstatus);
             while (status & MSTATUS_DONE) == 0 {
                 if remaining == 0 {
-                    #[allow(deprecated)]
-                    prot::with_prot_config(MTU_PROTSE, || {
+                    prot::try_with_prot_config(MTU_PROTSE, || {
                         let cur = read_volatile(memtest);
                         write_volatile(memtest, cur & !memtest_mask);
                         dsync();
-                    });
+                    })
+                    .map_err(MtuError::ProtDenied)?;
                     return Err(MtuError::MbistTimeout);
                 }
                 remaining -= 1;
@@ -460,13 +462,13 @@ pub mod tc4xx {
                 status = read_volatile(mstatus);
             }
 
-            #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
+            prot::try_with_prot_config(MTU_PROTSE, || {
                 write_volatile(mcontrol, 0);
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur & !memtest_mask);
                 dsync();
-            });
+            })
+            .map_err(MtuError::ProtDenied)?;
 
             if (status & MSTATUS_FAIL) != 0 {
                 return Err(MtuError::MbistFault(status));
@@ -496,8 +498,7 @@ pub mod tc4xx {
         let mstatus = (mc_base + MC_OFFSET_MSTATUS) as *const u16;
 
         unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
+            prot::try_with_prot_config(MTU_PROTSE, || {
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur | memtest_mask);
                 dsync();
@@ -505,18 +506,19 @@ pub mod tc4xx {
                 write_volatile(cfg1, config1);
                 write_volatile(mcontrol, MCONTROL_START);
                 dsync();
-            });
+            })
+            .map_err(MtuError::ProtDenied)?;
 
             let mut remaining = timeout_loops;
             let mut raw = read_volatile(mstatus);
             while (raw & MSTATUS_DONE) == 0 {
                 if remaining == 0 {
-                    #[allow(deprecated)]
-                    prot::with_prot_config(MTU_PROTSE, || {
+                    prot::try_with_prot_config(MTU_PROTSE, || {
                         let cur = read_volatile(memtest);
                         write_volatile(memtest, cur & !memtest_mask);
                         dsync();
-                    });
+                    })
+                    .map_err(MtuError::ProtDenied)?;
                     return Err(MtuError::MbistTimeout);
                 }
                 remaining -= 1;
@@ -524,13 +526,13 @@ pub mod tc4xx {
                 raw = read_volatile(mstatus);
             }
 
-            #[allow(deprecated)]
-            prot::with_prot_config(MTU_PROTSE, || {
+            prot::try_with_prot_config(MTU_PROTSE, || {
                 write_volatile(mcontrol, 0);
                 let cur = read_volatile(memtest);
                 write_volatile(memtest, cur & !memtest_mask);
                 dsync();
-            });
+            })
+            .map_err(MtuError::ProtDenied)?;
 
             let decoded = MbistStatus::from_raw(raw);
             if decoded.fail {

@@ -147,7 +147,7 @@ pub mod tc4xx {
     use core::ptr::{read_volatile, write_volatile};
 
     use crate::dsync;
-    use crate::endinit::tc4xx::{self as prot, WTU_PROTSE};
+    use crate::endinit::tc4xx::{self as prot, ProtError, WTU_PROTSE};
 
     /// Base address of the AURIX TC4xx Watchdog Timer Unit (`WTU`).
     pub const WTU_BASE: usize = 0xF003_2000;
@@ -185,41 +185,85 @@ pub mod tc4xx {
     }
 
     /// Disable the TC4xx CPU watchdog for `cpu` (`0..=5`) by setting
+    /// `WTU_WDTCPUx_CON1.DR = 1` under `WTU_PROTSE` `CONFIG` state, returning
+    /// an error if hardware denies the `PROT` transition.
+    ///
+    /// # Safety
+    /// Disabling a hardware watchdog removes fault-timeout supervision for that
+    /// core. Requires TC4xx silicon and privilege to access `WTU`.
+    #[inline]
+    pub unsafe fn try_disable_cpu_watchdog(cpu: u8) -> Result<(), ProtError> {
+        let con1 = cpu_wdtcon1_addr(cpu) as *mut u32;
+        unsafe {
+            prot::try_with_prot_config(WTU_PROTSE, || {
+                let val = read_volatile(con1);
+                write_volatile(con1, val | WDTCON1_DR_MASK);
+                dsync();
+            })
+        }
+    }
+
+    /// Disable the TC4xx CPU watchdog for `cpu` (`0..=5`) by setting
     /// `WTU_WDTCPUx_CON1.DR = 1` under `WTU_PROTSE` `CONFIG` state.
+    ///
+    /// Silently ignores denied `WTU_PROTSE` transitions; prefer
+    /// [`try_disable_cpu_watchdog`] when error detection is required.
     ///
     /// # Safety
     /// Disabling a hardware watchdog removes fault-timeout supervision for that
     /// core. Requires TC4xx silicon and privilege to access `WTU`.
     #[inline]
     pub unsafe fn disable_cpu_watchdog(cpu: u8) {
-        let con1 = cpu_wdtcon1_addr(cpu) as *mut u32;
+        let _ = unsafe { try_disable_cpu_watchdog(cpu) };
+    }
+
+    /// Disable the TC4xx Security/Safety Watchdog (`WTU_WDTSEC_CON1.DR = 1`)
+    /// under `WTU_PROTSE` `CONFIG` state, returning an error if hardware denies
+    /// the `PROT` transition.
+    ///
+    /// # Safety
+    /// Disabling the Security/Safety Watchdog removes system-level supervision.
+    /// Requires TC4xx silicon and privilege to access `WTU`.
+    #[inline]
+    pub unsafe fn try_disable_security_watchdog() -> Result<(), ProtError> {
+        let con1 = WTU_WDTSEC_CON1 as *mut u32;
         unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(WTU_PROTSE, || {
+            prot::try_with_prot_config(WTU_PROTSE, || {
                 let val = read_volatile(con1);
                 write_volatile(con1, val | WDTCON1_DR_MASK);
                 dsync();
-            });
+            })
         }
     }
 
     /// Disable the TC4xx Security/Safety Watchdog (`WTU_WDTSEC_CON1.DR = 1`)
     /// under `WTU_PROTSE` `CONFIG` state.
     ///
+    /// Silently ignores denied `WTU_PROTSE` transitions; prefer
+    /// [`try_disable_security_watchdog`] when error detection is required.
+    ///
     /// # Safety
     /// Disabling the Security/Safety Watchdog removes system-level supervision.
     /// Requires TC4xx silicon and privilege to access `WTU`.
     #[inline]
     pub unsafe fn disable_security_watchdog() {
-        let con1 = WTU_WDTSEC_CON1 as *mut u32;
+        let _ = unsafe { try_disable_security_watchdog() };
+    }
+
+    /// Disable both CPU0 and Security/Safety watchdogs for TC4xx Flash bring-up,
+    /// returning an error if hardware denies either `WTU_PROTSE` transition.
+    ///
+    /// # Safety
+    /// Removes hardware watchdog supervision on TC4xx silicon. Intended for
+    /// initial Flash bring-up or debug builds; ASIL production builds should
+    /// service watchdogs instead.
+    #[inline]
+    pub unsafe fn try_disable_all_for_bringup() -> Result<(), ProtError> {
         unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(WTU_PROTSE, || {
-                let val = read_volatile(con1);
-                write_volatile(con1, val | WDTCON1_DR_MASK);
-                dsync();
-            });
+            try_disable_cpu_watchdog(0)?;
+            try_disable_security_watchdog()?;
         }
+        Ok(())
     }
 
     /// Disable both CPU0 and Security/Safety watchdogs for TC4xx Flash bring-up.
@@ -237,23 +281,47 @@ pub mod tc4xx {
     }
 
     /// Service a TC4xx WTU watchdog (`WTU_WDT*_CON0`) by writing a new 16-bit
+    /// `reload` value into bits `[31:16]`, returning an error if hardware
+    /// denies the `WTU_PROTSE` transition.
+    ///
+    /// # Safety
+    /// `con0_addr` must point to a valid TC4xx `WTU_WDT*_CON0` register and
+    /// requires privilege to access `WTU`.
+    #[inline]
+    pub unsafe fn try_service_watchdog(con0_addr: usize, reload: u16) -> Result<(), ProtError> {
+        let ptr = con0_addr as *mut u32;
+        unsafe {
+            prot::try_with_prot_config(WTU_PROTSE, || {
+                let con0 = read_volatile(ptr);
+                let next = (con0 & 0x0000_FFFF) | ((reload as u32) << 16);
+                write_volatile(ptr, next);
+                dsync();
+            })
+        }
+    }
+
+    /// Service a TC4xx WTU watchdog (`WTU_WDT*_CON0`) by writing a new 16-bit
     /// `reload` value into bits `[31:16]`.
+    ///
+    /// Silently ignores denied `WTU_PROTSE` transitions; prefer
+    /// [`try_service_watchdog`] when error detection is required.
     ///
     /// # Safety
     /// `con0_addr` must point to a valid TC4xx `WTU_WDT*_CON0` register and
     /// requires privilege to access `WTU`.
     #[inline]
     pub unsafe fn service_watchdog(con0_addr: usize, reload: u16) {
-        let ptr = con0_addr as *mut u32;
-        unsafe {
-            #[allow(deprecated)]
-            prot::with_prot_config(WTU_PROTSE, || {
-                let con0 = read_volatile(ptr);
-                let next = (con0 & 0x0000_FFFF) | ((reload as u32) << 16);
-                write_volatile(ptr, next);
-                dsync();
-            });
-        }
+        let _ = unsafe { try_service_watchdog(con0_addr, reload) };
+    }
+
+    /// Service the TC4xx CPU watchdog for `cpu` (`0..=5`) with `reload`,
+    /// returning an error if hardware denies the `WTU_PROTSE` transition.
+    ///
+    /// # Safety
+    /// Requires TC4xx silicon and privilege to access `WTU`.
+    #[inline]
+    pub unsafe fn try_service_cpu_watchdog(cpu: u8, reload: u16) -> Result<(), ProtError> {
+        unsafe { try_service_watchdog(cpu_wdtcon0_addr(cpu), reload) }
     }
 
     /// Service the TC4xx CPU watchdog for `cpu` (`0..=5`) with `reload`.
@@ -263,6 +331,17 @@ pub mod tc4xx {
     #[inline]
     pub unsafe fn service_cpu_watchdog(cpu: u8, reload: u16) {
         unsafe { service_watchdog(cpu_wdtcon0_addr(cpu), reload) }
+    }
+
+    /// Service the TC4xx Security/Safety Watchdog (`WTU_WDTSEC_CON0`) with
+    /// `reload`, returning an error if hardware denies the `WTU_PROTSE`
+    /// transition.
+    ///
+    /// # Safety
+    /// Requires TC4xx silicon and privilege to access `WTU`.
+    #[inline]
+    pub unsafe fn try_service_security_watchdog(reload: u16) -> Result<(), ProtError> {
+        unsafe { try_service_watchdog(WTU_WDTSEC_CON0, reload) }
     }
 
     /// Service the TC4xx Security/Safety Watchdog (`WTU_WDTSEC_CON0`) with `reload`.

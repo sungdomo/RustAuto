@@ -32,6 +32,8 @@ pub enum ClockInitStatus {
     LockTimeout = 3,
     /// A `CCUCON` register remained busy (`LCK == 1`) past the timeout budget.
     CcuBusyTimeout = 4,
+    /// A TC4xx `PROT` state transition was denied by hardware.
+    ProtDenied = 5,
 }
 
 impl ClockInitStatus {
@@ -42,6 +44,7 @@ impl ClockInitStatus {
             ClockError::InvalidDivider => Self::InvalidDivider,
             ClockError::LockTimeout => Self::LockTimeout,
             ClockError::CcuBusyTimeout => Self::CcuBusyTimeout,
+            ClockError::ProtDenied => Self::ProtDenied,
         }
     }
 
@@ -54,6 +57,7 @@ impl ClockInitStatus {
             2 => Self::InvalidDivider,
             3 => Self::LockTimeout,
             4 => Self::CcuBusyTimeout,
+            5 => Self::ProtDenied,
             _ => Self::NotRun,
         }
     }
@@ -99,6 +103,8 @@ pub enum SafetyInitStatus {
     Timeout = 3,
     /// Hardware MBIST or SRAM ECC initialization reported a memory fault.
     FaultDetected = 4,
+    /// A TC4xx `PROT` state transition was denied by hardware.
+    ProtDenied = 5,
 }
 
 impl SafetyInitStatus {
@@ -109,6 +115,7 @@ impl SafetyInitStatus {
             MtuError::InvalidSshIndex => Self::InvalidConfig,
             MtuError::ClockEnableTimeout | MtuError::MbistTimeout => Self::Timeout,
             MtuError::MbistFault(_) => Self::FaultDetected,
+            MtuError::ProtDenied(_) => Self::ProtDenied,
         }
     }
 
@@ -121,6 +128,7 @@ impl SafetyInitStatus {
             2 => Self::InvalidConfig,
             3 => Self::Timeout,
             4 => Self::FaultDetected,
+            5 => Self::ProtDenied,
             _ => Self::NotRun,
         }
     }
