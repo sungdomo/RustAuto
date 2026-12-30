@@ -124,6 +124,27 @@ double fmax(double x, double y) {
   return (x > y) ? x : y;
 }
 
+/* ---------- Shared IEEE-754 bit-level helpers ---------- */
+
+static uint64_t ieee_unpack_sig(uint64_t abs_bits, int mant_bits, int exp_bias,
+                                int *exp_out) {
+  uint64_t implicit_bit = 1ULL << mant_bits;
+  uint64_t mant_mask = implicit_bit - 1ULL;
+  int exp = (int)(abs_bits >> mant_bits);
+  uint64_t sig = abs_bits & mant_mask;
+  if (exp == 0) {
+    exp = 1;
+    while ((sig & implicit_bit) == 0ULL) {
+      sig <<= 1;
+      --exp;
+    }
+  } else {
+    sig |= implicit_bit;
+  }
+  *exp_out = exp - exp_bias;
+  return sig;
+}
+
 /* ---------- IEEE-754 single-rounding fmaf & fma ---------- */
 
 typedef struct {
@@ -190,170 +211,26 @@ static int u128_cmp(u128_t a, u128_t b) {
   return 0;
 }
 
-static float fmaf_round(uint32_t sign, int exp, u128_t v, int sticky) {
-  /* MSB of v is at bit 125 (bit 61 of v.hi). */
-  if (exp > 127)
-    return u32_to_f32(sign | 0x7F800000u);
-  if (exp < -126) {
-    int shift = -126 - exp;
-    if (shift > 25)
-      return u32_to_f32(sign);
-    sticky |= u128_shr_sticky(&v, shift);
-    uint32_t mant = (uint32_t)(v.hi >> 38);
-    uint32_t guard = (uint32_t)((v.hi >> 37) & 1ULL);
-    int st = sticky || ((v.hi & ((1ULL << 37) - 1ULL)) != 0ULL) || (v.lo != 0ULL);
-    if (guard && (st || (mant & 1u)))
-      ++mant;
-    if (mant >= 0x00800000u)
-      return u32_to_f32(sign | 0x00800000u);
-    return u32_to_f32(sign | mant);
-  }
-  uint32_t mant = (uint32_t)(v.hi >> 38);
-  uint32_t guard = (uint32_t)((v.hi >> 37) & 1ULL);
-  int st = sticky || ((v.hi & ((1ULL << 37) - 1ULL)) != 0ULL) || (v.lo != 0ULL);
-  if (guard && (st || (mant & 1u))) {
-    ++mant;
-    if (mant >= 0x01000000u) {
-      mant >>= 1;
-      ++exp;
-      if (exp > 127)
-        return u32_to_f32(sign | 0x7F800000u);
-    }
-  }
-  return u32_to_f32(sign | ((uint32_t)(exp + 127) << 23) | (mant & 0x007FFFFFu));
+static uint64_t u128_top(u128_t v) { return v.hi; }
+
+static int u128_low_nonzero(u128_t v) { return v.lo != 0ULL; }
+
+static u128_t u128_from_sig(uint64_t sig) {
+  /* Shift 24-bit significand so bit 23 lands at bit 125 (bit 61 of hi). */
+  u128_t v = {sig << 38, 0ULL};
+  return v;
 }
 
-float fmaf(float x, float y, float z) {
-  uint32_t ux = f32_to_u32(x);
-  uint32_t uy = f32_to_u32(y);
-  uint32_t uz = f32_to_u32(z);
-  uint32_t sx = ux & 0x80000000u;
-  uint32_t sy = uy & 0x80000000u;
-  uint32_t sz = uz & 0x80000000u;
-  uint32_t ax = ux & 0x7FFFFFFFu;
-  uint32_t ay = uy & 0x7FFFFFFFu;
-  uint32_t az = uz & 0x7FFFFFFFu;
-  uint32_t sp = sx ^ sy;
-
-  if (ax > 0x7F800000u || ay > 0x7F800000u || az > 0x7F800000u)
-    return NAN;
-  if (ax == 0x7F800000u || ay == 0x7F800000u) {
-    if (ax == 0u || ay == 0u)
-      return NAN;
-    if (az == 0x7F800000u && sp != sz)
-      return NAN;
-    return u32_to_f32(sp | 0x7F800000u);
-  }
-  if (az == 0x7F800000u)
-    return z;
-  if (ax == 0u || ay == 0u) {
-    if (az == 0u)
-      return u32_to_f32(sp & sz);
-    return z;
-  }
-
-  int ex = (int)(ax >> 23) - 127;
-  uint32_t mx = ax & 0x007FFFFFu;
-  if (ex == -127) {
-    ex = -126;
-    while ((mx & 0x00800000u) == 0u) {
-      mx <<= 1;
-      --ex;
-    }
-  } else {
-    mx |= 0x00800000u;
-  }
-
-  int ey = (int)(ay >> 23) - 127;
-  uint32_t my = ay & 0x007FFFFFu;
-  if (ey == -127) {
-    ey = -126;
-    while ((my & 0x00800000u) == 0u) {
-      my <<= 1;
-      --ey;
-    }
-  } else {
-    my |= 0x00800000u;
-  }
-
-  uint64_t prod = (uint64_t)mx * (uint64_t)my;
-  int ep = ex + ey;
+static u128_t u128_mul_sig(uint64_t mx, uint64_t my, int *ep) {
+  uint64_t prod = mx * my;
   if (prod & (1ULL << 47)) {
-    ++ep;
+    ++(*ep);
   } else {
     prod <<= 1;
   }
   /* Place product MSB (bit 47) at bit 125 (bit 61 of hi). */
   u128_t vp = {prod << 14, 0ULL};
-
-  if (az == 0u)
-    return fmaf_round(sp, ep, vp, 0);
-
-  int ez = (int)(az >> 23) - 127;
-  uint32_t mz = az & 0x007FFFFFu;
-  if (ez == -127) {
-    ez = -126;
-    while ((mz & 0x00800000u) == 0u) {
-      mz <<= 1;
-      --ez;
-    }
-  } else {
-    mz |= 0x00800000u;
-  }
-  u128_t vz = {(uint64_t)mz << 38, 0ULL};
-
-  int er;
-  int sticky = 0;
-  if (ep >= ez) {
-    er = ep;
-    sticky = u128_shr_sticky(&vz, ep - ez);
-  } else {
-    er = ez;
-    sticky = u128_shr_sticky(&vp, ez - ep);
-  }
-
-  uint32_t sr;
-  u128_t vr;
-  if (sp == sz) {
-    sr = sp;
-    vr = vp;
-    u128_add(&vr, vz);
-    if (vr.hi & (1ULL << 62)) {
-      sticky |= u128_shr_sticky(&vr, 1);
-      ++er;
-    }
-  } else {
-    int cmp = u128_cmp(vp, vz);
-    if (cmp == 0 && sticky == 0)
-      return 0.0f;
-    if (cmp > 0 || (cmp == 0 && ep < ez)) {
-      /* vp > vz (or equal truncated bits with vp having the sticky tail when ez > ep? No:
-       * if cmp == 0 and sticky != 0, whichever was NOT shifted is strictly smaller if sticky belongs to the shifted one). */
-      if (ep >= ez) {
-        /* vz was shifted and has sticky -> vp - (vz + eps) */
-        sr = sp;
-        vr = vp;
-        u128_sub(&vr, vz, sticky);
-      } else {
-        /* vp was shifted and has sticky -> (vp + eps) - vz -> impossible if cmp == 0?
-         * Wait: if ez > ep, vz has bit 61 set and vp was shifted right by >= 1, so vp < vz always! */
-        sr = sp;
-        vr = vp;
-        u128_sub(&vr, vz, 0);
-      }
-    } else {
-      /* vz > vp */
-      sr = sz;
-      vr = vz;
-      int sub_sticky = (ez > ep) ? sticky : 0;
-      u128_sub(&vr, vp, sub_sticky);
-    }
-    while ((vr.hi & (1ULL << 61)) == 0ULL) {
-      u128_shl1(&vr);
-      --er;
-    }
-  }
-  return fmaf_round(sr, er, vr, sticky);
+  return vp;
 }
 
 typedef struct {
@@ -454,98 +331,22 @@ static int u192_cmp(u192_t a, u192_t b) {
   return 0;
 }
 
-static double fma_round(uint64_t sign, int exp, u192_t v, int sticky) {
-  /* MSB of v is at bit 190 (bit 62 of v.w2). */
-  if (exp > 1023)
-    return u64_to_f64(sign | 0x7FF0000000000000ULL);
-  if (exp < -1022) {
-    int shift = -1022 - exp;
-    if (shift > 54)
-      return u64_to_f64(sign);
-    sticky |= u192_shr_sticky(&v, shift);
-    uint64_t mant = v.w2 >> 10;
-    uint64_t guard = (v.w2 >> 9) & 1ULL;
-    int st = sticky || ((v.w2 & 0x1FFULL) != 0ULL) || (v.w1 != 0ULL) || (v.w0 != 0ULL);
-    if (guard && (st || (mant & 1ULL)))
-      ++mant;
-    if (mant >= 0x0010000000000000ULL)
-      return u64_to_f64(sign | 0x0010000000000000ULL);
-    return u64_to_f64(sign | mant);
-  }
-  uint64_t mant = v.w2 >> 10;
-  uint64_t guard = (v.w2 >> 9) & 1ULL;
-  int st = sticky || ((v.w2 & 0x1FFULL) != 0ULL) || (v.w1 != 0ULL) || (v.w0 != 0ULL);
-  if (guard && (st || (mant & 1ULL))) {
-    ++mant;
-    if (mant >= 0x0020000000000000ULL) {
-      mant >>= 1;
-      ++exp;
-      if (exp > 1023)
-        return u64_to_f64(sign | 0x7FF0000000000000ULL);
-    }
-  }
-  return u64_to_f64(sign | ((uint64_t)(exp + 1023) << 52) | (mant & 0x000FFFFFFFFFFFFFULL));
+static uint64_t u192_top(u192_t v) { return v.w2; }
+
+static int u192_low_nonzero(u192_t v) { return v.w1 != 0ULL || v.w0 != 0ULL; }
+
+static u192_t u192_from_sig(uint64_t sig) {
+  /* Shift 53-bit significand so bit 52 lands at bit 190 (bit 62 of w2). */
+  u192_t v = {sig << 10, 0ULL, 0ULL};
+  return v;
 }
 
-double fma(double x, double y, double z) {
-  uint64_t ux = f64_to_u64(x);
-  uint64_t uy = f64_to_u64(y);
-  uint64_t uz = f64_to_u64(z);
-  uint64_t sx = ux & 0x8000000000000000ULL;
-  uint64_t sy = uy & 0x8000000000000000ULL;
-  uint64_t sz = uz & 0x8000000000000000ULL;
-  uint64_t ax = ux & 0x7FFFFFFFFFFFFFFFULL;
-  uint64_t ay = uy & 0x7FFFFFFFFFFFFFFFULL;
-  uint64_t az = uz & 0x7FFFFFFFFFFFFFFFULL;
-  uint64_t sp = sx ^ sy;
-
-  if (ax > 0x7FF0000000000000ULL || ay > 0x7FF0000000000000ULL || az > 0x7FF0000000000000ULL)
-    return (double)NAN;
-  if (ax == 0x7FF0000000000000ULL || ay == 0x7FF0000000000000ULL) {
-    if (ax == 0ULL || ay == 0ULL)
-      return (double)NAN;
-    if (az == 0x7FF0000000000000ULL && sp != sz)
-      return (double)NAN;
-    return u64_to_f64(sp | 0x7FF0000000000000ULL);
-  }
-  if (az == 0x7FF0000000000000ULL)
-    return z;
-  if (ax == 0ULL || ay == 0ULL) {
-    if (az == 0ULL)
-      return u64_to_f64(sp & sz);
-    return z;
-  }
-
-  int ex = (int)(ax >> 52) - 1023;
-  uint64_t mx = ax & 0x000FFFFFFFFFFFFFULL;
-  if (ex == -1023) {
-    ex = -1022;
-    while ((mx & 0x0010000000000000ULL) == 0ULL) {
-      mx <<= 1;
-      --ex;
-    }
-  } else {
-    mx |= 0x0010000000000000ULL;
-  }
-
-  int ey = (int)(ay >> 52) - 1023;
-  uint64_t my = ay & 0x000FFFFFFFFFFFFFULL;
-  if (ey == -1023) {
-    ey = -1022;
-    while ((my & 0x0010000000000000ULL) == 0ULL) {
-      my <<= 1;
-      --ey;
-    }
-  } else {
-    my |= 0x0010000000000000ULL;
-  }
-
+static u192_t u192_mul_sig(uint64_t mx, uint64_t my, int *ep) {
   uint64_t phi, plo;
   mul64x64(mx, my, &phi, &plo);
   /* Product has bit 105 (bit 41 of phi) or bit 104 (bit 40 of phi) set. */
-  int ep = ex + ey;
   if (phi & (1ULL << 41)) {
-    ++ep;
+    ++(*ep);
   } else {
     phi = (phi << 1) | (plo >> 63);
     plo <<= 1;
@@ -553,195 +354,203 @@ double fma(double x, double y, double z) {
   /* Shift left by 85 so bit 105 lands at bit 190 (bit 62 of w2):
    * w2 = (phi << 21) | (plo >> 43), w1 = plo << 21, w0 = 0. */
   u192_t vp = {(phi << 21) | (plo >> 43), plo << 21, 0ULL};
-
-  if (az == 0ULL)
-    return fma_round(sp, ep, vp, 0);
-
-  int ez = (int)(az >> 52) - 1023;
-  uint64_t mz = az & 0x000FFFFFFFFFFFFFULL;
-  if (ez == -1023) {
-    ez = -1022;
-    while ((mz & 0x0010000000000000ULL) == 0ULL) {
-      mz <<= 1;
-      --ez;
-    }
-  } else {
-    mz |= 0x0010000000000000ULL;
-  }
-  /* Shift mz left by 138 so bit 52 lands at bit 190 (bit 62 of w2). */
-  u192_t vz = {mz << 10, 0ULL, 0ULL};
-
-  int er;
-  int sticky = 0;
-  if (ep >= ez) {
-    er = ep;
-    sticky = u192_shr_sticky(&vz, ep - ez);
-  } else {
-    er = ez;
-    sticky = u192_shr_sticky(&vp, ez - ep);
-  }
-
-  uint64_t sr;
-  u192_t vr;
-  if (sp == sz) {
-    sr = sp;
-    vr = vp;
-    u192_add(&vr, vz);
-    if (vr.w2 & (1ULL << 63)) {
-      sticky |= u192_shr_sticky(&vr, 1);
-      ++er;
-    }
-  } else {
-    int cmp = u192_cmp(vp, vz);
-    if (cmp == 0 && sticky == 0)
-      return 0.0;
-    if (cmp > 0) {
-      sr = sp;
-      vr = vp;
-      int sub_sticky = (ep >= ez) ? sticky : 0;
-      u192_sub(&vr, vz, sub_sticky);
-    } else {
-      sr = sz;
-      vr = vz;
-      int sub_sticky = (ez > ep) ? sticky : 0;
-      u192_sub(&vr, vp, sub_sticky);
-    }
-    while ((vr.w2 & (1ULL << 62)) == 0ULL) {
-      u192_shl1(&vr);
-      --er;
-    }
-  }
-  return fma_round(sr, er, vr, sticky);
+  return vp;
 }
 
-double fmod(double x, double y) {
-  uint64_t ux = f64_to_u64(x);
-  uint64_t uy = f64_to_u64(y);
-  uint64_t sx = ux & 0x8000000000000000ULL;
-  uint64_t ax = ux & 0x7FFFFFFFFFFFFFFFULL;
-  uint64_t ay = uy & 0x7FFFFFFFFFFFFFFFULL;
+#define DEFINE_IEEE_FMA(NAME, ROUND_NAME, FLOAT_T, UINT_T, TO_BITS, FROM_BITS, \
+                        WIDE_T, WIDEPFX, MANT_BITS, EXP_BIAS, MSB_BIT,         \
+                        SIGN_BIT, ABS_MASK, INF_BITS)                          \
+  static FLOAT_T ROUND_NAME(UINT_T sign, int exp, WIDE_T v, int sticky) {      \
+    const int exp_min = 1 - (EXP_BIAS);                                        \
+    const int top_mant_shift = (MSB_BIT) - (MANT_BITS);                        \
+    const int top_guard_shift = top_mant_shift - 1;                            \
+    const UINT_T implicit_bit = (UINT_T)1 << (MANT_BITS);                      \
+    const UINT_T mant_mask = implicit_bit - (UINT_T)1;                         \
+    if (exp > (EXP_BIAS))                                                      \
+      return FROM_BITS(sign | (INF_BITS));                                     \
+    int is_subnormal = 0;                                                      \
+    if (exp < exp_min) {                                                       \
+      int shift = exp_min - exp;                                               \
+      if (shift > (MANT_BITS) + 2)                                             \
+        return FROM_BITS(sign);                                                \
+      sticky |= WIDEPFX##_shr_sticky(&v, shift);                               \
+      is_subnormal = 1;                                                        \
+    }                                                                          \
+    uint64_t top = WIDEPFX##_top(v);                                           \
+    UINT_T mant = (UINT_T)(top >> top_mant_shift);                             \
+    UINT_T guard = (UINT_T)((top >> top_guard_shift) & 1ULL);                  \
+    int st = sticky ||                                                         \
+             ((top & ((1ULL << top_guard_shift) - 1ULL)) != 0ULL) ||           \
+             WIDEPFX##_low_nonzero(v);                                         \
+    if (guard && (st || (mant & (UINT_T)1)))                                   \
+      ++mant;                                                                  \
+    if (is_subnormal) {                                                        \
+      if (mant >= implicit_bit)                                                \
+        return FROM_BITS(sign | implicit_bit);                                 \
+      return FROM_BITS(sign | mant);                                           \
+    }                                                                          \
+    if (mant >= (implicit_bit << 1)) {                                         \
+      mant >>= 1;                                                              \
+      ++exp;                                                                   \
+      if (exp > (EXP_BIAS))                                                    \
+        return FROM_BITS(sign | (INF_BITS));                                   \
+    }                                                                          \
+    return FROM_BITS(sign | ((UINT_T)(exp + (EXP_BIAS)) << (MANT_BITS)) |      \
+                     (mant & mant_mask));                                      \
+  }                                                                            \
+                                                                               \
+  FLOAT_T NAME(FLOAT_T x, FLOAT_T y, FLOAT_T z) {                              \
+    UINT_T ux = TO_BITS(x);                                                    \
+    UINT_T uy = TO_BITS(y);                                                    \
+    UINT_T uz = TO_BITS(z);                                                    \
+    UINT_T sx = ux & (SIGN_BIT);                                               \
+    UINT_T sy = uy & (SIGN_BIT);                                               \
+    UINT_T sz = uz & (SIGN_BIT);                                               \
+    UINT_T ax = ux & (ABS_MASK);                                               \
+    UINT_T ay = uy & (ABS_MASK);                                               \
+    UINT_T az = uz & (ABS_MASK);                                               \
+    UINT_T sp = sx ^ sy;                                                       \
+                                                                               \
+    if (ax > (INF_BITS) || ay > (INF_BITS) || az > (INF_BITS))                 \
+      return (FLOAT_T)NAN;                                                     \
+    if (ax == (INF_BITS) || ay == (INF_BITS)) {                                \
+      if (ax == (UINT_T)0 || ay == (UINT_T)0)                                  \
+        return (FLOAT_T)NAN;                                                   \
+      if (az == (INF_BITS) && sp != sz)                                        \
+        return (FLOAT_T)NAN;                                                   \
+      return FROM_BITS(sp | (INF_BITS));                                       \
+    }                                                                          \
+    if (az == (INF_BITS))                                                      \
+      return z;                                                                \
+    if (ax == (UINT_T)0 || ay == (UINT_T)0) {                                  \
+      if (az == (UINT_T)0)                                                     \
+        return FROM_BITS(sp & sz);                                             \
+      return z;                                                                \
+    }                                                                          \
+                                                                               \
+    int ex, ey;                                                                \
+    uint64_t mx = ieee_unpack_sig((uint64_t)ax, (MANT_BITS), (EXP_BIAS), &ex); \
+    uint64_t my = ieee_unpack_sig((uint64_t)ay, (MANT_BITS), (EXP_BIAS), &ey); \
+    int ep = ex + ey;                                                          \
+    WIDE_T vp = WIDEPFX##_mul_sig(mx, my, &ep);                                \
+                                                                               \
+    if (az == (UINT_T)0)                                                       \
+      return ROUND_NAME(sp, ep, vp, 0);                                        \
+                                                                               \
+    int ez;                                                                    \
+    uint64_t mz = ieee_unpack_sig((uint64_t)az, (MANT_BITS), (EXP_BIAS), &ez); \
+    WIDE_T vz = WIDEPFX##_from_sig(mz);                                        \
+                                                                               \
+    int er;                                                                    \
+    int sticky = 0;                                                            \
+    if (ep >= ez) {                                                            \
+      er = ep;                                                                 \
+      sticky = WIDEPFX##_shr_sticky(&vz, ep - ez);                             \
+    } else {                                                                   \
+      er = ez;                                                                 \
+      sticky = WIDEPFX##_shr_sticky(&vp, ez - ep);                             \
+    }                                                                          \
+                                                                               \
+    UINT_T sr;                                                                 \
+    WIDE_T vr;                                                                 \
+    if (sp == sz) {                                                            \
+      sr = sp;                                                                 \
+      vr = vp;                                                                 \
+      WIDEPFX##_add(&vr, vz);                                                  \
+      if (WIDEPFX##_top(vr) & (1ULL << ((MSB_BIT) + 1))) {                     \
+        sticky |= WIDEPFX##_shr_sticky(&vr, 1);                                \
+        ++er;                                                                  \
+      }                                                                        \
+    } else {                                                                   \
+      int cmp = WIDEPFX##_cmp(vp, vz);                                         \
+      if (cmp == 0 && sticky == 0)                                             \
+        return (FLOAT_T)0;                                                     \
+      if (cmp > 0) {                                                           \
+        sr = sp;                                                               \
+        vr = vp;                                                               \
+        int sub_sticky = (ep >= ez) ? sticky : 0;                              \
+        WIDEPFX##_sub(&vr, vz, sub_sticky);                                    \
+      } else {                                                                 \
+        sr = sz;                                                               \
+        vr = vz;                                                               \
+        int sub_sticky = (ez > ep) ? sticky : 0;                               \
+        WIDEPFX##_sub(&vr, vp, sub_sticky);                                    \
+      }                                                                        \
+      while ((WIDEPFX##_top(vr) & (1ULL << (MSB_BIT))) == 0ULL) {              \
+        WIDEPFX##_shl1(&vr);                                                   \
+        --er;                                                                  \
+      }                                                                        \
+    }                                                                          \
+    return ROUND_NAME(sr, er, vr, sticky);                                     \
+  }
 
-  if (ay == 0ULL || ax >= 0x7FF0000000000000ULL || ay > 0x7FF0000000000000ULL)
-    return (double)NAN;
+DEFINE_IEEE_FMA(fmaf, fmaf_round, float, uint32_t, f32_to_u32, u32_to_f32,
+                u128_t, u128, 23, 127, 61, 0x80000000u, 0x7FFFFFFFu,
+                0x7F800000u)
+
+DEFINE_IEEE_FMA(fma, fma_round, double, uint64_t, f64_to_u64, u64_to_f64,
+                u192_t, u192, 52, 1023, 62, 0x8000000000000000ULL,
+                0x7FFFFFFFFFFFFFFFULL, 0x7FF0000000000000ULL)
+
+#undef DEFINE_IEEE_FMA
+
+static uint64_t ieee_fmod_bits(uint64_t ux, uint64_t uy, int mant_bits,
+                               int exp_bits, uint64_t nan_bits) {
+  uint64_t implicit_bit = 1ULL << mant_bits;
+  uint64_t mant_mask = implicit_bit - 1ULL;
+  uint64_t inf_bits = ((1ULL << exp_bits) - 1ULL) << mant_bits;
+  uint64_t sign_bit = 1ULL << (mant_bits + exp_bits);
+  uint64_t abs_mask = sign_bit - 1ULL;
+
+  uint64_t sx = ux & sign_bit;
+  uint64_t ax = ux & abs_mask;
+  uint64_t ay = uy & abs_mask;
+
+  if (ay == 0ULL || ax >= inf_bits || ay > inf_bits)
+    return nan_bits;
   if (ax <= ay) {
     if (ax == ay)
-      return u64_to_f64(sx);
-    return x;
+      return sx;
+    return ux;
   }
 
-  int ex = (int)(ax >> 52);
-  uint64_t ix;
-  if (ex == 0) {
-    ex = 1;
-    ix = ax;
-    while ((ix & 0x0010000000000000ULL) == 0ULL) {
-      ix <<= 1;
-      --ex;
-    }
-  } else {
-    ix = (ax & 0x000FFFFFFFFFFFFFULL) | 0x0010000000000000ULL;
-  }
-
-  int ey = (int)(ay >> 52);
-  uint64_t iy;
-  if (ey == 0) {
-    ey = 1;
-    iy = ay;
-    while ((iy & 0x0010000000000000ULL) == 0ULL) {
-      iy <<= 1;
-      --ey;
-    }
-  } else {
-    iy = (ay & 0x000FFFFFFFFFFFFFULL) | 0x0010000000000000ULL;
-  }
+  int ex, ey;
+  uint64_t ix = ieee_unpack_sig(ax, mant_bits, 0, &ex);
+  uint64_t iy = ieee_unpack_sig(ay, mant_bits, 0, &ey);
 
   int n = ex - ey;
   while (n > 0) {
     if (ix >= iy)
       ix -= iy;
     if (ix == 0ULL)
-      return u64_to_f64(sx);
+      return sx;
     ix <<= 1;
     --n;
   }
   if (ix >= iy)
     ix -= iy;
   if (ix == 0ULL)
-    return u64_to_f64(sx);
+    return sx;
 
-  while ((ix & 0x0010000000000000ULL) == 0ULL) {
+  while ((ix & implicit_bit) == 0ULL) {
     ix <<= 1;
     --ey;
   }
   if (ey >= 1)
-    return u64_to_f64(sx | ((uint64_t)ey << 52) | (ix & 0x000FFFFFFFFFFFFFULL));
+    return sx | ((uint64_t)ey << mant_bits) | (ix & mant_mask);
   ix >>= (1 - ey);
-  return u64_to_f64(sx | ix);
+  return sx | ix;
+}
+
+double fmod(double x, double y) {
+  return u64_to_f64(
+      ieee_fmod_bits(f64_to_u64(x), f64_to_u64(y), 52, 11, f64_to_u64((double)NAN)));
 }
 
 float fmodf(float x, float y) {
-  uint32_t ux = f32_to_u32(x);
-  uint32_t uy = f32_to_u32(y);
-  uint32_t sx = ux & 0x80000000u;
-  uint32_t ax = ux & 0x7FFFFFFFu;
-  uint32_t ay = uy & 0x7FFFFFFFu;
-
-  if (ay == 0u || ax >= 0x7F800000u || ay > 0x7F800000u)
-    return NAN;
-  if (ax <= ay) {
-    if (ax == ay)
-      return u32_to_f32(sx);
-    return x;
-  }
-
-  int ex = (int)(ax >> 23);
-  uint32_t ix;
-  if (ex == 0) {
-    ex = 1;
-    ix = ax;
-    while ((ix & 0x00800000u) == 0u) {
-      ix <<= 1;
-      --ex;
-    }
-  } else {
-    ix = (ax & 0x007FFFFFu) | 0x00800000u;
-  }
-
-  int ey = (int)(ay >> 23);
-  uint32_t iy;
-  if (ey == 0) {
-    ey = 1;
-    iy = ay;
-    while ((iy & 0x00800000u) == 0u) {
-      iy <<= 1;
-      --ey;
-    }
-  } else {
-    iy = (ay & 0x007FFFFFu) | 0x00800000u;
-  }
-
-  int n = ex - ey;
-  while (n > 0) {
-    if (ix >= iy)
-      ix -= iy;
-    if (ix == 0u)
-      return u32_to_f32(sx);
-    ix <<= 1;
-    --n;
-  }
-  if (ix >= iy)
-    ix -= iy;
-  if (ix == 0u)
-    return u32_to_f32(sx);
-
-  while ((ix & 0x00800000u) == 0u) {
-    ix <<= 1;
-    --ey;
-  }
-  if (ey >= 1)
-    return u32_to_f32(sx | ((uint32_t)ey << 23) | (ix & 0x007FFFFFu));
-  ix >>= (1 - ey);
-  return u32_to_f32(sx | ix);
+  return u32_to_f32((uint32_t)ieee_fmod_bits(
+      (uint64_t)f32_to_u32(x), (uint64_t)f32_to_u32(y), 23, 8,
+      (uint64_t)f32_to_u32(NAN)));
 }
 
 double ldexp(double x, int exp) {
