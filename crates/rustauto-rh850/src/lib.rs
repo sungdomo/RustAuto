@@ -14,11 +14,14 @@
 pub mod bringup;
 pub mod clock;
 pub mod ecm;
+pub mod exception;
 pub mod intc;
 pub mod mpu;
 pub mod smp;
 pub mod uart;
 pub mod watchdog;
+
+pub use exception::{ExceptionInfo, ExceptionVector};
 
 /// `PSW.ID` (bit 5): EI-level interrupt disable flag (`1` = disabled, `0` = enabled).
 pub const PSW_ID_MASK: u32 = 1 << 5;

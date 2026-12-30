@@ -16,7 +16,10 @@ pub mod mpu;
 pub mod mtu;
 pub mod smp;
 pub mod smu;
+pub mod trap;
 pub mod watchdog;
+
+pub use trap::{TrapClass, TrapInfo};
 
 /// Named Core Special Function Register (CSFR) offsets for `mfcr` / `mtcr` / `mfdcr` / `mtdcr`.
 pub mod csfr {
@@ -56,19 +59,29 @@ pub mod csfr {
     /// Temporal Protection / Timer Control Register (`0xFE6C`).
     pub const TCCON: u16 = 0xFE6C;
 
-    // Cache control registers (TC1.6.2 / TC1.8)
+    // Cache & memory fault/trap registers (TC1.6.2 / TC1.8)
     /// Data Memory Control Register 2 (`0x9000`, read-only cache/scratchpad sizes).
     pub const DCON2: u16 = 0x9000;
     /// Data Memory Control Register 1 (`0x9008`).
     pub const DCON1: u16 = 0x9008;
+    /// Data Synchronous Trap Register (`0x9010`).
+    pub const DSTR: u16 = 0x9010;
+    /// Data Asynchronous Trap Register (`0x9018`).
+    pub const DATR: u16 = 0x9018;
+    /// Data Error Address Register (`0x901C`).
+    pub const DEADD: u16 = 0x901C;
     /// Data Memory Control Register 0 (`0x9040`, `DCBYP` in bit 1).
     pub const DCON0: u16 = 0x9040;
+    /// Program Synchronous Trap Register (`0x9200`).
+    pub const PSTR: u16 = 0x9200;
     /// Program Memory Control Register 1 (`0x9204`, `PCINV` in bit 0, `PBINV` in bit 1).
     pub const PCON1: u16 = 0x9204;
     /// Program Memory Control Register 2 (`0x9208`, read-only cache/scratchpad sizes).
     pub const PCON2: u16 = 0x9208;
     /// Program Memory Control Register 0 (`0x920C`, `PCBYP` in bit 1).
     pub const PCON0: u16 = 0x920C;
+    /// Program Integrity Error Address Register (`0x9210`).
+    pub const PIEAR: u16 = 0x9210;
 
     // Memory Protection Unit (MPU) Data Protection Range registers (DPR0..DPR17)
     /// Data Protection Range 0 Lower Bound (`0xC000`).

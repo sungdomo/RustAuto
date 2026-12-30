@@ -98,8 +98,35 @@ _trap_class7_nmi:
 
 	.p2align 1
 _default_trap_handler:
+	/* Capture TrapInfo (44 B) into _rustauto_last_trap using upper-context
+	 * registers only (zero svlcx/call/stack allocations; safe on Class 3 FCD/FCU).
+	 */
+	movh d12, hi:_rustauto_last_trap
+	addi d12, d12, lo:_rustauto_last_trap
+	mov.a a12, d12
+	st.w [a12]0, d14		/* trap_class */
+	st.w [a12]4, d15		/* tin */
+	mov.d d12, a11
+	st.w [a12]8, d12		/* return_addr (a11) */
+	mfcr d12, 0xFE00
+	st.w [a12]12, d12		/* pcxi */
+	mfcr d12, 0xFE04
+	st.w [a12]16, d12		/* psw */
+	mfcr d12, 0x9010
+	st.w [a12]20, d12		/* dstr */
+	mfcr d12, 0x901C
+	st.w [a12]24, d12		/* deadd */
+	mfcr d12, 0x9018
+	st.w [a12]28, d12		/* datr */
+	mfcr d12, 0x9200
+	st.w [a12]32, d12		/* pstr */
+	mfcr d12, 0x9210
+	st.w [a12]36, d12		/* piear */
+	mfcr d12, 0xFE1C
+	st.w [a12]40, d12		/* core_id */
+.L_default_trap_halt:
 	debug
-	j _default_trap_handler
+	j .L_default_trap_halt
 
 .ifdef TRICORE_TC18
 	.section .hvtab_tc0,"ax",@progbits
@@ -182,6 +209,38 @@ _hv_trap_class7:
 
 	.p2align 1
 _default_hv_trap_handler:
+	/* Capture TrapInfo (44 B) into _rustauto_last_trap without CSA allocation. */
+	movh d12, hi:_rustauto_last_trap
+	addi d12, d12, lo:_rustauto_last_trap
+	mov.a a12, d12
+	st.w [a12]0, d14		/* trap_class */
+	st.w [a12]4, d15		/* tin */
+	mov.d d12, a11
+	st.w [a12]8, d12		/* return_addr (a11) */
+	mfcr d12, 0xFE00
+	st.w [a12]12, d12		/* pcxi */
+	mfcr d12, 0xFE04
+	st.w [a12]16, d12		/* psw */
+	mfcr d12, 0x9010
+	st.w [a12]20, d12		/* dstr */
+	mfcr d12, 0x901C
+	st.w [a12]24, d12		/* deadd */
+	mfcr d12, 0x9018
+	st.w [a12]28, d12		/* datr */
+	mfcr d12, 0x9200
+	st.w [a12]32, d12		/* pstr */
+	mfcr d12, 0x9210
+	st.w [a12]36, d12		/* piear */
+	mfcr d12, 0xFE1C
+	st.w [a12]40, d12		/* core_id */
+.L_default_hv_trap_halt:
 	debug
-	j _default_hv_trap_handler
+	j .L_default_hv_trap_halt
 .endif
+
+	/* Weak 44-byte diagnostic record matching rustauto_tricore::TrapInfo. */
+	.section .bss._rustauto_last_trap,"aw",@nobits
+	.weak _rustauto_last_trap
+	.p2align 2
+_rustauto_last_trap:
+	.space 44

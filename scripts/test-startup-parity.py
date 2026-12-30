@@ -902,18 +902,52 @@ def verify_static_contracts(root: Path) -> None:
         ".ifdef TRICORE_TC18",
     ):
         assert req in tc_trap_txt, f"bsp/common/tricore_traptab.inc missing: {req}"
-    for def_sym in ("_default_trap_handler", "_default_hv_trap_handler"):
+    for def_sym, halt_lbl in (
+        ("_default_trap_handler", ".L_default_trap_halt"),
+        ("_default_hv_trap_handler", ".L_default_hv_trap_halt"),
+    ):
         assert re.search(rf"^\s*\.weak\s+{re.escape(def_sym)}\b", tc_trap_txt, re.M), (
             f"tricore_traptab.inc: {def_sym} must be .weak"
         )
         assert not re.search(rf"^\s*\.globl\s+{re.escape(def_sym)}\b", tc_trap_txt, re.M), (
             f"tricore_traptab.inc: {def_sym} must not be .globl"
         )
-        assert re.search(
-            rf"^{re.escape(def_sym)}:\s*\n\s*debug\s*\n\s*j\s+{re.escape(def_sym)}\b",
+        body_m = re.search(
+            rf"^{re.escape(def_sym)}:\s*\n(.*?)^{re.escape(halt_lbl)}:\s*\n\s*debug\s*\n\s*j\s+{re.escape(halt_lbl)}\b",
             tc_trap_txt,
-            re.M,
-        ), f"tricore_traptab.inc: {def_sym} must emit debug before j {def_sym}"
+            re.M | re.S,
+        )
+        assert body_m is not None, (
+            f"tricore_traptab.inc: {def_sym} must capture diagnostic registers and emit debug before j {halt_lbl}"
+        )
+        body = body_m.group(1)
+        for req_cap in (
+            "hi:_rustauto_last_trap",
+            "lo:_rustauto_last_trap",
+            "st.w [a12]0, d14",
+            "st.w [a12]4, d15",
+            "mov.d d12, a11",
+            "mfcr d12, 0xFE00",
+            "mfcr d12, 0xFE04",
+            "mfcr d12, 0x9010",
+            "mfcr d12, 0x901C",
+            "mfcr d12, 0x9018",
+            "mfcr d12, 0x9200",
+            "mfcr d12, 0x9210",
+            "mfcr d12, 0xFE1C",
+        ):
+            assert req_cap in body, (
+                f"tricore_traptab.inc: {def_sym} missing capture instruction `{req_cap}`"
+            )
+        assert not re.search(r"^\s*(?:svlcx|call)\b", body, re.M), (
+            f"tricore_traptab.inc: {def_sym} must not allocate CSA frames (svlcx/call)"
+        )
+    assert re.search(r"^\s*\.weak\s+_rustauto_last_trap\b", tc_trap_txt, re.M), (
+        "tricore_traptab.inc: missing .weak _rustauto_last_trap reservation"
+    )
+    assert ".space 44" in tc_trap_txt, (
+        "tricore_traptab.inc: _rustauto_last_trap must reserve 44 bytes"
+    )
     for handlers, default_target in (
         (TRICORE_TRAP_HANDLERS, "_default_trap_handler"),
         (TRICORE_HV_TRAP_HANDLERS, "_default_hv_trap_handler"),
@@ -1109,11 +1143,36 @@ def verify_static_contracts(root: Path) -> None:
         "_eiint_ch\\ch\\()_handler",
     ):
         assert req in rh_inc_txt, f"bsp/common/rh850_vectors.inc missing: {req}"
-    assert re.search(
-        r"^_default_exception_handler:\s*\n\s*halt\s*\n\s*jr\s+_default_exception_handler\b",
+    rh_def_m = re.search(
+        r"^_default_exception_handler:\s*\n(.*?)^\.L_default_exception_halt:\s*\n\s*halt\s*\n\s*jr\s+\.L_default_exception_halt\b",
         rh_inc_txt,
-        re.M,
-    ), "rh850_vectors.inc: _default_exception_handler must keep a safe halt loop"
+        re.M | re.S,
+    )
+    assert rh_def_m is not None, (
+        "rh850_vectors.inc: _default_exception_handler must capture diagnostic registers and keep a safe halt loop"
+    )
+    rh_def_body = rh_def_m.group(1)
+    for req_cap in (
+        "_rustauto_last_exception",
+        "st.w r10, 0[r11]",
+        "stsr 14, r12, 0",
+        "stsr 13, r12, 0",
+        "stsr 2, r12, 0",
+        "stsr 0, r12, 0",
+        "stsr 5, r12, 0",
+        "stsr 6, r12, 2",
+        "stsr 8, r12, 2",
+        "stsr 0, r12, 2",
+    ):
+        assert req_cap in rh_def_body, (
+            f"rh850_vectors.inc: _default_exception_handler missing capture instruction `{req_cap}`"
+        )
+    assert re.search(r"^\s*\.weak\s+_rustauto_last_exception\b", rh_inc_txt, re.M), (
+        "rh850_vectors.inc: missing .weak _rustauto_last_exception reservation"
+    )
+    assert ".space 36" in rh_inc_txt, (
+        "rh850_vectors.inc: _rustauto_last_exception must reserve 36 bytes"
+    )
 
     # 3b. Verify shared RH850 startup include and all 3 RH850 startup assemblies.
     rh_startup_inc = root / "bsp/common/rh850_startup.inc"

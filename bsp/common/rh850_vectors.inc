@@ -269,12 +269,37 @@ _eiint15_handler:
 
 	.p2align 2
 _default_exception_handler:
+	/* Capture ExceptionInfo (36 B) into _rustauto_last_exception before halting. */
+.ifdef RH850_CCRH
+	mov __rustauto_last_exception, r11
+.else
+	mov _rustauto_last_exception, r11
+.endif
+	st.w r10, 0[r11]		/* vector_slot */
+	stsr 14, r12, 0
+	st.w r12, 4[r11]		/* feic */
+	stsr 13, r12, 0
+	st.w r12, 8[r11]		/* eiic */
+	stsr 2, r12, 0
+	st.w r12, 12[r11]		/* fepc */
+	stsr 0, r12, 0
+	st.w r12, 16[r11]		/* eipc */
+	stsr 5, r12, 0
+	st.w r12, 20[r11]		/* psw */
+	stsr 6, r12, 2
+	st.w r12, 24[r11]		/* mea */
+	stsr 8, r12, 2
+	st.w r12, 28[r11]		/* mei */
+	stsr 0, r12, 2
+	st.w r12, 32[r11]		/* peid */
+.L_default_exception_halt:
 	halt
-	jr _default_exception_handler
+	jr .L_default_exception_halt
 
 	.weak _default_eiint_handler
 	.p2align 2
 _default_eiint_handler:
+	mov 0, r10
 	jr _default_exception_handler
 
 /* Default weak channel-indexed EIINT table (.eiint_table, CC-RH EIINTTBL equivalent).
@@ -369,3 +394,16 @@ _eiint_ch\ch\()_handler:
 	.p2align 9
 _rh850_eiint_table:
 	_rh850_eiint_all1024 _rh850_eiint_entry
+
+	/* Weak 36-byte diagnostic record matching rustauto_rh850::ExceptionInfo. */
+	.section .bss._rustauto_last_exception,"aw",@nobits
+.ifdef RH850_CCRH
+	.weak __rustauto_last_exception
+	.p2align 2
+__rustauto_last_exception:
+.else
+	.weak _rustauto_last_exception
+	.p2align 2
+_rustauto_last_exception:
+.endif
+	.space 36
