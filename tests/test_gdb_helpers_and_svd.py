@@ -178,6 +178,22 @@ class TestCheckedInBspDebugFiles(unittest.TestCase):
                     saw_crash_attach = True
                     self.assertNotIn("preLaunchTask", cfg)
             self.assertTrue(saw_crash_attach, f"{subdir}/launch.json missing Crash Attach")
+            compounds = data.get("compounds", [])
+            self.assertGreaterEqual(
+                len(compounds), 1, f"{subdir}/launch.json missing SMP compounds array"
+            )
+            config_names = {cfg["name"] for cfg in configs}
+            for compound in compounds:
+                comp_cfgs = compound.get("configurations", [])
+                self.assertGreaterEqual(
+                    len(comp_cfgs), 2, f"{subdir}/launch.json compound needs >= 2 cores"
+                )
+                for ref_name in comp_cfgs:
+                    self.assertIn(
+                        ref_name,
+                        config_names,
+                        f"{subdir}/launch.json compound references unknown config {ref_name!r}",
+                    )
 
     def test_bsp_gdbinit_and_debug_cmm(self) -> None:
         for subdir, _svd_name, trap_syms in self.BSP_CASES:
@@ -191,6 +207,15 @@ class TestCheckedInBspDebugFiles(unittest.TestCase):
 
             cmm = (REPO_ROOT / "bsp" / subdir / "debug.cmm").read_text(encoding="utf-8")
             _check_practice_balance(cmm)
+            self.assertIn("ENTRY &elf &cpu &mode &cores", cmm)
+            self.assertIn('&cores="1"', cmm)
+            max_cores = 4 if subdir.startswith("rh850") else 6
+            self.assertIn(f"IF &cores<1||&cores>{max_cores}", cmm)
+            self.assertNotIn("SYStem.CONFIG.CORE", cmm)
+            self.assertIn('&core_list="1."', cmm)
+            self.assertIn('FORMAT.DECIMAL(0.,&core_idx)+"."', cmm)
+            self.assertIn("CORE.ASSIGN", cmm)
+            self.assertLess(cmm.index("CORE.ASSIGN"), cmm.index("SYStem.Up"))
             self.assertIn("PER.view", cmm)
             self.assertIn("Trace.List", cmm)
             for sym in trap_syms:

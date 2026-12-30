@@ -2,14 +2,30 @@ use crate::{BoardMode, ResolvedAssets, TemplateKind};
 use rustauto_targets::catalog::CatalogTarget;
 use rustauto_targets::{Architecture, CpuProfile};
 
+const TRICORE_3_UDE_CORES: &[&str] = &["Core0", "Core1", "Core2"];
+const TRICORE_3_WINIDEA_CORES: &[&str] = &["CPU0", "CPU1", "CPU2"];
+const TRICORE_6_UDE_CORES: &[&str] = &["Core0", "Core1", "Core2", "Core3", "Core4", "Core5"];
+const TRICORE_6_WINIDEA_CORES: &[&str] = &["CPU0", "CPU1", "CPU2", "CPU3", "CPU4", "CPU5"];
+const RH850_G3M_CORES: &[&str] = &["PE1", "PE2"];
+const RH850_G4MH_CORES: &[&str] = &["PE0", "PE1", "PE2", "PE3"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuDebuggerDevice {
     pub arch_label: &'static str,
     pub device_name: &'static str,
     pub ude_core: &'static str,
     pub winidea_core: &'static str,
+    pub ude_cores: &'static [&'static str],
+    pub winidea_cores: &'static [&'static str],
+    pub default_cores: usize,
     pub ude_interface: &'static str,
     pub t32_banner: &'static str,
+}
+
+impl CpuDebuggerDevice {
+    pub const fn max_cores(&self) -> usize {
+        self.ude_cores.len()
+    }
 }
 
 pub fn resolve_cpu_debugger_device(cpu_profile: CpuProfile, cpu: &str) -> CpuDebuggerDevice {
@@ -19,6 +35,9 @@ pub fn resolve_cpu_debugger_device(cpu_profile: CpuProfile, cpu: &str) -> CpuDeb
             device_name: "TC277TP",
             ude_core: "Core0",
             winidea_core: "CPU0",
+            ude_cores: TRICORE_3_UDE_CORES,
+            winidea_cores: TRICORE_3_WINIDEA_CORES,
+            default_cores: 1,
             ude_interface: "DAS / UAD2pro",
             t32_banner: "Infineon AURIX TC3xx (TC1.6.2)",
         },
@@ -27,6 +46,9 @@ pub fn resolve_cpu_debugger_device(cpu_profile: CpuProfile, cpu: &str) -> CpuDeb
             device_name: "TC397XP",
             ude_core: "Core0",
             winidea_core: "CPU0",
+            ude_cores: TRICORE_6_UDE_CORES,
+            winidea_cores: TRICORE_6_WINIDEA_CORES,
+            default_cores: 1,
             ude_interface: "DAS / UAD2pro",
             t32_banner: "Infineon AURIX TC3xx (TC1.6.2)",
         },
@@ -35,6 +57,9 @@ pub fn resolve_cpu_debugger_device(cpu_profile: CpuProfile, cpu: &str) -> CpuDeb
             device_name: "TC377TP",
             ude_core: "Core0",
             winidea_core: "CPU0",
+            ude_cores: TRICORE_3_UDE_CORES,
+            winidea_cores: TRICORE_3_WINIDEA_CORES,
+            default_cores: 1,
             ude_interface: "DAS / UAD2pro",
             t32_banner: "Infineon AURIX TC3xx (TC1.6.2)",
         },
@@ -43,6 +68,9 @@ pub fn resolve_cpu_debugger_device(cpu_profile: CpuProfile, cpu: &str) -> CpuDeb
             device_name: "TC499XE",
             ude_core: "Core0",
             winidea_core: "CPU0",
+            ude_cores: TRICORE_6_UDE_CORES,
+            winidea_cores: TRICORE_6_WINIDEA_CORES,
+            default_cores: 1,
             ude_interface: "DAS / UAD2next",
             t32_banner: "Infineon AURIX TC4xx (TC1.8)",
         },
@@ -51,6 +79,9 @@ pub fn resolve_cpu_debugger_device(cpu_profile: CpuProfile, cpu: &str) -> CpuDeb
             device_name: "TC4D9XP",
             ude_core: "Core0",
             winidea_core: "CPU0",
+            ude_cores: TRICORE_6_UDE_CORES,
+            winidea_cores: TRICORE_6_WINIDEA_CORES,
+            default_cores: 1,
             ude_interface: "DAS / UAD2next",
             t32_banner: "Infineon AURIX TC4xx (TC1.8)",
         },
@@ -59,6 +90,9 @@ pub fn resolve_cpu_debugger_device(cpu_profile: CpuProfile, cpu: &str) -> CpuDeb
             device_name: "R7F701587",
             ude_core: "PE1",
             winidea_core: "PE1",
+            ude_cores: RH850_G3M_CORES,
+            winidea_cores: RH850_G3M_CORES,
+            default_cores: 1,
             ude_interface: "UAD2pro / E2",
             t32_banner: "Renesas RH850/G3M",
         },
@@ -67,6 +101,9 @@ pub fn resolve_cpu_debugger_device(cpu_profile: CpuProfile, cpu: &str) -> CpuDeb
             device_name: "R7F702544",
             ude_core: "PE0",
             winidea_core: "PE0",
+            ude_cores: RH850_G4MH_CORES,
+            winidea_cores: RH850_G4MH_CORES,
+            default_cores: 1,
             ude_interface: "UAD2next / E2",
             t32_banner: "Renesas RH850/U2x (G4MH)",
         },
@@ -125,6 +162,9 @@ pub struct DebuggerProfile {
     pub device_name: &'static str,
     pub ude_core: &'static str,
     pub winidea_core: &'static str,
+    pub ude_cores: &'static [&'static str],
+    pub winidea_cores: &'static [&'static str],
+    pub cores: usize,
     pub ude_interface: &'static str,
     pub t32_banner: &'static str,
     pub t32_default_mode: &'static str,
@@ -146,7 +186,19 @@ impl DebuggerProfile {
         board: BoardMode,
     ) -> Self {
         let device = resolve_cpu_debugger_device(target.cpu_profile, cpu);
+        Self::resolve_with_cores(target, cpu, template, board, device.default_cores)
+    }
+
+    pub fn resolve_with_cores(
+        target: &CatalogTarget,
+        cpu: &str,
+        template: TemplateKind,
+        board: BoardMode,
+        cores: usize,
+    ) -> Self {
+        let device = resolve_cpu_debugger_device(target.cpu_profile, cpu);
         let bsp = select_bsp(target, cpu, board);
+        let clamped_cores = cores.clamp(1, device.max_cores());
         let entry_symbol = if target.os == "rustauto" || template.is_cmake() {
             "main"
         } else if target.abi == "ccrh" {
@@ -198,6 +250,9 @@ impl DebuggerProfile {
             device_name: device.device_name,
             ude_core: device.ude_core,
             winidea_core: device.winidea_core,
+            ude_cores: device.ude_cores,
+            winidea_cores: device.winidea_cores,
+            cores: clamped_cores,
             ude_interface: device.ude_interface,
             t32_banner: device.t32_banner,
             t32_default_mode,
@@ -218,6 +273,14 @@ impl DebuggerProfile {
         template: TemplateKind,
     ) -> ArtifactPaths {
         ArtifactPaths::resolve(project_name, target, template)
+    }
+
+    pub fn active_ude_cores(&self) -> &'static [&'static str] {
+        &self.ude_cores[..self.cores.min(self.ude_cores.len())]
+    }
+
+    pub fn active_winidea_cores(&self) -> &'static [&'static str] {
+        &self.winidea_cores[..self.cores.min(self.winidea_cores.len())]
     }
 }
 

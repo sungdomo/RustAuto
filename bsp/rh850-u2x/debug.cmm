@@ -2,7 +2,7 @@
 ; RustAuto Lauterbach TRACE32 Starter Script — Renesas RH850/U2x (G4MH)
 ; =============================================================================
 ; Usage:
-;   DO bsp/rh850-u2x/debug.cmm <path/to/firmware.elf> [R7F702544] [ram|flash]
+;   DO bsp/rh850-u2x/debug.cmm <path/to/firmware.elf> [R7F702544] [ram|flash] [cores]
 ;
 ; Modes:
 ;   ram   (default) — RAM-only HIL load into CLUSTER_RAM/LOCAL_RAM (zero Code Flash writes)
@@ -15,8 +15,8 @@
 ;   LOCAL_RAM   : 0xFDE00000..0xFDE10000 (HIL_MAILBOX at 0xFDE00000)
 ; =============================================================================
 
-ENTRY &elf &cpu &mode
-LOCAL &mode_lc &confirm
+ENTRY &elf &cpu &mode &cores
+LOCAL &mode_lc &confirm &core_idx &core_list
 
 IF "&elf"==""
 (
@@ -30,6 +30,10 @@ IF "&mode"==""
 (
   &mode="ram"
 )
+IF "&cores"==""
+(
+  &cores="1"
+)
 
 &mode_lc=STRing.LoWeR("&mode")
 IF "&mode_lc"!="ram"&&"&mode_lc"!="flash"
@@ -37,9 +41,25 @@ IF "&mode_lc"!="ram"&&"&mode_lc"!="flash"
   PRINT %ERROR "Invalid mode '&mode' (expected 'ram' or 'flash')"
   ENDDO FALSE()
 )
+IF &cores<1||&cores>4
+(
+  PRINT %ERROR "Invalid core count '&cores' (expected integer in 1..=4)"
+  ENDDO FALSE()
+)
 
 RESet
 SYStem.CPU &cpu
+IF &cores>1
+(
+  &core_list="1."
+  &core_idx=2
+  WHILE &core_idx<=&cores
+  (
+    &core_list="&core_list "+FORMAT.DECIMAL(0.,&core_idx)+"."
+    &core_idx=&core_idx+1
+  )
+  CORE.ASSIGN &core_list
+)
 SYStem.Up
 
 IF "&mode_lc"=="flash"

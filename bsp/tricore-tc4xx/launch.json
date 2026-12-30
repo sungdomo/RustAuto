@@ -88,6 +88,159 @@
           "ignoreFailures": true
         }
       ]
+    },
+    {
+      "name": "RustAuto TriCore TC4xx CPU0 (Hardware GDB Server :2331)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/target/tricore-tc18-unknown-none-eabi/debug/${workspaceFolderBasename}",
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb-multiarch",
+      "miDebuggerServerAddress": "localhost:2331",
+      "stopAtEntry": false,
+      "svdFile": "${workspaceFolder}/bsp/tricore-tc4xx/tricore-tc4xx.svd",
+      "setupCommands": [
+        {
+          "description": "Enable pretty printing",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Select TriCore TC1.8 PCXI CSA layout",
+          "text": "set $rustauto_tc18 = 1",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Load RustAuto GDB Python decoders",
+          "text": "source ${workspaceFolder}/bsp/common/rustauto_gdb.py",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on rust_main",
+          "text": "break rust_main",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on _halt",
+          "text": "break _halt",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on _default_trap_handler",
+          "text": "break _default_trap_handler",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on _default_hv_trap_handler",
+          "text": "break _default_hv_trap_handler",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Select CPU0 GDB thread",
+          "text": "thread 1",
+          "ignoreFailures": true
+        }
+      ]
+    },
+    {
+      "name": "RustAuto TriCore TC4xx CPU1 (Hardware GDB Server :2332)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/target/tricore-tc18-unknown-none-eabi/debug/${workspaceFolderBasename}",
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb-multiarch",
+      "miDebuggerServerAddress": "localhost:2332",
+      "stopAtEntry": false,
+      "svdFile": "${workspaceFolder}/bsp/tricore-tc4xx/tricore-tc4xx.svd",
+      "setupCommands": [
+        {
+          "description": "Enable pretty printing",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Select TriCore TC1.8 PCXI CSA layout",
+          "text": "set $rustauto_tc18 = 1",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Load RustAuto GDB Python decoders",
+          "text": "source ${workspaceFolder}/bsp/common/rustauto_gdb.py",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on _default_trap_handler",
+          "text": "break _default_trap_handler",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on _default_hv_trap_handler",
+          "text": "break _default_hv_trap_handler",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Select CPU1 GDB thread",
+          "text": "thread 2",
+          "ignoreFailures": true
+        }
+      ]
+    },
+    {
+      "name": "RustAuto TriCore TC4xx CPU2 (Hardware GDB Server :2333)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/target/tricore-tc18-unknown-none-eabi/debug/${workspaceFolderBasename}",
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb-multiarch",
+      "miDebuggerServerAddress": "localhost:2333",
+      "stopAtEntry": false,
+      "svdFile": "${workspaceFolder}/bsp/tricore-tc4xx/tricore-tc4xx.svd",
+      "setupCommands": [
+        {
+          "description": "Enable pretty printing",
+          "text": "-enable-pretty-printing",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Select TriCore TC1.8 PCXI CSA layout",
+          "text": "set $rustauto_tc18 = 1",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Load RustAuto GDB Python decoders",
+          "text": "source ${workspaceFolder}/bsp/common/rustauto_gdb.py",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on _default_trap_handler",
+          "text": "break _default_trap_handler",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Break on _default_hv_trap_handler",
+          "text": "break _default_hv_trap_handler",
+          "ignoreFailures": true
+        },
+        {
+          "description": "Select CPU2 GDB thread",
+          "text": "thread 3",
+          "ignoreFailures": true
+        }
+      ]
+    }
+  ],
+  "compounds": [
+    {
+      "name": "RustAuto TriCore TC4xx SMP (CPU0, CPU1, CPU2)",
+      "configurations": [
+        "RustAuto TriCore TC4xx CPU0 (Hardware GDB Server :2331)",
+        "RustAuto TriCore TC4xx CPU1 (Hardware GDB Server :2332)",
+        "RustAuto TriCore TC4xx CPU2 (Hardware GDB Server :2333)"
+      ],
+      "stopAll": true
     }
   ]
 }

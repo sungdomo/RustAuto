@@ -167,6 +167,44 @@ fn runner_gdb_mode_passes_gdb_stub_flags_via_cli_and_env() {
     let env_lines: Vec<&str> = recorded_env.lines().collect();
     assert!(env_lines.contains(&"tcp::1234"), "{env_lines:?}");
     assert!(env_lines.contains(&"-S"), "{env_lines:?}");
+    assert!(!env_lines.contains(&"-smp"), "{env_lines:?}");
+
+    // 3. CLI --smp 2 --gdb fails closed for single-core TriCore QEMU
+    let out_smp = Command::new(bin)
+        .arg("--smp")
+        .arg("2")
+        .arg("--gdb")
+        .arg(&elf_path)
+        .env("RUSTAUTO_QEMU_BIN", &mock_qemu)
+        .output()
+        .unwrap();
+    assert!(
+        !out_smp.status.success(),
+        "expected failure for TriCore --smp 2"
+    );
+    let stderr_smp = String::from_utf8_lossy(&out_smp.stderr);
+    assert!(
+        stderr_smp.contains("single-core") && stderr_smp.contains("--smp 2"),
+        "stderr:\n{stderr_smp}"
+    );
+
+    // 4. CLI --smp 1 --gdb omits `-smp`
+    let out_smp1 = Command::new(bin)
+        .arg("--smp")
+        .arg("1")
+        .arg("--gdb")
+        .arg(&elf_path)
+        .env("RUSTAUTO_QEMU_BIN", &mock_qemu)
+        .output()
+        .unwrap();
+    assert!(
+        out_smp1.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out_smp1.stderr)
+    );
+    let recorded_smp1 = fs::read_to_string(&args_out).unwrap();
+    let smp1_lines: Vec<&str> = recorded_smp1.lines().collect();
+    assert!(!smp1_lines.contains(&"-smp"), "{smp1_lines:?}");
 }
 
 /// Builds a minimal ET_EXEC ELF32 for any e_machine with an explicit `.symtab`.

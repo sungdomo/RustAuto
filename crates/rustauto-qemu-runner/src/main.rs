@@ -11,7 +11,8 @@ use rustauto_qemu_runner::gdb::{
 };
 use rustauto_qemu_runner::{
     DEFAULT_GDB_PORT, DEFAULT_RTT_POLL_INTERVAL_MS, DEFAULT_TRICORE_CPU, DEFAULT_TRICORE_MACHINE,
-    SEGGER_RTT_SYMBOL, run_tricore_elf_for_machine_with_rtt, run_tricore_elf_gdb_for_machine,
+    SEGGER_RTT_SYMBOL, TricoreQemuOptions, run_tricore_elf_gdb_for_machine_with_smp,
+    run_tricore_elf_with_options,
 };
 use rustauto_targets::Architecture;
 use rustauto_targets::cli::{
@@ -28,6 +29,7 @@ const USAGE_LINE: &str = "rustauto-runner [OPTIONS] <ELF_PATH>";
 const DEFAULT_TIMEOUT_MS: u64 = 5000;
 const DEFAULT_FLASH_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_HALT_SYMBOL: &str = "_halt";
+const MAX_QEMU_SMP: u32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunnerBackend {
@@ -86,6 +88,7 @@ struct RunnerEnv<'a> {
     flash_cmd: Option<&'a str>,
     machine: Option<&'a str>,
     cpu: Option<&'a str>,
+    smp: Option<&'a str>,
     timeout_ms: Option<&'a str>,
     quiet: Option<&'a str>,
 }
@@ -96,6 +99,7 @@ struct RunnerConfig {
     backend: Option<RunnerBackend>,
     machine: String,
     cpu: String,
+    smp: u32,
     timeout_ms: u64,
     halt_symbol: String,
     gdb_port: Option<u16>,
@@ -136,6 +140,8 @@ Options:
   --machine <NAME>       QEMU TriCore machine model (default: {DEFAULT_TRICORE_MACHINE},
                          or RUSTAUTO_QEMU_MACHINE).
   --cpu <CPU>            Target/QEMU CPU model (default: {DEFAULT_TRICORE_CPU}, or RUSTAUTO_QEMU_CPU).
+  --smp <N>              QEMU SMP core count in 1..=6 (default: 1, or RUSTAUTO_QEMU_SMP;
+                         TriCore QEMU is single-core and rejects N > 1).
   --timeout-ms <MS>      Batch run timeout in milliseconds (default: {DEFAULT_TIMEOUT_MS},
                          or {DEFAULT_FLASH_TIMEOUT_MS} when --flash is enabled, or RUSTAUTO_QEMU_TIMEOUT_MS).
                          Ignored in interactive GDB modes.
@@ -192,6 +198,7 @@ Environment:
   RUSTAUTO_QEMU_BIN        Override qemu-system-tricore executable path.
   RUSTAUTO_QEMU_MACHINE    Default QEMU TriCore machine model.
   RUSTAUTO_QEMU_CPU        Default QEMU TriCore CPU model.
+  RUSTAUTO_QEMU_SMP        Default QEMU SMP core count in 1..=6 (TriCore QEMU rejects > 1).
   RUSTAUTO_QEMU_TIMEOUT_MS Default batch run timeout in milliseconds.
   RUSTAUTO_QEMU_QUIET      Set to 1/true/yes to suppress target RTT console streaming."
     );
@@ -257,6 +264,22 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
         non_empty_trimmed(env_vars.machine).unwrap_or_else(|| DEFAULT_TRICORE_MACHINE.to_string());
     let mut cpu =
         non_empty_trimmed(env_vars.cpu).unwrap_or_else(|| DEFAULT_TRICORE_CPU.to_string());
+    let mut smp = match env_vars.smp.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let parsed = raw.parse::<u32>().map_err(|_| {
+                format!(
+                    "invalid RUSTAUTO_QEMU_SMP '{raw}' (expected integer in 1..={MAX_QEMU_SMP})"
+                )
+            })?;
+            if !(1..=MAX_QEMU_SMP).contains(&parsed) {
+                return Err(format!(
+                    "RUSTAUTO_QEMU_SMP must be in 1..={MAX_QEMU_SMP} (got {parsed})"
+                ));
+            }
+            parsed
+        }
+        None => 1,
+    };
     let mut explicit_timeout_ms = match env_vars.timeout_ms.map(str::trim).filter(|s| !s.is_empty())
     {
         Some(raw) => {
@@ -527,6 +550,21 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
                 cpu = val.to_string();
             }
             ArgToken::Flag {
+                name: "--smp",
+                inline_value,
+            } => {
+                let val = parser.take_value("--smp", inline_value, Some("<N>"))?;
+                let parsed = val.parse::<u32>().map_err(|_| {
+                    format!("invalid --smp '{val}' (expected integer in 1..={MAX_QEMU_SMP})")
+                })?;
+                if !(1..=MAX_QEMU_SMP).contains(&parsed) {
+                    return Err(format!(
+                        "--smp must be in 1..={MAX_QEMU_SMP} (got {parsed})"
+                    ));
+                }
+                smp = parsed;
+            }
+            ArgToken::Flag {
                 name: "--timeout-ms",
                 inline_value,
             } => {
@@ -581,6 +619,7 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
         backend,
         machine,
         cpu,
+        smp,
         timeout_ms,
         halt_symbol,
         gdb_port,
@@ -629,8 +668,20 @@ fn format_rh850_diagnostic(elf_path: &std::path::Path) -> String {
 }
 
 fn run_qemu_backend(cfg: &RunnerConfig, elf_bytes: &[u8], entry: u32) -> Result<i32, String> {
+    if cfg.smp > 1 {
+        return Err(format!(
+            "TriCore QEMU machine '{}' is single-core and does not support --smp {}",
+            cfg.machine, cfg.smp
+        ));
+    }
     if let Some(port) = cfg.gdb_port {
-        let status = run_tricore_elf_gdb_for_machine(&cfg.elf_path, &cfg.machine, &cfg.cpu, port)?;
+        let status = run_tricore_elf_gdb_for_machine_with_smp(
+            &cfg.elf_path,
+            &cfg.machine,
+            &cfg.cpu,
+            port,
+            cfg.smp,
+        )?;
         if !status.success() {
             return Err(format!("qemu-system-tricore exited with {status}"));
         }
@@ -640,24 +691,30 @@ fn run_qemu_backend(cfg: &RunnerConfig, elf_bytes: &[u8], entry: u32) -> Result<
     let stop_pc = find_symbol_value_elf32(elf_bytes, &cfg.halt_symbol).unwrap_or_default();
 
     let res = if cfg.quiet {
-        run_tricore_elf_for_machine_with_rtt(
+        run_tricore_elf_with_options(
             elf_bytes,
-            &cfg.machine,
-            &cfg.cpu,
-            stop_pc,
-            cfg.timeout_ms,
-            false,
+            TricoreQemuOptions {
+                machine: &cfg.machine,
+                cpu: &cfg.cpu,
+                smp: cfg.smp,
+                stop_pc,
+                timeout_ms: cfg.timeout_ms,
+                capture_rtt: false,
+            },
             None,
         )?
     } else {
         let mut stdout = io::stdout();
-        run_tricore_elf_for_machine_with_rtt(
+        run_tricore_elf_with_options(
             elf_bytes,
-            &cfg.machine,
-            &cfg.cpu,
-            stop_pc,
-            cfg.timeout_ms,
-            true,
+            TricoreQemuOptions {
+                machine: &cfg.machine,
+                cpu: &cfg.cpu,
+                smp: cfg.smp,
+                stop_pc,
+                timeout_ms: cfg.timeout_ms,
+                capture_rtt: true,
+            },
             Some(&mut stdout),
         )?
     };
@@ -1207,6 +1264,7 @@ fn main() {
     let env_flash_cmd = env::var("RUSTAUTO_FLASH_CMD").ok();
     let env_machine = env::var("RUSTAUTO_QEMU_MACHINE").ok();
     let env_cpu = env::var("RUSTAUTO_QEMU_CPU").ok();
+    let env_smp = env::var("RUSTAUTO_QEMU_SMP").ok();
     let env_timeout_ms = env::var("RUSTAUTO_QEMU_TIMEOUT_MS").ok();
     let env_quiet = env::var("RUSTAUTO_QEMU_QUIET").ok();
 
@@ -1224,6 +1282,7 @@ fn main() {
         flash_cmd: env_flash_cmd.as_deref(),
         machine: env_machine.as_deref(),
         cpu: env_cpu.as_deref(),
+        smp: env_smp.as_deref(),
         timeout_ms: env_timeout_ms.as_deref(),
         quiet: env_quiet.as_deref(),
     };
@@ -1269,6 +1328,7 @@ mod tests {
                 backend: None,
                 machine: DEFAULT_TRICORE_MACHINE.to_string(),
                 cpu: "tc37x".to_string(),
+                smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
                 gdb_port: None,
@@ -1298,6 +1358,7 @@ mod tests {
                 backend: None,
                 machine: DEFAULT_TRICORE_MACHINE.to_string(),
                 cpu: "tc37x".to_string(),
+                smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
                 gdb_port: Some(2345),
@@ -1326,6 +1387,7 @@ mod tests {
                 backend: None,
                 machine: DEFAULT_TRICORE_MACHINE.to_string(),
                 cpu: "tc37x".to_string(),
+                smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
                 gdb_port: Some(DEFAULT_GDB_PORT),
@@ -1355,6 +1417,7 @@ mod tests {
                 backend: None,
                 machine: DEFAULT_TRICORE_MACHINE.to_string(),
                 cpu: "tc37x".to_string(),
+                smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
                 gdb_port: Some(3333),
@@ -1384,6 +1447,7 @@ mod tests {
                     backend: None,
                     machine: DEFAULT_TRICORE_MACHINE.to_string(),
                     cpu: "tc37x".to_string(),
+                    smp: 1,
                     timeout_ms: DEFAULT_TIMEOUT_MS,
                     halt_symbol: "_halt".to_string(),
                     gdb_port: None,
@@ -1428,6 +1492,7 @@ mod tests {
                 backend: None,
                 machine: "tc49x_board".to_string(),
                 cpu: "tc27x".to_string(),
+                smp: 1,
                 timeout_ms: 2500,
                 halt_symbol: "_halt".to_string(),
                 gdb_port: Some(4444),
@@ -1464,6 +1529,7 @@ mod tests {
                 backend: None,
                 machine: DEFAULT_TRICORE_MACHINE.to_string(),
                 cpu: "tc37x".to_string(),
+                smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
                 gdb_port: None,
@@ -1499,6 +1565,7 @@ mod tests {
                 backend: None,
                 machine: DEFAULT_TRICORE_MACHINE.to_string(),
                 cpu: "tc37x".to_string(),
+                smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
                 gdb_port: Some(5555),
@@ -1545,6 +1612,7 @@ mod tests {
                 backend: Some(RunnerBackend::Gdb),
                 machine: DEFAULT_TRICORE_MACHINE.to_string(),
                 cpu: "tc37x".to_string(),
+                smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
                 gdb_port: None,
@@ -1581,6 +1649,7 @@ mod tests {
                 backend: Some(RunnerBackend::External),
                 machine: "custom_board".to_string(),
                 cpu: "tc49x".to_string(),
+                smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
                 gdb_port: None,
@@ -2154,5 +2223,89 @@ mod tests {
                 "unexpected error for {args:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn parses_smp_flag_and_env_and_rejects_invalid() {
+        let ParseOutcome::Run(default_cfg) =
+            parse_args_with_env(&s(&["app.elf"]), RunnerEnv::default()).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(default_cfg.smp, 1);
+
+        let ParseOutcome::Run(cli_cfg) = parse_args_with_env(
+            &s(&["--smp", "2", "--gdb", "app.elf"]),
+            RunnerEnv::default(),
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli_cfg.smp, 2);
+        assert_eq!(cli_cfg.gdb_port, Some(DEFAULT_GDB_PORT));
+
+        let ParseOutcome::Run(env_cfg) = parse_args_with_env(
+            &s(&["app.elf"]),
+            RunnerEnv {
+                smp: Some("4"),
+                ..RunnerEnv::default()
+            },
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(env_cfg.smp, 4);
+
+        let ParseOutcome::Run(override_cfg) = parse_args_with_env(
+            &s(&["--smp=6", "app.elf"]),
+            RunnerEnv {
+                smp: Some("4"),
+                ..RunnerEnv::default()
+            },
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(override_cfg.smp, 6);
+
+        assert!(parse_args_with_env(&s(&["--smp", "0", "app.elf"]), RunnerEnv::default()).is_err());
+        assert!(parse_args_with_env(&s(&["--smp", "7", "app.elf"]), RunnerEnv::default()).is_err());
+        assert!(parse_args_with_env(&s(&["--smp=abc", "app.elf"]), RunnerEnv::default()).is_err());
+        assert!(
+            parse_args_with_env(
+                &s(&["app.elf"]),
+                RunnerEnv {
+                    smp: Some("0"),
+                    ..RunnerEnv::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_env(
+                &s(&["app.elf"]),
+                RunnerEnv {
+                    smp: Some("7"),
+                    ..RunnerEnv::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args_with_env(
+                &s(&["app.elf"]),
+                RunnerEnv {
+                    smp: Some("not-a-number"),
+                    ..RunnerEnv::default()
+                },
+            )
+            .is_err()
+        );
+
+        let err = run_qemu_backend(&cli_cfg, &[], 0x8000_0000).unwrap_err();
+        assert!(
+            err.contains("single-core") && err.contains("--smp 2"),
+            "unexpected error: {err}"
+        );
     }
 }

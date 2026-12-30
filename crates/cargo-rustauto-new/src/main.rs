@@ -24,13 +24,14 @@ fn main() {
         Ok(CliAction::Run(cfg)) => match scaffold_project(&cfg) {
             Ok(summary) => {
                 println!(
-                    "[cargo-rustauto-new] Created {} project '{}' at {} (target={}, cpu={}, board={})",
+                    "[cargo-rustauto-new] Created {} project '{}' at {} (target={}, cpu={}, board={}, cores={})",
                     summary.template.as_str(),
                     summary.package_name,
                     summary.project_dir.display(),
                     summary.target_triple,
                     summary.cpu,
                     summary.board.as_str(),
+                    summary.cores,
                 );
                 println!(
                     "[cargo-rustauto-new] Generated {} file(s).",

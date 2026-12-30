@@ -1,6 +1,6 @@
 use crate::cli::{
-    BoardMode, CliConfig, DebuggerSelection, TemplateKind, resolve_board, resolve_target_and_cpu,
-    validate_package_name,
+    BoardMode, CliConfig, DebuggerSelection, TemplateKind, resolve_board, resolve_cores,
+    resolve_target_and_cpu, validate_package_name,
 };
 use crate::templates;
 use rustauto_targets::Architecture;
@@ -29,6 +29,7 @@ pub struct ScaffoldSummary {
     pub package_name: String,
     pub target_triple: String,
     pub cpu: String,
+    pub cores: usize,
     pub template: TemplateKind,
     pub board: BoardMode,
     pub prefix_dir: PathBuf,
@@ -393,6 +394,7 @@ where
 {
     let (target, cpu) = resolve_target_and_cpu(cfg)?;
     let board = resolve_board(target, cfg.board)?;
+    let cores = resolve_cores(target, cpu, cfg.cores)?;
 
     let package_name = match &cfg.package_name {
         Some(n) => n.clone(),
@@ -918,20 +920,43 @@ where
     write_project_file(
         &cfg.project_dir,
         ".vscode/tasks.json",
-        &templates::render_vscode_tasks(&package_name, target, cpu, cfg.template, board, &assets),
+        &templates::render_vscode_tasks_with_cores(
+            &package_name,
+            target,
+            cpu,
+            cfg.template,
+            board,
+            &assets,
+            cores,
+        ),
         &mut written,
     )?;
     write_project_file(
         &cfg.project_dir,
         ".vscode/launch.json",
-        &templates::render_vscode_launch(&package_name, target, cpu, cfg.template, board, &assets),
+        &templates::render_vscode_launch_with_cores(
+            &package_name,
+            target,
+            cpu,
+            cfg.template,
+            board,
+            &assets,
+            cores,
+        ),
         &mut written,
     )?;
     if cfg.debuggers.trace32 {
         write_project_file(
             &cfg.project_dir,
             "debug.cmm",
-            &templates::render_debug_cmm(&package_name, target, cpu, cfg.template, board),
+            &templates::render_debug_cmm_with_cores(
+                &package_name,
+                target,
+                cpu,
+                cfg.template,
+                board,
+                cores,
+            ),
             &mut written,
         )?;
     }
@@ -947,13 +972,14 @@ where
         write_project_file(
             &cfg.project_dir,
             "debug.wsx",
-            &templates::render_pls_ude_wsx(
+            &templates::render_pls_ude_wsx_with_cores(
                 &package_name,
                 target,
                 cpu,
                 cfg.template,
                 board,
                 &assets,
+                cores,
             ),
             &mut written,
         )?;
@@ -962,13 +988,14 @@ where
         write_project_file(
             &cfg.project_dir,
             "debug.xjrf",
-            &templates::render_winidea_xjrf(
+            &templates::render_winidea_xjrf_with_cores(
                 &package_name,
                 target,
                 cpu,
                 cfg.template,
                 board,
                 &assets,
+                cores,
             ),
             &mut written,
         )?;
@@ -977,7 +1004,14 @@ where
         write_project_file(
             &cfg.project_dir,
             "debug_csplus.mtpj",
-            &templates::render_csplus_mtpj(&package_name, target, cpu, cfg.template, board),
+            &templates::render_csplus_mtpj_with_cores(
+                &package_name,
+                target,
+                cpu,
+                cfg.template,
+                board,
+                cores,
+            ),
             &mut written,
         )?;
         write_project_file(
@@ -1007,6 +1041,7 @@ where
         package_name,
         target_triple: target.triple.to_string(),
         cpu: cpu.to_string(),
+        cores,
         template: cfg.template,
         board,
         prefix_dir: assets.prefix_dir,

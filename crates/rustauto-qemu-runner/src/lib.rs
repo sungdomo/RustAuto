@@ -213,18 +213,37 @@ pub fn build_tricore_gdb_args_for_machine(
     cpu: &str,
     gdb_port: u16,
 ) -> Vec<String> {
-    vec![
+    build_tricore_gdb_args_for_machine_with_smp(elf_path, machine, cpu, gdb_port, 1)
+}
+
+/// Builds the `qemu-system-tricore` arguments for interactive GDB stub debugging
+/// with an explicit QEMU machine (`-M <machine>`) and optional SMP core count (`-smp <N>` when `smp > 1`).
+pub fn build_tricore_gdb_args_for_machine_with_smp(
+    elf_path: &Path,
+    machine: &str,
+    cpu: &str,
+    gdb_port: u16,
+    smp: u32,
+) -> Vec<String> {
+    let mut args = vec![
         "-M".to_string(),
         machine.to_string(),
         "-cpu".to_string(),
         cpu.to_string(),
+    ];
+    if smp > 1 {
+        args.push("-smp".to_string());
+        args.push(smp.to_string());
+    }
+    args.extend([
         "-nographic".to_string(),
         "-gdb".to_string(),
         format!("tcp::{gdb_port}"),
         "-S".to_string(),
         "-kernel".to_string(),
         elf_path.display().to_string(),
-    ]
+    ]);
+    args
 }
 
 /// Validates a TriCore ELF32 image and launches `qemu-system-tricore` paused on the
@@ -246,16 +265,34 @@ pub fn run_tricore_elf_gdb_for_machine(
     cpu: &str,
     gdb_port: u16,
 ) -> Result<std::process::ExitStatus, String> {
+    run_tricore_elf_gdb_for_machine_with_smp(elf_path, machine, cpu, gdb_port, 1)
+}
+
+/// Validates a TriCore ELF32 image and launches `qemu-system-tricore` paused on the
+/// requested GDB TCP port (`-gdb tcp::<port> -S`) for the specified QEMU machine and SMP core count.
+pub fn run_tricore_elf_gdb_for_machine_with_smp(
+    elf_path: &Path,
+    machine: &str,
+    cpu: &str,
+    gdb_port: u16,
+    smp: u32,
+) -> Result<std::process::ExitStatus, String> {
     let elf_bytes = fs::read(elf_path)
         .map_err(|e| format!("failed to read ELF {}: {e}", elf_path.display()))?;
     validate_for_arch(&elf_bytes, Architecture::TriCore)?;
 
     let qemu_bin = qemu_tricore_bin();
-    let args = build_tricore_gdb_args_for_machine(elf_path, machine, cpu, gdb_port);
+    let args = build_tricore_gdb_args_for_machine_with_smp(elf_path, machine, cpu, gdb_port, smp);
 
-    eprintln!(
-        "[rustauto-runner] Starting {qemu_bin} (-M {machine} -cpu {cpu}) paused for GDB on tcp::{gdb_port}"
-    );
+    if smp > 1 {
+        eprintln!(
+            "[rustauto-runner] Starting {qemu_bin} (-M {machine} -cpu {cpu} -smp {smp}) paused for GDB on tcp::{gdb_port}"
+        );
+    } else {
+        eprintln!(
+            "[rustauto-runner] Starting {qemu_bin} (-M {machine} -cpu {cpu}) paused for GDB on tcp::{gdb_port}"
+        );
+    }
     eprintln!(
         "[rustauto-runner] Attach with:\n  gdb-multiarch -ex \"target remote :{gdb_port}\" {}",
         elf_path.display()
@@ -709,6 +746,16 @@ pub fn run_tricore_elf_with_rtt(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TricoreQemuOptions<'a> {
+    pub machine: &'a str,
+    pub cpu: &'a str,
+    pub smp: u32,
+    pub stop_pc: Option<u32>,
+    pub timeout_ms: u64,
+    pub capture_rtt: bool,
+}
+
 pub fn run_tricore_elf_for_machine_with_rtt(
     elf_bytes: &[u8],
     machine: &str,
@@ -716,8 +763,35 @@ pub fn run_tricore_elf_for_machine_with_rtt(
     stop_pc: Option<u32>,
     timeout_ms: u64,
     capture_rtt: bool,
+    stream_to: Option<&mut dyn Write>,
+) -> Result<QemuTraceResult, String> {
+    run_tricore_elf_with_options(
+        elf_bytes,
+        TricoreQemuOptions {
+            machine,
+            cpu,
+            smp: 1,
+            stop_pc,
+            timeout_ms,
+            capture_rtt,
+        },
+        stream_to,
+    )
+}
+
+pub fn run_tricore_elf_with_options(
+    elf_bytes: &[u8],
+    options: TricoreQemuOptions<'_>,
     mut stream_to: Option<&mut dyn Write>,
 ) -> Result<QemuTraceResult, String> {
+    let TricoreQemuOptions {
+        machine,
+        cpu,
+        smp,
+        stop_pc,
+        timeout_ms,
+        capture_rtt,
+    } = options;
     let report = validate_for_arch(elf_bytes, Architecture::TriCore)?;
 
     let rtt_addr = if capture_rtt {
@@ -736,11 +810,11 @@ pub fn run_tricore_elf_for_machine_with_rtt(
 
     let qemu_bin = qemu_tricore_bin();
     let mut cmd = Command::new(&qemu_bin);
-    cmd.arg("-M")
-        .arg(machine)
-        .arg("-cpu")
-        .arg(cpu)
-        .arg("-nographic");
+    cmd.arg("-M").arg(machine).arg("-cpu").arg(cpu);
+    if smp > 1 {
+        cmd.arg("-smp").arg(smp.to_string());
+    }
+    cmd.arg("-nographic");
     if rtt_addr.is_some() {
         cmd.arg("-qmp").arg("stdio");
     } else {
@@ -1761,6 +1835,46 @@ GPR D00: d0006ff4 00000000 000000ff\n";
                 "-S",
                 "-kernel",
                 "/tmp/tc49x.elf",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_tricore_gdb_args_with_smp_emits_or_omits_smp_flag() {
+        let single = build_tricore_gdb_args_for_machine_with_smp(
+            Path::new("/tmp/app.elf"),
+            "tricore_testboard",
+            "tc37x",
+            1234,
+            1,
+        );
+        assert!(
+            !single.iter().any(|a| a == "-smp"),
+            "expected no -smp for smp=1, got {single:?}"
+        );
+
+        let dual = build_tricore_gdb_args_for_machine_with_smp(
+            Path::new("/tmp/app.elf"),
+            "tricore_testboard",
+            "tc37x",
+            1234,
+            2,
+        );
+        assert_eq!(
+            dual,
+            vec![
+                "-M",
+                "tricore_testboard",
+                "-cpu",
+                "tc37x",
+                "-smp",
+                "2",
+                "-nographic",
+                "-gdb",
+                "tcp::1234",
+                "-S",
+                "-kernel",
+                "/tmp/app.elf",
             ]
         );
     }

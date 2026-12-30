@@ -148,6 +148,27 @@ pub fn render_vscode_tasks(
     board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
+    let default_cores = resolve_cpu_debugger_device(target.cpu_profile, cpu).default_cores;
+    render_vscode_tasks_with_cores(
+        project_name,
+        target,
+        cpu,
+        template,
+        board,
+        assets,
+        default_cores,
+    )
+}
+
+pub fn render_vscode_tasks_with_cores(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+    cores: usize,
+) -> String {
     let bsp = select_bsp(target, cpu, board);
     let mut tasks: Vec<String> = Vec::new();
     let artifacts = DebuggerProfile::artifacts(project_name, target, template);
@@ -407,6 +428,11 @@ pub fn render_vscode_tasks(
     }
 
     if board == BoardMode::Qemu {
+        let smp_args = if cores > 1 && target.arch != Architecture::TriCore {
+            format!("\n        \"--smp\",\n        \"{cores}\",")
+        } else {
+            String::new()
+        };
         for (label, depends_on, elf_path) in [
             (TASK_QEMU_GDB_DEBUG, TASK_BUILD_DEBUG, debug_elf),
             (TASK_QEMU_GDB_RELEASE, TASK_BUILD_RELEASE, release_elf),
@@ -419,7 +445,7 @@ pub fn render_vscode_tasks(
       "command": "rustauto-runner",
       "args": [
         "--cpu",
-        "{cpu}",
+        "{cpu}",{smp_args}
         "--gdb",
         "{port}",
         "{escaped_elf}"
@@ -517,7 +543,28 @@ pub fn render_vscode_launch(
     board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
-    let profile = DebuggerProfile::resolve(target, cpu, template, board);
+    let default_cores = resolve_cpu_debugger_device(target.cpu_profile, cpu).default_cores;
+    render_vscode_launch_with_cores(
+        project_name,
+        target,
+        cpu,
+        template,
+        board,
+        assets,
+        default_cores,
+    )
+}
+
+pub fn render_vscode_launch_with_cores(
+    project_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+    cores: usize,
+) -> String {
+    let profile = DebuggerProfile::resolve_with_cores(target, cpu, template, board, cores);
     let entry_sym = profile.entry_symbol;
     let board_label = profile.board_label;
     let arch_label = profile.arch_label;
@@ -532,12 +579,11 @@ pub fn render_vscode_launch(
     let gdb_helper = resolved_gdb_helper_path(assets);
     let launch_setup = render_launch_setup_commands(target, Some(entry_sym), &gdb_helper);
     let attach_setup = render_launch_setup_commands(target, None, &gdb_helper);
+    let port = profile.gdb_port;
 
-    format!(
-        r#"{{
-  "version": "0.2.0",
-  "configurations": [
-    {{
+    let mut configurations = vec![
+        format!(
+            r#"    {{
       "name": "Debug {project_name} ({arch_label} {cpu} {board_label} :{port})",
       "type": "cppdbg",
       "request": "launch",
@@ -552,8 +598,10 @@ pub fn render_vscode_launch(
       "setupCommands": [
 {launch_setup}
       ]
-    }},
-    {{
+    }}"#
+        ),
+        format!(
+            r#"    {{
       "name": "Debug {project_name} Release ({arch_label} {cpu} {board_label} :{port})",
       "type": "cppdbg",
       "request": "launch",
@@ -568,8 +616,10 @@ pub fn render_vscode_launch(
       "setupCommands": [
 {launch_setup}
       ]
-    }},
-    {{
+    }}"#
+        ),
+        format!(
+            r#"    {{
       "name": "Crash Attach (No Reset) {project_name} ({arch_label} {cpu} {board_label} :{port})",
       "type": "cppdbg",
       "request": "launch",
@@ -583,10 +633,74 @@ pub fn render_vscode_launch(
       "setupCommands": [
 {attach_setup}
       ]
+    }}"#
+        ),
+    ];
+
+    let active_cores = profile.active_winidea_cores();
+    let compounds_section = if active_cores.len() > 1 && board != BoardMode::Qemu {
+        let mut compound_names = Vec::with_capacity(active_cores.len());
+        for (idx, core_name) in active_cores.iter().enumerate() {
+            let core_port = port.saturating_add(idx as u16);
+            let cfg_name = format!(
+                "Debug {project_name} {core_name} ({arch_label} {cpu} {board_label} :{core_port})"
+            );
+            let pre_launch_line = if idx == 0 {
+                format!("      \"preLaunchTask\": \"{debug_pre_launch}\",\n")
+            } else {
+                String::new()
+            };
+            let core_setup = if idx == 0 {
+                &launch_setup
+            } else {
+                &attach_setup
+            };
+            configurations.push(format!(
+                r#"    {{
+      "name": "{cfg_name}",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "{debug_program}",
+      "cwd": "${{workspaceFolder}}",
+{pre_launch_line}      "MIMode": "gdb",
+      "miDebuggerPath": "gdb-multiarch",
+      "miDebuggerServerAddress": "localhost:{core_port}",
+      "stopAtEntry": false,
+      "svdFile": "${{config:rustauto.svdFile}}",
+      "setupCommands": [
+{core_setup}
+      ]
+    }}"#
+            ));
+            compound_names.push(format!("        \"{cfg_name}\""));
+        }
+        let cores_joined = active_cores.join(", ");
+        let compound_list = compound_names.join(",\n");
+        format!(
+            r#",
+  "compounds": [
+    {{
+      "name": "Debug {project_name} SMP ({core_count} cores: {cores_joined})",
+      "configurations": [
+{compound_list}
+      ],
+      "stopAll": true
     }}
-  ]
+  ]"#,
+            core_count = active_cores.len(),
+        )
+    } else {
+        String::new()
+    };
+
+    let configs_body = configurations.join(",\n");
+    format!(
+        r#"{{
+  "version": "0.2.0",
+  "configurations": [
+{configs_body}
+  ]{compounds_section}
 }}
-"#,
-        port = profile.gdb_port,
+"#
     )
 }

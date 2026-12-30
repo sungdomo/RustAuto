@@ -228,6 +228,7 @@ pub struct CliConfig {
     pub template: TemplateKind,
     pub board: Option<BoardMode>,
     pub cpu: Option<String>,
+    pub cores: Option<usize>,
     pub prefix: Option<PathBuf>,
     pub allow_missing_prefix: bool,
     pub rustup_toolchain: Option<String>,
@@ -269,6 +270,8 @@ Options:
       --board <MODE>              Target board profile: qemu, iss, silicon, ram-hil
                                   (default: qemu for TriCore, silicon for RH850; iss is RH850-only)
       --cpu <CPU>                 Override CPU derivative (validated against target catalog)
+      --cores <N>                 Number of SMP cores to configure in debugger and VS Code files
+                                  (default: 1; validated against target CPU core limit)
       --name <NAME>               Override Cargo package / project name (default: <PATH> basename)
       --prefix <DIR>              RustAuto toolchain prefix containing share/rustauto/
       --toolchain-dir <DIR>       Alias for --prefix
@@ -300,6 +303,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
     let mut template = TemplateKind::NoStd;
     let mut board: Option<BoardMode> = None;
     let mut cpu: Option<String> = None;
+    let mut cores: Option<usize> = None;
     let mut prefix: Option<PathBuf> = None;
     let mut allow_missing_prefix = false;
     let mut rustup_toolchain: Option<String> = None;
@@ -344,6 +348,19 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
             } => {
                 let val = parser.take_value("--cpu", inline_value, Some("<cpu>"))?;
                 cpu = Some(val.to_string());
+            }
+            ArgToken::Flag {
+                name: "--cores",
+                inline_value,
+            } => {
+                let val = parser.take_value("--cores", inline_value, Some("<N>"))?;
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --cores '{val}' (expected integer >= 1)"))?;
+                if parsed == 0 {
+                    return Err("invalid --cores '0' (expected integer >= 1)".to_string());
+                }
+                cores = Some(parsed);
             }
             ArgToken::Flag {
                 name: "--name",
@@ -413,6 +430,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
         template,
         board,
         cpu,
+        cores,
         prefix,
         allow_missing_prefix,
         rustup_toolchain,
@@ -516,4 +534,21 @@ pub fn resolve_board(
         )),
         (_, Some(mode)) => Ok(mode),
     }
+}
+
+pub fn resolve_cores(
+    target: &CatalogTarget,
+    cpu: &str,
+    requested: Option<usize>,
+) -> Result<usize, String> {
+    let device = crate::templates::resolve_cpu_debugger_device(target.cpu_profile, cpu);
+    let cores = requested.unwrap_or(device.default_cores);
+    let max_cores = device.max_cores();
+    if cores == 0 || cores > max_cores {
+        return Err(format!(
+            "invalid --cores {cores} for target '{}' / cpu '{}' ({}): expected 1..={max_cores}",
+            target.triple, cpu, device.device_name
+        ));
+    }
+    Ok(cores)
 }
