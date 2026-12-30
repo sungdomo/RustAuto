@@ -135,6 +135,13 @@ __rustauto_safety_init:
 __rustauto_safety_init_failed:
 	jr _halt
 
+	.weak __rustauto_mpu_board_regions
+	.p2align 2
+	.type __rustauto_mpu_board_regions,@function
+__rustauto_mpu_board_regions:
+	mov r0, r10
+	jmp [r31]
+
 	.weak __rustauto_release_secondary_cores
 	.p2align 2
 	.type __rustauto_release_secondary_cores,@function
@@ -170,6 +177,13 @@ _rustauto_safety_init:
 	.type _rustauto_safety_init_failed,@function
 _rustauto_safety_init_failed:
 	jr _halt
+
+	.weak _rustauto_mpu_board_regions
+	.p2align 2
+	.type _rustauto_mpu_board_regions,@function
+_rustauto_mpu_board_regions:
+	mov r0, r10
+	jmp [r31]
 
 	.weak _rustauto_release_secondary_cores
 	.p2align 2

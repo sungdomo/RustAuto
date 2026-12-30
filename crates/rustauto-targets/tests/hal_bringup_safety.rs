@@ -170,6 +170,40 @@ mod bringup_tests {{
             crate::bringup::cache_init_status(),
             crate::bringup::SafetyInitStatus::Ok
         );
+
+        // Warm-reset safety status resets must clear stale Ok words back to magic-tagged NotRun.
+        crate::bringup::store_raw_safety_init_words_for_test(0x5241_5301, 0x5241_5301, 0x5241_5301);
+        assert_eq!(
+            crate::bringup::sram_ecc_init_status(),
+            crate::bringup::SafetyInitStatus::Ok
+        );
+        assert_eq!(
+            crate::bringup::mbist_init_status(),
+            crate::bringup::SafetyInitStatus::Ok
+        );
+        assert_eq!(
+            crate::bringup::cache_init_status(),
+            crate::bringup::SafetyInitStatus::Ok
+        );
+        crate::bringup::reset_sram_ecc_init_status();
+        crate::bringup::reset_mbist_init_status();
+        crate::bringup::reset_cache_init_status();
+        assert_eq!(
+            crate::bringup::sram_ecc_init_status(),
+            crate::bringup::SafetyInitStatus::NotRun
+        );
+        assert_eq!(
+            crate::bringup::mbist_init_status(),
+            crate::bringup::SafetyInitStatus::NotRun
+        );
+        assert_eq!(
+            crate::bringup::cache_init_status(),
+            crate::bringup::SafetyInitStatus::NotRun
+        );
+        assert_eq!(
+            crate::bringup::load_raw_safety_init_words_for_test(),
+            (0x5241_5300, 0x5241_5300, 0x5241_5300)
+        );
     }}
 }}
 "#,
@@ -310,6 +344,31 @@ mod bringup_tests {{
                 crate::bringup::SafetyInitStatus::NotRun
             );
         }}
+
+        // Warm-reset safety status resets must clear stale Ok words back to magic-tagged NotRun.
+        crate::bringup::store_raw_safety_init_word_for_test(0x5241_5301, 0x5241_5301);
+        assert_eq!(
+            crate::bringup::ecm_init_status(),
+            crate::bringup::SafetyInitStatus::Ok
+        );
+        assert_eq!(
+            crate::bringup::mpu_init_status(),
+            crate::bringup::SafetyInitStatus::Ok
+        );
+        crate::bringup::reset_ecm_init_status();
+        crate::bringup::reset_mpu_init_status();
+        assert_eq!(
+            crate::bringup::ecm_init_status(),
+            crate::bringup::SafetyInitStatus::NotRun
+        );
+        assert_eq!(
+            crate::bringup::mpu_init_status(),
+            crate::bringup::SafetyInitStatus::NotRun
+        );
+        assert_eq!(
+            crate::bringup::load_raw_safety_init_words_for_test(),
+            (0x5241_5300, 0x5241_5300)
+        );
     }}
 }}
 "#,
@@ -917,6 +976,8 @@ pub fn isync() {{}}
 
 thread_local! {{
     static CSFRS: RefCell<BTreeMap<u16, u32>> = RefCell::new(BTreeMap::new());
+    static CACHE_STATUS_ON_FIRST_MTCR: RefCell<Option<bringup::SafetyInitStatus>> = RefCell::new(None);
+    static CAPTURE_CACHE_STATUS: RefCell<bool> = RefCell::new(false);
 }}
 
 pub unsafe fn mfcr<const ADDR: u16>() -> u32 {{
@@ -924,6 +985,15 @@ pub unsafe fn mfcr<const ADDR: u16>() -> u32 {{
 }}
 
 pub unsafe fn mtcr<const ADDR: u16>(val: u32) {{
+    CAPTURE_CACHE_STATUS.with(|flag| {{
+        if *flag.borrow() {{
+            CACHE_STATUS_ON_FIRST_MTCR.with(|slot| {{
+                if slot.borrow().is_none() {{
+                    *slot.borrow_mut() = Some(bringup::cache_init_status());
+                }}
+            }});
+        }}
+    }});
     CSFRS.with(|c| {{
         c.borrow_mut().insert(ADDR, val);
     }});
@@ -938,6 +1008,31 @@ mod mock_mmio {{
         pub static REGS16: RefCell<BTreeMap<usize, u16>> = RefCell::new(BTreeMap::new());
         pub static WRITES32: RefCell<BTreeMap<usize, Vec<u32>>> = RefCell::new(BTreeMap::new());
         pub static WRITES16: RefCell<BTreeMap<usize, Vec<u16>>> = RefCell::new(BTreeMap::new());
+        pub static CAPTURE_ECC_STATUS: RefCell<bool> = RefCell::new(false);
+        pub static ECC_STATUS_ON_FIRST_MMIO: RefCell<Option<crate::bringup::SafetyInitStatus>> = RefCell::new(None);
+        pub static CAPTURE_MBIST_STATUS: RefCell<bool> = RefCell::new(false);
+        pub static MBIST_STATUS_ON_FIRST_MMIO: RefCell<Option<crate::bringup::SafetyInitStatus>> = RefCell::new(None);
+    }}
+
+    fn maybe_capture_status() {{
+        CAPTURE_ECC_STATUS.with(|flag| {{
+            if *flag.borrow() {{
+                ECC_STATUS_ON_FIRST_MMIO.with(|slot| {{
+                    if slot.borrow().is_none() {{
+                        *slot.borrow_mut() = Some(crate::bringup::sram_ecc_init_status());
+                    }}
+                }});
+            }}
+        }});
+        CAPTURE_MBIST_STATUS.with(|flag| {{
+            if *flag.borrow() {{
+                MBIST_STATUS_ON_FIRST_MMIO.with(|slot| {{
+                    if slot.borrow().is_none() {{
+                        *slot.borrow_mut() = Some(crate::bringup::mbist_init_status());
+                    }}
+                }});
+            }}
+        }});
     }}
 
     pub trait MmioWord: Copy {{
@@ -947,9 +1042,11 @@ mod mock_mmio {{
 
     impl MmioWord for u32 {{
         fn read_addr(addr: usize) -> Self {{
+            maybe_capture_status();
             REGS32.with(|r| *r.borrow().get(&addr).unwrap_or(&0))
         }}
         fn write_addr(addr: usize, val: Self) {{
+            maybe_capture_status();
             REGS32.with(|r| {{ r.borrow_mut().insert(addr, val); }});
             WRITES32.with(|w| {{ w.borrow_mut().entry(addr).or_default().push(val); }});
         }}
@@ -957,9 +1054,11 @@ mod mock_mmio {{
 
     impl MmioWord for u16 {{
         fn read_addr(addr: usize) -> Self {{
+            maybe_capture_status();
             REGS16.with(|r| *r.borrow().get(&addr).unwrap_or(&0))
         }}
         fn write_addr(addr: usize, val: Self) {{
+            maybe_capture_status();
             REGS16.with(|r| {{ r.borrow_mut().insert(addr, val); }});
             WRITES16.with(|w| {{ w.borrow_mut().entry(addr).or_default().push(val); }});
         }}
@@ -1007,6 +1106,14 @@ fn main() {{
     assert_eq!(mpu::MemoryRange::new(0x7000_0004, 0x7000_1000).validate(), Err(mpu::MpuError::InvalidRange));
     assert_eq!(mpu::MemoryRange::new(0x7000_1000, 0x7000_1000).validate(), Err(mpu::MpuError::InvalidRange));
 
+    let half_open = mpu::MemoryRange::from_half_open(0x7000_0000, 0x7000_1000).unwrap();
+    assert_eq!(half_open.lower, 0x7000_0000);
+    assert_eq!(half_open.upper, 0x7000_1000);
+    assert_eq!(mpu::MemoryRange::from_half_open(0x7000_0004, 0x7000_1000), Err(mpu::MpuError::InvalidRange));
+    assert_eq!(mpu::MemoryRange::from_half_open(0x7000_0000, 0x7000_1004), Err(mpu::MpuError::InvalidRange));
+    assert_eq!(mpu::MemoryRange::from_half_open(0x7000_1000, 0x7000_1000), Err(mpu::MpuError::InvalidRange));
+    assert_eq!(mpu::MemoryRange::from_half_open(0x7000_2000, 0x7000_1000), Err(mpu::MpuError::InvalidRange));
+
     let cfg = mpu::ProtectionSetConfig::EMPTY
         .with_data_rw(0).unwrap()
         .with_data_read(17).unwrap()
@@ -1048,6 +1155,17 @@ fn main() {{
         bringup::_rustauto_cache_init();
         assert!(cache::is_pcache_enabled());
         assert!(cache::is_dcache_enabled());
+        assert_eq!(bringup::cache_init_status(), bringup::SafetyInitStatus::Ok);
+
+        // Warm-reset: stale Ok in CACHE_INIT_STATUS must be reset to NotRun before hardware mtcr.
+        CACHE_STATUS_ON_FIRST_MTCR.with(|s| *s.borrow_mut() = None);
+        CAPTURE_CACHE_STATUS.with(|f| *f.borrow_mut() = true);
+        bringup::_rustauto_cache_init();
+        CAPTURE_CACHE_STATUS.with(|f| *f.borrow_mut() = false);
+        assert_eq!(
+            CACHE_STATUS_ON_FIRST_MTCR.with(|s| *s.borrow()),
+            Some(bringup::SafetyInitStatus::NotRun)
+        );
         assert_eq!(bringup::cache_init_status(), bringup::SafetyInitStatus::Ok);
     }}
 
@@ -1102,9 +1220,31 @@ fn main() {{
         assert_eq!(bringup::sram_ecc_init_status(), bringup::SafetyInitStatus::Ok);
         assert_eq!(LAST_FAIL_CODE.load(Ordering::SeqCst), 0);
 
-        // Simulate MBIST fault on DLMU0.
-        mock_mmio::write_volatile(dlmu_mstatus, mtu::MSTATUS_DONE | mtu::MSTATUS_FAIL);
+        // Warm-reset: stale Ok in SRAM_ECC_INIT_STATUS must be reset to NotRun before MTU MMIO.
+        mock_mmio::ECC_STATUS_ON_FIRST_MMIO.with(|s| *s.borrow_mut() = None);
+        mock_mmio::CAPTURE_ECC_STATUS.with(|f| *f.borrow_mut() = true);
+        bringup::_rustauto_sram_ecc_init();
+        mock_mmio::CAPTURE_ECC_STATUS.with(|f| *f.borrow_mut() = false);
+        assert_eq!(
+            mock_mmio::ECC_STATUS_ON_FIRST_MMIO.with(|s| *s.borrow()),
+            Some(bringup::SafetyInitStatus::NotRun)
+        );
+        assert_eq!(bringup::sram_ecc_init_status(), bringup::SafetyInitStatus::Ok);
+
+        // First run MBIST to Ok, then verify warm-reset clears stale Ok to NotRun before MTU MMIO.
         bringup::_rustauto_mbist_init();
+        assert_eq!(bringup::mbist_init_status(), bringup::SafetyInitStatus::Ok);
+
+        // Simulate MBIST fault on DLMU0 and confirm status was reset to NotRun on entry.
+        mock_mmio::write_volatile(dlmu_mstatus, mtu::MSTATUS_DONE | mtu::MSTATUS_FAIL);
+        mock_mmio::MBIST_STATUS_ON_FIRST_MMIO.with(|s| *s.borrow_mut() = None);
+        mock_mmio::CAPTURE_MBIST_STATUS.with(|f| *f.borrow_mut() = true);
+        bringup::_rustauto_mbist_init();
+        mock_mmio::CAPTURE_MBIST_STATUS.with(|f| *f.borrow_mut() = false);
+        assert_eq!(
+            mock_mmio::MBIST_STATUS_ON_FIRST_MMIO.with(|s| *s.borrow()),
+            Some(bringup::SafetyInitStatus::NotRun)
+        );
         assert_eq!(bringup::mbist_init_status(), bringup::SafetyInitStatus::FaultDetected);
         assert_eq!(
             LAST_FAIL_CODE.load(Ordering::SeqCst),
@@ -1207,13 +1347,32 @@ mod mock_mmio {{
     thread_local! {{
         pub static REGS32: RefCell<BTreeMap<usize, u32>> = RefCell::new(BTreeMap::new());
         pub static WRITES32: RefCell<BTreeMap<usize, Vec<u32>>> = RefCell::new(BTreeMap::new());
+        pub static CAPTURE_SAFETY_STATUS: RefCell<bool> = RefCell::new(false);
+        pub static STATUS_ON_FIRST_ECM_MMIO: RefCell<Option<(crate::bringup::SafetyInitStatus, crate::bringup::SafetyInitStatus)>> = RefCell::new(None);
+    }}
+
+    fn maybe_capture_status() {{
+        CAPTURE_SAFETY_STATUS.with(|flag| {{
+            if *flag.borrow() {{
+                STATUS_ON_FIRST_ECM_MMIO.with(|slot| {{
+                    if slot.borrow().is_none() {{
+                        *slot.borrow_mut() = Some((
+                            crate::bringup::ecm_init_status(),
+                            crate::bringup::mpu_init_status(),
+                        ));
+                    }}
+                }});
+            }}
+        }});
     }}
 
     pub unsafe fn read_volatile(ptr: *const u32) -> u32 {{
+        maybe_capture_status();
         REGS32.with(|r| *r.borrow().get(&(ptr as usize)).unwrap_or(&0))
     }}
 
     pub unsafe fn write_volatile(ptr: *mut u32, val: u32) {{
+        maybe_capture_status();
         REGS32.with(|r| {{ r.borrow_mut().insert(ptr as usize, val); }});
         WRITES32.with(|w| {{ w.borrow_mut().entry(ptr as usize).or_default().push(val); }});
     }}
@@ -1225,10 +1384,35 @@ pub mod ecm;
 pub mod mpu;
 
 static LAST_FAIL_CODE: AtomicU32 = AtomicU32::new(0);
+static FAIL_CALL_COUNT: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {{
+    static BOARD_REGIONS: RefCell<Vec<mpu::MpuRegion>> = RefCell::new(Vec::new());
+    static MPU_STATUS_IN_REGION_HOOK: RefCell<Option<bringup::SafetyInitStatus>> = RefCell::new(None);
+}}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _rustauto_safety_init_failed(code: u32) {{
     LAST_FAIL_CODE.store(code, Ordering::SeqCst);
+    FAIL_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+}}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _rustauto_mpu_board_regions(out_ptr: *mut *const mpu::MpuRegion) -> usize {{
+    MPU_STATUS_IN_REGION_HOOK.with(|slot| {{
+        *slot.borrow_mut() = Some(bringup::mpu_init_status());
+    }});
+    BOARD_REGIONS.with(|regions| {{
+        let r = regions.borrow();
+        if r.is_empty() {{
+            0
+        }} else {{
+            unsafe {{
+                *out_ptr = r.as_ptr();
+            }}
+            r.len()
+        }}
+    }})
 }}
 
 fn main() {{
@@ -1246,12 +1430,33 @@ fn main() {{
     assert_ne!(encoded & mpu::MPAT_E_MASK, 0);
     assert_eq!(encoded & mpu::MPAT_UX_MASK, 0);
 
-    let bad_align = mpu::MpuRegion::new(0xFE00_0002, 0xFE00_1000, attrs);
+    let bad_align = mpu::MpuRegion::from_inclusive_word_bounds(0xFE00_0002, 0xFE00_1000, attrs);
     assert_eq!(bad_align.validate(), Err(mpu::MpuError::InvalidRange));
-    let bad_order = mpu::MpuRegion::new(0xFE00_2000, 0xFE00_1000, attrs);
+    let bad_order = mpu::MpuRegion::from_inclusive_word_bounds(0xFE00_2000, 0xFE00_1000, attrs);
     assert_eq!(bad_order.validate(), Err(mpu::MpuError::InvalidRange));
 
-    let good = mpu::MpuRegion::new(0xFE00_0000, 0xFE05_FFFC, attrs);
+    // Verify half-open [start, end_exclusive) constructor and inclusive word conversion.
+    let good = mpu::MpuRegion::from_half_open(0xFE00_0000, 0xFE06_0000, attrs).unwrap();
+    assert_eq!(good.lower, 0xFE00_0000);
+    assert_eq!(good.upper, 0xFE05_FFFC);
+    assert_eq!(good.validate(), Ok(()));
+    assert_eq!(
+        mpu::MpuRegion::from_half_open(0xFE00_0000, 0xFE00_0000, attrs),
+        Err(mpu::MpuError::InvalidRange)
+    );
+    assert_eq!(
+        mpu::MpuRegion::from_half_open(0xFE00_2000, 0xFE00_1000, attrs),
+        Err(mpu::MpuError::InvalidRange)
+    );
+    assert_eq!(
+        mpu::MpuRegion::from_half_open(0xFE00_0002, 0xFE06_0000, attrs),
+        Err(mpu::MpuError::InvalidRange)
+    );
+    assert_eq!(
+        mpu::MpuRegion::from_half_open(0xFE00_0000, 0xFE06_0002, attrs),
+        Err(mpu::MpuError::InvalidRange)
+    );
+
     unsafe {{
         mpu::configure_region(3, &good).unwrap();
         assert_eq!(mpu::configure_region(32, &good), Err(mpu::MpuError::InvalidChannel));
@@ -1259,6 +1464,15 @@ fn main() {{
         assert_eq!(read_sr::<{{ sr::id::MPLAN }}>(), 0xFE00_0000);
         assert_eq!(read_sr::<{{ sr::id::MPUAN }}>(), 0xFE05_FFFC);
         assert_eq!(read_sr::<{{ sr::id::MPATN }}>(), encoded);
+        assert_eq!(mpu::read_mprc(), 1 << 3);
+
+        // Configure channel 5 enabled, then disable channel 3 via disabled region and channel 5 via disable_region.
+        mpu::configure_region(5, &good).unwrap();
+        assert_eq!(mpu::read_mprc(), (1 << 3) | (1 << 5));
+        mpu::configure_region(3, &mpu::MpuRegion::DISABLED).unwrap();
+        assert_eq!(mpu::read_mprc(), 1 << 5);
+        mpu::disable_region(5).unwrap();
+        assert_eq!(mpu::read_mprc(), 0);
 
         mpu::enable(true);
         assert!(mpu::is_enabled());
@@ -1291,15 +1505,78 @@ fn main() {{
             0
         );
 
-        // 3. Verify _rustauto_safety_init records Ok when error pin is clear.
+        // 3. Verify _rustauto_safety_init rejects zero board regions, leaves MPU disabled,
+        //    records InvalidConfig, and invokes _rustauto_safety_init_failed.
         mock_mmio::write_volatile(ecm::ECM_ESTS as *mut u32, 0);
+        LAST_FAIL_CODE.store(0, Ordering::SeqCst);
+        FAIL_CALL_COUNT.store(0, Ordering::SeqCst);
+        BOARD_REGIONS.with(|r| r.borrow_mut().clear());
+        bringup::_rustauto_safety_init();
+        assert_eq!(bringup::ecm_init_status(), bringup::SafetyInitStatus::Ok);
+        assert_eq!(bringup::mpu_init_status(), bringup::SafetyInitStatus::InvalidConfig);
+        assert!(!mpu::is_enabled());
+        assert_eq!(
+            LAST_FAIL_CODE.load(Ordering::SeqCst),
+            bringup::SafetyInitStatus::InvalidConfig.as_code()
+        );
+        assert_eq!(FAIL_CALL_COUNT.load(Ordering::SeqCst), 1);
+
+        // All-disabled regions must also be rejected without enabling the MPU.
+        BOARD_REGIONS.with(|r| *r.borrow_mut() = vec![mpu::MpuRegion::DISABLED]);
+        bringup::_rustauto_safety_init();
+        assert_eq!(bringup::mpu_init_status(), bringup::SafetyInitStatus::InvalidConfig);
+        assert!(!mpu::is_enabled());
+        assert_eq!(FAIL_CALL_COUNT.load(Ordering::SeqCst), 2);
+
+        // Invalid region bounds must be rejected without enabling the MPU.
+        BOARD_REGIONS.with(|r| *r.borrow_mut() = vec![bad_align]);
+        bringup::_rustauto_safety_init();
+        assert_eq!(bringup::mpu_init_status(), bringup::SafetyInitStatus::InvalidConfig);
+        assert!(!mpu::is_enabled());
+        assert_eq!(FAIL_CALL_COUNT.load(Ordering::SeqCst), 3);
+
+        // 4. Verify _rustauto_safety_init configures valid board regions, sets MPRC, and enables MPU.
+        let code_region = mpu::MpuRegion::from_half_open(
+            0x0000_0000,
+            0x0020_0000,
+            mpu::MpuAttributes::SUPERVISOR_RWX,
+        ).unwrap();
+        let ram_region = mpu::MpuRegion::from_half_open(
+            0xFE00_0000,
+            0xFE06_0000,
+            mpu::MpuAttributes::USER_RW,
+        ).unwrap();
+        BOARD_REGIONS.with(|r| *r.borrow_mut() = vec![code_region, ram_region]);
+        LAST_FAIL_CODE.store(0, Ordering::SeqCst);
+        FAIL_CALL_COUNT.store(0, Ordering::SeqCst);
         bringup::_rustauto_safety_init();
         assert_eq!(bringup::ecm_init_status(), bringup::SafetyInitStatus::Ok);
         assert_eq!(bringup::mpu_init_status(), bringup::SafetyInitStatus::Ok);
         assert!(mpu::is_enabled());
+        assert_eq!(mpu::read_mprc(), (1 << 0) | (1 << 1));
         assert_eq!(LAST_FAIL_CODE.load(Ordering::SeqCst), 0);
+        assert_eq!(FAIL_CALL_COUNT.load(Ordering::SeqCst), 0);
 
-        // Simulate persistent error pin -> ErrorPinActive and failure callback invoked.
+        // 5. Warm-reset: stale Ok in ECM_INIT_STATUS & MPU_INIT_STATUS must be reset to NotRun
+        //    on entry before ECM MMIO or board region query runs.
+        mock_mmio::STATUS_ON_FIRST_ECM_MMIO.with(|s| *s.borrow_mut() = None);
+        MPU_STATUS_IN_REGION_HOOK.with(|s| *s.borrow_mut() = None);
+        mock_mmio::CAPTURE_SAFETY_STATUS.with(|f| *f.borrow_mut() = true);
+        bringup::_rustauto_safety_init();
+        mock_mmio::CAPTURE_SAFETY_STATUS.with(|f| *f.borrow_mut() = false);
+        assert_eq!(
+            mock_mmio::STATUS_ON_FIRST_ECM_MMIO.with(|s| *s.borrow()),
+            Some((
+                bringup::SafetyInitStatus::NotRun,
+                bringup::SafetyInitStatus::NotRun,
+            ))
+        );
+        assert_eq!(
+            MPU_STATUS_IN_REGION_HOOK.with(|s| *s.borrow()),
+            Some(bringup::SafetyInitStatus::NotRun)
+        );
+
+        // 6. Simulate persistent error pin -> ErrorPinActive and failure callback invoked.
         mock_mmio::write_volatile(ecm::ECM_ESTS as *mut u32, ecm::ESTS_ERROR_PIN_ACTIVE_MASK);
         bringup::_rustauto_safety_init();
         assert_eq!(bringup::ecm_init_status(), bringup::SafetyInitStatus::ErrorPinActive);

@@ -55,6 +55,7 @@ pub enum MpuError {
 }
 
 /// Permission and validity attributes encoded into `MPATn` (`SR22, 5`).
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MpuAttributes {
     /// Permit User-mode reads (`UR`, bit 0).
@@ -204,7 +205,11 @@ impl MpuAttributes {
 /// RH850 G4MH MPU region descriptor (`MPLAN`, `MPUAN`, `MPATN`).
 ///
 /// RH850 hardware matches `MPLAN <= addr <= (MPUAN | 3)` with 4-byte aligned
-/// lower and upper word addresses.
+/// lower and upper word addresses. Prefer [`MpuRegion::from_half_open`] for
+/// half-open `[start, end_exclusive)` ranges or
+/// [`MpuRegion::from_inclusive_word_bounds`] when passing raw `MPLAN`/`MPUAN`
+/// word addresses directly.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MpuRegion {
     /// 4-byte aligned inclusive lower bound written to `MPLAN`.
@@ -216,14 +221,61 @@ pub struct MpuRegion {
 }
 
 impl MpuRegion {
-    /// Construct a new [`MpuRegion`].
+    /// Disabled MPU region descriptor (`MPLAN = 0`, `MPUAN = 0`, `MPATN = 0`).
+    pub const DISABLED: Self = Self {
+        lower: 0,
+        upper: 0,
+        attributes: MpuAttributes::DISABLED,
+    };
+
+    /// Construct a new [`MpuRegion`] from raw inclusive 4-byte aligned word
+    /// bounds `(lower, upper)`.
+    #[deprecated(
+        note = "use `MpuRegion::from_half_open` or `MpuRegion::from_inclusive_word_bounds` to make upper-bound inclusivity explicit"
+    )]
     #[inline(always)]
     pub const fn new(lower: u32, upper: u32, attributes: MpuAttributes) -> Self {
+        Self::from_inclusive_word_bounds(lower, upper, attributes)
+    }
+
+    /// Construct a new [`MpuRegion`] from explicit inclusive 4-byte aligned
+    /// word bounds `(lower, upper_word)` matching `lower <= addr <= (upper_word | 3)`.
+    #[inline(always)]
+    pub const fn from_inclusive_word_bounds(
+        lower: u32,
+        upper_word: u32,
+        attributes: MpuAttributes,
+    ) -> Self {
         Self {
             lower,
-            upper,
+            upper: upper_word,
             attributes,
         }
+    }
+
+    /// Construct and validate a non-empty [`MpuRegion`] from a half-open
+    /// `[start, end_exclusive)` byte range with 4-byte aligned bounds.
+    ///
+    /// Converts `end_exclusive` to the inclusive upper word address
+    /// `end_exclusive - 4` stored in `MPUAN`. Returns [`MpuError::InvalidRange`]
+    /// if either bound is not 4-byte aligned or if `start >= end_exclusive`.
+    #[inline(always)]
+    pub const fn from_half_open(
+        start: u32,
+        end_exclusive: u32,
+        attributes: MpuAttributes,
+    ) -> Result<Self, MpuError> {
+        if (start & (RANGE_ALIGNMENT - 1)) != 0
+            || (end_exclusive & (RANGE_ALIGNMENT - 1)) != 0
+            || start >= end_exclusive
+        {
+            return Err(MpuError::InvalidRange);
+        }
+        Ok(Self {
+            lower: start,
+            upper: end_exclusive - RANGE_ALIGNMENT,
+            attributes,
+        })
     }
 
     /// Validate that `lower` and `upper` are 4-byte aligned and `lower <= upper`
@@ -243,8 +295,11 @@ impl MpuRegion {
     }
 }
 
-/// Configure G4MH MPU `channel` (`0..=31`) via `MPIDX`, `MPLAN`, `MPUAN`, and
-/// `MPATN`, followed by `syncp`.
+/// Configure G4MH MPU `channel` (`0..=31`) via `MPIDX`, `MPLAN`, `MPUAN`,
+/// `MPATN`, and `MPRC`, followed by `syncp`.
+///
+/// Sets bit `channel` in `MPRC` (`SR1, 5`) when `region.attributes.enabled` is
+/// `true`, or clears it when `false`.
 ///
 /// # Safety
 /// Requires supervisor privilege (`PSW.UM == 0`). Modifying an active MPU
@@ -257,19 +312,28 @@ pub unsafe fn configure_region(channel: u8, region: &MpuRegion) -> Result<(), Mp
         return Err(MpuError::InvalidChannel);
     }
     region.validate()?;
+    let channel_bit = 1u32 << channel;
     let irq = unsafe { crate::disable_and_save() };
     unsafe {
         write_sr::<{ sr::id::MPIDX }>(u32::from(channel));
         write_sr::<{ sr::id::MPLAN }>(region.lower);
         write_sr::<{ sr::id::MPUAN }>(region.upper);
         write_sr::<{ sr::id::MPATN }>(region.attributes.encode());
+        let mprc = read_sr::<{ sr::id::MPRC }>();
+        let next_mprc = if region.attributes.enabled {
+            mprc | channel_bit
+        } else {
+            mprc & !channel_bit
+        };
+        write_sr::<{ sr::id::MPRC }>(next_mprc);
     }
     syncp();
     unsafe { crate::restore(irq) };
     Ok(())
 }
 
-/// Disable G4MH MPU `channel` (`0..=31`) by clearing `MPATN` via `MPIDX`.
+/// Disable G4MH MPU `channel` (`0..=31`) by clearing `MPATN` via `MPIDX` and
+/// clearing bit `channel` in `MPRC` (`SR1, 5`), followed by `syncp`.
 ///
 /// # Safety
 /// Requires supervisor privilege (`PSW.UM == 0`). Must not disable a region
@@ -279,10 +343,13 @@ pub unsafe fn disable_region(channel: u8) -> Result<(), MpuError> {
     if channel >= MAX_CHANNELS {
         return Err(MpuError::InvalidChannel);
     }
+    let channel_bit = 1u32 << channel;
     let irq = unsafe { crate::disable_and_save() };
     unsafe {
         write_sr::<{ sr::id::MPIDX }>(u32::from(channel));
         write_sr::<{ sr::id::MPATN }>(0);
+        let mprc = read_sr::<{ sr::id::MPRC }>();
+        write_sr::<{ sr::id::MPRC }>(mprc & !channel_bit);
     }
     syncp();
     unsafe { crate::restore(irq) };

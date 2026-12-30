@@ -64,6 +64,25 @@ impl MemoryRange {
         Self { lower, upper }
     }
 
+    /// Construct and validate a non-empty half-open `[start, end_exclusive)`
+    /// memory range with 8-byte aligned bounds.
+    ///
+    /// Returns [`MpuError::InvalidRange`] if either bound is not 8-byte aligned
+    /// or if `start >= end_exclusive`.
+    #[inline(always)]
+    pub const fn from_half_open(start: u32, end_exclusive: u32) -> Result<Self, MpuError> {
+        if (start & (RANGE_ALIGNMENT - 1)) != 0
+            || (end_exclusive & (RANGE_ALIGNMENT - 1)) != 0
+            || start >= end_exclusive
+        {
+            return Err(MpuError::InvalidRange);
+        }
+        Ok(Self {
+            lower: start,
+            upper: end_exclusive,
+        })
+    }
+
     /// Validate that bounds are 8-byte aligned and either `(0, 0)` or `lower < upper`.
     #[inline(always)]
     pub const fn validate(&self) -> Result<(), MpuError> {
