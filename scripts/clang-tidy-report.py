@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -40,6 +41,32 @@ SERIAL_FALLBACK_FLAGS = frozenset({"fix", "fix-errors", "fix-notes", "export-fix
 LIST_CHECKS_FORWARD_FLAGS = frozenset({"checks", "config", "config-file", "load"})
 
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*(?P<delim>["<])(?P<path>[^">]+)[">]')
+
+CPP_SOURCE_EXTENSIONS = frozenset({".cc", ".cpp", ".cxx", ".c++", ".hh", ".hpp", ".hxx", ".h++", ".mm"})
+
+PREPROCESSOR_STANDALONE_FLAGS = frozenset({"-nostdinc", "-nostdinc++", "-nobuiltininc"})
+
+PREPROCESSOR_VALUE_FLAGS = frozenset(
+    {"-I", "-iquote", "-isystem", "-idirafter", "-D", "-U", "-target", "-x", "--sysroot", "-isysroot"}
+)
+
+PREPROCESSOR_ALLOWED_LANGS = frozenset({"c", "c++", "c-header", "c++-header"})
+
+PREPROCESSOR_ATTACHED_VALUE_PREFIXES = (
+    "-idirafter",
+    "-isystem",
+    "-iquote",
+    "-I",
+    "-D",
+    "-U",
+    "-x",
+)
+
+PREPROCESSOR_ATTACHED_EQ_PREFIXES = (
+    "-std=",
+    "--target=",
+    "--sysroot=",
+)
 
 SYSTEM_HEADER_PREFIXES = (
     "/usr/include",
@@ -701,31 +728,140 @@ def _parse_make_deps(dep_output: str, base_dir: Path) -> list[Path]:
     return paths
 
 
+def _resolve_trusted_compiler(
+    source_path: Path,
+    *,
+    compiler: str | None = None,
+    clang_tidy: str | None = None,
+) -> str | None:
+    """Resolve a trusted clang/clang++ binary independently of compile_commands.json."""
+    if compiler:
+        return shutil.which(compiler)
+
+    preferred = (
+        ("clang++", "clang")
+        if source_path.suffix.lower() in CPP_SOURCE_EXTENSIONS
+        else ("clang",)
+    )
+
+    if clang_tidy:
+        resolved_tidy = shutil.which(clang_tidy)
+        if resolved_tidy:
+            tidy_path = Path(resolved_tidy)
+            version_suffix = (
+                tidy_path.name[len("clang-tidy") :]
+                if tidy_path.name.startswith("clang-tidy-")
+                else ""
+            )
+            sibling_names: list[str] = []
+            for base in preferred:
+                if version_suffix:
+                    sibling_names.append(f"{base}{version_suffix}")
+                sibling_names.append(base)
+            for name in sibling_names:
+                cand = tidy_path.parent / name
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return str(cand)
+
+    for name in preferred:
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _is_safe_preprocessor_value(flag: str, val: str) -> bool:
+    """Return True if a preprocessor flag value cannot be parsed as a flag or response file."""
+    if not val or val.startswith("@") or val.startswith("-"):
+        return False
+    if flag == "-x" and val not in PREPROCESSOR_ALLOWED_LANGS:
+        return False
+    return True
+
+
+def _filter_preprocessor_flags(flags: list[str]) -> list[str]:
+    """Keep only allowlisted preprocessor flags; drop response files, plugins, wrappers, and non-flags."""
+    safe_flags: list[str] = []
+    i = 0
+    while i < len(flags):
+        tok = flags[i]
+        if tok == "--":
+            break
+        if tok == "-isystem-after":
+            i += 2
+            continue
+        if tok == "-I-":
+            i += 1
+            continue
+        if not tok.startswith("-") or tok.startswith("@"):
+            i += 1
+            continue
+        if tok in PREPROCESSOR_STANDALONE_FLAGS:
+            safe_flags.append(tok)
+            i += 1
+            continue
+        if tok in PREPROCESSOR_VALUE_FLAGS:
+            if i + 1 < len(flags):
+                val = flags[i + 1]
+                if _is_safe_preprocessor_value(tok, val):
+                    safe_flags.extend((tok, val))
+                i += 2
+            else:
+                i += 1
+            continue
+        matched_attached = False
+        for prefix in PREPROCESSOR_ATTACHED_VALUE_PREFIXES:
+            if tok.startswith(prefix) and len(tok) > len(prefix):
+                val = tok[len(prefix) :]
+                if _is_safe_preprocessor_value(prefix, val):
+                    safe_flags.extend((prefix, val))
+                matched_attached = True
+                break
+        if matched_attached:
+            i += 1
+            continue
+        for prefix in PREPROCESSOR_ATTACHED_EQ_PREFIXES:
+            if tok.startswith(prefix) and len(tok) > len(prefix):
+                val = tok[len(prefix) :]
+                if _is_safe_preprocessor_value(prefix, val):
+                    safe_flags.append(tok)
+                break
+        i += 1
+    return safe_flags
+
+
 def _discover_headers_via_compiler(
     source_path: Path,
     base_dir: Path,
     compile_argv: list[str],
     include_system_headers: bool,
+    *,
+    compiler: str | None = None,
+    clang_tidy: str | None = None,
 ) -> list[Path]:
-    """Run compiler -MM/-M to discover included headers for a translation unit."""
-    if not compile_argv:
+    """Run a trusted compiler with -E -MM/-M and allowlisted flags to discover included headers."""
+    if not compile_argv or not base_dir.is_dir():
         return []
-    filtered: list[str] = [compile_argv[0]]
-    skip_next = False
-    for tok in compile_argv[1:]:
-        if skip_next:
-            skip_next = False
-            continue
-        if tok in ("-o", "-MF", "-MT", "-MQ"):
-            skip_next = True
-            continue
-        if tok in ("-c", "-MD", "-MMD", "-MP", "-M", "-MM") or tok.startswith(("-o", "-MF", "-MT", "-MQ")):
-            continue
-        filtered.append(tok)
-    filtered.append("-M" if include_system_headers else "-MM")
+    trusted_compiler = _resolve_trusted_compiler(
+        source_path,
+        compiler=compiler,
+        clang_tidy=clang_tidy,
+    )
+    if not trusted_compiler:
+        return []
+    safe_flags = _filter_preprocessor_flags(compile_argv[1:])
+    resolved_src = source_path.resolve()
+    cmd = [
+        trusted_compiler,
+        "-E",
+        "-M" if include_system_headers else "-MM",
+        *safe_flags,
+        "--",
+        str(resolved_src),
+    ]
     try:
         proc = subprocess.run(
-            filtered,
+            cmd,
             cwd=str(base_dir),
             text=True,
             capture_output=True,
@@ -736,7 +872,6 @@ def _discover_headers_via_compiler(
         return []
     if proc.returncode != 0 or not proc.stdout:
         return []
-    resolved_src = source_path.resolve()
     return [p for p in _parse_make_deps(proc.stdout, base_dir) if p != resolved_src]
 
 
@@ -803,6 +938,8 @@ def discover_project_headers(
     compiler_args: list[str] | None = None,
     header_filter: str | None = None,
     include_system_headers: bool = False,
+    compiler: str | None = None,
+    clang_tidy: str | None = None,
 ) -> list[str]:
     """Discover project headers referenced by sources via compiler deps or #include scanning."""
     compile_index = _load_compile_commands_index(build_dir)
@@ -844,6 +981,8 @@ def discover_project_headers(
                     base_dir,
                     argv,
                     include_system_headers=include_system_headers,
+                    compiler=compiler,
+                    clang_tidy=clang_tidy,
                 )
             )
 
@@ -878,6 +1017,8 @@ def scan_nolint_sources(
     header_filter: str | None = None,
     include_system_headers: bool = False,
     discover_headers: bool = True,
+    compiler: str | None = None,
+    clang_tidy: str | None = None,
 ) -> list[dict[str, object]]:
     """Scan existing source files and referenced project headers for inline NOLINT directives."""
     scan_list: list[str | Path] = list(files)
@@ -888,6 +1029,8 @@ def scan_nolint_sources(
             compiler_args=compiler_args,
             header_filter=header_filter,
             include_system_headers=include_system_headers,
+            compiler=compiler,
+            clang_tidy=clang_tidy,
         )
         scan_list.extend(discovered_headers)
 
@@ -1841,6 +1984,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--self-test", action="store_true", help="Run built-in unit self-test and exit.")
     parser.add_argument("--clang-tidy", default="clang-tidy", help="Path to clang-tidy executable.")
+    parser.add_argument(
+        "--compiler",
+        help="Path to trusted clang/clang++ executable used for header dependency discovery.",
+    )
     parser.add_argument("-p", "--build-dir", dest="build_dir", help="Path to build directory with compile_commands.json.")
     parser.add_argument("--config-file", help="Path to .clang-tidy configuration file.")
     parser.add_argument("--checks", help="Check filter expression forwarded to clang-tidy --checks=...")
@@ -1992,6 +2139,8 @@ def main(argv: list[str] | None = None) -> int:
                 compiler_args=args.compiler_arg,
                 header_filter=args.header_filter,
                 include_system_headers=include_system_headers,
+                compiler=args.compiler,
+                clang_tidy=args.clang_tidy,
             )
         except ValueError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)

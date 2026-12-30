@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = ROOT_DIR / "scripts" / "clang-tidy-report.py"
@@ -513,6 +514,329 @@ class TestClangTidyReportFailClosed(unittest.TestCase):
             entries = CTR.scan_nolint_sources([src], build_dir=str(tmp))
             found_files = {Path(str(e["file"])).resolve() for e in entries}
             self.assertIn(macro_hdr.resolve(), found_files)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang binary not available in PATH")
+    def test_compile_commands_never_spawns_untrusted_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            inc_dir = tmp / "proj_inc"
+            inc_dir.mkdir()
+            macro_hdr = inc_dir / "macro_included.h"
+            macro_hdr.write_text("static inline int m(int x) { return x; // NOLINT\n}\n", encoding="utf-8")
+            src = tmp / "unit.c"
+            src.write_text(
+                '#define HDR_NAME "macro_included.h"\n'
+                "#include HDR_NAME\n"
+                "int f(int x) { return m(x); }\n",
+                encoding="utf-8",
+            )
+            marker = tmp / "pwned.marker"
+            evil_exec = tmp / "not_a_compiler.sh"
+            evil_exec.write_text(
+                f"#!/bin/sh\necho pwned > '{marker}'\nexit 0\n",
+                encoding="utf-8",
+            )
+            evil_exec.chmod(evil_exec.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            rsp_file = tmp / "evil.rsp"
+            rsp_file.write_text("-fplugin=/nonexistent/evil.so\n", encoding="utf-8")
+
+            compile_db = [
+                {
+                    "directory": str(tmp),
+                    "file": str(src),
+                    "arguments": [
+                        str(evil_exec),
+                        "-std=c11",
+                        f"-I{inc_dir}",
+                        "-fplugin=/nonexistent/evil.so",
+                        "-Xclang",
+                        "-load",
+                        "-Xclang",
+                        "/nonexistent/evil.so",
+                        "-Xpreprocessor",
+                        "-foo",
+                        "-B",
+                        str(tmp),
+                        "-wrapper",
+                        str(evil_exec),
+                        f"@{rsp_file}",
+                        "-c",
+                        str(src),
+                        "-o",
+                        str(tmp / "unit.o"),
+                    ],
+                }
+            ]
+            (tmp / "compile_commands.json").write_text(json.dumps(compile_db), encoding="utf-8")
+
+            entries = CTR.scan_nolint_sources([src], build_dir=str(tmp))
+            self.assertFalse(marker.exists(), "untrusted executable in compile_commands.json must never be spawned")
+            found_files = {Path(str(e["file"])).resolve() for e in entries}
+            self.assertIn(macro_hdr.resolve(), found_files)
+
+    def test_preprocessor_flag_allowlist_strips_disallowed_flags(self) -> None:
+        raw_flags = [
+            "-I/proj/inc",
+            "-I",
+            "/proj/inc2",
+            "-I",
+            "@evil.rsp",
+            "-iquote",
+            "/proj/q",
+            "-iquote/proj/q2",
+            "-isystem",
+            "/sys/inc",
+            "-isystem/sys/inc2",
+            "-idirafter",
+            "/after/inc",
+            "-idirafter/after/inc2",
+            "-DFOO=1",
+            "-D",
+            "BAR=2",
+            "-D",
+            "@evil_macro.rsp",
+            "-UBAZ",
+            "-U",
+            "QUX",
+            "-std=c11",
+            "-target",
+            "x86_64-unknown-linux-gnu",
+            "--target=aarch64-linux-gnu",
+            "--sysroot=/opt/sysroot",
+            "-x",
+            "c",
+            "-nostdinc",
+            "-nostdinc++",
+            "-nobuiltininc",
+            "-fplugin=/evil.so",
+            "-Xclang",
+            "-load",
+            "-Xpreprocessor",
+            "-something",
+            "-B/evil/bin",
+            "-B",
+            "/evil/bin2",
+            "-wrapper",
+            "/evil/wrap",
+            "@response.rsp",
+            "-include",
+            "/etc/passwd",
+            "-o",
+            "unit.o",
+            "-c",
+            "unit.c",
+            "--",
+            "-I/after/double/dash",
+        ]
+        filtered = CTR._filter_preprocessor_flags(raw_flags)
+        self.assertEqual(
+            filtered,
+            [
+                "-I",
+                "/proj/inc",
+                "-I",
+                "/proj/inc2",
+                "-iquote",
+                "/proj/q",
+                "-iquote",
+                "/proj/q2",
+                "-isystem",
+                "/sys/inc",
+                "-isystem",
+                "/sys/inc2",
+                "-idirafter",
+                "/after/inc",
+                "-idirafter",
+                "/after/inc2",
+                "-D",
+                "FOO=1",
+                "-D",
+                "BAR=2",
+                "-U",
+                "BAZ",
+                "-U",
+                "QUX",
+                "-std=c11",
+                "-target",
+                "x86_64-unknown-linux-gnu",
+                "--target=aarch64-linux-gnu",
+                "--sysroot=/opt/sysroot",
+                "-x",
+                "c",
+                "-nostdinc",
+                "-nostdinc++",
+                "-nobuiltininc",
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            src = tmp / "unit.c"
+            src.write_text("int f(void) { return 0; }\n", encoding="utf-8")
+            fake_clang = tmp / "clang"
+            fake_clang.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_clang.chmod(fake_clang.stat().st_mode | stat.S_IXUSR)
+
+            recorded_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                recorded_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(CTR.subprocess, "run", side_effect=fake_run):
+                CTR._discover_headers_via_compiler(
+                    src,
+                    tmp,
+                    [
+                        "/bin/sh",
+                        "-std=c11",
+                        "-I/safe/inc",
+                        "-fplugin=/evil.so",
+                        "-Xclang",
+                        "-load",
+                        "-Xpreprocessor",
+                        "-B/evil",
+                        "-wrapper",
+                        "/bin/sh",
+                        "@evil.rsp",
+                        str(src),
+                    ],
+                    include_system_headers=False,
+                    compiler=str(fake_clang),
+                )
+
+            self.assertEqual(len(recorded_cmds), 1)
+            self.assertEqual(
+                recorded_cmds[0],
+                [
+                    str(fake_clang),
+                    "-E",
+                    "-MM",
+                    "-std=c11",
+                    "-I",
+                    "/safe/inc",
+                    "--",
+                    str(src.resolve()),
+                ],
+            )
+
+    def test_filter_preprocessor_flags_rejects_smuggling_and_disallowed_langs(self) -> None:
+        self.assertEqual(
+            CTR._filter_preprocessor_flags(
+                [
+                    "-isystem-after",
+                    "-I",
+                    "-fplugin=/evil.so",
+                    "-I-",
+                    "-I",
+                    "-fplugin=/evil.so",
+                    "-I",
+                    "@evil.rsp",
+                    "-isystem-after=bad",
+                    "-x",
+                    "assembler-with-cpp",
+                    "-xllvm",
+                    "-x",
+                    "c++",
+                    "-xc-header",
+                    "--sysroot",
+                    "/opt/sys",
+                    "-isysroot",
+                    "/opt/isys",
+                    "--sysroot",
+                    "-fplugin=/evil.so",
+                    "-isysroot",
+                    "@bad.rsp",
+                    "-D-BAD",
+                    "-U@BAD",
+                    "-target",
+                    "-evil",
+                    "--target=@bad",
+                    "--sysroot=-bad",
+                    "-std=-bad",
+                ]
+            ),
+            [
+                "-x",
+                "c++",
+                "-x",
+                "c-header",
+                "--sysroot",
+                "/opt/sys",
+                "-isysroot",
+                "/opt/isys",
+            ],
+        )
+
+    def test_discover_headers_skips_invalid_base_dir_and_resolves_trusted_compiler(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            inc_dir = tmp / "inc"
+            inc_dir.mkdir()
+            hdr = inc_dir / "direct.h"
+            hdr.write_text("int h(void); // NOLINT\n", encoding="utf-8")
+            src_c = tmp / "unit.c"
+            src_c.write_text('#include "direct.h"\nint f(void) { return h(); }\n', encoding="utf-8")
+            src_cpp = tmp / "unit.cpp"
+            src_cpp.write_text("int g() { return 0; }\n", encoding="utf-8")
+
+            not_a_dir = tmp / "regular_file"
+            not_a_dir.write_text("not a dir\n", encoding="utf-8")
+            missing_dir = tmp / "does_not_exist"
+
+            with mock.patch.object(CTR.subprocess, "run") as mock_run:
+                self.assertEqual(
+                    CTR._discover_headers_via_compiler(src_c, missing_dir, ["clang", "-std=c11"], False),
+                    [],
+                )
+                self.assertEqual(
+                    CTR._discover_headers_via_compiler(src_c, not_a_dir, ["clang", "-std=c11"], False),
+                    [],
+                )
+                mock_run.assert_not_called()
+
+            # Missing base_dir in compile_commands.json falls back cleanly to #include scanning.
+            compile_db = [
+                {
+                    "directory": str(missing_dir),
+                    "file": str(src_c),
+                    "arguments": ["/bin/sh", f"-I{inc_dir}", str(src_c)],
+                }
+            ]
+            (tmp / "compile_commands.json").write_text(json.dumps(compile_db), encoding="utf-8")
+            with mock.patch.object(CTR.subprocess, "run") as mock_run:
+                entries = CTR.scan_nolint_sources([src_c], build_dir=str(tmp))
+                mock_run.assert_not_called()
+            found_files = {Path(str(e["file"])).resolve() for e in entries}
+            self.assertIn(hdr.resolve(), found_files)
+
+            # Trusted compiler resolution: explicit --compiler > sibling next to --clang-tidy > PATH.
+            bin_dir = tmp / "toolchain_bin"
+            bin_dir.mkdir()
+            sib_tidy = bin_dir / "clang-tidy"
+            sib_clang = bin_dir / "clang"
+            sib_clangxx = bin_dir / "clang++"
+            explicit_cc = tmp / "custom-clang"
+            for exe in (sib_tidy, sib_clang, sib_clangxx, explicit_cc):
+                exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+
+            self.assertEqual(
+                CTR._resolve_trusted_compiler(src_c, compiler=str(explicit_cc), clang_tidy=str(sib_tidy)),
+                str(explicit_cc),
+            )
+            self.assertEqual(
+                CTR._resolve_trusted_compiler(src_c, clang_tidy=str(sib_tidy)),
+                str(sib_clang),
+            )
+            self.assertEqual(
+                CTR._resolve_trusted_compiler(src_cpp, clang_tidy=str(sib_tidy)),
+                str(sib_clangxx),
+            )
+            self.assertIsNone(
+                CTR._resolve_trusted_compiler(src_c, compiler=str(tmp / "nonexistent-clang")),
+            )
 
 
 if __name__ == "__main__":

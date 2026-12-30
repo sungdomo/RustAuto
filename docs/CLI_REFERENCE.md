@@ -603,6 +603,7 @@ python3 scripts/clang-tidy-report.py --self-test
 | Flag | Description |
 | :--- | :--- |
 | `--clang-tidy <path>` | Path to `clang-tidy` executable (default: `clang-tidy`) |
+| `--compiler <path>` | Path to trusted `clang`/`clang++` executable used for header dependency discovery |
 | `-p`, `--build-dir <dir>` | Path to build directory containing `compile_commands.json` |
 | `--config-file <path>` | Path to `.clang-tidy` configuration file |
 | `--checks <filter>` | Check filter expression forwarded to `clang-tidy --checks=<filter>` |
