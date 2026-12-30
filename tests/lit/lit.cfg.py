@@ -19,6 +19,7 @@ def tool(name):
 
 config.substitutions.append(("%repo", repo_root))
 config.substitutions.append(("%clang", tool("clang")))
+config.substitutions.append(("%opt", tool("opt")))
 config.substitutions.append(("%llc", tool("llc")))
 config.substitutions.append(("%llvm-mc", tool("llvm-mc")))
 config.substitutions.append(("%llvm-objdump", tool("llvm-objdump")))

@@ -33,6 +33,9 @@ enum NodeType : unsigned {
   FSELECT_CC,
   WRAPPER,
   SDA,
+  LDV_W,
+  LDV_W_LANE,
+  STV_W,
 };
 } // namespace RH850ISD
 

@@ -22,6 +22,7 @@ class RH850TTIImpl : public BasicTTIImplBase<RH850TTIImpl> {
 
   const RH850Subtarget *ST;
   const RH850TargetLowering *TLI;
+  bool OptSize;
 
   const RH850Subtarget *getST() const { return ST; }
   const RH850TargetLowering *getTLI() const { return TLI; }
@@ -29,7 +30,33 @@ class RH850TTIImpl : public BasicTTIImplBase<RH850TTIImpl> {
 public:
   explicit RH850TTIImpl(const RH850TargetMachine *TM, const Function &F)
       : BaseT(TM, F.getDataLayout()), ST(TM->getSubtargetImpl(F)),
-        TLI(ST->getTargetLowering()) {}
+        TLI(ST->getTargetLowering()), OptSize(F.hasOptSize()) {}
+
+  unsigned getNumberOfRegisters(unsigned ClassID) const override {
+    if (ClassID == 1)
+      return ST->hasSIMD() ? 32 : 0;
+    return 32;
+  }
+
+  TypeSize getRegisterBitWidth(TTI::RegisterKind K) const override {
+    switch (K) {
+    case TTI::RGK_Scalar:
+      return TypeSize::getFixed(32);
+    case TTI::RGK_FixedWidthVector:
+      return TypeSize::getFixed(ST->hasSIMD() ? 128 : 0);
+    case TTI::RGK_ScalableVector:
+      return TypeSize::getFixed(0);
+    }
+    llvm_unreachable("Unsupported register kind");
+  }
+
+  unsigned getMinVectorRegisterBitWidth() const override {
+    return ST->hasSIMD() ? 128 : 0;
+  }
+
+  unsigned getMaxInterleaveFactor(ElementCount VF) const override {
+    return (ST->hasSIMD() && !OptSize) ? 2 : 1;
+  }
 
   void getUnrollingPreferences(Loop *L, ScalarEvolution &SE,
                                TTI::UnrollingPreferences &UP,
