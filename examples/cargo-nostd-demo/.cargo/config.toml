@@ -43,6 +43,7 @@ runner = "rustauto-runner"
 rustflags = [
   "-C", "link-arg=-Tdefault.ld",
   "-C", "link-arg=-l:start.o",
+  "-C", "link-arg=-lc",
   "-Z", "emit-stack-sizes",
   "--remap-path-prefix=.=/src",
 ]
@@ -52,6 +53,7 @@ runner = "rustauto-runner"
 rustflags = [
   "-C", "link-arg=-Tdefault.ld",
   "-C", "link-arg=-l:start.o",
+  "-C", "link-arg=-lc",
   "-Z", "emit-stack-sizes",
   "--remap-path-prefix=.=/src",
 ]
