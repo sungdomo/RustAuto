@@ -177,6 +177,31 @@ pub fn decode_tricore_calls_with_rodata(
     indirect_sites_out: &mut Vec<IndirectCallSite>,
     has_svlcx: &mut bool,
 ) {
+    let (found_svlcx, _) = decode_tricore_calls_and_dynamic_with_rodata(
+        code,
+        base_addr,
+        func_end,
+        addr_to_func,
+        rodata,
+        direct_out,
+        indirect_sites_out,
+    );
+    *has_svlcx |= found_svlcx;
+}
+
+/// Fused TriCore call decoder and dynamic-stack detector in a single pass.
+/// Returns `(has_svlcx, is_dynamic_stack)`.
+pub(super) fn decode_tricore_calls_and_dynamic_with_rodata(
+    code: &[u8],
+    base_addr: u32,
+    func_end: u32,
+    addr_to_func: &BTreeMap<u32, String>,
+    rodata: &[(u32, &[u8])],
+    direct_out: &mut BTreeSet<CallEdge>,
+    indirect_sites_out: &mut Vec<IndirectCallSite>,
+) -> (bool, bool) {
+    let mut has_svlcx = false;
+    let mut is_dynamic = false;
     let mut dreg = [RegProv::Unknown; 16];
     let mut areg = [RegProv::Unknown; 16];
     let clear_caller_saved = |d: &mut [RegProv; 16], a: &mut [RegProv; 16]| {
@@ -230,10 +255,28 @@ pub fn decode_tricore_calls_with_rodata(
                         });
                     }
                 }
+                0x40 => {
+                    // MOV_AA16: mov.aa rd, rs
+                    let rd = (hw >> 8) & 0xF;
+                    let rs = (hw >> 12) & 0xF;
+                    if (rd == 10 && rs != 10) || (rd == 14 && rs == 10) {
+                        is_dynamic = true;
+                    }
+                }
+                0x30 => {
+                    // ADD_A16_rr: add.a rd, rs2
+                    let rd = (hw >> 8) & 0xF;
+                    if rd == 10 {
+                        is_dynamic = true;
+                    }
+                }
                 0x60 => {
                     // mov.a aN, dM (16-bit)
                     let dst = ((hw >> 8) & 0xF) as usize;
                     let src = ((hw >> 12) & 0xF) as usize;
+                    if dst == 10 {
+                        is_dynamic = true;
+                    }
                     areg[dst] = dreg[src];
                 }
                 0x54 => {
@@ -315,7 +358,7 @@ pub fn decode_tricore_calls_with_rodata(
                 0x0D => {
                     // SVLCX: op1=0x0D, op2 (bits 27-22) = 0x08
                     if ((insn >> 22) & 0x3F) == 0x08 {
-                        *has_svlcx = true;
+                        has_svlcx = true;
                     }
                 }
                 0x7B => {
@@ -351,10 +394,20 @@ pub fn decode_tricore_calls_with_rodata(
                     };
                 }
                 0x01 => {
-                    // addsc.a aN, aM, dK, shift (op1=0x01, op2=0x60)
+                    // 32-bit address-register ops: MOV_AA32 / ADD_A32_rr / SUB_A32_rr /
+                    // ADDSC_A32 (op2=0x60) / MOV_A32_rd (op2=0x63)
                     let op2 = (insn >> 20) & 0xFF;
                     let rd = ((insn >> 28) & 0xF) as usize;
                     let rs2_a = ((insn >> 12) & 0xF) as usize;
+                    match op2 {
+                        0x00 if (rd == 10 && rs2_a != 10) || (rd == 14 && rs2_a == 10) => {
+                            is_dynamic = true;
+                        }
+                        0x01 | 0x02 | 0x60 | 0x63 if rd == 10 => {
+                            is_dynamic = true;
+                        }
+                        _ => {}
+                    }
                     let shift = (insn >> 16) & 0x3;
                     if op2 == 0x60 && shift == 2 {
                         areg[rd] = match areg[rs2_a] {
@@ -379,6 +432,7 @@ pub fn decode_tricore_calls_with_rodata(
             off += 4;
         }
     }
+    (has_svlcx, is_dynamic)
 }
 
 /// Decode direct calls, cross-function tail jumps, and indirect call sites
@@ -413,6 +467,29 @@ pub fn decode_rh850_calls_with_rodata(
     direct_out: &mut BTreeSet<CallEdge>,
     indirect_sites_out: &mut Vec<IndirectCallSite>,
 ) {
+    let _ = decode_rh850_calls_and_dynamic_with_rodata(
+        code,
+        base_addr,
+        func_end,
+        addr_to_func,
+        rodata,
+        direct_out,
+        indirect_sites_out,
+    );
+}
+
+/// Fused RH850 call decoder and dynamic-stack detector in a single pass.
+/// Returns `true` if a dynamic stack-pointer write or frame-pointer setup is detected.
+pub(super) fn decode_rh850_calls_and_dynamic_with_rodata(
+    code: &[u8],
+    base_addr: u32,
+    func_end: u32,
+    addr_to_func: &BTreeMap<u32, String>,
+    rodata: &[(u32, &[u8])],
+    direct_out: &mut BTreeSet<CallEdge>,
+    indirect_sites_out: &mut Vec<IndirectCallSite>,
+) -> bool {
+    let mut is_dynamic = false;
     let mut reg = [RegProv::Unknown; 32];
     reg[0] = RegProv::Const(0);
     let clear_regs = |r: &mut [RegProv; 32]| {
@@ -468,6 +545,16 @@ pub fn decode_rh850_calls_with_rodata(
                 off += 4;
                 continue;
             }
+        }
+
+        // 48-bit disp23 loads/stores share (hw0 & 0x07C0) == 0x0780 with jr disp22,
+        // distinguished by hw1 bit 0 == 1.
+        if ((hw0 & 0xFFE0) == 0x07A0 || (hw0 & 0xFFE0) == 0x0780)
+            && off + 6 <= code.len()
+            && (u16::from_le_bytes([code[off + 2], code[off + 3]]) & 1) == 1
+        {
+            off += 6;
+            continue;
         }
 
         // 32-bit jarl/jr disp22: hw0 = (reg2 << 11) | 0x0780 | disp22{21-16}
@@ -537,7 +624,7 @@ pub fn decode_rh850_calls_with_rodata(
             }
         }
 
-        // Track 32-bit RH850 provenance instructions for switch jump tables.
+        // Track 32-bit RH850 provenance instructions and dynamic stack writes.
         let op6 = (hw0 >> 5) & 0x3F;
         if off + 4 <= code.len() {
             let hw1 = u16::from_le_bytes([code[off + 2], code[off + 3]]);
@@ -558,6 +645,9 @@ pub fn decode_rh850_calls_with_rodata(
                 }
                 // MOVEA32_ri: movea simm16, reg1, reg2
                 0b110001 => {
+                    if (r2 == 3 && r1 != 3) || (r2 == 29 && r1 == 3) {
+                        is_dynamic = true;
+                    }
                     if r2 != 0 {
                         let simm = (hw1 as i16) as i64;
                         reg[r2] = match reg[r1] {
@@ -585,8 +675,19 @@ pub fn decode_rh850_calls_with_rodata(
                     off += 4;
                     continue;
                 }
-                // ADDI32_ri, LD32_b, LD32_hu: invalidate destination register.
-                0b110000 | 0b111000 | 0b111111 => {
+                // ADDI32_ri: check dynamic SP/FP write and invalidate destination register.
+                0b110000 => {
+                    if (r2 == 3 && r1 != 3) || (r2 == 29 && r1 == 3) {
+                        is_dynamic = true;
+                    }
+                    if r2 != 0 {
+                        reg[r2] = RegProv::Unknown;
+                    }
+                    off += 4;
+                    continue;
+                }
+                // LD32_b, LD32_hu: invalidate destination register.
+                0b111000 | 0b111111 => {
                     if r2 != 0 {
                         reg[r2] = RegProv::Unknown;
                     }
@@ -597,12 +698,15 @@ pub fn decode_rh850_calls_with_rodata(
             }
         }
 
-        // Track 16-bit RH850 provenance instructions for switch jump tables.
+        // Track 16-bit RH850 provenance instructions and dynamic stack writes.
         let r1 = (hw0 & 0x1F) as usize;
         let r2 = ((hw0 >> 11) & 0x1F) as usize;
         match op6 {
             // MOV16_rr: mov reg1, reg2
             0b000000 => {
+                if (r2 == 3 && r1 != 3) || (r2 == 29 && r1 == 3) {
+                    is_dynamic = true;
+                }
                 if r2 != 0 {
                     reg[r2] = reg[r1];
                 }
@@ -619,6 +723,9 @@ pub fn decode_rh850_calls_with_rodata(
             }
             // ADD16_rr: add reg1, reg2
             0b001110 => {
+                if r2 == 3 {
+                    is_dynamic = true;
+                }
                 if r2 != 0 {
                     reg[r2] = match (reg[r2], reg[r1]) {
                         (RegProv::Const(tbl), RegProv::Scaled4)
@@ -628,8 +735,17 @@ pub fn decode_rh850_calls_with_rodata(
                     };
                 }
             }
-            // SUBR16_rr, SUB16_rr, MOV16_ri, ADD16_ri: invalidate reg2.
-            0b001100 | 0b001101 | 0b010000 | 0b010010 if r2 != 0 => {
+            // SUBR16_rr, SUB16_rr: dynamic SP write if r2 == 3, invalidate reg2.
+            0b001100 | 0b001101 => {
+                if r2 == 3 {
+                    is_dynamic = true;
+                }
+                if r2 != 0 {
+                    reg[r2] = RegProv::Unknown;
+                }
+            }
+            // MOV16_ri, ADD16_ri: invalidate reg2.
+            0b010000 | 0b010010 if r2 != 0 => {
                 reg[r2] = RegProv::Unknown;
             }
             _ => {}
@@ -638,6 +754,7 @@ pub fn decode_rh850_calls_with_rodata(
         // Advance conservatively by instruction width (2, 4, or 6 bytes).
         off += rh850_insn_len(code, off);
     }
+    is_dynamic
 }
 
 /// Scan a TriCore function body for register-based stack-pointer (`a10`) writes

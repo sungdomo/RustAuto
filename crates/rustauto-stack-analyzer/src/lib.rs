@@ -316,8 +316,11 @@ pub use decode::{
     decode_tricore_calls_with_rodata, decode_uleb128, detect_rh850_dynamic_stack,
     detect_tricore_dynamic_stack, estimate_rh850_frame_bytes, estimate_tricore_frame_bytes,
 };
-use decode::{discover_tricore_vectors, section_slice};
-use graph::{CallGraph, RecursionBoundsCtx, WorstScratch, collect_reachable};
+use decode::{
+    decode_rh850_calls_and_dynamic_with_rodata, decode_tricore_calls_and_dynamic_with_rodata,
+    discover_tricore_vectors, parse_vector_section_kind, section_slice,
+};
+use graph::{CallGraph, RecursionBoundsCtx, WorstScratch};
 pub use report::{render_csv, render_dot, render_json, render_sarif};
 
 /// Parse indirect-call bounds lines of the form `<caller>: <callee1>, <callee2>`.
@@ -883,36 +886,129 @@ fn resolve_indirect_key<'a>(
     parse_indirect_key(trimmed)
 }
 
-fn extract_elf_budgets(
-    sections: &[Elf32Shdr],
-    syms: &[Elf32Sym],
-    is_tricore: bool,
-) -> (Option<u64>, Option<u64>) {
-    let sym_addr =
-        |name: &str| -> Option<u32> { syms.iter().find(|s| s.name == name).map(|s| s.st_value) };
+const CORE_USTACK_SECS: [&[&str]; 6] = [
+    &[".ustack_tc0", ".ustack0", ".ustack"],
+    &[".ustack_tc1", ".ustack1"],
+    &[".ustack_tc2", ".ustack2"],
+    &[".ustack_tc3", ".ustack3"],
+    &[".ustack_tc4", ".ustack4"],
+    &[".ustack_tc5", ".ustack5"],
+];
 
-    let stack_budget = sections
-        .iter()
-        .find(|s| s.name == ".stack" && s.sh_size > 0)
-        .map(|s| u64::from(s.sh_size))
-        .or_else(|| {
-            let begin = sym_addr("__STACK_BEGIN")?;
-            let end = sym_addr("__STACK_END")?;
-            let diff = u64::from(begin.abs_diff(end));
-            (diff > 0).then_some(diff)
-        });
+const CORE_ISTACK_SECS: [&[&str]; 6] = [
+    &[".istack_tc0", ".istack0", ".istack"],
+    &[".istack_tc1", ".istack1"],
+    &[".istack_tc2", ".istack2"],
+    &[".istack_tc3", ".istack3"],
+    &[".istack_tc4", ".istack4"],
+    &[".istack_tc5", ".istack5"],
+];
+
+const CORE_CSA_SECS: [&[&str]; 6] = [
+    &[".csa_tc0", ".csa0"],
+    &[".csa_tc1", ".csa1"],
+    &[".csa_tc2", ".csa2"],
+    &[".csa_tc3", ".csa3"],
+    &[".csa_tc4", ".csa4"],
+    &[".csa_tc5", ".csa5"],
+];
+
+const CORE_USTACK_SYMS: [(&str, &str, &str); 6] = [
+    ("__USTACK0_END", "__USTACK0", "__USTACK0_SIZE"),
+    ("__USTACK1_END", "__USTACK1", "__USTACK1_SIZE"),
+    ("__USTACK2_END", "__USTACK2", "__USTACK2_SIZE"),
+    ("__USTACK3_END", "__USTACK3", "__USTACK3_SIZE"),
+    ("__USTACK4_END", "__USTACK4", "__USTACK4_SIZE"),
+    ("__USTACK5_END", "__USTACK5", "__USTACK5_SIZE"),
+];
+
+const CORE_ISTACK_SYMS: [(&str, &str, &str); 6] = [
+    ("__ISTACK0_END", "__ISTACK0", "__ISTACK0_SIZE"),
+    ("__ISTACK1_END", "__ISTACK1", "__ISTACK1_SIZE"),
+    ("__ISTACK2_END", "__ISTACK2", "__ISTACK2_SIZE"),
+    ("__ISTACK3_END", "__ISTACK3", "__ISTACK3_SIZE"),
+    ("__ISTACK4_END", "__ISTACK4", "__ISTACK4_SIZE"),
+    ("__ISTACK5_END", "__ISTACK5", "__ISTACK5_SIZE"),
+];
+
+const CORE_CSA_SYMS: [(&str, &str, &str, &str); 6] = [
+    ("__CSA0_BEGIN", "__CSA0", "__CSA0_END", "__CSA0_SIZE"),
+    ("__CSA1_BEGIN", "__CSA1", "__CSA1_END", "__CSA1_SIZE"),
+    ("__CSA2_BEGIN", "__CSA2", "__CSA2_END", "__CSA2_SIZE"),
+    ("__CSA3_BEGIN", "__CSA3", "__CSA3_END", "__CSA3_SIZE"),
+    ("__CSA4_BEGIN", "__CSA4", "__CSA4_END", "__CSA4_SIZE"),
+    ("__CSA5_BEGIN", "__CSA5", "__CSA5_END", "__CSA5_SIZE"),
+];
+
+struct ElfBudgetIndex<'a> {
+    sections: HashMap<&'a str, u64>,
+    syms: HashMap<&'a str, u32>,
+}
+
+impl<'a> ElfBudgetIndex<'a> {
+    fn build(sections: &'a [Elf32Shdr], syms: &'a [Elf32Sym], is_tricore: bool) -> Self {
+        let mut budget_sections = HashMap::new();
+        for s in sections {
+            if s.sh_size > 0
+                && (s.name == ".stack"
+                    || (is_tricore
+                        && (s.name.starts_with(".ustack")
+                            || s.name.starts_with(".istack")
+                            || s.name.starts_with(".csa"))))
+            {
+                budget_sections
+                    .entry(s.name.as_str())
+                    .or_insert(u64::from(s.sh_size));
+            }
+        }
+
+        let mut budget_syms = HashMap::new();
+        for s in syms {
+            if matches!(s.name.as_str(), "__STACK_BEGIN" | "__STACK_END")
+                || (is_tricore
+                    && (s.name.starts_with("__USTACK")
+                        || s.name.starts_with("__ISTACK")
+                        || s.name.starts_with("__CSA")))
+            {
+                budget_syms.entry(s.name.as_str()).or_insert(s.st_value);
+            }
+        }
+
+        Self {
+            sections: budget_sections,
+            syms: budget_syms,
+        }
+    }
+
+    fn sym_addr(&self, name: &str) -> Option<u32> {
+        self.syms.get(name).copied()
+    }
+
+    fn sec_size(&self, names: &[&str]) -> Option<u64> {
+        for &name in names {
+            if let Some(&sz) = self.sections.get(name) {
+                return Some(sz);
+            }
+        }
+        None
+    }
+}
+
+fn extract_elf_budgets(index: &ElfBudgetIndex<'_>, is_tricore: bool) -> (Option<u64>, Option<u64>) {
+    let stack_budget = index.sec_size(&[".stack"]).or_else(|| {
+        let begin = index.sym_addr("__STACK_BEGIN")?;
+        let end = index.sym_addr("__STACK_END")?;
+        let diff = u64::from(begin.abs_diff(end));
+        (diff > 0).then_some(diff)
+    });
 
     let csa_budget = if is_tricore {
-        sections
-            .iter()
-            .find(|s| s.name == ".csa" && s.sh_size > 0)
-            .map(|s| u64::from(s.sh_size) / 64)
-            .or_else(|| {
-                let begin = sym_addr("__CSA_BEGIN")?;
-                let end = sym_addr("__CSA_END")?;
-                let frames = u64::from(begin.abs_diff(end)) / 64;
-                (frames > 0).then_some(frames)
-            })
+        index.sec_size(&[".csa"]).map(|sz| sz / 64).or_else(|| {
+            let begin = index.sym_addr("__CSA_BEGIN")?;
+            let end = index.sym_addr("__CSA_END")?;
+            let frames = u64::from(begin.abs_diff(end)) / 64;
+            (frames > 0).then_some(frames)
+        })
     } else {
         None
     };
@@ -928,98 +1024,64 @@ struct CoreElfBudgets {
     has_split_stack_hint: bool,
 }
 
-fn extract_tricore_core_budgets(
-    sections: &[Elf32Shdr],
-    syms: &[Elf32Sym],
-) -> BTreeMap<u8, CoreElfBudgets> {
-    let sym_addr =
-        |name: &str| -> Option<u32> { syms.iter().find(|s| s.name == name).map(|s| s.st_value) };
-    let sec_size = |names: &[&str]| -> Option<u64> {
-        for &name in names {
-            if let Some(sh) = sections.iter().find(|s| s.name == name && s.sh_size > 0) {
-                return Some(u64::from(sh.sh_size));
-            }
-        }
-        None
-    };
-
+fn extract_tricore_core_budgets(index: &ElfBudgetIndex<'_>) -> BTreeMap<u8, CoreElfBudgets> {
     let mut out = BTreeMap::new();
     for core_id in 0u8..=5 {
-        let ustack_sec = if core_id == 0 {
-            sec_size(&[".ustack_tc0", ".ustack0", ".ustack"])
-        } else {
-            let s1 = format!(".ustack_tc{core_id}");
-            let s2 = format!(".ustack{core_id}");
-            sec_size(&[&s1, &s2])
-        };
-        let ustack_sym = {
-            let end_sym = format!("__USTACK{core_id}_END");
-            let base_sym = format!("__USTACK{core_id}");
-            let size_sym = format!("__USTACK{core_id}_SIZE");
-            match (sym_addr(&end_sym), sym_addr(&base_sym)) {
+        let idx = core_id as usize;
+        let ustack_sec = index.sec_size(CORE_USTACK_SECS[idx]);
+        let ustack_budget_bytes = ustack_sec.or_else(|| {
+            let (end_sym, base_sym, size_sym) = CORE_USTACK_SYMS[idx];
+            match (index.sym_addr(end_sym), index.sym_addr(base_sym)) {
                 (Some(a), Some(b)) => {
                     let diff = u64::from(a.abs_diff(b));
                     (diff > 0).then_some(diff)
                 }
-                _ => sym_addr(&size_sym).and_then(|sz| (sz > 0).then_some(u64::from(sz))),
+                _ => index
+                    .sym_addr(size_sym)
+                    .and_then(|sz| (sz > 0).then_some(u64::from(sz))),
             }
-        };
-        let ustack_budget_bytes = ustack_sec.or(ustack_sym);
+        });
 
-        let istack_sec = if core_id == 0 {
-            sec_size(&[".istack_tc0", ".istack0", ".istack"])
-        } else {
-            let s1 = format!(".istack_tc{core_id}");
-            let s2 = format!(".istack{core_id}");
-            sec_size(&[&s1, &s2])
-        };
-        let istack_sym = {
-            let end_sym = format!("__ISTACK{core_id}_END");
-            let base_sym = format!("__ISTACK{core_id}");
-            let size_sym = format!("__ISTACK{core_id}_SIZE");
-            match (sym_addr(&end_sym), sym_addr(&base_sym)) {
+        let istack_sec = index.sec_size(CORE_ISTACK_SECS[idx]);
+        let istack_budget_bytes = istack_sec.or_else(|| {
+            let (end_sym, base_sym, size_sym) = CORE_ISTACK_SYMS[idx];
+            match (index.sym_addr(end_sym), index.sym_addr(base_sym)) {
                 (Some(a), Some(b)) => {
                     let diff = u64::from(a.abs_diff(b));
                     (diff > 0).then_some(diff)
                 }
-                _ => sym_addr(&size_sym).and_then(|sz| (sz > 0).then_some(u64::from(sz))),
+                _ => index
+                    .sym_addr(size_sym)
+                    .and_then(|sz| (sz > 0).then_some(u64::from(sz))),
             }
-        };
-        let istack_budget_bytes = istack_sec.or(istack_sym);
+        });
 
-        let csa_sec_named = if core_id == 0 {
-            sec_size(&[".csa_tc0", ".csa0"])
-        } else {
-            let s1 = format!(".csa_tc{core_id}");
-            let s2 = format!(".csa{core_id}");
-            sec_size(&[&s1, &s2])
-        };
+        let csa_sec_named = index.sec_size(CORE_CSA_SECS[idx]);
         let csa_sec_fallback = if core_id == 0 {
-            sec_size(&[".csa"])
+            index.sec_size(&[".csa"])
         } else {
             None
         };
         let csa_sym_named = {
-            let begin_sym = format!("__CSA{core_id}_BEGIN");
-            let alt_begin = format!("__CSA{core_id}");
-            let end_sym = format!("__CSA{core_id}_END");
-            let size_sym = format!("__CSA{core_id}_SIZE");
+            let (begin_sym, alt_begin, end_sym, size_sym) = CORE_CSA_SYMS[idx];
             match (
-                sym_addr(&begin_sym).or_else(|| sym_addr(&alt_begin)),
-                sym_addr(&end_sym),
+                index
+                    .sym_addr(begin_sym)
+                    .or_else(|| index.sym_addr(alt_begin)),
+                index.sym_addr(end_sym),
             ) {
                 (Some(a), Some(b)) => {
                     let frames = u64::from(a.abs_diff(b)) / 64;
                     (frames > 0).then_some(frames)
                 }
-                _ => sym_addr(&size_sym).and_then(|sz| {
+                _ => index.sym_addr(size_sym).and_then(|sz| {
                     let frames = u64::from(sz) / 64;
                     (frames > 0).then_some(frames)
                 }),
             }
         };
         let csa_sym_fallback = if core_id == 0 {
-            match (sym_addr("__CSA_BEGIN"), sym_addr("__CSA_END")) {
+            match (index.sym_addr("__CSA_BEGIN"), index.sym_addr("__CSA_END")) {
                 (Some(a), Some(b)) => {
                     let frames = u64::from(a.abs_diff(b)) / 64;
                     (frames > 0).then_some(frames)
@@ -1084,8 +1146,15 @@ pub fn analyze_elf_with_config(
             "Unsupported e_machine {e_machine} (expected EM_TRICORE=44 or EM_V800=36)"
         ));
     }
+    let is_tricore = e_machine == EM_TRICORE;
     let sections = parse_elf32_sections(bytes, &hdr)?;
     let syms = parse_elf32_symbols(bytes, &sections)?;
+    let has_tricore_vectors = is_tricore
+        && sections.iter().any(|sh| {
+            sh.sh_type == SHT_PROGBITS
+                && sh.sh_size >= 32
+                && parse_vector_section_kind(&sh.name).is_some()
+        });
 
     let mut funcs: BTreeMap<String, FuncInfo> = BTreeMap::new();
     let mut func_shndx: HashMap<String, usize> = HashMap::new();
@@ -1093,7 +1162,8 @@ pub fn analyze_elf_with_config(
     let mut addr_to_exec_sym: BTreeMap<u32, String> = BTreeMap::new();
     let mut sec_off_to_func: HashMap<(usize, u32), String> = HashMap::new();
     for sym in &syms {
-        if !sym.name.is_empty()
+        if has_tricore_vectors
+            && !sym.name.is_empty()
             && sym.st_shndx != 0
             && sym.st_shndx < 0xFF00
             && let Some(sec) = sections.get(sym.st_shndx as usize)
@@ -1252,7 +1322,6 @@ pub fn analyze_elf_with_config(
 
     // Decode call instructions, dynamic stack allocations, and disassembly
     // frame-size fallback.
-    let is_tricore = e_machine == EM_TRICORE;
     let rodata_sections: Vec<(u32, &[u8])> = sections
         .iter()
         .filter(|s| {
@@ -1267,16 +1336,15 @@ pub fn analyze_elf_with_config(
             Some((s.sh_addr, bytes.get(start..end)?))
         })
         .collect();
+    let budget_index = ElfBudgetIndex::build(&sections, &syms, is_tricore);
     let (elf_stack_budget_bytes, elf_csa_budget_frames) =
-        extract_elf_budgets(&sections, &syms, is_tricore);
+        extract_elf_budgets(&budget_index, is_tricore);
     let effective_max_stack_bytes = cfg.max_stack.or(elf_stack_budget_bytes);
     let effective_max_csa_frames = cfg.max_csa.or(elf_csa_budget_frames);
 
-    let func_list: Vec<(String, u32, u32)> = funcs
-        .values()
-        .map(|f| (f.name.clone(), f.addr, f.size))
-        .collect();
-    for (name, addr, size) in func_list {
+    for (name, fi) in funcs.iter_mut() {
+        let addr = fi.addr;
+        let size = fi.size;
         if size == 0 {
             continue;
         }
@@ -1287,7 +1355,7 @@ pub fn analyze_elf_with_config(
                 && addr.saturating_add(size) <= s.sh_addr.saturating_add(s.sh_size)
         };
         let Some(sec) = func_shndx
-            .get(&name)
+            .get(name)
             .and_then(|&idx| sections.get(idx))
             .filter(|s| fits_sec(s))
             .or_else(|| sections.iter().find(|s| fits_sec(s)))
@@ -1306,9 +1374,8 @@ pub fn analyze_elf_with_config(
         };
         let mut directs = BTreeSet::new();
         let mut indirect_sites = Vec::new();
-        let mut has_svlcx = false;
-        let (est_frame, is_dynamic) = if is_tricore {
-            decode_tricore_calls_with_rodata(
+        let (has_svlcx, is_dynamic) = if is_tricore {
+            decode_tricore_calls_and_dynamic_with_rodata(
                 code,
                 addr,
                 addr.wrapping_add(size),
@@ -1316,14 +1383,9 @@ pub fn analyze_elf_with_config(
                 &rodata_sections,
                 &mut directs,
                 &mut indirect_sites,
-                &mut has_svlcx,
-            );
-            (
-                estimate_tricore_frame_bytes(code),
-                detect_tricore_dynamic_stack(code),
             )
         } else {
-            decode_rh850_calls_with_rodata(
+            let is_dyn = decode_rh850_calls_and_dynamic_with_rodata(
                 code,
                 addr,
                 addr.wrapping_add(size),
@@ -1332,29 +1394,33 @@ pub fn analyze_elf_with_config(
                 &mut directs,
                 &mut indirect_sites,
             );
-            (
-                estimate_rh850_frame_bytes(code),
-                detect_rh850_dynamic_stack(code),
-            )
+            (false, is_dyn)
         };
-        if let Some(fi) = funcs.get_mut(&name) {
-            fi.direct_calls = directs;
-            fi.indirect_calls = indirect_sites.len();
-            fi.indirect_call_sites = indirect_sites;
-            fi.has_svlcx = has_svlcx;
-            if is_dynamic {
-                if !fi.has_stack_size
-                    && let Some(bytes_est) = est_frame
-                {
-                    fi.frame_bytes = bytes_est;
-                }
-                fi.stack_size_source = StackSizeSource::Dynamic;
-            } else if !fi.has_stack_size
+        let est_frame = if !fi.has_stack_size {
+            if is_tricore {
+                estimate_tricore_frame_bytes(code)
+            } else {
+                estimate_rh850_frame_bytes(code)
+            }
+        } else {
+            None
+        };
+        fi.direct_calls = directs;
+        fi.indirect_calls = indirect_sites.len();
+        fi.indirect_call_sites = indirect_sites;
+        fi.has_svlcx = has_svlcx;
+        if is_dynamic {
+            if !fi.has_stack_size
                 && let Some(bytes_est) = est_frame
             {
                 fi.frame_bytes = bytes_est;
-                fi.stack_size_source = StackSizeSource::Disasm;
             }
+            fi.stack_size_source = StackSizeSource::Dynamic;
+        } else if !fi.has_stack_size
+            && let Some(bytes_est) = est_frame
+        {
+            fi.frame_bytes = bytes_est;
+            fi.stack_size_source = StackSizeSource::Disasm;
         }
     }
 
@@ -1418,11 +1484,11 @@ pub fn analyze_elf_with_config(
     // Auto-discover TriCore vector tables (.traptab_tc*, .inttab_tc*, .hvtab_tc*)
     // and per-core memory pools (USTACK/ISTACK/CSA for CPU0..CPU5).
     let core_elf_budgets = if is_tricore {
-        extract_tricore_core_budgets(&sections, &syms)
+        extract_tricore_core_budgets(&budget_index)
     } else {
         BTreeMap::new()
     };
-    let discovered_vectors = if is_tricore {
+    let discovered_vectors = if has_tricore_vectors {
         discover_tricore_vectors(bytes, &sections, &addr_to_func, &addr_to_exec_sym)
     } else {
         Vec::new()
@@ -1613,32 +1679,26 @@ pub fn analyze_elf_with_config(
         }
     }
 
-    let mut all_roots = roots.clone();
-    for spec in &effective_isrs {
-        all_roots.push(spec.symbol.clone());
+    let reachable = graph.collect_reachable_mask(
+        roots
+            .iter()
+            .map(String::as_str)
+            .chain(effective_isrs.iter().map(|spec| spec.symbol.as_str()))
+            .chain(discovered_traps.iter().map(|trap| trap.symbol.as_str())),
+    );
+    let mut unknown_frame_functions = Vec::new();
+    let mut dynamic_stack_functions = Vec::new();
+    for (id, &is_reachable) in reachable.iter().enumerate() {
+        if !is_reachable {
+            continue;
+        }
+        if graph.has_unknown_frame[id] {
+            unknown_frame_functions.push(graph.names[id].to_string());
+        }
+        if graph.has_dynamic_stack[id] {
+            dynamic_stack_functions.push(graph.names[id].to_string());
+        }
     }
-    for trap in &discovered_traps {
-        all_roots.push(trap.symbol.clone());
-    }
-    let reachable = collect_reachable(&all_roots, &funcs);
-    let unknown_frame_functions: Vec<String> = reachable
-        .iter()
-        .filter(|name| {
-            funcs
-                .get(*name)
-                .is_some_and(|fi| fi.stack_size_source == StackSizeSource::Unknown)
-        })
-        .cloned()
-        .collect();
-    let dynamic_stack_functions: Vec<String> = reachable
-        .iter()
-        .filter(|name| {
-            funcs
-                .get(*name)
-                .is_some_and(|fi| fi.stack_size_source == StackSizeSource::Dynamic)
-        })
-        .cloned()
-        .collect();
 
     let mut entries = Vec::new();
     let mut entry_by_name: HashMap<String, usize> = HashMap::new();
