@@ -346,6 +346,7 @@ def test_cpus_build_types_env_and_source_header(tmp: pathlib.Path) -> None:
         "project(probe LANGUAGES NONE)\n"
         'file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/flags.txt"\n'
         '  "C_INIT=${CMAKE_C_FLAGS_INIT}\\nCXX_INIT=${CMAKE_CXX_FLAGS_INIT}\\n"\n'
+        '  "EXE_LINKER_INIT=${CMAKE_EXE_LINKER_FLAGS_INIT}\\n"\n'
         '  "C_REL=${CMAKE_C_FLAGS_RELEASE}\\nCXX_REL=${CMAKE_CXX_FLAGS_RELEASE}\\n"\n'
         '  "C_MIN=${CMAKE_C_FLAGS_MINSIZEREL}\\nCXX_MIN=${CMAKE_CXX_FLAGS_MINSIZEREL}\\n")\n'
         'if(DEFINED TEST_MODE AND TEST_MODE STREQUAL "SOURCE_HEADER")\n'
@@ -481,8 +482,12 @@ def test_cpus_build_types_env_and_source_header(tmp: pathlib.Path) -> None:
             flags_txt = (bdir / "flags.txt").read_text(encoding="utf-8")
             for key in ("C_INIT=", "CXX_INIT="):
                 line = next(ln for ln in flags_txt.splitlines() if ln.startswith(key))
+                assert "-ffunction-sections" in line, f"{tc} {bt_tag} missing -ffunction-sections: {line}"
+                assert "-fdata-sections" in line, f"{tc} {bt_tag} missing -fdata-sections: {line}"
                 assert "-fstack-size-section" in line, f"{tc} {bt_tag} missing -fstack-size-section: {line}"
                 assert f"-ffile-prefix-map={proj}=/src" in line, f"{tc} {bt_tag} missing prefix-map: {line}"
+            linker_line = next(ln for ln in flags_txt.splitlines() if ln.startswith("EXE_LINKER_INIT="))
+            assert "-Wl,--gc-sections" in linker_line, f"{tc} {bt_tag} missing -Wl,--gc-sections: {linker_line}"
 
             run(["cmake", "--build", str(bdir), "--target", "rust_dsp_rustauto_build"], env={"RUSTAUTO_LOG": str(log)})
             log_txt = log.read_text(encoding="utf-8")

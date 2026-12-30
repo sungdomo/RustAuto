@@ -63,6 +63,7 @@ impl CoverageMode {
 enum SourceLang {
     C,
     Cpp,
+    Asm,
 }
 
 #[derive(Debug, Clone)]
@@ -80,7 +81,7 @@ struct CompileJob {
     compile_args: Vec<String>,
     input: PathBuf,
     output: PathBuf,
-    depfile: PathBuf,
+    depfile: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -123,11 +124,14 @@ pub struct Build<'a> {
     common_flags: Vec<String>,
     c_flags: Vec<String>,
     cpp_flags: Vec<String>,
+    asm_flags: Vec<String>,
     opt_level: Option<String>,
     debug: bool,
     warnings_into_errors: bool,
     thin_lto: bool,
     stack_size_section: bool,
+    function_sections: bool,
+    data_sections: bool,
     file_prefix_map: FilePrefixMap,
     safety_check: Option<bool>,
     out_dir: Option<PathBuf>,
@@ -149,11 +153,14 @@ impl<'a> Build<'a> {
             common_flags: Vec::new(),
             c_flags: Vec::new(),
             cpp_flags: Vec::new(),
+            asm_flags: Vec::new(),
             opt_level: None,
             debug: true,
             warnings_into_errors: true,
             thin_lto: false,
             stack_size_section: true,
+            function_sections: true,
+            data_sections: true,
             file_prefix_map: FilePrefixMap::Auto,
             safety_check: None,
             out_dir: None,
@@ -206,6 +213,27 @@ impl<'a> Build<'a> {
         self
     }
 
+    /// Add an assembly source file (`.s` or `.S`, assembled with `clang`).
+    pub fn asm_file(&mut self, path: impl Into<PathBuf>) -> &mut Self {
+        self.sources.push(SourceInput {
+            path: path.into(),
+            lang: SourceLang::Asm,
+        });
+        self
+    }
+
+    /// Add multiple assembly source files (`.s` or `.S`).
+    pub fn asm_files<I, P>(&mut self, paths: I) -> &mut Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        for path in paths {
+            self.asm_file(path);
+        }
+        self
+    }
+
     /// Register a header file for `cargo:rerun-if-changed` tracking.
     pub fn header(&mut self, path: impl Into<PathBuf>) -> &mut Self {
         self.headers.push(path.into());
@@ -243,6 +271,12 @@ impl<'a> Build<'a> {
         self
     }
 
+    /// Append an assembly-only compiler flag.
+    pub fn asm_flag(&mut self, flag: impl Into<String>) -> &mut Self {
+        self.asm_flags.push(flag.into());
+        self
+    }
+
     /// Override optimization level (default: Cargo's `OPT_LEVEL`, falling back to `"2"` -> `-O2`).
     pub fn opt_level(&mut self, level: impl Into<String>) -> &mut Self {
         self.opt_level = Some(level.into());
@@ -270,6 +304,18 @@ impl<'a> Build<'a> {
     /// Enable or disable `-fstack-size-section` for static worst-case stack budgeting (default: `true`).
     pub fn stack_size_section(&mut self, enable: bool) -> &mut Self {
         self.stack_size_section = enable;
+        self
+    }
+
+    /// Enable or disable `-ffunction-sections` for dead-function garbage collection (default: `true`).
+    pub fn function_sections(&mut self, enable: bool) -> &mut Self {
+        self.function_sections = enable;
+        self
+    }
+
+    /// Enable or disable `-fdata-sections` for dead-data garbage collection (default: `true`).
+    pub fn data_sections(&mut self, enable: bool) -> &mut Self {
+        self.data_sections = enable;
         self
     }
 
@@ -514,6 +560,12 @@ impl<'a> Build<'a> {
         if self.stack_size_section {
             args.push("-fstack-size-section".to_string());
         }
+        if self.function_sections {
+            args.push("-ffunction-sections".to_string());
+        }
+        if self.data_sections {
+            args.push("-fdata-sections".to_string());
+        }
         match &self.file_prefix_map {
             FilePrefixMap::Custom(val) => {
                 if val.starts_with("-ffile-prefix-map=") {
@@ -570,6 +622,27 @@ impl<'a> Build<'a> {
         }
         args.extend(self.common_flags.iter().cloned());
         Ok(args)
+    }
+
+    /// Return the resolved compiler flags for an assembly source file (`.s` or `.S`,
+    /// excluding `-c <src> -o <obj>`), omitting C/C++-only flags.
+    pub(crate) fn compile_args_for_asm(&self) -> Vec<String> {
+        let mut args = self.toolchain.target().base_clang_args();
+        if self.debug {
+            args.push("-g".to_string());
+        }
+        for inc in &self.includes {
+            args.push(format!("-I{}", inc.display()));
+        }
+        for (key, val) in &self.defines {
+            match val {
+                Some(v) => args.push(format!("-D{key}={v}")),
+                None => args.push(format!("-D{key}")),
+            }
+        }
+        args.extend(self.asm_flags.iter().cloned());
+        args.extend(self.common_flags.iter().cloned());
+        args
     }
 
     pub(crate) fn resolve_safety_check_with_env<F>(
@@ -699,7 +772,8 @@ impl<'a> Build<'a> {
     {
         if self.sources.is_empty() {
             return Err(Error::InvalidConfig(
-                "rustauto_cc::Build::compile called with no C or C++ source files".to_string(),
+                "rustauto_cc::Build::compile called with no C, C++, or assembly source files"
+                    .to_string(),
             ));
         }
         if lib_name.trim().is_empty() {
@@ -781,16 +855,23 @@ impl<'a> Build<'a> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("obj");
             let obj_path = out_dir.join(format!("{idx:02}_{stem}.o"));
-            let dep_path = out_dir.join(format!("{idx:02}_{stem}.d"));
-            if dep_path.exists() {
-                let _ = fs::remove_file(&dep_path);
-            }
-            let (compiler, is_cpp) = match src.lang {
-                SourceLang::C => ("clang", false),
-                SourceLang::Cpp => ("clang++", true),
+            let is_unpreprocessed_asm = src.lang == SourceLang::Asm
+                && src.path.extension().and_then(|e| e.to_str()) == Some("s");
+            let dep_path = if is_unpreprocessed_asm {
+                None
+            } else {
+                let p = out_dir.join(format!("{idx:02}_{stem}.d"));
+                if p.exists() {
+                    let _ = fs::remove_file(&p);
+                }
+                Some(p)
+            };
+            let (compiler, compile_args) = match src.lang {
+                SourceLang::C => ("clang", self.compile_args_for_with_env(false, &get_env)?),
+                SourceLang::Cpp => ("clang++", self.compile_args_for_with_env(true, &get_env)?),
+                SourceLang::Asm => ("clang", self.compile_args_for_asm()),
             };
             let compiler_path = self.toolchain.tool(compiler);
-            let compile_args = self.compile_args_for_with_env(is_cpp, &get_env)?;
             let (program, args) = match &safety_check_bin {
                 Some(wrapper) => {
                     let mut wrapped_args = Vec::with_capacity(compile_args.len() + 1);
@@ -840,7 +921,10 @@ impl<'a> Build<'a> {
         if self.emit_cargo_directives {
             let mut discovered_deps = BTreeSet::new();
             for job in &compile_jobs {
-                for dep in depfile::read_depfile(&job.depfile)? {
+                let Some(ref depfile_path) = job.depfile else {
+                    continue;
+                };
+                for dep in depfile::read_depfile(depfile_path)? {
                     if !emitted_paths.contains(&dep) {
                         discovered_deps.insert(dep);
                     }
@@ -986,12 +1070,12 @@ fn retry_etxtbsy<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 
 fn run_compile_job(job: &CompileJob) -> JobOutcome {
     let output = retry_etxtbsy(|| {
-        Command::new(&job.program)
-            .args(&job.args)
-            .arg("-MD")
-            .arg("-MF")
-            .arg(&job.depfile)
-            .arg("-c")
+        let mut cmd = Command::new(&job.program);
+        cmd.args(&job.args);
+        if let Some(ref depfile) = job.depfile {
+            cmd.arg("-MD").arg("-MF").arg(depfile);
+        }
+        cmd.arg("-c")
             .arg(&job.input)
             .arg("-o")
             .arg(&job.output)
