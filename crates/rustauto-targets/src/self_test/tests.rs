@@ -455,6 +455,22 @@ fn required_constants_match_release_layout() {
     }
     assert_eq!(REQUIRED_LIBEXEC_BINARIES, &["rust-analyzer-proc-macro-srv"]);
     assert_eq!(REQUIRED_RUST_SRC_FILES.len(), 4);
+    assert_eq!(REQUIRED_CLANG_MULTILIBS.len(), 8);
+    for expected in [
+        "tricore/tc162",
+        "tricore/tc18",
+        "rh850/g3m",
+        "rh850/g4mh",
+        "rh850/g4mh-fxu",
+        "rh850/g3m-ccrh",
+        "rh850/g4mh-ccrh",
+        "rh850/g4mh-fxu-ccrh",
+    ] {
+        assert!(
+            REQUIRED_CLANG_MULTILIBS.contains(&expected),
+            "missing multilib profile {expected}"
+        );
+    }
     for expected in [
         "lib/crt0.o",
         "lib/libc.a",
@@ -468,6 +484,45 @@ fn required_constants_match_release_layout() {
             "missing multilib file {expected}"
         );
     }
+}
+
+#[test]
+fn check_clang_runtimes_validates_all_multilib_profiles_including_ccrh() {
+    let dir = unique_test_dir("clang_runtimes_ccrh");
+    let rt_root = dir.join("lib").join("clang-runtimes");
+    fs::create_dir_all(&rt_root).unwrap();
+    fs::write(rt_root.join("multilib.yaml"), "MultilibVersion: 1.0\n").unwrap();
+
+    for profile in REQUIRED_CLANG_MULTILIBS {
+        for rel in REQUIRED_CLANG_MULTILIB_FILES {
+            let file_path = rt_root.join(profile).join(rel);
+            fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+            fs::write(&file_path, b"clang-rt-stub").unwrap();
+        }
+    }
+
+    let ok = check_clang_runtimes(&dir);
+    assert_eq!(ok.status, CheckStatus::Pass, "errors={:?}", ok.errors);
+    assert_eq!(ok.exit_code, EXIT_CLANG_RUNTIME_FAILURE);
+    assert_eq!(ok.checked_count, 49);
+    assert!(ok.errors.is_empty());
+    assert!(ok.remediation.is_none());
+
+    let missing_ccrh = rt_root.join("rh850/g3m-ccrh/lib/libc.a");
+    fs::remove_file(&missing_ccrh).unwrap();
+    let fail = check_clang_runtimes(&dir);
+    assert_eq!(fail.status, CheckStatus::Fail);
+    assert_eq!(fail.exit_code, EXIT_CLANG_RUNTIME_FAILURE);
+    assert_eq!(fail.checked_count, 49);
+    assert_eq!(fail.errors.len(), 1, "errors={:?}", fail.errors);
+    assert!(
+        fail.errors[0].contains("rh850/g3m-ccrh") && fail.errors[0].contains("lib/libc.a"),
+        "err={}",
+        fail.errors[0]
+    );
+    assert!(fail.remediation.is_some());
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
