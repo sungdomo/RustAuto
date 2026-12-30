@@ -1,0 +1,18 @@
+[package]
+name = "rustauto-prof"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency offline execution-time profiler, WCET analyzer, Chrome Trace exporter, and flamegraph generator for RustAuto"
+
+[dependencies]
+rustauto-elf = { path = "../rustauto-elf" }
+rustauto-targets = { path = "../rustauto-targets" }
+
+[dev-dependencies]
+rustauto-elf = { path = "../rustauto-elf", features = ["test-support"] }
+rustauto-profile = { path = "../rustauto-profile" }
+
+[[bin]]
+name = "rustauto-prof"
+path = "src/main.rs"

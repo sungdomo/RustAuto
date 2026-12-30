@@ -11,6 +11,8 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod timing;
+
 use core::ffi::c_void;
 use core::fmt;
 use core::slice;

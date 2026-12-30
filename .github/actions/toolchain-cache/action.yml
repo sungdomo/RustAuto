@@ -42,7 +42,8 @@ runs:
             'target/release/cargo-rustauto-new' \
             'target/release/rustauto-runner' \
             'target/release/rustauto-image' \
-            'target/release/rustauto-size'
+            'target/release/rustauto-size' \
+            'target/release/rustauto-prof'
           echo "EOF"
         } >> "$GITHUB_OUTPUT"
 
