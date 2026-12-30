@@ -377,6 +377,7 @@ fn json_report_contains_expected_fields() {
         target: DEFAULT_TARGET.to_string(),
         runner: RunnerKind::Qemu,
         elf: PathBuf::from("build/mcdc/app.elf"),
+        objects: Vec::new(),
         profraw: Some(PathBuf::from("build/mcdc/app.profraw")),
         profdata: Some(PathBuf::from("build/mcdc/app.profdata")),
         summary: Some(CoverageSummary {
@@ -1111,6 +1112,7 @@ fn render_json_report_handles_non_finite_as_null_and_normalizes_neg_zero() {
         target: DEFAULT_TARGET.to_string(),
         runner: RunnerKind::Qemu,
         elf: PathBuf::from("app.elf"),
+        objects: Vec::new(),
         profraw: None,
         profdata: None,
         summary: Some(CoverageSummary {
@@ -1169,6 +1171,7 @@ fn json_report_escapes_control_chars_with_shared_helper() {
         target: "target\"\\\x08\x0c\n\r\t\x01".to_string(),
         runner: RunnerKind::None,
         elf: PathBuf::from("dir/app\"\x08.elf"),
+        objects: Vec::new(),
         profraw: None,
         profdata: None,
         summary: None,
@@ -1386,6 +1389,7 @@ fn render_audit_manifest_json_emits_valid_parseable_manifest() {
         target_profile: TC3XX_PROFILE.name.to_string(),
         runner: RunnerKind::None,
         elf: PathBuf::from("build/mcdc/app.elf"),
+        objects: Vec::new(),
         profraw_inputs: vec![
             PathBuf::from("build/mcdc/a.profraw"),
             PathBuf::from("build/mcdc/b.profraw"),
@@ -3700,5 +3704,492 @@ fn winidea_bridge_passes_workspace_bin_and_launch_args() {
     assert!(WINIDEA_BRIDGE_PY.contains("sys.argv[12]"));
     assert!(WINIDEA_BRIDGE_PY.contains("sys.argv[13]"));
     assert!(WINIDEA_BRIDGE_PY.contains("sys.argv[14]"));
+    assert!(WINIDEA_BRIDGE_PY.contains("sys.argv[15]"));
     assert!(WINIDEA_BRIDGE_PY.contains("subprocess.Popen(cmd"));
+}
+
+#[test]
+fn parse_args_max_profraw_bytes_and_repeatable_objects() {
+    let default_cfg = parse_args(&[]).unwrap().unwrap();
+    assert_eq!(default_cfg.max_profraw_bytes, DEFAULT_MAX_PROFRAW_BYTES);
+    assert!(default_cfg.max_profraw_bytes > 65536);
+    assert!(default_cfg.objects.is_empty());
+
+    let cfg = parse_args(&svec(&[
+        "--elf",
+        "primary.elf",
+        "--object",
+        "core1.elf",
+        "--object=boot.elf",
+        "--max-profraw-bytes=131072",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(cfg.elf, Some(PathBuf::from("primary.elf")));
+    assert_eq!(
+        cfg.objects,
+        vec![PathBuf::from("core1.elf"), PathBuf::from("boot.elf")]
+    );
+    assert_eq!(cfg.max_profraw_bytes, 131072);
+
+    // Boundary values accepted
+    let min_cfg = parse_args(&svec(&[
+        "--max-profraw-bytes",
+        &MIN_PROFRAW_BYTES.to_string(),
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(min_cfg.max_profraw_bytes, MIN_PROFRAW_BYTES);
+
+    let max_cfg = parse_args(&svec(&[
+        "--max-profraw-bytes",
+        &MAX_PROFRAW_BYTES_CEILING.to_string(),
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(max_cfg.max_profraw_bytes, MAX_PROFRAW_BYTES_CEILING);
+
+    // Invalid values rejected with clear usage errors
+    for bad in [
+        "0",
+        "127",
+        &(MAX_PROFRAW_BYTES_CEILING + 1).to_string(),
+        "-1",
+        "abc",
+    ] {
+        let err = parse_args(&svec(&["--max-profraw-bytes", bad])).unwrap_err();
+        assert!(
+            err.contains("--max-profraw-bytes"),
+            "expected flag name in error for '{bad}', got: {err}"
+        );
+    }
+
+    assert!(usage_text().contains("--max-profraw-bytes"));
+    assert!(usage_text().contains("--object"));
+}
+
+#[test]
+fn rsp_session_extracts_payload_above_64k_and_enforces_limit_across_all_len_sources() {
+    use std::io::BufRead;
+
+    let payload_len = 70_000usize;
+    let expected: Vec<u8> = (0..payload_len)
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 8)) & 0xff) as u8)
+        .collect();
+
+    let buf_addr = 0x7001_2000u32;
+    let len_addr = 0x7001_0000u32;
+    let mbox_addr = 0x7003_0000u32;
+
+    let run_mock = |len_source: QemuLenSource,
+                    max_profraw_bytes: usize,
+                    reported_len: usize,
+                    payload: Vec<u8>|
+     -> Result<Vec<u8>, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_nodelay(true);
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut prefix = Vec::new();
+                if reader.read_until(b'$', &mut prefix).unwrap_or(0) == 0 {
+                    break;
+                }
+                let mut body = Vec::new();
+                if reader.read_until(b'#', &mut body).unwrap_or(0) == 0 {
+                    break;
+                }
+                body.pop();
+                let mut csum = [0u8; 2];
+                if reader.read_exact(&mut csum).is_err() {
+                    break;
+                }
+                let _ = stream.write_all(b"+");
+                let pkt = String::from_utf8_lossy(&body).into_owned();
+                if pkt.starts_with("Z0,") {
+                    let _ = stream.write_all(&encode_rsp_packet("OK"));
+                } else if pkt == "c" {
+                    let _ = stream.write_all(&encode_rsp_packet("S05"));
+                } else if pkt == "g" {
+                    let mut regs = vec![0u8; 16];
+                    regs[8..12].copy_from_slice(&(reported_len as u32).to_le_bytes());
+                    let _ = stream.write_all(&encode_rsp_packet(&encode_hex_lower(&regs)));
+                } else if pkt.starts_with('m') {
+                    let (req_addr, req_len) = parse_rsp_mem_request(&pkt);
+                    if req_addr == len_addr && req_len == 4 {
+                        let raw = (reported_len as u32).to_le_bytes();
+                        let _ = stream.write_all(&encode_rsp_packet(&encode_hex_lower(&raw)));
+                    } else if req_addr == mbox_addr && req_len == WINIDEA_MAILBOX_SIZE as usize {
+                        let mut mb = [0u8; 16];
+                        mb[0..4].copy_from_slice(&WINIDEA_MAILBOX_MAGIC.to_le_bytes());
+                        mb[4..8].copy_from_slice(&(reported_len as u32).to_le_bytes());
+                        mb[12..16].copy_from_slice(&1u32.to_le_bytes());
+                        let _ = stream.write_all(&encode_rsp_packet(&encode_hex_lower(&mb)));
+                    } else {
+                        let off = (req_addr - buf_addr) as usize;
+                        let end = (off + req_len).min(payload.len());
+                        let _ = stream
+                            .write_all(&encode_rsp_packet(&encode_hex_lower(&payload[off..end])));
+                    }
+                } else if pkt == "k" {
+                    break;
+                }
+            }
+        });
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, stream);
+        let res = run_qemu_rsp_session_with_max_bytes(
+            &mut reader,
+            0x7010_0010,
+            buf_addr,
+            len_source,
+            2,
+            max_profraw_bytes,
+        );
+        drop(reader);
+        srv.join().unwrap();
+        res
+    };
+
+    for len_source in [
+        QemuLenSource::TriCoreRegD2,
+        QemuLenSource::SymbolU32(len_addr),
+        QemuLenSource::Mailbox(mbox_addr),
+    ] {
+        let got = run_mock(len_source, 80_000, payload_len, expected.clone()).unwrap_or_else(|e| {
+            panic!("expected >64KiB extraction to pass for {len_source:?}: {e}")
+        });
+        assert_eq!(got.len(), payload_len, "len_source={len_source:?}");
+        assert_eq!(got, expected, "payload mismatch for {len_source:?}");
+
+        let err = run_mock(len_source, 65_536, payload_len, expected.clone())
+            .expect_err("payload above configured max_profraw_bytes must be rejected");
+        assert!(
+            err.contains("65536") && err.contains(&payload_len.to_string()),
+            "expected limit and length in error for {len_source:?}, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn winidea_bridge_extracts_payload_above_64k_in_chunks_and_enforces_ram_and_cap() {
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_winidea_large_chunked").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
+    let py_pkg = tmp.join("mock_py/isystem");
+    fs::create_dir_all(&py_pkg).unwrap();
+    fs::write(py_pkg.join("__init__.py"), "").unwrap();
+
+    let mock_connect_py = r#"
+import json, os, struct
+from pathlib import Path
+
+LOG_PATH = Path(os.environ["MOCK_IC_LOG"])
+PROFRAW_SIZE = int(os.environ["MOCK_PROFRAW_SIZE"])
+MAILBOX_ADDR = int(os.environ["MOCK_MAILBOX_ADDR"], 0)
+BUF_ADDR = int(os.environ["MOCK_BUF_ADDR"], 0)
+MAILBOX_MAGIC = 0xC0DE0010
+
+class IConnectDebug:
+    fMonitor = 0
+
+class CValueType:
+    def __init__(self, bits, val):
+        self.bits = bits
+        self.val = val
+
+def VectorBYTE(b):
+    return bytes(b)
+
+class ConnectionMgr:
+    def connect(self, host, port):
+        pass
+    def disconnect(self):
+        pass
+
+class CSessionCtrl:
+    def __init__(self, cmgr):
+        pass
+    def begin_attach(self):
+        pass
+
+class CExecutionController:
+    def __init__(self, cmgr):
+        pass
+    def reset(self):
+        pass
+    def waitUntilStopped(self, timeout_ms):
+        return True
+    def runUntilAddress(self, area, addr):
+        pass
+    def run(self):
+        pass
+    def stop(self):
+        pass
+
+class CDataController:
+    def __init__(self, cmgr):
+        pass
+    def _record(self, ev):
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(ev) + "\n")
+    def writeMemory(self, flags, area, addr, size, bpa, payload):
+        pass
+    def writeRegister(self, flags, name, val):
+        pass
+    def readMemory(self, flags, area, addr, size, bpa):
+        self._record({"op": "readMemory", "addr": addr, "size": size})
+        if addr == MAILBOX_ADDR and size == 16:
+            return struct.pack("<IIII", MAILBOX_MAGIC, PROFRAW_SIZE, 0, 1)
+        off = addr - BUF_ADDR
+        return bytes(((off + i) * 31) & 0xff for i in range(size))
+"#;
+    fs::write(py_pkg.join("connect.py"), mock_connect_py).unwrap();
+
+    let tc = ToolchainPaths {
+        rustc: PathBuf::from("rustc"),
+        llvm_profdata: PathBuf::from("llvm-profdata"),
+        llvm_cov: PathBuf::from("llvm-cov"),
+        llvm_nm: PathBuf::from("llvm-nm"),
+        toolchain_dir: None,
+    };
+    let py_path = tmp.join("mock_py");
+
+    // 1. 70,000-byte payload fits in TC4D9XP DSPR0 (0x7001_0000..0x7003_8000 = 160 KiB)
+    //    and must be read in multiple bounded chunks.
+    let buf_addr = 0x7001_2000u32;
+    let payload_size = 70_000usize;
+    let tc4_elf = tmp.join("tc4d9_large.elf");
+    let tc4_bytes = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16), (0x7001_0000, 8, 0x1000)],
+        &[("_halt", 0x7010_0010, 0x12), ("g_prof_buf", buf_addr, 0x11)],
+        &[],
+    );
+    fs::write(&tc4_elf, &tc4_bytes).unwrap();
+
+    let log_ok = tmp.join("ok.log");
+    let out_ok = tmp.join("ok.profraw");
+    let cfg_ok = parse_args(&svec(&[
+        "--target",
+        "tricore-tc18-unknown-none-eabi",
+        "--runner",
+        "winidea",
+        "--max-profraw-bytes",
+        "131072",
+    ]))
+    .unwrap()
+    .unwrap();
+    let n = extract_profile_winidea_with_python(
+        &tc4_elf,
+        &out_ok,
+        &cfg_ok,
+        &tc,
+        "python3",
+        &[
+            ("PYTHONPATH", py_path.to_str().unwrap()),
+            ("MOCK_IC_LOG", log_ok.to_str().unwrap()),
+            ("MOCK_PROFRAW_SIZE", &payload_size.to_string()),
+            ("MOCK_MAILBOX_ADDR", "0x70030000"),
+            ("MOCK_BUF_ADDR", "0x70012000"),
+        ],
+    )
+    .expect("winIDEA >64KiB chunked extraction must succeed");
+    assert_eq!(n, payload_size);
+
+    let extracted = fs::read(&out_ok).unwrap();
+    let expected: Vec<u8> = (0..payload_size)
+        .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+        .collect();
+    assert_eq!(extracted, expected);
+
+    let log_txt = fs::read_to_string(&log_ok).unwrap();
+    let chunk_reads: Vec<usize> = log_txt
+        .lines()
+        .filter_map(|line| {
+            let val = parse_json(line).ok()?;
+            let obj = val.as_object()?;
+            let addr = obj.get("addr")?.as_u64()? as u32;
+            let size = obj.get("size")?.as_u64()? as usize;
+            (addr >= buf_addr && addr < buf_addr + payload_size as u32).then_some(size)
+        })
+        .collect();
+    assert!(
+        chunk_reads.len() > 1,
+        "expected multiple readMemory chunks for 70000-byte payload, got {chunk_reads:?}"
+    );
+    assert!(
+        chunk_reads.iter().all(|&sz| sz <= 4096),
+        "expected all chunks <= 4096 bytes, got {chunk_reads:?}"
+    );
+    assert_eq!(chunk_reads.iter().sum::<usize>(), payload_size);
+
+    // 2. Payload exceeding --max-profraw-bytes is rejected.
+    let log_cap = tmp.join("cap.log");
+    let out_cap = tmp.join("cap.profraw");
+    let cfg_cap = parse_args(&svec(&[
+        "--target",
+        "tricore-tc18-unknown-none-eabi",
+        "--runner",
+        "winidea",
+        "--max-profraw-bytes",
+        "65536",
+    ]))
+    .unwrap()
+    .unwrap();
+    let err_cap = extract_profile_winidea_with_python(
+        &tc4_elf,
+        &out_cap,
+        &cfg_cap,
+        &tc,
+        "python3",
+        &[
+            ("PYTHONPATH", py_path.to_str().unwrap()),
+            ("MOCK_IC_LOG", log_cap.to_str().unwrap()),
+            ("MOCK_PROFRAW_SIZE", &payload_size.to_string()),
+            ("MOCK_MAILBOX_ADDR", "0x70030000"),
+            ("MOCK_BUF_ADDR", "0x70012000"),
+        ],
+    )
+    .expect_err("payload above --max-profraw-bytes must fail");
+    assert!(
+        err_cap.contains("65536") && err_cap.contains("70000"),
+        "unexpected cap error: {err_cap}"
+    );
+
+    // 3. Out-of-RAM buffer range (0x7002_8000 + 70,000 > 0x7003_8000) is still rejected
+    //    before any profile chunk readMemory call occurs.
+    let oob_elf = tmp.join("tc4d9_oob.elf");
+    let oob_buf_addr = 0x7002_8000u32;
+    let oob_bytes = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16), (0x7001_0000, 8, 0x1000)],
+        &[
+            ("_halt", 0x7010_0010, 0x12),
+            ("g_prof_buf", oob_buf_addr, 0x11),
+        ],
+        &[],
+    );
+    fs::write(&oob_elf, &oob_bytes).unwrap();
+    let log_oob = tmp.join("oob.log");
+    let out_oob = tmp.join("oob.profraw");
+    let err_oob = extract_profile_winidea_with_python(
+        &oob_elf,
+        &out_oob,
+        &cfg_ok,
+        &tc,
+        "python3",
+        &[
+            ("PYTHONPATH", py_path.to_str().unwrap()),
+            ("MOCK_IC_LOG", log_oob.to_str().unwrap()),
+            ("MOCK_PROFRAW_SIZE", &payload_size.to_string()),
+            ("MOCK_MAILBOX_ADDR", "0x70030000"),
+            ("MOCK_BUF_ADDR", "0x70028000"),
+        ],
+    )
+    .expect_err("out-of-RAM profile buffer range must be rejected");
+    assert!(
+        err_oob.contains("Refusing non-RAM profile buffer read"),
+        "unexpected OOB error: {err_oob}"
+    );
+    let oob_log_txt = fs::read_to_string(&log_oob).unwrap();
+    assert_eq!(
+        oob_log_txt.lines().count(),
+        1,
+        "expected only mailbox read before check_ram rejected OOB buffer, got:\n{oob_log_txt}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn inspect_c_cpp_instrumentation_multi_aggregates_units_across_all_elfs() {
+    // Primary ELF: Rust binary with __llvm_covmap and primary_c.c
+    let primary_bytes = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16)],
+        &[("primary_c.c", 0, STT_FILE)],
+        &[("__llvm_covmap", &[1, 2, 3, 4])],
+    );
+
+    // Secondary ELF (--object): has extra_cpp.cpp WITHOUT __llvm_covmap
+    let secondary_no_covmap_bytes = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16)],
+        &[("extra_cpp.cpp", 0, STT_FILE)],
+        &[],
+    );
+
+    let status_missing = inspect_c_cpp_instrumentation_multi(
+        &[&primary_bytes, &secondary_no_covmap_bytes],
+        Some("Filename Regions\nprimary_c.c 10 0 100.00%\nTOTAL 10 0 100.00%\n"),
+        "external",
+    );
+    assert_eq!(
+        status_missing.c_cpp_units_detected,
+        vec!["extra_cpp.cpp".to_string(), "primary_c.c".to_string()]
+    );
+    assert!(status_missing.missing_c_cpp_coverage);
+    assert!(status_missing.warning.is_some());
+
+    // Secondary ELF WITH __llvm_covmap and both files mapped in report -> no warning
+    let secondary_with_covmap_bytes = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16)],
+        &[("extra_cpp.cpp", 0, STT_FILE)],
+        &[("__llvm_covmap", &[1, 2, 3, 4])],
+    );
+
+    let status_ok = inspect_c_cpp_instrumentation_multi(
+        &[&primary_bytes, &secondary_with_covmap_bytes],
+        Some(
+            "Filename Regions\nprimary_c.c 10 0 100.00%\nextra_cpp.cpp 5 0 100.00%\nTOTAL 15 0 100.00%\n",
+        ),
+        "external",
+    );
+    assert!(!status_ok.missing_c_cpp_coverage);
+    assert!(status_ok.warning.is_none());
+    assert_eq!(
+        status_ok.c_cpp_mapped_files,
+        vec!["extra_cpp.cpp".to_string(), "primary_c.c".to_string()]
+    );
+}
+
+#[test]
+fn validate_object_elf32_files_rejects_missing_and_non_elf_files() {
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_validate_objects").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
+
+    let missing = tmp.join("does_not_exist.elf");
+    let err_missing = validate_object_elf32_files(&[missing]).unwrap_err();
+    assert!(
+        err_missing.contains("failed to read --object"),
+        "err={err_missing}"
+    );
+
+    let bad_elf = tmp.join("not_an_elf.bin");
+    fs::write(&bad_elf, b"not an elf file").unwrap();
+    let err_bad = validate_object_elf32_files(&[bad_elf]).unwrap_err();
+    assert!(err_bad.contains("invalid ELF32 --object"), "err={err_bad}");
+
+    let valid_elf = tmp.join("valid.elf");
+    let valid_bytes = build_profile_test_elf32(rustauto_elf::EM_TRICORE, 0x7010_0000, &[], 0);
+    fs::write(&valid_elf, &valid_bytes).unwrap();
+    let loaded = validate_object_elf32_files(&[valid_elf]).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0], valid_bytes);
 }

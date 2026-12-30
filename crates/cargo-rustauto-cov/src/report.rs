@@ -346,13 +346,37 @@ pub fn validate_profraw_files(files: &[PathBuf]) -> Result<Vec<ProfRawHeaderInfo
     Ok(infos)
 }
 
-pub fn run_llvm_coverage_pipeline_multi(
+/// Validate that every `--object` path exists and is a structurally valid ELF32 binary
+/// before invoking `llvm-cov`. Returns the loaded ELF byte buffers for reuse.
+pub fn validate_object_elf32_files(objects: &[PathBuf]) -> Result<Vec<Vec<u8>>, String> {
+    let mut loaded = Vec::with_capacity(objects.len());
+    for path in objects {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("failed to read --object '{}': {e}", path.display()))?;
+        let (hdr, _) = rustauto_elf::parse_elf32(&bytes)
+            .map_err(|e| format!("invalid ELF32 --object '{}': {e}", path.display()))?;
+        if hdr.e_shnum > 0 {
+            rustauto_elf::parse_elf32_sections(&bytes, &hdr).map_err(|e| {
+                format!(
+                    "invalid ELF32 sections in --object '{}': {e}",
+                    path.display()
+                )
+            })?;
+        }
+        loaded.push(bytes);
+    }
+    Ok(loaded)
+}
+
+pub fn run_llvm_coverage_pipeline_multi_with_objects(
     elf: &Path,
+    objects: &[PathBuf],
     profraws: &[PathBuf],
     profdata: &Path,
     ignore_filename_regex: &[String],
     tc: &ToolchainPaths,
 ) -> Result<(CoverageSummary, String), String> {
+    validate_object_elf32_files(objects)?;
     validate_profraw_files(profraws)?;
     if let Some(parent) = profdata.parent()
         && !parent.as_os_str().is_empty()
@@ -378,9 +402,11 @@ pub fn run_llvm_coverage_pipeline_multi(
     }
 
     let mut rep_cmd = Command::new(&tc.llvm_cov);
+    rep_cmd.arg("report").arg(elf);
+    for obj in objects {
+        rep_cmd.arg("-object").arg(obj);
+    }
     rep_cmd
-        .arg("report")
-        .arg(elf)
         .arg(format!("-instr-profile={}", profdata.display()))
         .arg("--show-mcdc-summary");
     for re in ignore_filename_regex {
@@ -398,6 +424,23 @@ pub fn run_llvm_coverage_pipeline_multi(
     let report_text = String::from_utf8_lossy(&rep.stdout).into_owned();
     let summary = parse_llvm_cov_report(&report_text)?;
     Ok((summary, report_text))
+}
+
+pub fn run_llvm_coverage_pipeline_multi(
+    elf: &Path,
+    profraws: &[PathBuf],
+    profdata: &Path,
+    ignore_filename_regex: &[String],
+    tc: &ToolchainPaths,
+) -> Result<(CoverageSummary, String), String> {
+    run_llvm_coverage_pipeline_multi_with_objects(
+        elf,
+        &[],
+        profraws,
+        profdata,
+        ignore_filename_regex,
+        tc,
+    )
 }
 
 pub fn run_llvm_coverage_pipeline(
@@ -426,15 +469,18 @@ pub struct GeneratedArtifacts {
 
 pub(super) fn run_llvm_cov_export(
     elf: &Path,
+    objects: &[PathBuf],
     profdata: &Path,
     format: &str,
     ignore_filename_regex: &[String],
     tc: &ToolchainPaths,
 ) -> Result<String, String> {
     let mut cmd = Command::new(&tc.llvm_cov);
-    cmd.arg("export")
-        .arg(elf)
-        .arg(format!("-instr-profile={}", profdata.display()))
+    cmd.arg("export").arg(elf);
+    for obj in objects {
+        cmd.arg("-object").arg(obj);
+    }
+    cmd.arg(format!("-instr-profile={}", profdata.display()))
         .arg(format!("--format={format}"));
     for re in ignore_filename_regex {
         cmd.arg(format!("--ignore-filename-regex={re}"));
@@ -452,15 +498,17 @@ pub(super) fn run_llvm_cov_export(
 }
 
 /// Generate requested coverage report exports (`html`, `lcov`, `llvm-json`, `cobertura`)
-/// into `artifact_dir`.
-pub fn generate_coverage_exports(
+/// into `artifact_dir`, aggregating across `elf` and any additional `objects`.
+pub fn generate_coverage_exports_with_objects(
     elf: &Path,
+    objects: &[PathBuf],
     profdata: &Path,
     artifact_dir: &Path,
     formats: &[ReportFormat],
     ignore_filename_regex: &[String],
     tc: &ToolchainPaths,
 ) -> Result<GeneratedArtifacts, String> {
+    validate_object_elf32_files(objects)?;
     if formats.is_empty() {
         return Ok(GeneratedArtifacts::default());
     }
@@ -488,9 +536,11 @@ pub fn generate_coverage_exports(
                 fs::create_dir_all(&html_dir)
                     .map_err(|e| format!("failed to create {}: {e}", html_dir.display()))?;
                 let mut cmd = Command::new(&tc.llvm_cov);
-                cmd.arg("show")
-                    .arg(elf)
-                    .arg(format!("-instr-profile={}", profdata.display()))
+                cmd.arg("show").arg(elf);
+                for obj in objects {
+                    cmd.arg("-object").arg(obj);
+                }
+                cmd.arg(format!("-instr-profile={}", profdata.display()))
                     .arg("--format=html")
                     .arg("--show-mcdc")
                     .arg("--show-branches=count")
@@ -514,7 +564,7 @@ pub fn generate_coverage_exports(
         let lcov_handle = want_lcov.then(|| {
             scope.spawn(move || -> Result<PathBuf, String> {
                 let lcov_text =
-                    run_llvm_cov_export(elf, profdata, "lcov", ignore_filename_regex, tc)?;
+                    run_llvm_cov_export(elf, objects, profdata, "lcov", ignore_filename_regex, tc)?;
                 let lcov_path = artifact_dir.join("coverage.info");
                 fs::write(&lcov_path, lcov_text)
                     .map_err(|e| format!("failed to write {}: {e}", lcov_path.display()))?;
@@ -525,8 +575,14 @@ pub fn generate_coverage_exports(
         let text_handle = want_text.then(|| {
             scope.spawn(
                 move || -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
-                    let llvm_json =
-                        run_llvm_cov_export(elf, profdata, "text", ignore_filename_regex, tc)?;
+                    let llvm_json = run_llvm_cov_export(
+                        elf,
+                        objects,
+                        profdata,
+                        "text",
+                        ignore_filename_regex,
+                        tc,
+                    )?;
                     let llvm_json_path = if want_llvm_json {
                         let json_path = artifact_dir.join("coverage.llvm.json");
                         fs::write(&json_path, &llvm_json)
@@ -579,6 +635,27 @@ pub fn generate_coverage_exports(
     }
 
     Ok(artifacts)
+}
+
+/// Generate requested coverage report exports (`html`, `lcov`, `llvm-json`, `cobertura`)
+/// into `artifact_dir`.
+pub fn generate_coverage_exports(
+    elf: &Path,
+    profdata: &Path,
+    artifact_dir: &Path,
+    formats: &[ReportFormat],
+    ignore_filename_regex: &[String],
+    tc: &ToolchainPaths,
+) -> Result<GeneratedArtifacts, String> {
+    generate_coverage_exports_with_objects(
+        elf,
+        &[],
+        profdata,
+        artifact_dir,
+        formats,
+        ignore_filename_regex,
+        tc,
+    )
 }
 
 pub(super) fn escape_xml_attr(s: &str) -> String {
@@ -982,32 +1059,44 @@ impl Default for CCppInstrumentationStatus {
     }
 }
 
-/// Audit whether any C/C++ debug units in `elf_bytes` are missing LLVM coverage
-/// mapping records.
-pub fn inspect_c_cpp_instrumentation(
-    elf_bytes: &[u8],
+/// Audit whether any C/C++ debug units across all supplied ELF32 binaries are
+/// missing LLVM coverage mapping records.
+pub fn inspect_c_cpp_instrumentation_multi(
+    elf_slices: &[&[u8]],
     raw_report: Option<&str>,
     mode: &str,
 ) -> CCppInstrumentationStatus {
-    let sections = rustauto_elf::parse_elf32(elf_bytes)
-        .ok()
-        .and_then(|(hdr, _)| rustauto_elf::parse_elf32_sections(elf_bytes, &hdr).ok());
+    let mut c_cpp_units_detected = Vec::new();
+    let mut any_elf_missing_covmap = false;
 
-    let c_cpp_units_detected = sections
-        .as_deref()
-        .map(|secs| detect_elf32_c_cpp_units_from_sections(elf_bytes, secs))
-        .unwrap_or_default();
+    for &elf_bytes in elf_slices {
+        let sections = rustauto_elf::parse_elf32(elf_bytes)
+            .ok()
+            .and_then(|(hdr, _)| rustauto_elf::parse_elf32_sections(elf_bytes, &hdr).ok());
+
+        let units = sections
+            .as_deref()
+            .map(|secs| detect_elf32_c_cpp_units_from_sections(elf_bytes, secs))
+            .unwrap_or_default();
+        let has_covmap_section = sections.as_deref().is_some_and(|secs| {
+            secs.iter()
+                .any(|sh| sh.name == "__llvm_covmap" && sh.sh_size > 0)
+        });
+        if !units.is_empty() && !has_covmap_section {
+            any_elf_missing_covmap = true;
+        }
+        c_cpp_units_detected.extend(units);
+    }
+
+    c_cpp_units_detected.sort();
+    c_cpp_units_detected.dedup();
+
     let c_cpp_mapped_files = raw_report
         .map(extract_mapped_c_cpp_files_from_report)
         .unwrap_or_default();
 
-    let has_covmap_section = sections.as_deref().is_some_and(|secs| {
-        secs.iter()
-            .any(|sh| sh.name == "__llvm_covmap" && sh.sh_size > 0)
-    });
-
     let missing_c_cpp_coverage = !c_cpp_units_detected.is_empty()
-        && (!has_covmap_section || (raw_report.is_some() && c_cpp_mapped_files.is_empty()));
+        && (any_elf_missing_covmap || (raw_report.is_some() && c_cpp_mapped_files.is_empty()));
 
     let warning = if missing_c_cpp_coverage {
         Some(format!(
@@ -1028,12 +1117,23 @@ pub fn inspect_c_cpp_instrumentation(
     }
 }
 
+/// Audit whether any C/C++ debug units in `elf_bytes` are missing LLVM coverage
+/// mapping records.
+pub fn inspect_c_cpp_instrumentation(
+    elf_bytes: &[u8],
+    raw_report: Option<&str>,
+    mode: &str,
+) -> CCppInstrumentationStatus {
+    inspect_c_cpp_instrumentation_multi(&[elf_bytes], raw_report, mode)
+}
+
 #[derive(Debug, Clone)]
 pub struct AuditManifest {
     pub target: String,
     pub target_profile: String,
     pub runner: RunnerKind,
     pub elf: PathBuf,
+    pub objects: Vec<PathBuf>,
     pub profraw_inputs: Vec<PathBuf>,
     pub profdata: PathBuf,
     pub artifacts: GeneratedArtifacts,
@@ -1044,6 +1144,11 @@ pub struct AuditManifest {
 }
 
 pub fn render_audit_manifest_json(manifest: &AuditManifest) -> String {
+    let objects_json: Vec<String> = manifest
+        .objects
+        .iter()
+        .map(|p| escape_json_string(&p.display().to_string()))
+        .collect();
     let profraws_json: Vec<String> = manifest
         .profraw_inputs
         .iter()
@@ -1080,6 +1185,7 @@ pub fn render_audit_manifest_json(manifest: &AuditManifest) -> String {
   \"target_profile\": {},\n\
   \"runner\": {},\n\
   \"elf\": {},\n\
+  \"objects\": [{}],\n\
   \"profraw_inputs\": [{}],\n\
   \"profdata\": {},\n\
   \"artifacts\": {{\n\
@@ -1116,6 +1222,7 @@ pub fn render_audit_manifest_json(manifest: &AuditManifest) -> String {
         escape_json_string(&manifest.target_profile),
         escape_json_string(manifest.runner.as_str()),
         escape_json_string(&manifest.elf.display().to_string()),
+        objects_json.join(", "),
         profraws_json.join(", "),
         escape_json_string(&manifest.profdata.display().to_string()),
         fmt_opt_path(manifest.artifacts.html.as_deref()),
@@ -1145,6 +1252,7 @@ pub struct CoverageReport {
     pub target: String,
     pub runner: RunnerKind,
     pub elf: PathBuf,
+    pub objects: Vec<PathBuf>,
     pub profraw: Option<PathBuf>,
     pub profdata: Option<PathBuf>,
     pub summary: Option<CoverageSummary>,
@@ -1177,6 +1285,11 @@ pub(super) fn fmt_opt_path(p: Option<&Path>) -> String {
 }
 
 pub fn render_json_report(rep: &CoverageReport) -> String {
+    let objects_json: Vec<String> = rep
+        .objects
+        .iter()
+        .map(|p| escape_json_string(&p.display().to_string()))
+        .collect();
     let failures_json: Vec<String> = rep
         .verdict
         .failures
@@ -1210,6 +1323,7 @@ pub fn render_json_report(rep: &CoverageReport) -> String {
   \"target\": {},\n\
   \"runner\": {},\n\
   \"elf\": {},\n\
+  \"objects\": [{}],\n\
   \"profraw\": {},\n\
   \"profdata\": {},\n\
   \"coverage\": {{\n\
@@ -1231,6 +1345,7 @@ pub fn render_json_report(rep: &CoverageReport) -> String {
         escape_json_string(&rep.target),
         escape_json_string(rep.runner.as_str()),
         escape_json_string(&rep.elf.display().to_string()),
+        objects_json.join(", "),
         fmt_opt_path(rep.profraw.as_deref()),
         fmt_opt_path(rep.profdata.as_deref()),
         region_str,

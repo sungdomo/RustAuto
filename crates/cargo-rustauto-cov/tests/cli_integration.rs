@@ -979,3 +979,271 @@ fn gdb_runner_end_to_end_with_mock_tcp_server_and_env_target() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn multi_elf_objects_forwarded_to_llvm_cov_and_recorded_in_reports_and_manifest() {
+    let tmp = env::temp_dir().join("rustauto_cov_cli_multi_elf_objects_test");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // Custom mock toolchain that logs arguments passed to every llvm-cov subcommand.
+    let tc_dir = tmp.join("tc");
+    let bin_dir = tc_dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let log_dir = tmp.join("cov_logs");
+    fs::create_dir_all(&log_dir).unwrap();
+
+    write_executable(
+        &bin_dir.join("llvm-profdata"),
+        r#"#!/bin/sh
+set -eu
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+printf 'MOCK_PROFDATA' > "$out"
+"#,
+    );
+
+    let llvm_cov_script = format!(
+        r#"#!/bin/sh
+set -eu
+subcmd="$1"
+shift
+log_dir="{log_dir}"
+case "$subcmd" in
+  report)
+    printf '%s\n' "$@" > "$log_dir/report.args"
+    printf 'Filename Regions Missed Cover Functions Missed Executed Lines Missed Cover Branches Missed Cover MC/DC Missed Cover\n'
+    printf 'core0.rs 4 0 100.00%% 1 0 100.00%% 4 0 100.00%% 4 0 100.00%% 2 0 100.00%%\n'
+    printf 'core1.rs 3 0 100.00%% 1 0 100.00%% 3 0 100.00%% 2 0 100.00%% 1 0 100.00%%\n'
+    printf 'TOTAL 7 0 100.00%% 2 0 100.00%% 7 0 100.00%% 6 0 100.00%% 3 0 100.00%%\n'
+    ;;
+  show)
+    printf '%s\n' "$@" > "$log_dir/show.args"
+    outdir=""
+    for a in "$@"; do
+      case "$a" in
+        --output-dir=*) outdir="${{a#--output-dir=}}" ;;
+      esac
+    done
+    mkdir -p "$outdir"
+    printf '<html><body><h1>Multi-ELF MC/DC</h1></body></html>\n' > "$outdir/index.html"
+    ;;
+  export)
+    fmt=""
+    for a in "$@"; do
+      case "$a" in
+        --format=*) fmt="${{a#--format=}}" ;;
+      esac
+    done
+    printf '%s\n' "$@" > "$log_dir/export_${{fmt}}.args"
+    if [ "$fmt" = "lcov" ]; then
+      printf 'SF:core0.rs\nDA:10,1\nend_of_record\nSF:core1.rs\nDA:20,1\nend_of_record\n'
+    else
+      printf '{{"type":"llvm.coverage.json.export","version":"2.0.1","data":[{{"files":[{{"filename":"core0.rs","segments":[[10,1,1,true,true,false]],"branches":[],"summary":{{"lines":{{"count":1,"covered":1,"percent":100.0}},"branches":{{"count":0,"covered":0,"notcovered":0,"percent":0.0}}}}}},{{"filename":"core1.rs","segments":[[20,1,1,true,true,false]],"branches":[],"summary":{{"lines":{{"count":1,"covered":1,"percent":100.0}},"branches":{{"count":0,"covered":0,"notcovered":0,"percent":0.0}}}}}}],"totals":{{"lines":{{"count":2,"covered":2,"percent":100.0}},"branches":{{"count":0,"covered":0,"notcovered":0,"percent":0.0}}}}}}]}}\n'
+    fi
+    ;;
+  *)
+    echo "unexpected llvm-cov subcmd: $subcmd" >&2
+    exit 1
+    ;;
+esac
+"#,
+        log_dir = log_dir.display()
+    );
+    write_executable(&bin_dir.join("llvm-cov"), &llvm_cov_script);
+
+    let primary_elf = tmp.join("core0.elf");
+    let extra_elf_1 = tmp.join("core1.elf");
+    let extra_elf_2 = tmp.join("bootloader.elf");
+    let valid_elf_bytes = make_minimal_elf32_with_sections_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        &["__llvm_covmap", "__llvm_prf_data"],
+        &[("_halt", 0x7010_0010)],
+    );
+    fs::write(&primary_elf, &valid_elf_bytes).unwrap();
+    fs::write(&extra_elf_1, &valid_elf_bytes).unwrap();
+    fs::write(&extra_elf_2, &valid_elf_bytes).unwrap();
+
+    let profraw = tmp.join("merged.profraw");
+    fs::write(&profraw, make_valid_profraw()).unwrap();
+
+    let bundle_dir = tmp.join("bundle");
+    let json_out = tmp.join("report.json");
+    let out = Command::new(bin_path())
+        .args([
+            "--elf",
+            primary_elf.to_str().unwrap(),
+            "--object",
+            extra_elf_1.to_str().unwrap(),
+            &format!("--object={}", extra_elf_2.display()),
+            "--profraw",
+            profraw.to_str().unwrap(),
+            "--runner",
+            "none",
+            "--toolchain-dir",
+            tc_dir.to_str().unwrap(),
+            "--out-dir",
+            tmp.join("out").to_str().unwrap(),
+            "--audit-bundle",
+            bundle_dir.to_str().unwrap(),
+            "--json-out",
+            json_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Every llvm-cov invocation must receive primary ELF plus `-object <extra1>` and `-object <extra2>`.
+    for log_name in [
+        "report.args",
+        "show.args",
+        "export_lcov.args",
+        "export_text.args",
+    ] {
+        let content = fs::read_to_string(log_dir.join(log_name)).unwrap();
+        let args: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            args[0],
+            primary_elf.to_str().unwrap(),
+            "{log_name}: expected primary ELF first"
+        );
+        let obj_pairs: Vec<&str> = args
+            .windows(2)
+            .filter_map(|w| (w[0] == "-object").then_some(w[1]))
+            .collect();
+        assert_eq!(
+            obj_pairs,
+            vec![extra_elf_1.to_str().unwrap(), extra_elf_2.to_str().unwrap()],
+            "{log_name}: expected both --object paths forwarded via -object, got args={args:?}"
+        );
+    }
+
+    // Verify both audit-manifest.json and flat JSON report record `elf` and `objects`.
+    let manifest_val =
+        parse_json(&fs::read_to_string(bundle_dir.join("audit-manifest.json")).unwrap()).unwrap();
+    let mobj = manifest_val.as_object().unwrap();
+    assert_eq!(
+        mobj.get("elf").and_then(JsonValue::as_str),
+        Some(primary_elf.to_str().unwrap())
+    );
+    let m_objects: Vec<&str> = mobj
+        .get("objects")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        m_objects,
+        vec![extra_elf_1.to_str().unwrap(), extra_elf_2.to_str().unwrap()]
+    );
+
+    let report_val = parse_json(&fs::read_to_string(&json_out).unwrap()).unwrap();
+    let robj = report_val.as_object().unwrap();
+    assert_eq!(
+        robj.get("elf").and_then(JsonValue::as_str),
+        Some(primary_elf.to_str().unwrap())
+    );
+    let r_objects: Vec<&str> = robj
+        .get("objects")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        r_objects,
+        vec![extra_elf_1.to_str().unwrap(), extra_elf_2.to_str().unwrap()]
+    );
+
+    // Nonexistent --object and invalid (non-ELF32) --object must fail BEFORE invoking llvm-cov.
+    let _ = fs::remove_file(log_dir.join("report.args"));
+    let missing_obj = tmp.join("missing.elf");
+    let out_missing = Command::new(bin_path())
+        .args([
+            "--elf",
+            primary_elf.to_str().unwrap(),
+            "--object",
+            missing_obj.to_str().unwrap(),
+            "--profraw",
+            profraw.to_str().unwrap(),
+            "--runner",
+            "none",
+            "--toolchain-dir",
+            tc_dir.to_str().unwrap(),
+            "--out-dir",
+            tmp.join("out_missing").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_missing.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_missing.stderr).contains("failed to read --object"),
+        "stderr={}",
+        String::from_utf8_lossy(&out_missing.stderr)
+    );
+    assert!(
+        !log_dir.join("report.args").exists(),
+        "llvm-cov must not be invoked when --object is missing"
+    );
+
+    let bad_obj = tmp.join("bad.elf");
+    fs::write(&bad_obj, b"NOT_ELF").unwrap();
+    let out_bad = Command::new(bin_path())
+        .args([
+            "--elf",
+            primary_elf.to_str().unwrap(),
+            "--object",
+            bad_obj.to_str().unwrap(),
+            "--profraw",
+            profraw.to_str().unwrap(),
+            "--runner",
+            "none",
+            "--toolchain-dir",
+            tc_dir.to_str().unwrap(),
+            "--out-dir",
+            tmp.join("out_bad").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_bad.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_bad.stderr).contains("invalid ELF32 --object"),
+        "stderr={}",
+        String::from_utf8_lossy(&out_bad.stderr)
+    );
+    assert!(
+        !log_dir.join("report.args").exists(),
+        "llvm-cov must not be invoked when --object fails ELF32 validation"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn max_profraw_bytes_cli_validation_rejects_out_of_range_with_exit_two() {
+    for args in [
+        &["--max-profraw-bytes", "127"][..],
+        &["--max-profraw-bytes=0"][..],
+        &["--max-profraw-bytes", "67108865"][..],
+        &["--max-profraw-bytes=notanumber"][..],
+    ] {
+        let out = Command::new(bin_path()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--max-profraw-bytes") && stderr.contains("Usage:"),
+            "args={args:?}, stderr={stderr}"
+        );
+    }
+}

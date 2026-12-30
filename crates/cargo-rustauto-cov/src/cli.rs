@@ -10,6 +10,9 @@ pub const DEFAULT_TARGET: &str = "tricore-tc162-unknown-none-eabi";
 pub const DEFAULT_MIN_MCDC: f64 = 100.0;
 pub const DEFAULT_HALT_SYMBOL: &str = "_halt";
 pub const DEFAULT_BUF_SYMBOL: &str = "g_prof_buf";
+pub const MIN_PROFRAW_BYTES: usize = 128;
+pub const DEFAULT_MAX_PROFRAW_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PROFRAW_BYTES_CEILING: usize = 64 * 1024 * 1024;
 pub const DEFAULT_HIL_MAILBOX_ADDR: u32 = 0x7003_0000;
 pub const RH850_U2B24E_MAILBOX_ADDR: u32 = 0xFDE0_0000;
 pub const ENV_RUSTAUTO_COV_MODE: &str = "RUSTAUTO_COV_MODE";
@@ -269,6 +272,7 @@ pub struct CliConfig {
     pub no_default_features: bool,
     pub release: bool,
     pub elf: Option<PathBuf>,
+    pub objects: Vec<PathBuf>,
     pub profraw: Vec<PathBuf>,
     pub profraw_dirs: Vec<PathBuf>,
     pub reassemble_chunks: Vec<PathBuf>,
@@ -280,6 +284,7 @@ pub struct CliConfig {
     pub gdb_no_load: bool,
     pub halt_symbol: String,
     pub buf_symbol: String,
+    pub max_profraw_bytes: usize,
     pub toolchain_dir: Option<PathBuf>,
     pub out_dir: PathBuf,
     pub thresholds: ThresholdConfig,
@@ -306,6 +311,7 @@ impl Default for CliConfig {
             no_default_features: false,
             release: false,
             elf: None,
+            objects: Vec::new(),
             profraw: Vec::new(),
             profraw_dirs: Vec::new(),
             reassemble_chunks: Vec::new(),
@@ -317,6 +323,7 @@ impl Default for CliConfig {
             gdb_no_load: false,
             halt_symbol: DEFAULT_HALT_SYMBOL.to_string(),
             buf_symbol: DEFAULT_BUF_SYMBOL.to_string(),
+            max_profraw_bytes: DEFAULT_MAX_PROFRAW_BYTES,
             toolchain_dir: None,
             out_dir: PathBuf::from("target/rustauto-cov"),
             thresholds: ThresholdConfig::default(),
@@ -616,6 +623,7 @@ pub fn usage_text() -> &'static str {
      \n\
      Execution / Input Options:\n\
        --elf <path>                   Use prebuilt instrumented ELF instead of invoking Cargo\n\
+       --object <path>                Additional instrumented ELF image for llvm-cov aggregation (repeatable)\n\
        --profraw <path>               Use existing .profraw file instead of running target (repeatable)\n\
        --profraw-dir <dir>            Collect all .profraw files in directory in lexical order (repeatable)\n\
        --reassemble-chunks <path>...  Reassemble chunk files (or directory) into .profraw\n\
@@ -628,6 +636,7 @@ pub fn usage_text() -> &'static str {
        --gdb-no-load                  Skip writing ELF PT_LOAD segments over GDB-RSP (for pre-flashed boards)\n\
        --halt-symbol <sym>            Halt breakpoint symbol (default: _halt)\n\
        --buf-symbol <sym>             Profile buffer symbol (default: g_prof_buf)\n\
+       --max-profraw-bytes <bytes>    Maximum .profraw capture size in bytes (default: 16777216, range: 128..=67108864)\n\
      \n\
      winIDEA / Remote GDB Options:\n\
        --workspace <path>             winIDEA .xjrf workspace path\n\
@@ -670,6 +679,24 @@ pub(super) fn parse_percentage(s: &str, label: &str) -> Result<f64, String> {
         ));
     }
     Ok(if v == 0.0 { 0.0 } else { v })
+}
+
+pub fn validate_max_profraw_bytes(bytes: usize) -> Result<usize, String> {
+    if !(MIN_PROFRAW_BYTES..=MAX_PROFRAW_BYTES_CEILING).contains(&bytes) {
+        return Err(format!(
+            "invalid --max-profraw-bytes '{bytes}': must be in {MIN_PROFRAW_BYTES}..={MAX_PROFRAW_BYTES_CEILING} bytes"
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn parse_max_profraw_bytes(s: &str) -> Result<usize, String> {
+    let bytes = s.parse::<usize>().map_err(|e| {
+        format!(
+            "invalid --max-profraw-bytes '{s}': {e} (expected integer in {MIN_PROFRAW_BYTES}..={MAX_PROFRAW_BYTES_CEILING})"
+        )
+    })?;
+    validate_max_profraw_bytes(bytes)
 }
 
 pub(super) fn parse_u32_hex_or_dec(s: &str) -> Result<u32, String> {
@@ -763,6 +790,16 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
             } => {
                 cfg.elf = Some(PathBuf::from(parser.take_value(
                     "--elf",
+                    inline_value,
+                    None,
+                )?));
+            }
+            ArgToken::Flag {
+                name: "--object",
+                inline_value,
+            } => {
+                cfg.objects.push(PathBuf::from(parser.take_value(
+                    "--object",
                     inline_value,
                     None,
                 )?));
@@ -881,6 +918,13 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                 cfg.buf_symbol = parser
                     .take_value("--buf-symbol", inline_value, None)?
                     .to_string();
+            }
+            ArgToken::Flag {
+                name: "--max-profraw-bytes",
+                inline_value,
+            } => {
+                let v = parser.take_value("--max-profraw-bytes", inline_value, None)?;
+                cfg.max_profraw_bytes = parse_max_profraw_bytes(v)?;
             }
             ArgToken::Flag { name, inline_value } if ArgParser::is_toolchain_dir_flag(name) => {
                 cfg.toolchain_dir = Some(parser.take_toolchain_dir(name, inline_value)?);

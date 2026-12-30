@@ -1,7 +1,7 @@
 use crate::cli::{
-    CliConfig, QemuLengthStrategy, TC4D9XP_PROFILE, TargetProfile, ToolchainPaths,
-    WINIDEA_MAILBOX_MAGIC, WINIDEA_MAILBOX_SIZE, format_unsupported_qemu_diagnostic,
-    parse_gdb_tcp_target,
+    CliConfig, MIN_PROFRAW_BYTES, QemuLengthStrategy, TC4D9XP_PROFILE, TargetProfile,
+    ToolchainPaths, WINIDEA_MAILBOX_MAGIC, WINIDEA_MAILBOX_SIZE,
+    format_unsupported_qemu_diagnostic, parse_gdb_tcp_target, validate_max_profraw_bytes,
 };
 use std::env;
 use std::fs;
@@ -297,7 +297,19 @@ pub(super) fn read_rsp_memory(
     buf_addr: u32,
     prof_len: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut data = Vec::with_capacity(prof_len);
+    if prof_len > 0 {
+        let last_off = u32::try_from(prof_len - 1).map_err(|_| {
+            format!("GDB-RSP memory read length ({prof_len} bytes) overflows 32-bit address space")
+        })?;
+        if buf_addr.checked_add(last_off).is_none() {
+            return Err(format!(
+                "GDB-RSP memory read range wraps 32-bit space (addr=0x{buf_addr:08x}, len={prof_len})"
+            ));
+        }
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(prof_len)
+        .map_err(|e| format!("failed to allocate {prof_len} bytes for GDB-RSP memory read: {e}"))?;
     let mut off = 0usize;
     let mut max_chunk = RSP_MEM_CHUNK_MAX;
     while off < prof_len {
@@ -479,6 +491,7 @@ pub(super) fn extract_elf32_load_segments(elf_bytes: &[u8]) -> Result<Vec<(u32, 
 pub(super) struct RspSessionOptions {
     allow_hw_breakpoint_fallback: bool,
     detach_on_exit: bool,
+    max_profraw_bytes: usize,
 }
 
 pub(super) fn run_rsp_session_with_options(
@@ -490,6 +503,7 @@ pub(super) fn run_rsp_session_with_options(
     entry_addr: Option<u32>,
     options: RspSessionOptions,
 ) -> Result<Vec<u8>, String> {
+    let max_bytes = validate_max_profraw_bytes(options.max_profraw_bytes)?;
     let mut bp_type = '0';
     reader
         .get_mut()
@@ -548,9 +562,9 @@ pub(super) fn run_rsp_session_with_options(
                 .map_err(|e| format!("GDB-RSP read regs failed: {e}"))?;
             let regs_hex = recv_rsp_packet(reader)?;
             let len = decode_tricore_d2(&regs_hex)? as usize;
-            if !(128..=65536).contains(&len) {
+            if !(MIN_PROFRAW_BYTES..=max_bytes).contains(&len) {
                 return Err(format!(
-                    "unexpected profile buffer length in d2={len} (expected 128..=65536)"
+                    "unexpected profile buffer length in d2={len} (expected {MIN_PROFRAW_BYTES}..={max_bytes})"
                 ));
             }
             len
@@ -558,9 +572,9 @@ pub(super) fn run_rsp_session_with_options(
         QemuLenSource::SymbolU32(len_addr) => {
             let raw = read_rsp_memory(reader, len_addr, 4)?;
             let len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-            if !(128..=65536).contains(&len) {
+            if !(MIN_PROFRAW_BYTES..=max_bytes).contains(&len) {
                 return Err(format!(
-                    "unexpected profile buffer length at 0x{len_addr:08x}={len} (expected 128..=65536)"
+                    "unexpected profile buffer length at 0x{len_addr:08x}={len} (expected {MIN_PROFRAW_BYTES}..={max_bytes})"
                 ));
             }
             len
@@ -570,9 +584,12 @@ pub(super) fn run_rsp_session_with_options(
             let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
             let sz = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
             let ok = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
-            if magic != WINIDEA_MAILBOX_MAGIC || ok != 1 || !(128..=65536).contains(&sz) {
+            if magic != WINIDEA_MAILBOX_MAGIC
+                || ok != 1
+                || !(MIN_PROFRAW_BYTES..=max_bytes).contains(&sz)
+            {
                 return Err(format!(
-                    "QEMU mailbox error at 0x{mbox_addr:08x}: magic=0x{magic:08x} sz={sz} ok={ok}"
+                    "QEMU mailbox error at 0x{mbox_addr:08x}: magic=0x{magic:08x} sz={sz} ok={ok} (expected {MIN_PROFRAW_BYTES}..={max_bytes})"
                 ));
             }
             sz
@@ -604,12 +621,13 @@ pub(super) fn run_rsp_session_with_options(
     Ok(data)
 }
 
-pub(crate) fn run_qemu_rsp_session(
+pub(crate) fn run_qemu_rsp_session_with_max_bytes(
     reader: &mut BufReader<TcpStream>,
     halt_addr: u32,
     buf_addr: u32,
     len_source: QemuLenSource,
     breakpoint_kind: u8,
+    max_profraw_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     run_rsp_session_with_options(
         reader,
@@ -621,7 +639,26 @@ pub(crate) fn run_qemu_rsp_session(
         RspSessionOptions {
             allow_hw_breakpoint_fallback: false,
             detach_on_exit: false,
+            max_profraw_bytes,
         },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn run_qemu_rsp_session(
+    reader: &mut BufReader<TcpStream>,
+    halt_addr: u32,
+    buf_addr: u32,
+    len_source: QemuLenSource,
+    breakpoint_kind: u8,
+) -> Result<Vec<u8>, String> {
+    run_qemu_rsp_session_with_max_bytes(
+        reader,
+        halt_addr,
+        buf_addr,
+        len_source,
+        breakpoint_kind,
+        crate::cli::DEFAULT_MAX_PROFRAW_BYTES,
     )
 }
 
@@ -844,6 +881,7 @@ pub fn extract_profile_gdb_with_bytes(
     cfg: &CliConfig,
     tc: &ToolchainPaths,
 ) -> Result<usize, String> {
+    let max_profraw_bytes = validate_max_profraw_bytes(cfg.max_profraw_bytes)?;
     let profile = cfg.resolve_profile()?;
     let target = cfg.gdb_target.as_deref().ok_or_else(|| {
         "--runner gdb requires --gdb-target <host:port> or RUSTAUTO_GDB_TARGET".to_string()
@@ -886,6 +924,7 @@ pub fn extract_profile_gdb_with_bytes(
         RspSessionOptions {
             allow_hw_breakpoint_fallback: true,
             detach_on_exit: true,
+            max_profraw_bytes,
         },
     )
     .map_err(|e| format!("remote GDB server '{target}': {e}"))?;
@@ -910,6 +949,7 @@ pub(super) fn extract_profile_qemu_with_bytes_and_timeout(
     connect_attempts: usize,
     poll_interval: Duration,
 ) -> Result<usize, String> {
+    let max_profraw_bytes = validate_max_profraw_bytes(cfg.max_profraw_bytes)?;
     let profile = cfg.resolve_profile()?;
     if !profile.upstream_qemu_supported && !cfg.has_explicit_qemu_bin(profile) {
         return Err(format_unsupported_qemu_diagnostic(&cfg.target, profile));
@@ -1005,12 +1045,13 @@ pub(super) fn extract_profile_qemu_with_bytes_and_timeout(
             })?;
             let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, stream);
 
-            let data = run_qemu_rsp_session(
+            let data = run_qemu_rsp_session_with_max_bytes(
                 &mut reader,
                 halt_addr,
                 buf_addr,
                 len_source,
                 profile.qemu_breakpoint_kind,
+                max_profraw_bytes,
             )
             .map_err(|e| format!("{e}\ncommand: {cmd_display}"))?;
 
@@ -1199,6 +1240,9 @@ from pathlib import Path
 import isystem.connect as ic
 
 BSS_CHUNK_SIZE = 4096
+PROFRAW_READ_CHUNK_SIZE = 4096
+MIN_PROFRAW_BYTES = 128
+MAX_PROFRAW_BYTES_CEILING = 67108864
 
 def parse_ram_windows(spec):
     windows = []
@@ -1232,6 +1276,11 @@ STARTUP_REGS = parse_startup_regs(sys.argv[11])
 workspace = os.path.expanduser(sys.argv[12]) if len(sys.argv) > 12 else ""
 winidea_bin = os.path.expanduser(sys.argv[13]) if len(sys.argv) > 13 else ""
 launch_winidea = (sys.argv[14] == "1") if len(sys.argv) > 14 else False
+max_profraw_bytes = int(sys.argv[15]) if len(sys.argv) > 15 else 16777216
+if not (MIN_PROFRAW_BYTES <= max_profraw_bytes <= MAX_PROFRAW_BYTES_CEILING):
+    raise RuntimeError(
+        f"Invalid max_profraw_bytes={max_profraw_bytes} (expected {MIN_PROFRAW_BYTES}..={MAX_PROFRAW_BYTES_CEILING})"
+    )
 
 def check_ram(addr, size, label):
     if addr < 0 or size < 0 or addr + size > 0x100000000:
@@ -1333,11 +1382,23 @@ try:
 
     mb = bytes(data_c.readMemory(ic.IConnectDebug.fMonitor, 0, mbox_addr, 16, 1))[:16]
     magic, sz, _r, ok = struct.unpack("<IIII", mb)
-    if magic != 0xC0DE0010 or ok != 1 or not (128 <= sz <= 65536):
-        raise RuntimeError(f"winIDEA mailbox error: magic=0x{magic:08x} sz={sz} ok={ok}")
+    if magic != 0xC0DE0010 or ok != 1 or not (MIN_PROFRAW_BYTES <= sz <= max_profraw_bytes):
+        raise RuntimeError(
+            f"winIDEA mailbox error: magic=0x{magic:08x} sz={sz} ok={ok} (expected {MIN_PROFRAW_BYTES}..={max_profraw_bytes})"
+        )
     check_ram(buf_addr, sz, "profile buffer read")
-    raw = bytes(data_c.readMemory(ic.IConnectDebug.fMonitor, 0, buf_addr, sz, 1))[:sz]
-    out_path.write_bytes(raw)
+    raw = bytearray()
+    off = 0
+    while off < sz:
+        n = min(sz - off, PROFRAW_READ_CHUNK_SIZE)
+        chunk = bytes(data_c.readMemory(ic.IConnectDebug.fMonitor, 0, buf_addr + off, n, 1))[:n]
+        if len(chunk) != n:
+            raise RuntimeError(
+                f"winIDEA short profile read at 0x{buf_addr + off:08x}: expected {n} bytes, got {len(chunk)}"
+            )
+        raw.extend(chunk)
+        off += n
+    out_path.write_bytes(bytes(raw))
     if reboot_flash:
         exec_c.reset()
         exec_c.run()
@@ -1381,6 +1442,7 @@ pub(super) fn extract_profile_winidea_with_python_bytes(
     python_bin: &str,
     extra_env: &[(&str, &str)],
 ) -> Result<usize, String> {
+    let max_profraw_bytes = validate_max_profraw_bytes(cfg.max_profraw_bytes)?;
     let profile = cfg.resolve_profile()?;
     let mailbox_addr = cfg.effective_mailbox_addr(profile);
 
@@ -1419,6 +1481,7 @@ pub(super) fn extract_profile_winidea_with_python_bytes(
         &cfg.winidea.workspace,
         &cfg.winidea.winidea_bin,
         if cfg.winidea.launch { "1" } else { "0" },
+        &max_profraw_bytes.to_string(),
     ]);
     for &(k, v) in extra_env {
         cmd.env(k, v);
