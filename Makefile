@@ -193,6 +193,13 @@ build/c-runtime-host/cxxabi_irqhook.o: runtime/c/src/cxxabi.cpp $(C_RUNTIME_HOST
 		-D__cxa_atexit=ra_cxa_atexit -D__cxa_finalize=ra_cxa_finalize \
 		-c runtime/c/src/cxxabi.cpp -o $@
 
+build/c-runtime-host/cxxabi.o: runtime/c/src/cxxabi.cpp $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CXX) -std=c++17 -O2 -ffreestanding -fno-builtin -fno-exceptions -frtti -nostdlibinc \
+		-I runtime/c/include/c++/v1 -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-D__cxa_atexit=ra_cxa_atexit -D__cxa_finalize=ra_cxa_finalize \
+		-c runtime/c/src/cxxabi.cpp -o $@
+
 build/c-runtime-host/math.o: runtime/c/src/math.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime/c/include -I runtime/c/src -Wall -Werror \
@@ -390,6 +397,16 @@ build/c-runtime-host/autosar_headers_test: build/c-runtime-host/autosar_headers_
 	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/autosar_headers_test.o -o $@
 
+build/c-runtime-host/cxxabi_rtti_test.o: $(wildcard tests/runtime/cxxabi_rtti_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CXX) -std=c++17 -O2 -fno-exceptions -frtti -nostdinc++ -nostdlibinc \
+		-I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror \
+		-c tests/runtime/cxxabi_rtti_test.cpp -o $@
+
+build/c-runtime-host/cxxabi_rtti_test: build/c-runtime-host/cxxabi_rtti_test.o build/c-runtime-host/cxxabi.o $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/cxxabi_rtti_test.o build/c-runtime-host/cxxabi.o -o $@
+
 C_RUNTIME_HOST_TESTS := \
 	stdlib_alloc_overflow_test \
 	stdlib_realloc_concurrency_test \
@@ -410,6 +427,7 @@ C_RUNTIME_HOST_TESTS := \
 	cpp17_stl_noexc \
 	cpp17_stl_exc \
 	autosar_headers_test \
+	cxxabi_rtti_test \
 	stack_protector_test \
 	stack_protector_override_test
 
