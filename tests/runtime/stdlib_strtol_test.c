@@ -16,6 +16,8 @@ __asm__(
 
 extern unsigned long ra_strtoul(const char *nptr, char **endptr, int base);
 extern long ra_strtol(const char *nptr, char **endptr, int base);
+extern int ra_atoi(const char *nptr);
+extern long ra_atol(const char *nptr);
 
 int main(void) {
   char *end = NULL;
@@ -136,6 +138,80 @@ int main(void) {
   errno = 0;
   assert(ra_strtoul(no_digits, &end, 10) == 0UL);
   assert(errno == 0 && end == no_digits);
+
+  /* Negative invalid base */
+  errno = 0;
+  assert(ra_strtol("123", &end, -1) == 0L);
+  assert(errno == EINVAL && strcmp(end, "123") == 0);
+
+  /* Base 8 (auto-detected and explicit, stopping at '8', overflow) */
+  errno = 0;
+  assert(ra_strtol("077", &end, 0) == 63L && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtol("-077", &end, 0) == -63L && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoul("07558", &end, 0) == 0755UL && errno == 0 && strcmp(end, "8") == 0);
+  errno = 0;
+  assert(ra_strtoul("755", &end, 8) == 0755UL && errno == 0 && *end == '\0');
+
+  snprintf(buf, sizeof(buf), "%lo", ULONG_MAX);
+  errno = 0;
+  assert(ra_strtoul(buf, &end, 8) == ULONG_MAX && errno == 0 && *end == '\0');
+
+  snprintf(buf, sizeof(buf), "0%lo0xyz", ULONG_MAX);
+  errno = 0;
+  assert(ra_strtoul(buf, &end, 0) == ULONG_MAX && errno == ERANGE && strcmp(end, "xyz") == 0);
+
+  snprintf(buf, sizeof(buf), "-%lo0tail", (unsigned long)LONG_MAX);
+  errno = 0;
+  assert(ra_strtol(buf, &end, 8) == LONG_MIN && errno == ERANGE && strcmp(end, "tail") == 0);
+
+  /* Base 16 (with/without prefix, mixed case, -0x without hex digits, exact bounds) */
+  errno = 0;
+  assert(ra_strtol("-0x", &end, 0) == 0L && errno == 0 && strcmp(end, "x") == 0);
+  errno = 0;
+  assert(ra_strtoul("DeadBeef", &end, 16) == 0xdeadbeefUL && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtol("-0x1aF", &end, 16) == -0x1afL && errno == 0 && *end == '\0');
+
+  snprintf(buf, sizeof(buf), "%lx", (unsigned long)LONG_MAX);
+  errno = 0;
+  assert(ra_strtol(buf, &end, 16) == LONG_MAX && errno == 0 && *end == '\0');
+
+  snprintf(buf, sizeof(buf), "-0x%lx", (unsigned long)LONG_MAX + 1UL);
+  errno = 0;
+  assert(ra_strtol(buf, &end, 0) == LONG_MIN && errno == 0 && *end == '\0');
+
+  snprintf(buf, sizeof(buf), "-0x%lx", (unsigned long)LONG_MAX + 2UL);
+  errno = 0;
+  assert(ra_strtol(buf, &end, 0) == LONG_MIN && errno == ERANGE && *end == '\0');
+
+  /* General bases (base 2, base 7, base 36, plus overflow with trailing digits) */
+  errno = 0;
+  assert(ra_strtoul("1011012", &end, 2) == 45UL && errno == 0 && strcmp(end, "2") == 0);
+  errno = 0;
+  assert(ra_strtol("-101101", &end, 2) == -45L && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoul("11111111111111111111111111111111111111111111111111111111111111111xyz",
+                    &end, 2) == ULONG_MAX);
+  assert(errno == ERANGE && strcmp(end, "xyz") == 0);
+
+  errno = 0;
+  assert(ra_strtol("  +123456", &end, 7) == 22875L && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoul("zZ", &end, 36) == (35UL * 36UL + 35UL) && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtol("-10", &end, 36) == -36L && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoul("zzzzzzzzzzzzzzzzzzzzzz!", &end, 36) == ULONG_MAX);
+  assert(errno == ERANGE && strcmp(end, "!") == 0);
+
+  /* atoi / atol and NULL endptr */
+  assert(ra_atoi("  -12345abc") == -12345);
+  assert(ra_atoi("+42") == 42);
+  assert(ra_atol("  987654321") == 987654321L);
+  assert(ra_strtol("0x10", NULL, 0) == 16L);
+  assert(ra_strtoul("077", NULL, 0) == 63UL);
 
   printf("stdlib_strtol_test: PASS\n");
   return 0;

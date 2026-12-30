@@ -149,6 +149,42 @@ class istringstream : public ios_base {
     return 10;
   }
 
+  bool read_signed(long &out) {
+    skip_ws();
+    if (pos_ >= buf_.size()) {
+      setstate(eofbit | failbit);
+      return false;
+    }
+    const char *start = buf_.c_str() + pos_;
+    char *end = nullptr;
+    long parsed = std::strtol(start, &end, current_base());
+    if (end == start) {
+      setstate(failbit);
+      return false;
+    }
+    pos_ = static_cast<size_t>(end - buf_.c_str());
+    out = parsed;
+    return true;
+  }
+
+  bool read_unsigned(unsigned long &out) {
+    skip_ws();
+    if (pos_ >= buf_.size()) {
+      setstate(eofbit | failbit);
+      return false;
+    }
+    const char *start = buf_.c_str() + pos_;
+    char *end = nullptr;
+    unsigned long parsed = std::strtoul(start, &end, current_base());
+    if (end == start) {
+      setstate(failbit);
+      return false;
+    }
+    pos_ = static_cast<size_t>(end - buf_.c_str());
+    out = parsed;
+    return true;
+  }
+
 public:
   istringstream() = default;
   explicit istringstream(const string &s) : buf_(s), pos_(0u) {}
@@ -199,18 +235,16 @@ public:
   }
 
   istringstream &operator>>(int &v) {
-    long long tmp = 0;
-    (*this) >> tmp;
-    if (!fail())
+    long tmp = 0;
+    if (read_signed(tmp) && !fail())
       v = static_cast<int>(tmp);
     return *this;
   }
 
   istringstream &operator>>(long &v) {
-    long long tmp = 0;
-    (*this) >> tmp;
-    if (!fail())
-      v = static_cast<long>(tmp);
+    long tmp = 0;
+    if (read_signed(tmp) && !fail())
+      v = tmp;
     return *this;
   }
 
@@ -233,18 +267,16 @@ public:
   }
 
   istringstream &operator>>(unsigned int &v) {
-    unsigned long long tmp = 0;
-    (*this) >> tmp;
-    if (!fail())
+    unsigned long tmp = 0;
+    if (read_unsigned(tmp) && !fail())
       v = static_cast<unsigned int>(tmp);
     return *this;
   }
 
   istringstream &operator>>(unsigned long &v) {
-    unsigned long long tmp = 0;
-    (*this) >> tmp;
-    if (!fail())
-      v = static_cast<unsigned long>(tmp);
+    unsigned long tmp = 0;
+    if (read_unsigned(tmp) && !fail())
+      v = tmp;
     return *this;
   }
 
