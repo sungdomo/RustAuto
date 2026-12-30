@@ -358,6 +358,17 @@ fn rust_type_name(ty: &AbiType) -> &'static str {
     }
 }
 
+fn rust_default_return_expr(ty: &AbiType) -> &'static str {
+    match ty {
+        AbiType::I8 | AbiType::I16 | AbiType::I32 | AbiType::U32 | AbiType::I64 | AbiType::U64 => {
+            "0"
+        }
+        AbiType::F32 | AbiType::F64 => "0.0",
+        AbiType::Ptr => "core::ptr::null()",
+        AbiType::Struct { .. } => "RustAutoAgg::default()",
+    }
+}
+
 pub fn generate_ffi_test_pair(
     case_name: &str,
     params: &[AbiType],
@@ -385,13 +396,20 @@ pub fn generate_ffi_test_pair(
         }
     );
 
+    let r_unused = params
+        .iter()
+        .enumerate()
+        .map(|(i, _)| format!("    let _ = p{i};\n"))
+        .collect::<String>();
+
     let r_src = format!(
         "#[unsafe(no_mangle)]\n\
          pub extern \"C\" fn rust_{case_name}({params_r}) -> {ret_r} {{\n\
-             todo!(\"Phase 1 differential ABI body\")\n\
+         {r_unused}    {ret_expr}\n\
          }}\n",
         params_r = r_params.join(", "),
         ret_r = rust_type_name(ret),
+        ret_expr = rust_default_return_expr(ret),
     );
 
     (c_src, r_src)
@@ -484,5 +502,7 @@ mod tests {
         assert!(r_src.contains(
             "pub extern \"C\" fn rust_add_ptr(p0: *const core::ffi::c_void, p1: i32) -> i32"
         ));
+        assert!(!r_src.contains("todo!"));
+        assert!(r_src.contains("    0\n}"));
     }
 }

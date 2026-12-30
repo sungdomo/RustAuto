@@ -1,0 +1,3724 @@
+use super::cli::*;
+use super::report::*;
+use super::rsp::*;
+use rustauto_targets::json::{JsonValue, parse_json};
+use std::collections::BTreeMap;
+use std::io::{BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::{env, fs, thread};
+
+fn svec(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn parse_args_strips_cargo_subcommand_and_parses_flags() {
+    let args = svec(&[
+        "rustauto-cov",
+        "--manifest-path",
+        "tests/mcdc/Cargo.toml",
+        "--target",
+        "rh850-g4mh-unknown-none-eabi",
+        "--no-default-features",
+        "--features",
+        "streaming",
+        "--runner",
+        "none",
+        "--min-mcdc",
+        "95.5",
+        "--min-branch",
+        "90.0",
+        "--json",
+        "--json-out",
+        "/tmp/cov.json",
+    ]);
+    let cfg = parse_args(&args).unwrap().unwrap();
+    assert_eq!(
+        cfg.manifest_path,
+        Some(PathBuf::from("tests/mcdc/Cargo.toml"))
+    );
+    assert_eq!(cfg.target, "rh850-g4mh-unknown-none-eabi");
+    assert!(cfg.no_default_features);
+    assert_eq!(cfg.features, vec!["streaming"]);
+    assert_eq!(cfg.runner, RunnerKind::None);
+    assert_eq!(cfg.thresholds.min_mcdc, 95.5);
+    assert_eq!(cfg.thresholds.min_branch, Some(90.0));
+    assert!(cfg.json_stdout);
+    assert_eq!(cfg.json_out, Some(PathBuf::from("/tmp/cov.json")));
+}
+
+#[test]
+fn parse_cli_args_supports_equals_syntax_help_and_version() {
+    assert_eq!(parse_cli_args(&svec(&["-h"])), Ok(CliAction::Help));
+    assert_eq!(parse_cli_args(&svec(&["--help"])), Ok(CliAction::Help));
+    assert_eq!(
+        parse_cli_args(&svec(&["rustauto-cov", "--version"])),
+        Ok(CliAction::Version)
+    );
+    assert_eq!(parse_cli_args(&svec(&["-V"])), Ok(CliAction::Version));
+
+    let args = svec(&[
+        "--manifest-path=tests/mcdc/Cargo.toml",
+        "--bin=mcdc-runner",
+        "--target=tricore-tc162-unknown-none-eabi",
+        "--features=streaming",
+        "--elf=/tmp/app.elf",
+        "--profraw=/tmp/app.profraw",
+        "--reassemble-chunks=/tmp/chunks",
+        "--runner=winidea",
+        "--qemu-bin=/usr/bin/qemu",
+        "--qemu-cpu=tc39x",
+        "--halt-symbol=my_halt",
+        "--buf-symbol=my_buf",
+        "--toolchain-dir=/opt/rustauto",
+        "--out-dir=/tmp/out",
+        "--min-mcdc=98.5",
+        "--min-branch=91.0",
+        "--min-line=92.0",
+        "--json-out=/tmp/report.json",
+        "--ignore-filename-regex=tests/.*",
+        "--workspace=/tmp/ws.xjrf",
+        "--winidea=/opt/winidea",
+        "--host=10.0.0.1",
+        "--port=6000",
+        "--mailbox-addr=0x70031000",
+        "--timeout-ms=2500",
+        "--no-launch",
+        "--reboot-flash",
+    ]);
+    let CliAction::Run(cfg) = parse_cli_args(&args).unwrap() else {
+        panic!("expected Run action");
+    };
+    assert_eq!(
+        cfg.manifest_path,
+        Some(PathBuf::from("tests/mcdc/Cargo.toml"))
+    );
+    assert_eq!(cfg.bin.as_deref(), Some("mcdc-runner"));
+    assert_eq!(cfg.target, "tricore-tc162-unknown-none-eabi");
+    assert_eq!(cfg.features, vec!["streaming"]);
+    assert_eq!(cfg.elf, Some(PathBuf::from("/tmp/app.elf")));
+    assert_eq!(cfg.profraw, vec![PathBuf::from("/tmp/app.profraw")]);
+    assert_eq!(cfg.reassemble_chunks, vec![PathBuf::from("/tmp/chunks")]);
+    assert_eq!(cfg.runner, RunnerKind::WinIdea);
+    assert_eq!(cfg.qemu_bin, "/usr/bin/qemu");
+    assert_eq!(cfg.qemu_cpu, "tc39x");
+    assert_eq!(cfg.halt_symbol, "my_halt");
+    assert_eq!(cfg.buf_symbol, "my_buf");
+    assert_eq!(cfg.toolchain_dir, Some(PathBuf::from("/opt/rustauto")));
+    assert_eq!(cfg.out_dir, PathBuf::from("/tmp/out"));
+    assert_eq!(cfg.thresholds.min_mcdc, 98.5);
+    assert_eq!(cfg.thresholds.min_branch, Some(91.0));
+    assert_eq!(cfg.thresholds.min_line, Some(92.0));
+    assert_eq!(cfg.json_out, Some(PathBuf::from("/tmp/report.json")));
+    assert_eq!(cfg.ignore_filename_regex, vec!["tests/.*"]);
+    assert_eq!(cfg.winidea.workspace, "/tmp/ws.xjrf");
+    assert_eq!(cfg.winidea.winidea_bin, "/opt/winidea");
+    assert_eq!(cfg.winidea.host, "10.0.0.1");
+    assert_eq!(cfg.winidea.port, 6000);
+    assert_eq!(cfg.winidea.mailbox_addr, 0x7003_1000);
+    assert_eq!(cfg.winidea.timeout_ms, 2500);
+    assert!(!cfg.winidea.launch);
+    assert!(cfg.winidea.reboot_flash);
+
+    assert!(
+        parse_cli_args(&svec(&["--json=true"]))
+            .unwrap_err()
+            .contains("does not take a value")
+    );
+    assert!(
+        parse_cli_args(&svec(&["--", "unexpected"]))
+            .unwrap_err()
+            .contains("unrecognized argument: unexpected")
+    );
+}
+
+#[test]
+fn parse_llvm_cov_report_extracts_full_and_partial_mcdc() {
+    let full_report = "\
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover    MC/DC Conditions   Missed Conditions     Cover
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+mcdc_safety.rs                      7                 0   100.00%           1                 0   100.00%           7                 0   100.00%           6                 0   100.00%                   3                   0   100.00%
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                               7                 0   100.00%           1                 0   100.00%           7                 0   100.00%           6                 0   100.00%                   3                   0   100.00%
+";
+    let sum = parse_llvm_cov_report(full_report).unwrap();
+    assert_eq!(sum.region_pct, Some(100.0));
+    assert_eq!(sum.function_pct, Some(100.0));
+    assert_eq!(sum.line_pct, Some(100.0));
+    assert_eq!(sum.branch_pct, Some(100.0));
+    assert_eq!(sum.mcdc_pct, Some(100.0));
+    assert!(evaluate_thresholds(&sum, &ThresholdConfig::default()).passed);
+
+    let partial_report = "\
+TOTAL                               7                 0   100.00%           1                 0   100.00%           7                 0   100.00%           6                 1    83.33%                   3                   1    66.67%
+";
+    let psum = parse_llvm_cov_report(partial_report).unwrap();
+    assert_eq!(psum.branch_pct, Some(83.33));
+    assert_eq!(psum.mcdc_pct, Some(66.67));
+
+    let verdict = evaluate_thresholds(&psum, &ThresholdConfig::default());
+    assert!(!verdict.passed);
+    assert_eq!(verdict.failures.len(), 1);
+    assert!(verdict.failures[0].contains("66.67%"));
+}
+
+#[test]
+fn parse_llvm_cov_report_ignores_total_prefixed_filenames_and_uses_final_summary_row() {
+    for filename in ["TOTAL_stub.rs", "TOTAL/mod.rs", "TOTAL"] {
+        let report = format!(
+            concat!(
+                "Filename       Regions Missed Cover Functions Missed Executed Lines Missed Cover Branches Missed Cover MC/DC Conditions Missed Cover\n",
+                "------------------------------------------------------------------------------------------------------------------------------------\n",
+                "{filename}  1  0  100.00%  1  0  100.00%  1  0  100.00%  2  0  100.00%  2  0  100.00%\n",
+                "safety_core.rs 10 5   50.00%  2  0  100.00% 10  5   50.00%  4  2   50.00%  4  2   50.00%\n",
+                "------------------------------------------------------------------------------------------------------------------------------------\n",
+                "TOTAL          11 5   54.55%  3  0  100.00% 11  5   54.55%  6  2   66.67%  6  2   66.67%\n",
+                "\n",
+                "   \n",
+            ),
+            filename = filename
+        );
+        let sum = parse_llvm_cov_report(&report).unwrap();
+        assert_eq!(sum.region_pct, Some(54.55), "filename={filename}");
+        assert_eq!(sum.function_pct, Some(100.0), "filename={filename}");
+        assert_eq!(sum.line_pct, Some(54.55), "filename={filename}");
+        assert_eq!(sum.branch_pct, Some(66.67), "filename={filename}");
+        assert_eq!(sum.mcdc_pct, Some(66.67), "filename={filename}");
+
+        let thresholds = ThresholdConfig {
+            min_mcdc: 100.0,
+            min_branch: Some(100.0),
+            min_line: Some(100.0),
+        };
+        let verdict = evaluate_thresholds(&sum, &thresholds);
+        assert!(!verdict.passed, "filename={filename} must not bypass gates");
+        assert_eq!(verdict.failures.len(), 3, "filename={filename}");
+    }
+}
+
+#[test]
+fn parse_llvm_cov_report_fails_closed_without_valid_final_total_row() {
+    // Bare `TOTAL` file row above the last separator with no final summary row.
+    let missing_after_separator = "\
+Filename       Regions Missed Cover
+-----------------------------------
+TOTAL          1  0  100.00%  1  0  100.00%  1  0  100.00%  2  0  100.00%  2  0  100.00%
+-----------------------------------
+
+";
+    assert!(parse_llvm_cov_report(missing_after_separator).is_err());
+
+    // No separator and `TOTAL` is not the last non-empty line.
+    let total_not_last = "\
+TOTAL          1  0  100.00%  1  0  100.00%  1  0  100.00%  2  0  100.00%  2  0  100.00%
+safety_core.rs 10 5   50.00%  2  0  100.00% 10  5   50.00%  4  2   50.00%  4  2   50.00%
+";
+    assert!(parse_llvm_cov_report(total_not_last).is_err());
+
+    // Single-line file starting with TOTAL prefix (not exact token).
+    let prefixed_only = "TOTAL_stub.rs  1  0  100.00%  1  0  100.00%  1  0  100.00%  2  0  100.00%  2  0  100.00%\n";
+    assert!(parse_llvm_cov_report(prefixed_only).is_err());
+}
+
+#[test]
+fn extract_mapped_c_cpp_files_keeps_total_prefixed_c_sources() {
+    let report = "\
+Filename         Regions Missed Cover
+-------------------------------------
+TOTAL_driver.c        10      0 100.00%
+safety_core.rs         5      0 100.00%
+-------------------------------------
+TOTAL                 15      0 100.00%
+";
+    assert_eq!(
+        extract_mapped_c_cpp_files_from_report(report),
+        vec!["TOTAL_driver.c".to_string()]
+    );
+}
+
+#[test]
+fn gdb_rsp_encoding_and_tricore_d2_decoding() {
+    let pkt = encode_rsp_packet("g");
+    assert_eq!(pkt, b"$g#67");
+
+    // d0=0, d1=0, d2=0x00000240 (576 LE -> "40020000")
+    let regs = "00000000000000004002000011223344";
+    assert_eq!(decode_tricore_d2(regs).unwrap(), 576);
+}
+
+#[test]
+fn cargo_json_executable_extraction() {
+    let sample = "\
+{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///app/mcdc#0.1.0\",\"executable\":null}\n\
+{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///app/mcdc#0.1.0\",\"executable\":\"/app/target/tricore-tc162-unknown-none-eabi/debug/mcdc-runner\"}\n\
+{\"reason\":\"build-finished\",\"success\":true}\n";
+    let path = extract_cargo_executable_from_json(sample).unwrap();
+    assert_eq!(
+        path,
+        PathBuf::from("/app/target/tricore-tc162-unknown-none-eabi/debug/mcdc-runner")
+    );
+}
+
+#[test]
+fn elf32_symtab_symbol_and_section_lookup() {
+    use rustauto_elf::test_support::{Elf32Builder, SymbolSpec};
+    let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+    builder
+        .add_symbol(SymbolSpec::typed("_halt", 0x8000_0120, 4, 0x12, 1))
+        .add_symbol(SymbolSpec::typed("g_prof_buf", 0xD000_0400, 2048, 0x11, 1));
+    let elf = builder.build();
+
+    assert_eq!(find_elf32_symbol(&elf, "_halt").unwrap(), 0x8000_0120);
+    assert_eq!(find_elf32_symbol(&elf, "g_prof_buf").unwrap(), 0xD000_0400);
+    assert!(find_elf32_symbol(&elf, "missing").is_err());
+
+    let secs = list_elf32_sections(&elf).unwrap();
+    assert!(secs.iter().any(|s| s == ".symtab"));
+}
+
+fn build_minimal_elf32_with_sections() -> (Vec<u8>, usize) {
+    use rustauto_elf::test_support::{Elf32Builder, SectionSpec};
+    let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+    let mut prf_names = SectionSpec::progbits("__llvm_prf_names", &[]);
+    prf_names.sh_offset_override = Some(0);
+    builder.add_section(prf_names);
+    builder.build_with_shoff()
+}
+
+#[test]
+fn list_elf32_sections_rejects_invalid_shstrndx_and_oob_shstrtab() {
+    let (base_elf, shoff) = build_minimal_elf32_with_sections();
+    let secs = list_elf32_sections(&base_elf).unwrap();
+    assert_eq!(secs, vec!["", ".shstrtab", "__llvm_prf_names"]);
+
+    // e_shstrndx == 0 (SHN_UNDEF)
+    let mut zero_shstrndx = base_elf.clone();
+    zero_shstrndx[50..52].copy_from_slice(&0u16.to_le_bytes());
+    let err = list_elf32_sections(&zero_shstrndx).unwrap_err();
+    assert!(err.contains("string table"), "{err}");
+
+    // e_shstrndx >= e_shnum
+    let mut oob_shstrndx = base_elf.clone();
+    oob_shstrndx[50..52].copy_from_slice(&99u16.to_le_bytes());
+    let err = list_elf32_sections(&oob_shstrndx).unwrap_err();
+    assert!(err.contains("string table"), "{err}");
+
+    // .shstrtab extends past EOF
+    let mut oob_shstrtab = base_elf.clone();
+    let shstr_hdr = shoff + 40;
+    oob_shstrtab[shstr_hdr + 20..shstr_hdr + 24].copy_from_slice(&4096u32.to_le_bytes());
+    let err = list_elf32_sections(&oob_shstrtab).unwrap_err();
+    assert!(err.contains("shstrtab out of bounds"), "{err}");
+
+    // .shstrtab offset + size overflows u32 / exceeds EOF
+    let mut overflow_shstrtab = base_elf.clone();
+    overflow_shstrtab[shstr_hdr + 16..shstr_hdr + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+    overflow_shstrtab[shstr_hdr + 20..shstr_hdr + 24].copy_from_slice(&16u32.to_le_bytes());
+    let err = list_elf32_sections(&overflow_shstrtab).unwrap_err();
+    assert!(err.contains("shstrtab out of bounds"), "{err}");
+}
+
+#[test]
+fn elf32_parsers_reject_invalid_shentsize_and_truncated_or_overflowing_shdrs() {
+    let (base_elf, _) = build_minimal_elf32_with_sections();
+
+    // e_shentsize < 40
+    let mut small_shentsize = base_elf.clone();
+    small_shentsize[46..48].copy_from_slice(&36u16.to_le_bytes());
+    assert!(list_elf32_sections(&small_shentsize).is_err());
+    assert!(find_elf32_symbol(&small_shentsize, "_halt").is_err());
+
+    // Truncated section header table
+    let mut truncated = base_elf.clone();
+    truncated.truncate(truncated.len() - 10);
+    let err = list_elf32_sections(&truncated).unwrap_err();
+    assert!(err.contains("out of bounds"), "{err}");
+    let err = find_elf32_symbol(&truncated, "_halt").unwrap_err();
+    assert!(err.contains("out of bounds"), "{err}");
+
+    // Overflowing / out-of-bounds e_shoff
+    let mut overflowing = base_elf;
+    overflowing[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(list_elf32_sections(&overflowing).is_err());
+    assert!(find_elf32_symbol(&overflowing, "_halt").is_err());
+}
+
+#[test]
+fn chunk_reassembly_validates_raw_profile_v10_header() {
+    let mut payload = vec![0u8; 192];
+    payload[0..8].copy_from_slice(&PROF_RAW_MAGIC_32.to_le_bytes());
+    payload[8..16].copy_from_slice(&PROF_RAW_VERSION.to_le_bytes());
+    payload[24..32].copy_from_slice(&1u64.to_le_bytes()); // NumData
+    payload[40..48].copy_from_slice(&4u64.to_le_bytes()); // NumCounters
+    payload[56..64].copy_from_slice(&2u64.to_le_bytes()); // NumBitmapBytes
+    payload[72..80].copy_from_slice(&16u64.to_le_bytes()); // NamesSize
+
+    let tmp = env::temp_dir().join("rustauto_cov_chunk_test");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(tmp.join("chunk_00.bin"), &payload[..64]).unwrap();
+    fs::write(tmp.join("chunk_01.bin"), &payload[64..128]).unwrap();
+    fs::write(tmp.join("chunk_02.bin"), &payload[128..]).unwrap();
+
+    let out_file = tmp.join("reassembled.profraw");
+    let n = reassemble_chunks(std::slice::from_ref(&tmp), &out_file).unwrap();
+    assert_eq!(n, 192);
+    assert_eq!(fs::read(&out_file).unwrap(), payload);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn json_report_contains_expected_fields() {
+    let rep = CoverageReport {
+        target: DEFAULT_TARGET.to_string(),
+        runner: RunnerKind::Qemu,
+        elf: PathBuf::from("build/mcdc/app.elf"),
+        profraw: Some(PathBuf::from("build/mcdc/app.profraw")),
+        profdata: Some(PathBuf::from("build/mcdc/app.profdata")),
+        summary: Some(CoverageSummary {
+            region_pct: Some(100.0),
+            function_pct: Some(100.0),
+            line_pct: Some(100.0),
+            branch_pct: Some(100.0),
+            mcdc_pct: Some(100.0),
+        }),
+        thresholds: ThresholdConfig::default(),
+        verdict: ThresholdVerdict {
+            passed: true,
+            failures: Vec::new(),
+        },
+        raw_report: Some("TOTAL 100.00%".to_string()),
+    };
+    let json = render_json_report(&rep);
+    assert!(json.contains("\"tool\": \"cargo-rustauto-cov\""));
+    assert!(json.contains("\"mcdc_percent\": 100.00"));
+    assert!(json.contains("\"passed\": true"));
+}
+
+#[test]
+fn parses_target_rustflags_from_cargo_config() {
+    let cfg_toml = r#"
+[target.tricore-tc162-unknown-none-eabi]
+rustflags = [
+  "-C", "link-arg=-T../../bsp/tricore-tc3xx/qemu-testboard.x",
+  "-C", "link-arg=../../build/mcdc/start_tc37x.o",
+]
+
+[target.rh850-g4mh-unknown-none-eabi]
+rustflags = ["-C", "link-arg=-T../../bsp/rh850-u2x/memory.x"]
+"#;
+    let tc = parse_target_rustflags_from_config(cfg_toml, "tricore-tc162-unknown-none-eabi");
+    assert_eq!(
+        tc,
+        vec![
+            "-C",
+            "link-arg=-T../../bsp/tricore-tc3xx/qemu-testboard.x",
+            "-C",
+            "link-arg=../../build/mcdc/start_tc37x.o",
+        ]
+    );
+    let rh = parse_target_rustflags_from_config(cfg_toml, "rh850-g4mh-unknown-none-eabi");
+    assert_eq!(rh, vec!["-C", "link-arg=-T../../bsp/rh850-u2x/memory.x"]);
+}
+
+fn run_rsp_server_test(server_bytes: Vec<u8>) -> (Result<String, String>, Vec<u8>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = conn.write_all(&server_bytes);
+        let _ = conn.shutdown(std::net::Shutdown::Write);
+        let mut ack_buf = Vec::new();
+        let _ = conn.read_to_end(&mut ack_buf);
+        ack_buf
+    });
+
+    let client = TcpStream::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    client.set_nodelay(true).unwrap();
+    let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+    let res = recv_rsp_packet(&mut reader);
+    drop(reader);
+
+    let ack_buf = server.join().unwrap();
+    (res, ack_buf)
+}
+
+#[test]
+fn recv_rsp_packet_accepts_valid_packets_and_leading_acks() {
+    // Lowercase hex checksum with leading '+' ACK bytes
+    let (res, ack) = run_rsp_server_test(b"+++$OK#9a".to_vec());
+    assert_eq!(res.unwrap(), "OK");
+    assert_eq!(ack, b"+");
+
+    // Uppercase hex checksum
+    let (res, ack) = run_rsp_server_test(b"$OK#9A".to_vec());
+    assert_eq!(res.unwrap(), "OK");
+    assert_eq!(ack, b"+");
+
+    // Empty payload
+    let (res, ack) = run_rsp_server_test(b"$#00".to_vec());
+    assert_eq!(res.unwrap(), "");
+    assert_eq!(ack, b"+");
+
+    // Exact boundary: MAX_RSP_SKIP_BYTES leading bytes before '$'
+    let mut boundary_skip = vec![b'+'; MAX_RSP_SKIP_BYTES];
+    boundary_skip.extend_from_slice(b"$OK#9a");
+    let (res, ack) = run_rsp_server_test(boundary_skip);
+    assert_eq!(res.unwrap(), "OK");
+    assert_eq!(ack, b"+");
+
+    // Exact boundary: MAX_RSP_PACKET_BYTES payload bytes
+    let max_payload = "a".repeat(MAX_RSP_PACKET_BYTES);
+    let (res, ack) = run_rsp_server_test(encode_rsp_packet(&max_payload));
+    assert_eq!(res.unwrap().len(), MAX_RSP_PACKET_BYTES);
+    assert_eq!(ack, b"+");
+}
+
+#[test]
+fn recv_rsp_packet_rejects_invalid_checksum() {
+    // Mismatched checksum ($OK#9b instead of #9a)
+    let (res, ack) = run_rsp_server_test(b"$OK#9b".to_vec());
+    let err = res.unwrap_err();
+    assert!(err.contains("checksum mismatch"), "unexpected error: {err}");
+    assert_eq!(ack, b"-");
+
+    // Non-hex checksum digits
+    let (res, ack) = run_rsp_server_test(b"$OK#zz".to_vec());
+    let err = res.unwrap_err();
+    assert!(
+        err.contains("invalid checksum hex"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(ack, b"-");
+}
+
+#[test]
+fn recv_rsp_packet_rejects_oversized_payload() {
+    let mut oversized = Vec::with_capacity(MAX_RSP_PACKET_BYTES + 5);
+    oversized.push(b'$');
+    oversized.resize(1 + MAX_RSP_PACKET_BYTES + 1, b'a');
+    oversized.extend_from_slice(b"#00");
+
+    let (res, ack) = run_rsp_server_test(oversized);
+    let err = res.unwrap_err();
+    assert!(
+        err.contains("exceeded maximum size"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !ack.contains(&b'+'),
+        "must not send '+' ACK on oversized packet"
+    );
+}
+
+#[test]
+fn recv_rsp_packet_rejects_excessive_pre_packet_noise() {
+    let mut noisy = vec![b'+'; MAX_RSP_SKIP_BYTES + 1];
+    noisy.extend_from_slice(b"$OK#9a");
+
+    let (res, ack) = run_rsp_server_test(noisy);
+    let err = res.unwrap_err();
+    assert!(
+        err.contains("exceeded maximum") && err.contains("skipped bytes"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !ack.contains(&b'+'),
+        "must not send '+' ACK on excessive noise"
+    );
+}
+
+fn parse_rsp_mem_request(pkt: &str) -> (u32, usize) {
+    let rest = pkt
+        .strip_prefix('m')
+        .expect("expected GDB-RSP memory read command");
+    let (addr_hex, len_hex) = rest.split_once(',').expect("expected addr,len");
+    let addr = u32::from_str_radix(addr_hex, 16).unwrap();
+    let len = usize::from_str_radix(len_hex, 16).unwrap();
+    (addr, len)
+}
+
+#[test]
+fn recv_rsp_packet_handles_back_to_back_packets_in_single_segment() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let mut combined = Vec::new();
+    combined.push(b'+');
+    combined.extend_from_slice(&encode_rsp_packet("OK"));
+    combined.extend_from_slice(&encode_rsp_packet("T05"));
+    combined.extend_from_slice(&encode_rsp_packet("01020304"));
+
+    let server = thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let _ = conn.set_nodelay(true);
+        let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+        conn.write_all(&combined).unwrap();
+        conn.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut ack_buf = Vec::new();
+        let _ = conn.read_to_end(&mut ack_buf);
+        ack_buf
+    });
+
+    let client = TcpStream::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    client.set_nodelay(true).unwrap();
+    let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+
+    assert_eq!(recv_rsp_packet(&mut reader).unwrap(), "OK");
+    assert_eq!(recv_rsp_packet(&mut reader).unwrap(), "T05");
+    assert_eq!(recv_rsp_packet(&mut reader).unwrap(), "01020304");
+    drop(reader);
+
+    let ack_buf = server.join().unwrap();
+    assert_eq!(ack_buf, b"+++");
+}
+
+#[test]
+fn read_rsp_memory_handles_short_replies_and_rejects_empty_reply() {
+    let base_addr: u32 = 0x7001_0000;
+    let expected: Vec<u8> = (0..1024usize)
+        .map(|i| (i.wrapping_mul(37) & 0xff) as u8)
+        .collect();
+
+    // Part 1: Server caps each reply to 300 bytes regardless of requested chunk size.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_data = expected.clone();
+    let server = thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        conn.set_nodelay(true).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut srv_reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, conn);
+        let mut offsets = Vec::new();
+        while let Ok(req) = recv_rsp_packet(&mut srv_reader) {
+            let (req_addr, req_len) = parse_rsp_mem_request(&req);
+            let off = (req_addr - base_addr) as usize;
+            offsets.push(off);
+            let send_len = req_len.min(300).min(server_data.len() - off);
+            let reply = encode_hex_lower(&server_data[off..off + send_len]);
+            srv_reader
+                .get_mut()
+                .write_all(&encode_rsp_packet(&reply))
+                .unwrap();
+            if off + send_len >= server_data.len() {
+                break;
+            }
+        }
+        offsets
+    });
+
+    let client = TcpStream::connect(addr).unwrap();
+    client.set_nodelay(true).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+    let got = read_rsp_memory(&mut reader, base_addr, expected.len()).unwrap();
+    drop(reader);
+
+    let offsets = server.join().unwrap();
+    assert_eq!(got, expected);
+    assert_eq!(offsets, vec![0, 300, 600, 900]);
+
+    // Part 2: Server returns empty non-error response "$#00".
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        conn.set_nodelay(true).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut srv_reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, conn);
+        let _ = recv_rsp_packet(&mut srv_reader).unwrap();
+        srv_reader
+            .get_mut()
+            .write_all(&encode_rsp_packet(""))
+            .unwrap();
+    });
+
+    let client = TcpStream::connect(addr).unwrap();
+    client.set_nodelay(true).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+    let err = read_rsp_memory(&mut reader, base_addr, 256).unwrap_err();
+    drop(reader);
+    server.join().unwrap();
+    assert!(
+        err.contains("empty response"),
+        "expected empty response error, got: {err}"
+    );
+}
+
+#[test]
+fn read_rsp_memory_falls_back_from_4k_to_256_on_error() {
+    let base_addr: u32 = 0x7002_0000;
+    let expected: Vec<u8> = (0..4096usize).map(|i| (i & 0xff) as u8).collect();
+
+    // Part 1: Server rejects chunks > 256 with "E01" and succeeds at 256.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_data = expected.clone();
+    let server = thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        conn.set_nodelay(true).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut srv_reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, conn);
+        let mut requested_lens = Vec::new();
+        while let Ok(req) = recv_rsp_packet(&mut srv_reader) {
+            let (req_addr, req_len) = parse_rsp_mem_request(&req);
+            requested_lens.push(req_len);
+            if req_len > 256 {
+                srv_reader
+                    .get_mut()
+                    .write_all(&encode_rsp_packet("E01"))
+                    .unwrap();
+                continue;
+            }
+            let off = (req_addr - base_addr) as usize;
+            let reply = encode_hex_lower(&server_data[off..off + req_len]);
+            srv_reader
+                .get_mut()
+                .write_all(&encode_rsp_packet(&reply))
+                .unwrap();
+            if off + req_len >= server_data.len() {
+                break;
+            }
+        }
+        requested_lens
+    });
+
+    let client = TcpStream::connect(addr).unwrap();
+    client.set_nodelay(true).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+    let got = read_rsp_memory(&mut reader, base_addr, expected.len()).unwrap();
+    drop(reader);
+
+    let requested_lens = server.join().unwrap();
+    assert_eq!(got, expected);
+    assert_eq!(&requested_lens[..5], &[4096, 2048, 1024, 512, 256]);
+    // Subsequent chunks stay at 256 without retrying larger sizes.
+    assert!(requested_lens[5..].iter().all(|&len| len == 256));
+
+    // Part 2: Server returns E01 even at 256 bytes -> propagates error.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        conn.set_nodelay(true).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut srv_reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, conn);
+        while recv_rsp_packet(&mut srv_reader).is_ok() {
+            if srv_reader
+                .get_mut()
+                .write_all(&encode_rsp_packet("E01"))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let client = TcpStream::connect(addr).unwrap();
+    client.set_nodelay(true).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+    let err = read_rsp_memory(&mut reader, base_addr, 512).unwrap_err();
+    drop(reader);
+    server.join().unwrap();
+    assert!(
+        err.contains("GDB-RSP memory read error") && err.contains("E01"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn read_rsp_memory_64k_loopback_completes_under_50ms() {
+    let base_addr: u32 = 0x7001_0000;
+    let expected: Vec<u8> = (0..65_536usize)
+        .map(|i| ((i.wrapping_mul(131) ^ (i >> 8)) & 0xff) as u8)
+        .collect();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_data = expected.clone();
+    let server = thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        conn.set_nodelay(true).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut srv_reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, conn);
+        let mut request_count = 0usize;
+        while let Ok(req) = recv_rsp_packet(&mut srv_reader) {
+            request_count += 1;
+            let (req_addr, req_len) = parse_rsp_mem_request(&req);
+            let off = (req_addr - base_addr) as usize;
+            let reply = encode_hex_lower(&server_data[off..off + req_len]);
+            srv_reader
+                .get_mut()
+                .write_all(&encode_rsp_packet(&reply))
+                .unwrap();
+            if off + req_len >= server_data.len() {
+                break;
+            }
+        }
+        request_count
+    });
+
+    let client = TcpStream::connect(addr).unwrap();
+    client.set_nodelay(true).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+
+    let start = std::time::Instant::now();
+    let got = read_rsp_memory(&mut reader, base_addr, expected.len()).unwrap();
+    let elapsed = start.elapsed();
+    drop(reader);
+
+    let request_count = server.join().unwrap();
+    assert_eq!(got, expected);
+    assert_eq!(request_count, 16);
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "64 KiB loopback read took {elapsed:?} (expected < 50ms)"
+    );
+}
+
+fn build_winidea_test_elf32(
+    entry: u32,
+    phdrs: &[(u32, u32, u32, u32, u32)],
+    extra_payload_len: usize,
+) -> Vec<u8> {
+    build_profile_test_elf32(rustauto_elf::EM_TRICORE, entry, phdrs, extra_payload_len)
+}
+
+#[test]
+fn winidea_validator_accepts_ram_only_elf32() {
+    let data_off = (52 + 4 * 32) as u32;
+    let elf = build_winidea_test_elf32(
+        0x7010_0000,
+        &[
+            // PSPR0 code segment
+            (rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 16, 16),
+            // DSPR0 data + BSS segment
+            (rustauto_elf::PT_LOAD, data_off + 16, 0x7001_0000, 8, 0x1000),
+            // Empty PT_LOAD (p_filesz == 0, p_memsz == 0) is ignored
+            (rustauto_elf::PT_LOAD, 0, 0x8000_0000, 0, 0),
+            // Non-PT_LOAD segment (PT_NOTE = 4) is ignored
+            (4, 0, 0x8000_0000, 0, 16),
+        ],
+        64,
+    );
+    validate_winidea_elf32(&elf, 0x7010_0020, 0x7002_0000, DEFAULT_HIL_MAILBOX_ADDR).unwrap();
+}
+
+#[test]
+fn winidea_validator_rejects_pflash_segment() {
+    let data_off = (52 + 32) as u32;
+    let elf = build_winidea_test_elf32(
+        0x7010_0000,
+        &[(rustauto_elf::PT_LOAD, data_off, 0x8000_0000, 4, 4)],
+        16,
+    );
+    let err = validate_winidea_elf32(&elf, 0x7010_0020, 0x7002_0000, DEFAULT_HIL_MAILBOX_ADDR)
+        .unwrap_err();
+    assert!(err.contains("refusing non-RAM"), "{err}");
+    assert!(err.contains("0x80000000"), "{err}");
+}
+
+#[test]
+fn winidea_validator_rejects_filesz_gt_memsz_and_truncated_offsets() {
+    let data_off = (52 + 32) as u32;
+
+    // p_filesz > p_memsz (non-zero memsz)
+    let bad_sz = build_winidea_test_elf32(
+        0x7010_0000,
+        &[(rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 16, 8)],
+        32,
+    );
+    let err = validate_winidea_elf32(&bad_sz, 0x7010_0020, 0x7002_0000, DEFAULT_HIL_MAILBOX_ADDR)
+        .unwrap_err();
+    assert!(err.contains("p_filesz"), "{err}");
+
+    // p_memsz == 0 with p_filesz > 0 must be rejected, not skipped
+    let bad_zero_memsz = build_winidea_test_elf32(
+        0x7010_0000,
+        &[(rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 4, 0)],
+        16,
+    );
+    let err_zero = validate_winidea_elf32(
+        &bad_zero_memsz,
+        0x7010_0020,
+        0x7002_0000,
+        DEFAULT_HIL_MAILBOX_ADDR,
+    )
+    .unwrap_err();
+    assert!(err_zero.contains("p_filesz"), "{err_zero}");
+
+    // Truncated file offset (p_offset + p_filesz > elf.len())
+    let truncated = build_winidea_test_elf32(
+        0x7010_0000,
+        &[(rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 64, 64)],
+        8,
+    );
+    let err_trunc = validate_winidea_elf32(
+        &truncated,
+        0x7010_0020,
+        0x7002_0000,
+        DEFAULT_HIL_MAILBOX_ADDR,
+    )
+    .unwrap_err();
+    assert!(err_trunc.contains("exceeds ELF file size"), "{err_trunc}");
+
+    // u32 overflow in p_offset + p_filesz
+    let overflow_off = build_winidea_test_elf32(
+        0x7010_0000,
+        &[(rustauto_elf::PT_LOAD, u32::MAX - 4, 0x7010_0000, 16, 16)],
+        16,
+    );
+    let err_ovf = validate_winidea_elf32(
+        &overflow_off,
+        0x7010_0020,
+        0x7002_0000,
+        DEFAULT_HIL_MAILBOX_ADDR,
+    )
+    .unwrap_err();
+    assert!(err_ovf.contains("overflow"), "{err_ovf}");
+}
+
+#[test]
+fn winidea_validator_rejects_oversized_bss_and_non_ram_addresses() {
+    let data_off = (52 + 32) as u32;
+
+    // Oversized BSS segment (p_filesz = 0, p_memsz = 0xFFFF_0000) overflows u32 and leaves RAM
+    let oom_bss = build_winidea_test_elf32(
+        0x7010_0000,
+        &[(rustauto_elf::PT_LOAD, data_off, 0x7003_0000, 0, 0xFFFF_0000)],
+        0,
+    );
+    let err = validate_winidea_elf32(&oom_bss, 0x7010_0020, 0x7002_0000, DEFAULT_HIL_MAILBOX_ADDR)
+        .unwrap_err();
+    assert!(err.contains("refusing non-RAM"), "{err}");
+
+    // Valid segment, invalid e_entry / halt_addr / buf_addr / mailbox_addr
+    let valid_seg = build_winidea_test_elf32(
+        0x8000_0000,
+        &[(rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 4, 4)],
+        16,
+    );
+    assert!(
+        validate_winidea_elf32(
+            &valid_seg,
+            0x7010_0020,
+            0x7002_0000,
+            DEFAULT_HIL_MAILBOX_ADDR,
+        )
+        .unwrap_err()
+        .contains("ELF entry")
+    );
+
+    let valid_elf = build_winidea_test_elf32(
+        0x7010_0000,
+        &[(rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 4, 4)],
+        16,
+    );
+    assert!(
+        validate_winidea_elf32(
+            &valid_elf,
+            0x8000_0000,
+            0x7002_0000,
+            DEFAULT_HIL_MAILBOX_ADDR,
+        )
+        .unwrap_err()
+        .contains("halt symbol")
+    );
+    assert!(
+        validate_winidea_elf32(
+            &valid_elf,
+            0x7010_0020,
+            0xF000_0000,
+            DEFAULT_HIL_MAILBOX_ADDR,
+        )
+        .unwrap_err()
+        .contains("profile buffer")
+    );
+    // Mailbox straddling end of DSPR0 (0x7003_8000)
+    assert!(
+        validate_winidea_elf32(&valid_elf, 0x7010_0020, 0x7002_0000, 0x7003_7FF4)
+            .unwrap_err()
+            .contains("mailbox")
+    );
+}
+
+#[test]
+fn parse_args_rejects_non_finite_and_out_of_range_thresholds() {
+    for flag in ["--min-mcdc", "--min-branch", "--min-line"] {
+        for bad in ["NaN", "inf", "-inf", "-1.0", "101.0"] {
+            let args = svec(&[flag, bad]);
+            assert!(
+                parse_args(&args).is_err(),
+                "expected {flag} {bad} to be rejected"
+            );
+        }
+    }
+
+    // Valid boundary values including -0.0 (normalized to 0.0) and 100.0.
+    let args = svec(&[
+        "--min-mcdc",
+        "100.0",
+        "--min-branch",
+        "-0.0",
+        "--min-line",
+        "0.0",
+    ]);
+    let cfg = parse_args(&args).unwrap().unwrap();
+    assert_eq!(cfg.thresholds.min_mcdc, 100.0);
+    assert_eq!(cfg.thresholds.min_branch, Some(0.0));
+    assert!(!cfg.thresholds.min_branch.unwrap().is_sign_negative());
+    assert_eq!(cfg.thresholds.min_line, Some(0.0));
+}
+
+#[test]
+fn parse_llvm_cov_report_rejects_dash_mcdc_instead_of_aliasing_branch() {
+    let dash_report = "\
+Filename                      Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover    MC/DC Conditions   Missed Conditions     Cover
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+foo.c                               4                 0   100.00%           1                 0   100.00%           4                 0   100.00%           2                 0   100.00%                   0                   0         -
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                               4                 0   100.00%           1                 0   100.00%           4                 0   100.00%           2                 0   100.00%                   0                   0         -
+";
+    let sum = parse_llvm_cov_report(dash_report).unwrap();
+    assert_eq!(sum.branch_pct, Some(100.0));
+    assert_eq!(sum.mcdc_pct, None);
+
+    let strict_verdict = evaluate_thresholds(&sum, &ThresholdConfig::default());
+    assert!(!strict_verdict.passed);
+    assert!(
+        strict_verdict
+            .failures
+            .iter()
+            .any(|f| f.contains("MC/DC coverage unavailable")),
+        "failures={:?}",
+        strict_verdict.failures
+    );
+
+    let branch_only = ThresholdConfig {
+        min_mcdc: 0.0,
+        min_branch: Some(100.0),
+        min_line: None,
+    };
+    assert!(evaluate_thresholds(&sum, &branch_only).passed);
+}
+
+#[test]
+fn parse_llvm_cov_report_rejects_non_finite_and_out_of_range_percentages() {
+    for bad in ["NaN%", "inf%", "-inf%", "-1.00%", "101.00%"] {
+        let report = format!("TOTAL 7 0 100.00% 1 0 100.00% 7 0 100.00% 6 0 100.00% 3 0 {bad}\n");
+        assert!(
+            parse_llvm_cov_report(&report).is_err(),
+            "expected TOTAL row with {bad} to be rejected"
+        );
+    }
+
+    let neg_zero = "TOTAL 7 0 100.00% 1 0 100.00% 7 0 100.00% 6 0 100.00% 3 0 -0.00%\n";
+    let sum = parse_llvm_cov_report(neg_zero).unwrap();
+    assert_eq!(sum.mcdc_pct, Some(0.0));
+    assert!(!sum.mcdc_pct.unwrap().is_sign_negative());
+}
+
+#[test]
+fn evaluate_thresholds_fails_closed_on_non_finite_values() {
+    let non_finite = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+
+    // Non-finite measured values against valid thresholds must fail closed.
+    let strict_thresholds = ThresholdConfig {
+        min_mcdc: 100.0,
+        min_branch: Some(100.0),
+        min_line: Some(100.0),
+    };
+    for bad in non_finite {
+        let sum = CoverageSummary {
+            region_pct: Some(100.0),
+            function_pct: Some(100.0),
+            line_pct: Some(bad),
+            branch_pct: Some(bad),
+            mcdc_pct: Some(bad),
+        };
+        let verdict = evaluate_thresholds(&sum, &strict_thresholds);
+        assert!(
+            !verdict.passed,
+            "expected non-finite measured value {bad} to fail"
+        );
+        assert_eq!(verdict.failures.len(), 3);
+    }
+
+    // Non-finite configured thresholds against 0% or 100% measurements must fail closed.
+    let zero_summary = CoverageSummary {
+        region_pct: Some(0.0),
+        function_pct: Some(0.0),
+        line_pct: Some(0.0),
+        branch_pct: Some(0.0),
+        mcdc_pct: Some(0.0),
+    };
+    for bad in non_finite {
+        let thresholds = ThresholdConfig {
+            min_mcdc: bad,
+            min_branch: Some(bad),
+            min_line: Some(bad),
+        };
+        let verdict = evaluate_thresholds(&zero_summary, &thresholds);
+        assert!(
+            !verdict.passed,
+            "expected non-finite threshold {bad} to fail"
+        );
+        assert_eq!(verdict.failures.len(), 3);
+    }
+
+    // Preserve 1e-9 tolerance for floating-point rounding near 100.0.
+    let near_100 = CoverageSummary {
+        region_pct: Some(100.0),
+        function_pct: Some(100.0),
+        line_pct: Some(99.9999999995),
+        branch_pct: Some(99.9999999995),
+        mcdc_pct: Some(99.9999999995),
+    };
+    let verdict = evaluate_thresholds(&near_100, &strict_thresholds);
+    assert!(verdict.passed);
+    assert!(verdict.failures.is_empty());
+}
+
+#[test]
+fn render_json_report_handles_non_finite_as_null_and_normalizes_neg_zero() {
+    let rep = CoverageReport {
+        target: DEFAULT_TARGET.to_string(),
+        runner: RunnerKind::Qemu,
+        elf: PathBuf::from("app.elf"),
+        profraw: None,
+        profdata: None,
+        summary: Some(CoverageSummary {
+            region_pct: Some(f64::NAN),
+            function_pct: Some(f64::INFINITY),
+            line_pct: Some(f64::NEG_INFINITY),
+            branch_pct: Some(-0.0),
+            mcdc_pct: Some(f64::NAN),
+        }),
+        thresholds: ThresholdConfig {
+            min_mcdc: f64::NAN,
+            min_branch: Some(f64::INFINITY),
+            min_line: Some(-0.0),
+        },
+        verdict: ThresholdVerdict {
+            passed: false,
+            failures: vec!["non-finite".to_string()],
+        },
+        raw_report: None,
+    };
+    let json = render_json_report(&rep);
+    assert!(!json.contains("NaN"));
+    assert!(!json.contains("inf"));
+    assert!(!json.contains("-0.00"));
+    assert!(json.contains("\"region_percent\": null"));
+    assert!(json.contains("\"function_percent\": null"));
+    assert!(json.contains("\"line_percent\": null"));
+    assert!(json.contains("\"branch_percent\": 0.00"));
+    assert!(json.contains("\"mcdc_percent\": null"));
+    assert!(json.contains("\"min_mcdc\": null"));
+    assert!(json.contains("\"min_branch\": null"));
+    assert!(json.contains("\"min_line\": 0.00"));
+    assert!(json.contains("\"passed\": false"));
+}
+
+#[test]
+fn cargo_json_executable_extraction_decodes_utf8_unicode_escapes_and_skips_invalid() {
+    let sample = "\
+{\"reason\":\"compiler-message\",\"message\":{\"rendered\":\"note: \\\"compiler-artifact\\\" mentioned\"}}\n\
+not valid json mentioning \"compiler-artifact\" and \"executable\":\"/bad/path\"\n\
+{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///work/日本語#0.1.0\",\"target\":{\"kind\":[\"lib\"],\"name\":\"helper\"},\"profile\":{\"opt_level\":\"0\",\"debuginfo\":2,\"debug_assertions\":true,\"overflow_checks\":true,\"test\":false},\"features\":[],\"filenames\":[],\"executable\":\"\",\"fresh\":false}\n\
+{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///work/日本語#0.1.0\",\"target\":{\"kind\":[\"bin\"],\"name\":\"mcdc-runner\"},\"profile\":{\"opt_level\":\"0\",\"debuginfo\":2,\"debug_assertions\":true,\"overflow_checks\":true,\"test\":false},\"features\":[],\"filenames\":[\"/work/réseau/日本語/\\u006dcdc-\\u65e5\\u672c\"],\"executable\":\"/work/réseau/日本語/\\u006dcdc-\\u65e5\\u672c\",\"fresh\":false}\n\
+{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///work/日本語#0.1.0\",\"executable\":null}\n\
+{\"reason\":\"build-finished\",\"success\":true}\n";
+    let path = extract_cargo_executable_from_json(sample).unwrap();
+    assert_eq!(path, PathBuf::from("/work/réseau/日本語/mcdc-日本"));
+
+    let empty_only = "{\"reason\":\"compiler-artifact\",\"executable\":\"\"}\n\
+                          {\"reason\":\"compiler-artifact\",\"executable\":null}\n";
+    assert_eq!(extract_cargo_executable_from_json(empty_only), None);
+}
+
+#[test]
+fn json_report_escapes_control_chars_with_shared_helper() {
+    let rep = CoverageReport {
+        target: "target\"\\\x08\x0c\n\r\t\x01".to_string(),
+        runner: RunnerKind::None,
+        elf: PathBuf::from("dir/app\"\x08.elf"),
+        profraw: None,
+        profdata: None,
+        summary: None,
+        thresholds: ThresholdConfig::default(),
+        verdict: ThresholdVerdict {
+            passed: false,
+            failures: vec!["fail:\x08\x0c\n\r\t\x02\"\\".to_string()],
+        },
+        raw_report: Some("line1\x08\x0c\nline2\t\"\\".to_string()),
+    };
+    let json = render_json_report(&rep);
+    assert!(json.contains("\"target\": \"target\\\"\\\\\\b\\f\\n\\r\\t\\u0001\""));
+    assert!(json.contains("\"elf\": \"dir/app\\\"\\b.elf\""));
+    assert!(json.contains("\"failures\": [\"fail:\\b\\f\\n\\r\\t\\u0002\\\"\\\\\"]"));
+    assert!(json.contains("\"llvm_cov_report\": \"line1\\b\\f\\nline2\\t\\\"\\\\\""));
+}
+
+fn make_valid_profraw_v10_bytes() -> Vec<u8> {
+    let mut payload = vec![0u8; 192];
+    payload[0..8].copy_from_slice(&PROF_RAW_MAGIC_32.to_le_bytes());
+    payload[8..16].copy_from_slice(&PROF_RAW_VERSION.to_le_bytes());
+    payload[24..32].copy_from_slice(&1u64.to_le_bytes());
+    payload[40..48].copy_from_slice(&4u64.to_le_bytes());
+    payload[56..64].copy_from_slice(&2u64.to_le_bytes());
+    payload[72..80].copy_from_slice(&16u64.to_le_bytes());
+    payload
+}
+
+#[test]
+fn parse_args_supports_multi_profraw_dirs_formats_and_audit_bundle() {
+    let args = svec(&[
+        "--profraw",
+        "/tmp/b.profraw",
+        "--profraw=/tmp/a.profraw",
+        "--profraw-dir",
+        "/tmp/dir1",
+        "--profraw-dir=/tmp/dir2",
+        "--format",
+        "html",
+        "--format=lcov,cobertura",
+        "--format",
+        "llvm-json",
+        "--format",
+        "html",
+        "--audit-bundle",
+        "/tmp/audit-out",
+    ]);
+    let cfg = parse_args(&args).unwrap().unwrap();
+    assert_eq!(
+        cfg.profraw,
+        vec![
+            PathBuf::from("/tmp/b.profraw"),
+            PathBuf::from("/tmp/a.profraw")
+        ]
+    );
+    assert_eq!(
+        cfg.profraw_dirs,
+        vec![PathBuf::from("/tmp/dir1"), PathBuf::from("/tmp/dir2")]
+    );
+    assert_eq!(
+        cfg.formats,
+        vec![
+            ReportFormat::Html,
+            ReportFormat::Lcov,
+            ReportFormat::Cobertura,
+            ReportFormat::LlvmJson,
+        ]
+    );
+    assert_eq!(cfg.audit_bundle, Some(PathBuf::from("/tmp/audit-out")));
+
+    assert!(
+        parse_args(&svec(&["--format", "xml"]))
+            .unwrap_err()
+            .contains("unknown report format")
+    );
+    assert!(
+        parse_args(&svec(&["--format", "html,"]))
+            .unwrap_err()
+            .contains("unknown report format")
+    );
+}
+
+#[test]
+fn collect_and_validate_profraw_inputs_lexical_order_and_errors() {
+    let tmp = env::temp_dir().join("rustauto_cov_multi_profraw_test");
+    let _ = fs::remove_dir_all(&tmp);
+    let dir_a = tmp.join("suite_a");
+    let dir_empty = tmp.join("empty_dir");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_empty).unwrap();
+
+    let valid_bytes = make_valid_profraw_v10_bytes();
+    let p_z = dir_a.join("z_run.profraw");
+    let p_a = dir_a.join("a_run.profraw");
+    let p_explicit = tmp.join("m_explicit.profraw");
+    let p_ignored = dir_a.join("notes.txt");
+    fs::write(&p_z, &valid_bytes).unwrap();
+    fs::write(&p_a, &valid_bytes).unwrap();
+    fs::write(&p_explicit, &valid_bytes).unwrap();
+    fs::write(&p_ignored, b"not a profraw").unwrap();
+
+    let collected = collect_profraw_inputs(
+        &[p_explicit.clone(), p_a.clone()],
+        std::slice::from_ref(&dir_a),
+    )
+    .unwrap();
+    assert_eq!(
+        collected,
+        vec![p_explicit.clone(), p_a.clone(), p_z.clone()]
+    );
+    assert_eq!(validate_profraw_files(&collected).unwrap().len(), 3);
+
+    // Empty --profraw-dir fails with a clear error before llvm-profdata
+    let err_empty = collect_profraw_inputs(&[], std::slice::from_ref(&dir_empty)).unwrap_err();
+    assert!(err_empty.contains("no .profraw files found"), "{err_empty}");
+
+    // Corrupted .profraw header fails validation
+    let p_bad = tmp.join("corrupt.profraw");
+    fs::write(&p_bad, vec![0xDEu8; 192]).unwrap();
+    let err_bad = validate_profraw_files(&[p_a.clone(), p_bad]).unwrap_err();
+    assert!(
+        err_bad.contains("invalid LLVM Raw Profile magic"),
+        "{err_bad}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn llvm_json_to_cobertura_xml_translates_rates_lines_branches_and_escapes() {
+    let sample_llvm_json = r#"{
+  "type": "llvm.coverage.json.export",
+  "version": "2.0.1",
+  "data": [
+    {
+      "files": [
+        {
+          "filename": "tests/mcdc/mcdc_safety.rs",
+          "segments": [
+            [9, 1, 4, true, true, false],
+            [10, 5, 4, true, true, false],
+            [11, 9, 2, true, true, false],
+            [13, 9, 2, true, true, false],
+            [14, 5, 0, false, false, false]
+          ],
+          "branches": [
+            [10, 8, 10, 21, 3, 1, 0, 0, 4],
+            [10, 26, 10, 39, 1, 2, 0, 0, 4],
+            [10, 43, 10, 63, 1, 1, 0, 0, 4]
+          ],
+          "summary": {
+            "lines": { "count": 4, "covered": 4, "percent": 100.0 },
+            "branches": { "count": 6, "covered": 6, "notcovered": 0, "percent": 100.0 }
+          }
+        },
+        {
+          "filename": "src/aux&<check>.rs",
+          "segments": [
+            [5, 1, 1, true, true, false],
+            [6, 5, 0, true, true, false]
+          ],
+          "branches": [
+            [5, 4, 5, 12, 1, 0, 0, 0, 4]
+          ],
+          "summary": {
+            "lines": { "count": 2, "covered": 1, "percent": 50.0 },
+            "branches": { "count": 2, "covered": 1, "notcovered": 1, "percent": 50.0 }
+          }
+        }
+      ],
+      "totals": {
+        "lines": { "count": 6, "covered": 5, "percent": 83.33333333333334 },
+        "branches": { "count": 8, "covered": 7, "notcovered": 1, "percent": 87.5 }
+      }
+    }
+  ]
+}"#;
+    let xml = llvm_json_to_cobertura_xml(sample_llvm_json).unwrap();
+    assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    assert!(xml.contains("line-rate=\"0.833333\""), "{xml}");
+    assert!(xml.contains("branch-rate=\"0.875000\""), "{xml}");
+    assert!(
+        xml.contains("lines-covered=\"5\" lines-valid=\"6\""),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("branches-covered=\"7\" branches-valid=\"8\""),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(
+            "<line number=\"10\" hits=\"4\" branch=\"true\" condition-coverage=\"100% (6/6)\"/>"
+        ),
+        "{xml}"
+    );
+    assert!(
+        xml.contains(
+            "<line number=\"5\" hits=\"1\" branch=\"true\" condition-coverage=\"50% (1/2)\"/>"
+        ),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("filename=\"src/aux&amp;&lt;check&gt;.rs\""),
+        "{xml}"
+    );
+
+    assert!(llvm_json_to_cobertura_xml("not json").is_err());
+    assert!(llvm_json_to_cobertura_xml("{}").is_err());
+}
+
+#[test]
+fn render_audit_manifest_json_emits_valid_parseable_manifest() {
+    let manifest = AuditManifest {
+        target: DEFAULT_TARGET.to_string(),
+        target_profile: TC3XX_PROFILE.name.to_string(),
+        runner: RunnerKind::None,
+        elf: PathBuf::from("build/mcdc/app.elf"),
+        profraw_inputs: vec![
+            PathBuf::from("build/mcdc/a.profraw"),
+            PathBuf::from("build/mcdc/b.profraw"),
+        ],
+        profdata: PathBuf::from("build/bundle/coverage.profdata"),
+        artifacts: GeneratedArtifacts {
+            html: Some(PathBuf::from("build/bundle/html/index.html")),
+            lcov: Some(PathBuf::from("build/bundle/coverage.info")),
+            llvm_json: Some(PathBuf::from("build/bundle/coverage.llvm.json")),
+            cobertura: Some(PathBuf::from("build/bundle/cobertura.xml")),
+        },
+        c_cpp_instrumentation: CCppInstrumentationStatus {
+            mode: "mcdc".to_string(),
+            c_cpp_units_detected: vec!["sensor_c.c".to_string(), "ctrl_cpp.cpp".to_string()],
+            c_cpp_mapped_files: vec!["sensor_c.c".to_string(), "ctrl_cpp.cpp".to_string()],
+            missing_c_cpp_coverage: false,
+            warning: None,
+        },
+        summary: CoverageSummary {
+            region_pct: Some(100.0),
+            function_pct: Some(100.0),
+            line_pct: Some(100.0),
+            branch_pct: Some(100.0),
+            mcdc_pct: Some(100.0),
+        },
+        thresholds: ThresholdConfig::default(),
+        verdict: ThresholdVerdict {
+            passed: true,
+            failures: Vec::new(),
+        },
+    };
+    let rendered = render_audit_manifest_json(&manifest);
+    let parsed = parse_json(&rendered).expect("manifest JSON must parse cleanly");
+    let obj = parsed.as_object().unwrap();
+    assert_eq!(
+        obj.get("target").and_then(JsonValue::as_str),
+        Some(DEFAULT_TARGET)
+    );
+    assert_eq!(
+        obj.get("target_profile").and_then(JsonValue::as_str),
+        Some("tc3xx")
+    );
+    let c_cpp = obj
+        .get("c_cpp_instrumentation")
+        .and_then(JsonValue::as_object)
+        .unwrap();
+    assert_eq!(c_cpp.get("mode").and_then(JsonValue::as_str), Some("mcdc"));
+    assert_eq!(
+        c_cpp
+            .get("missing_c_cpp_coverage")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        obj.get("profraw_inputs")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .len(),
+        2
+    );
+    let artifacts = obj.get("artifacts").and_then(JsonValue::as_object).unwrap();
+    assert_eq!(
+        artifacts.get("html").and_then(JsonValue::as_str),
+        Some("build/bundle/html/index.html")
+    );
+    assert_eq!(
+        artifacts.get("cobertura").and_then(JsonValue::as_str),
+        Some("build/bundle/cobertura.xml")
+    );
+    let verdict = obj.get("verdict").and_then(JsonValue::as_object).unwrap();
+    assert_eq!(
+        verdict.get("passed").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+}
+
+#[test]
+fn build_cargo_mcdc_command_exports_cov_mode_and_zero_z_flags() {
+    let cfg = CliConfig {
+        target: "tricore-tc162-unknown-none-eabi".to_string(),
+        ..CliConfig::default()
+    };
+    let tc = ToolchainPaths {
+        rustc: PathBuf::from("/nonexistent/rustc"),
+        llvm_profdata: PathBuf::from("llvm-profdata"),
+        llvm_cov: PathBuf::from("llvm-cov"),
+        llvm_nm: PathBuf::from("llvm-nm"),
+        toolchain_dir: None,
+    };
+    let cmd = build_cargo_mcdc_command(&cfg, &tc);
+    let envs: BTreeMap<String, String> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+        .collect();
+
+    assert_eq!(
+        envs.get(ENV_RUSTAUTO_COV_MODE).map(String::as_str),
+        Some("mcdc")
+    );
+    let rustflags = envs
+        .get("CARGO_ENCODED_RUSTFLAGS")
+        .expect("CARGO_ENCODED_RUSTFLAGS set");
+    assert!(
+        cmd.get_envs().any(|(k, v)| k == "RUSTFLAGS" && v.is_none()),
+        "RUSTFLAGS must be cleared when CARGO_ENCODED_RUSTFLAGS is set"
+    );
+    let parts: Vec<&str> = rustflags.split('\x1f').collect();
+    assert!(
+        parts
+            .windows(2)
+            .any(|w| w == ["-C", "instrument-coverage=mcdc"])
+    );
+    assert!(parts.windows(2).any(|w| w == ["-C", "opt-level=0"]));
+    assert!(parts.contains(&"-g"));
+    assert!(
+        !parts.iter().any(|p| p.starts_with("-Z")),
+        "CARGO_ENCODED_RUSTFLAGS must not contain unstable -Z flags: {parts:?}"
+    );
+}
+
+#[test]
+fn parse_config_includes_build_and_target_rustflags() {
+    let cfg = "\
+[build]
+rustflags = [\"-C\", \"link-arg=-Map=out.map\"]
+[target.tricore-tc162-unknown-none-eabi]
+rustflags = [\"-C\", \"link-arg=-Tmem.x\"]
+";
+    assert_eq!(
+        parse_target_rustflags_from_config(cfg, "tricore-tc162-unknown-none-eabi"),
+        vec!["-C", "link-arg=-Map=out.map", "-C", "link-arg=-Tmem.x"]
+    );
+}
+
+#[test]
+fn run_qemu_rsp_session_rejects_z0_error_and_premature_exit() {
+    let run_mock = |z0_reply: &'static str, c_reply: &'static str| -> Result<Vec<u8>, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(stream);
+            while let Ok(pkt) = recv_rsp_packet(&mut r) {
+                if pkt.starts_with("Z0,") {
+                    r.get_mut().write_all(&encode_rsp_packet(z0_reply)).unwrap();
+                    if z0_reply != "OK" {
+                        break;
+                    }
+                } else if pkt == "c" {
+                    r.get_mut().write_all(&encode_rsp_packet(c_reply)).unwrap();
+                    break;
+                }
+            }
+        });
+        let client = TcpStream::connect(addr).unwrap();
+        let mut reader = BufReader::new(client);
+        let res = run_qemu_rsp_session(&mut reader, 0x1000, 0x2000, QemuLenSource::TriCoreRegD2, 2);
+        drop(reader);
+        srv.join().unwrap();
+        res
+    };
+
+    let z0_err = run_mock("E01", "T05").unwrap_err();
+    assert!(z0_err.contains("Z0"), "z0_err={z0_err}");
+    let exit_err = run_mock("OK", "W00").unwrap_err();
+    assert!(exit_err.contains("prematurely"), "exit_err={exit_err}");
+}
+
+#[test]
+fn resolves_target_profiles_from_target_triple_and_explicit_override() {
+    assert_eq!(
+        resolve_target_profile("tricore-tc162-unknown-none-eabi", None).unwrap(),
+        &TC3XX_PROFILE
+    );
+    assert_eq!(
+        resolve_target_profile("tricore-tc18-unknown-none-eabi", None).unwrap(),
+        &TC4D9XP_PROFILE
+    );
+    assert_eq!(
+        resolve_target_profile("rh850-g4mh-unknown-none-eabi", None).unwrap(),
+        &RH850_U2B24E_PROFILE
+    );
+    assert_eq!(
+        resolve_target_profile("rh850-g3m-unknown-none-ccrh", None).unwrap(),
+        &RH850_U2B24E_PROFILE
+    );
+    assert_eq!(
+        resolve_target_profile("tricore-tc162-unknown-none-eabi", Some("tc4d9xp")).unwrap(),
+        &TC4D9XP_PROFILE
+    );
+    assert!(resolve_target_profile("x86_64-unknown-linux-gnu", None).is_err());
+    assert!(lookup_target_profile("unknown-chip").is_err());
+
+    // CLI parsing auto-selects RH850 mailbox and QEMU defaults unless overridden.
+    let rh_cfg = parse_args(&svec(&[
+        "--target",
+        "rh850-g4mh-unknown-none-eabi",
+        "--runner",
+        "winidea",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(rh_cfg.winidea.mailbox_addr, RH850_U2B24E_MAILBOX_ADDR);
+    assert_eq!(rh_cfg.qemu_bin, "qemu-system-rh850");
+    assert_eq!(rh_cfg.qemu_cpu, "rh850g4mh");
+}
+
+fn build_profile_test_elf32(
+    e_machine: u16,
+    entry: u32,
+    phdrs: &[(u32, u32, u32, u32, u32)],
+    extra_payload_len: usize,
+) -> Vec<u8> {
+    use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec};
+    let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, e_machine);
+    builder.entry(entry).extra_zero_payload(extra_payload_len);
+    for &(p_type, p_offset, p_paddr, p_filesz, p_memsz) in phdrs {
+        builder.add_phdr(ProgramHeaderSpec::raw(
+            p_type, p_offset, p_paddr, p_filesz, p_memsz,
+        ));
+    }
+    builder.build()
+}
+
+#[test]
+fn elf32_ram_window_validation_covers_tc4d9xp_tc3xx_and_rh850_u2b24e() {
+    let data_off = (52 + 2 * 32) as u32;
+
+    // 1. TC4D9XP accepts PSPR0 + DSPR0 (0x7001_0000..0x7003_8000) and rejects lower DSPR0 (0x7000_0000).
+    let tc4_ok = build_profile_test_elf32(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[
+            (rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 16, 16),
+            (rustauto_elf::PT_LOAD, data_off + 16, 0x7001_0000, 8, 0x1000),
+        ],
+        64,
+    );
+    validate_winidea_elf32_for_profile(
+        &tc4_ok,
+        0x7010_0020,
+        0x7002_0000,
+        DEFAULT_HIL_MAILBOX_ADDR,
+        &TC4D9XP_PROFILE,
+    )
+    .unwrap();
+
+    let tc4_oob = build_profile_test_elf32(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[
+            (rustauto_elf::PT_LOAD, data_off, 0x7010_0000, 16, 16),
+            (rustauto_elf::PT_LOAD, data_off + 16, 0x7000_0000, 8, 0x1000),
+        ],
+        64,
+    );
+    assert!(
+        validate_winidea_elf32_for_profile(
+            &tc4_oob,
+            0x7010_0020,
+            0x7002_0000,
+            DEFAULT_HIL_MAILBOX_ADDR,
+            &TC4D9XP_PROFILE,
+        )
+        .unwrap_err()
+        .contains("refusing non-RAM")
+    );
+
+    // 2. TC3xx accepts DSPR0 starting at 0x7000_0000..0x7003_C000 and rejects PFLASH (0x8000_0000).
+    validate_winidea_elf32_for_profile(
+        &tc4_oob,
+        0x7010_0020,
+        0x7003_9000,
+        DEFAULT_HIL_MAILBOX_ADDR,
+        &TC3XX_PROFILE,
+    )
+    .unwrap();
+    let tc3_pflash = build_profile_test_elf32(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[
+            (rustauto_elf::PT_LOAD, data_off, 0x8000_0000, 16, 16),
+            (rustauto_elf::PT_LOAD, data_off + 16, 0x7000_0000, 8, 8),
+        ],
+        64,
+    );
+    assert!(
+        validate_winidea_elf32_for_profile(
+            &tc3_pflash,
+            0x7010_0020,
+            0x7001_0000,
+            DEFAULT_HIL_MAILBOX_ADDR,
+            &TC3XX_PROFILE,
+        )
+        .unwrap_err()
+        .contains("refusing non-RAM")
+    );
+
+    // 3. RH850/U2B24E accepts Cluster RAM (0xFE00_0000..0xFE06_0000) + Local RAM (0xFDE0_0000..0xFDE1_0000)
+    //    and rejects Code Flash (0x0000_0000) or TC4D9XP RAM (0x7010_0000).
+    let rh_ok = build_profile_test_elf32(
+        rustauto_elf::EM_V800,
+        0xFE00_0000,
+        &[
+            (rustauto_elf::PT_LOAD, data_off, 0xFE00_0000, 16, 16),
+            (rustauto_elf::PT_LOAD, data_off + 16, 0xFDE0_0100, 8, 0x1000),
+        ],
+        64,
+    );
+    validate_winidea_elf32_for_profile(
+        &rh_ok,
+        0xFE00_0040,
+        0xFDE0_2000,
+        RH850_U2B24E_MAILBOX_ADDR,
+        &RH850_U2B24E_PROFILE,
+    )
+    .unwrap();
+
+    let rh_flash = build_profile_test_elf32(
+        rustauto_elf::EM_V800,
+        0xFE00_0000,
+        &[
+            (rustauto_elf::PT_LOAD, data_off, 0x0000_0000, 16, 16),
+            (rustauto_elf::PT_LOAD, data_off + 16, 0xFDE0_0100, 8, 8),
+        ],
+        64,
+    );
+    assert!(
+        validate_winidea_elf32_for_profile(
+            &rh_flash,
+            0xFE00_0040,
+            0xFDE0_2000,
+            RH850_U2B24E_MAILBOX_ADDR,
+            &RH850_U2B24E_PROFILE,
+        )
+        .unwrap_err()
+        .contains("refusing non-RAM")
+    );
+}
+
+fn build_elf32_with_load_and_symbols(
+    e_machine: u16,
+    entry: u32,
+    phdrs: &[(u32, u32, u32)],   // (p_paddr, p_filesz, p_memsz)
+    symbols: &[(&str, u32, u8)], // (name, st_value, st_info)
+    extra_sections: &[(&str, &[u8])],
+) -> Vec<u8> {
+    use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec, SectionSpec, SymbolSpec};
+    let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, e_machine);
+    builder.entry(entry).with_symtab();
+    for &(p_paddr, p_filesz, p_memsz) in phdrs {
+        builder.add_phdr(ProgramHeaderSpec::load_fill(
+            p_paddr, p_filesz, p_memsz, 0xAA,
+        ));
+    }
+    for &(name, val, info) in symbols {
+        builder.add_symbol(SymbolSpec::typed(name, val, 4, info, 1));
+    }
+    for &(name, data) in extra_sections {
+        builder.add_section(SectionSpec::progbits(name, data));
+    }
+    builder.build()
+}
+
+#[test]
+fn winidea_bridge_sets_psw_for_tricore_and_skips_psw_with_rh850_mailbox() {
+    let tmp = env::temp_dir().join(format!(
+        "rustauto_cov_winidea_mock_bridge_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    let py_pkg = tmp.join("mock_py/isystem");
+    fs::create_dir_all(&py_pkg).unwrap();
+    fs::write(py_pkg.join("__init__.py"), "").unwrap();
+
+    let mock_connect_py = r#"
+import json, os, struct
+from pathlib import Path
+
+LOG_PATH = Path(os.environ["MOCK_IC_LOG"])
+PROFRAW_SIZE = 192
+MAILBOX_MAGIC = 0xC0DE0010
+
+class IConnectDebug:
+    fMonitor = 0
+
+class CValueType:
+    def __init__(self, bits, val):
+        self.bits = bits
+        self.val = val
+
+def VectorBYTE(b):
+    return bytes(b)
+
+class ConnectionMgr:
+    def connect(self, host, port):
+        pass
+    def disconnect(self):
+        pass
+
+class CSessionCtrl:
+    def __init__(self, cmgr):
+        pass
+    def begin_attach(self):
+        pass
+
+class CExecutionController:
+    def __init__(self, cmgr):
+        pass
+    def reset(self):
+        pass
+    def waitUntilStopped(self, timeout_ms):
+        return True
+    def runUntilAddress(self, area, addr):
+        pass
+    def run(self):
+        pass
+    def stop(self):
+        pass
+
+class CDataController:
+    def __init__(self, cmgr):
+        self.events = []
+    def _record(self, ev):
+        with LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(ev) + "\n")
+    def writeMemory(self, flags, area, addr, size, bpa, payload):
+        self._record({"op": "writeMemory", "addr": addr, "size": size})
+    def writeRegister(self, flags, name, val):
+        self._record({"op": "writeRegister", "name": name, "val": val.val})
+    def readMemory(self, flags, area, addr, size, bpa):
+        self._record({"op": "readMemory", "addr": addr, "size": size})
+        if size == 16:
+            return struct.pack("<IIII", MAILBOX_MAGIC, PROFRAW_SIZE, 0, 1)
+        return b"\xab" * size
+"#;
+    fs::write(py_pkg.join("connect.py"), mock_connect_py).unwrap();
+
+    let tc = ToolchainPaths {
+        rustc: PathBuf::from("rustc"),
+        llvm_profdata: PathBuf::from("llvm-profdata"),
+        llvm_cov: PathBuf::from("llvm-cov"),
+        llvm_nm: PathBuf::from("llvm-nm"),
+        toolchain_dir: None,
+    };
+    let py_path = tmp.join("mock_py");
+
+    // 1. TriCore TC4D9XP profile: must write PSW=0x00000B80 and read mailbox 0x70030000.
+    let tc4_elf = tmp.join("tc4d9.elf");
+    let tc4_bytes = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16), (0x7001_0000, 8, 0x1000)],
+        &[
+            ("_halt", 0x7010_0010, 0x12),
+            ("g_prof_buf", 0x7002_0000, 0x11),
+        ],
+        &[],
+    );
+    fs::write(&tc4_elf, &tc4_bytes).unwrap();
+    let tc4_log = tmp.join("tc4.log");
+    let tc4_out = tmp.join("tc4.profraw");
+    let tc4_cfg = parse_args(&svec(&[
+        "--target",
+        "tricore-tc18-unknown-none-eabi",
+        "--runner",
+        "winidea",
+    ]))
+    .unwrap()
+    .unwrap();
+    let n = extract_profile_winidea_with_python(
+        &tc4_elf,
+        &tc4_out,
+        &tc4_cfg,
+        &tc,
+        "python3",
+        &[
+            ("PYTHONPATH", py_path.to_str().unwrap()),
+            ("MOCK_IC_LOG", tc4_log.to_str().unwrap()),
+        ],
+    )
+    .expect("TriCore mock winIDEA extraction");
+    assert_eq!(n, 192);
+    let tc4_events = fs::read_to_string(&tc4_log).unwrap();
+    assert!(
+        tc4_events.contains("\"name\": \"PSW\", \"val\": 2944"),
+        "expected PSW=0x00000B80 (2944) write for TriCore, got:\n{tc4_events}"
+    );
+    assert!(
+        tc4_events.contains("\"op\": \"readMemory\", \"addr\": 1879244800, \"size\": 16"),
+        "expected mailbox read at 0x70030000 (1879244800), got:\n{tc4_events}"
+    );
+
+    // 2. RH850/U2B24E profile: must NOT write PSW and must use mailbox 0xFDE00000.
+    let rh_elf = tmp.join("rh850.elf");
+    let rh_bytes = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_V800,
+        0xFE00_0000,
+        &[(0xFE00_0000, 16, 16), (0xFDE0_0100, 8, 0x1000)],
+        &[
+            ("_halt", 0xFE00_0020, 0x12),
+            ("g_prof_buf", 0xFDE0_2000, 0x11),
+        ],
+        &[],
+    );
+    fs::write(&rh_elf, &rh_bytes).unwrap();
+    let rh_log = tmp.join("rh850.log");
+    let rh_out = tmp.join("rh850.profraw");
+    let rh_cfg = parse_args(&svec(&[
+        "--target",
+        "rh850-g4mh-unknown-none-eabi",
+        "--runner",
+        "winidea",
+    ]))
+    .unwrap()
+    .unwrap();
+    let n_rh = extract_profile_winidea_with_python(
+        &rh_elf,
+        &rh_out,
+        &rh_cfg,
+        &tc,
+        "python3",
+        &[
+            ("PYTHONPATH", py_path.to_str().unwrap()),
+            ("MOCK_IC_LOG", rh_log.to_str().unwrap()),
+        ],
+    )
+    .expect("RH850 mock winIDEA extraction");
+    assert_eq!(n_rh, 192);
+    let rh_events = fs::read_to_string(&rh_log).unwrap();
+    assert!(
+        !rh_events.contains("\"PSW\""),
+        "RH850 profile must skip TriCore PSW register write, got:\n{rh_events}"
+    );
+    assert!(
+        rh_events.contains("\"name\": \"PC\", \"val\": 4261412864"),
+        "expected PC=0xFE000000 (4261412864) write for RH850, got:\n{rh_events}"
+    );
+    assert!(
+        rh_events.contains("\"op\": \"readMemory\", \"addr\": 4259315712, \"size\": 16"),
+        "expected RH850 mailbox read at 0xFDE00000 (4259315712), got:\n{rh_events}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn qemu_profile_dispatch_and_non_tricore_rsp_length_retrieval() {
+    // 1. Verify QEMU command construction dispatches by profile (no hardcoded tricore_testboard).
+    let rh_cfg = parse_args(&svec(&["--target", "rh850-g4mh-unknown-none-eabi"]))
+        .unwrap()
+        .unwrap();
+    let rh_profile = rh_cfg.resolve_profile().unwrap();
+    let (rh_bin, rh_args) =
+        build_qemu_command_args(&rh_cfg, rh_profile, Path::new("/tmp/rh850.elf"), 12345);
+    assert_eq!(rh_bin, "qemu-system-rh850");
+    assert_eq!(rh_args[0], "-M");
+    assert_eq!(rh_args[1], "rh850-u2b24e");
+    assert!(!rh_args.iter().any(|a| a == "tricore_testboard"));
+    assert_eq!(rh_args[2], "-cpu");
+    assert_eq!(rh_args[3], "rh850g4mh");
+
+    // 2. Verify GDB-RSP session for RH850 reads length from symbol/mailbox and never sends 'g'.
+    let buf_addr: u32 = 0xFDE0_2000;
+    let mbox_addr: u32 = RH850_U2B24E_MAILBOX_ADDR;
+    let payload = make_valid_profraw_v10_bytes();
+    let payload_len = payload.len() as u32;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_payload = payload.clone();
+    let server = thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        conn.set_nodelay(true).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut srv_reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, conn);
+        let mut seen_cmds = Vec::new();
+        while let Ok(pkt) = recv_rsp_packet(&mut srv_reader) {
+            seen_cmds.push(pkt.clone());
+            if pkt.starts_with("Z0,") {
+                srv_reader
+                    .get_mut()
+                    .write_all(&encode_rsp_packet("OK"))
+                    .unwrap();
+            } else if pkt == "c" {
+                srv_reader
+                    .get_mut()
+                    .write_all(&encode_rsp_packet("T05"))
+                    .unwrap();
+            } else if pkt.starts_with('m') {
+                let (req_addr, req_len) = parse_rsp_mem_request(&pkt);
+                if req_addr == mbox_addr && req_len == 16 {
+                    let mut mb = Vec::with_capacity(16);
+                    mb.extend_from_slice(&WINIDEA_MAILBOX_MAGIC.to_le_bytes());
+                    mb.extend_from_slice(&payload_len.to_le_bytes());
+                    mb.extend_from_slice(&0u32.to_le_bytes());
+                    mb.extend_from_slice(&1u32.to_le_bytes());
+                    let reply = encode_hex_lower(&mb);
+                    srv_reader
+                        .get_mut()
+                        .write_all(&encode_rsp_packet(&reply))
+                        .unwrap();
+                } else {
+                    let off = (req_addr - buf_addr) as usize;
+                    let reply = encode_hex_lower(&server_payload[off..off + req_len]);
+                    srv_reader
+                        .get_mut()
+                        .write_all(&encode_rsp_packet(&reply))
+                        .unwrap();
+                }
+            } else if pkt == "k" {
+                break;
+            }
+        }
+        seen_cmds
+    });
+
+    let client = TcpStream::connect(addr).unwrap();
+    client.set_nodelay(true).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::with_capacity(RSP_READ_BUF_CAPACITY, client);
+    let got = run_qemu_rsp_session(
+        &mut reader,
+        0xFE00_0020,
+        buf_addr,
+        QemuLenSource::Mailbox(mbox_addr),
+        rh_profile.qemu_breakpoint_kind,
+    )
+    .unwrap();
+    drop(reader);
+
+    let seen_cmds = server.join().unwrap();
+    assert_eq!(got, payload);
+    assert!(
+        !seen_cmds.iter().any(|c| c == "g"),
+        "RH850 QEMU extraction must not request TriCore 'g' register dump: {seen_cmds:?}"
+    );
+    assert!(
+        seen_cmds
+            .iter()
+            .any(|c| c == &format!("m{:x},10", RH850_U2B24E_MAILBOX_ADDR)),
+        "expected mailbox memory read in RSP commands: {seen_cmds:?}"
+    );
+}
+
+#[test]
+fn inspect_c_cpp_instrumentation_warns_when_native_units_have_zero_covmap() {
+    // ELF with C/C++ STT_FILE units but NO __llvm_covmap section -> warns.
+    let uninstrumented = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16)],
+        &[
+            ("sensor_c.c", 0, STT_FILE),
+            ("ctrl_cpp.cpp", 0, STT_FILE),
+            ("main.rs", 0, STT_FILE),
+        ],
+        &[],
+    );
+    let rust_only_report =
+        "Filename Regions Missed Cover\nmain.rs 7 0 100.00%\nTOTAL 7 0 100.00%\n";
+    let status_missing =
+        inspect_c_cpp_instrumentation(&uninstrumented, Some(rust_only_report), "mcdc");
+    assert_eq!(
+        status_missing.c_cpp_units_detected,
+        vec!["ctrl_cpp.cpp", "sensor_c.c"]
+    );
+    assert!(status_missing.c_cpp_mapped_files.is_empty());
+    assert!(status_missing.missing_c_cpp_coverage);
+    assert!(
+        status_missing
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("zero LLVM coverage mapping records")
+    );
+
+    // ELF with C/C++ STT_FILE units AND __llvm_covmap + C/C++ report rows -> clean.
+    let instrumented = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16)],
+        &[
+            ("sensor_c.c", 0, STT_FILE),
+            ("ctrl_cpp.cpp", 0, STT_FILE),
+            ("main.rs", 0, STT_FILE),
+        ],
+        &[("__llvm_covmap", &[1, 2, 3, 4])],
+    );
+    let mixed_report = "\
+Filename Regions Missed Cover
+csrc/sensor_c.c 4 0 100.00%
+csrc/ctrl_cpp.cpp 6 0 100.00%
+src/main.rs 7 0 100.00%
+TOTAL 17 0 100.00%
+";
+    let status_ok = inspect_c_cpp_instrumentation(&instrumented, Some(mixed_report), "mcdc");
+    assert!(!status_ok.missing_c_cpp_coverage);
+    assert!(status_ok.warning.is_none());
+    assert_eq!(
+        status_ok.c_cpp_mapped_files,
+        vec!["csrc/ctrl_cpp.cpp", "csrc/sensor_c.c"]
+    );
+}
+
+#[test]
+fn preflight_rejects_rh850_default_qemu_and_allows_overrides_and_offline_modes() {
+    // TargetProfile marks upstream QEMU support accurately.
+    const {
+        assert!(TC4D9XP_PROFILE.upstream_qemu_supported);
+        assert!(TC3XX_PROFILE.upstream_qemu_supported);
+        assert!(!RH850_U2B24E_PROFILE.upstream_qemu_supported);
+    }
+
+    // 1. Default RH850 with QEMU runner fails preflight and lists all alternatives.
+    let rh_default = parse_args(&svec(&["--target", "rh850-g4mh-unknown-none-elf"]))
+        .unwrap()
+        .unwrap();
+    let err = validate_runner_preflight(&rh_default).unwrap_err();
+    assert!(
+        err.contains("upstream QEMU does not ship an RH850 CPU emulator"),
+        "err={err}"
+    );
+    for flag in [
+        "--runner winidea",
+        "--profraw",
+        "--profraw-dir",
+        "--reassemble-chunks",
+        "--build-only",
+        "--qemu-bin <path>",
+    ] {
+        assert!(
+            err.contains(flag),
+            "expected '{flag}' in preflight error:\n{err}"
+        );
+    }
+
+    // 2. Explicit --qemu-bin bypasses RH850 upstream QEMU preflight rejection.
+    let rh_custom_qemu = parse_args(&svec(&[
+        "--target",
+        "rh850-g4mh-unknown-none-elf",
+        "--qemu-bin",
+        "/opt/custom/qemu-system-rh850",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert!(validate_runner_preflight(&rh_custom_qemu).is_ok());
+
+    // 3. Offline inputs, --build-only, and --runner winidea pass preflight on RH850.
+    for args in [
+        &["--target", "rh850-g4mh-unknown-none-elf", "--build-only"][..],
+        &[
+            "--target",
+            "rh850-g4mh-unknown-none-elf",
+            "--runner",
+            "winidea",
+        ][..],
+        &[
+            "--target",
+            "rh850-g4mh-unknown-none-elf",
+            "--profraw",
+            "a.profraw",
+        ][..],
+        &[
+            "--target",
+            "rh850-g4mh-unknown-none-elf",
+            "--profraw-dir",
+            "captures",
+        ][..],
+        &[
+            "--target",
+            "rh850-g4mh-unknown-none-elf",
+            "--reassemble-chunks",
+            "chunks",
+        ][..],
+        &["--target", "tricore-tc162-unknown-none-eabi"][..],
+    ] {
+        let cfg = parse_args(&svec(args)).unwrap().unwrap();
+        assert!(
+            validate_runner_preflight(&cfg).is_ok(),
+            "expected preflight Ok for args={args:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn extract_profile_qemu_reports_missing_binary_early_exit_timeout_and_rsp_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    let tmp = env::temp_dir().join(format!(
+        "rustauto_cov_qemu_diag_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let elf_path = tmp.join("test_app.elf");
+    let elf_bytes = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16), (0x7001_0000, 8, 0x1000)],
+        &[
+            ("_halt", 0x7010_0010, 0x12),
+            ("g_prof_buf", 0x7002_0000, 0x11),
+        ],
+        &[],
+    );
+    fs::write(&elf_path, &elf_bytes).unwrap();
+    let out_profraw = tmp.join("out.profraw");
+    let tc = ToolchainPaths {
+        rustc: PathBuf::from("rustc"),
+        llvm_profdata: PathBuf::from("llvm-profdata"),
+        llvm_cov: PathBuf::from("llvm-cov"),
+        llvm_nm: PathBuf::from("llvm-nm"),
+        toolchain_dir: None,
+    };
+
+    let write_script = |name: &str, body: &str| -> PathBuf {
+        let p = tmp.join(name);
+        fs::write(&p, body).unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
+        p
+    };
+
+    // 1. Nonexistent --qemu-bin prints binary path, command, and recovery hints.
+    let missing_bin = tmp.join("definitely-missing-qemu-bin");
+    let cfg_missing = parse_args(&svec(&[
+        "--target",
+        "tricore-tc162-unknown-none-eabi",
+        "--qemu-bin",
+        missing_bin.to_str().unwrap(),
+    ]))
+    .unwrap()
+    .unwrap();
+    let err_missing = extract_profile_qemu(&elf_path, &out_profraw, &cfg_missing, &tc).unwrap_err();
+    assert!(
+        err_missing.contains(missing_bin.to_str().unwrap()),
+        "err_missing={err_missing}"
+    );
+    assert!(
+        err_missing.contains("command:"),
+        "err_missing={err_missing}"
+    );
+    assert!(
+        err_missing.contains("--qemu-bin"),
+        "err_missing={err_missing}"
+    );
+
+    // 2. Failing mock script exits quickly (< 250ms) with exit status, command, and stderr.
+    let fail_script = write_script(
+        "mock_qemu_fail.sh",
+        "#!/bin/sh\necho 'qemu-mock: unsupported machine model foo' >&2\nexit 42\n",
+    );
+    let cfg_fail = parse_args(&svec(&[
+        "--target",
+        "rh850-g4mh-unknown-none-elf",
+        "--qemu-bin",
+        fail_script.to_str().unwrap(),
+    ]))
+    .unwrap()
+    .unwrap();
+    let start = Instant::now();
+    let err_fail = extract_profile_qemu(&elf_path, &out_profraw, &cfg_fail, &tc).unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "expected early QEMU exit to abort in <250ms, took {elapsed:?}"
+    );
+    assert!(
+        err_fail.contains("42"),
+        "expected exit code 42 in error:\n{err_fail}"
+    );
+    assert!(
+        err_fail.contains("command:"),
+        "expected command line in error:\n{err_fail}"
+    );
+    assert!(
+        err_fail.contains("qemu-mock: unsupported machine model foo"),
+        "expected captured stderr in error:\n{err_fail}"
+    );
+
+    // 3. Verbose stderr (> MAX_QEMU_STDERR_BYTES) drains without blocking and reports truncation.
+    let verbose_script = write_script(
+        "mock_qemu_verbose.sh",
+        "#!/bin/sh\npython3 -c 'import sys; sys.stderr.write(\"E\" * 32768 + \"\\n\")'\nexit 7\n",
+    );
+    let cfg_verbose = parse_args(&svec(&[
+        "--target",
+        "tricore-tc162-unknown-none-eabi",
+        "--qemu-bin",
+        verbose_script.to_str().unwrap(),
+    ]))
+    .unwrap()
+    .unwrap();
+    let err_verbose = extract_profile_qemu(&elf_path, &out_profraw, &cfg_verbose, &tc).unwrap_err();
+    assert!(
+        err_verbose.contains("truncated"),
+        "expected truncation notice:\n{err_verbose}"
+    );
+    assert!(err_verbose.contains("EEEE"), "err_verbose={err_verbose}");
+
+    // 4. Timeout diagnostics include invoked command and captured stderr.
+    let hang_script = write_script(
+        "mock_qemu_hang.sh",
+        "#!/bin/sh\necho 'qemu-mock: waiting forever without opening gdb port' >&2\nexec sleep 10\n",
+    );
+    let cfg_hang = parse_args(&svec(&[
+        "--target",
+        "tricore-tc162-unknown-none-eabi",
+        "--qemu-bin",
+        hang_script.to_str().unwrap(),
+    ]))
+    .unwrap()
+    .unwrap();
+    let err_timeout = extract_profile_qemu_with_timeout(
+        &elf_path,
+        &out_profraw,
+        &cfg_hang,
+        &tc,
+        4,
+        Duration::from_millis(25),
+    )
+    .unwrap_err();
+    assert!(
+        err_timeout.contains("could not connect to QEMU GDB-RSP server"),
+        "err_timeout={err_timeout}"
+    );
+    assert!(
+        err_timeout.contains("command:"),
+        "err_timeout={err_timeout}"
+    );
+    assert!(
+        err_timeout.contains("qemu-mock: waiting forever without opening gdb port"),
+        "err_timeout={err_timeout}"
+    );
+
+    // 5. RSP session failure includes captured stderr and command.
+    let rsp_drop_script = write_script(
+        "mock_qemu_rsp_drop.sh",
+        r#"#!/usr/bin/env python3
+import socket, sys
+port = None
+for i, arg in enumerate(sys.argv):
+    if arg == "-gdb" and i + 1 < len(sys.argv):
+        port = int(sys.argv[i + 1].rsplit(":", 1)[1])
+sys.stderr.write("qemu-mock: fatal guest crash during rsp\n")
+sys.stderr.flush()
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(1)
+conn, _ = s.accept()
+conn.close()
+s.close()
+sys.exit(1)
+"#,
+    );
+    let cfg_rsp_drop = parse_args(&svec(&[
+        "--target",
+        "tricore-tc162-unknown-none-eabi",
+        "--qemu-bin",
+        rsp_drop_script.to_str().unwrap(),
+    ]))
+    .unwrap()
+    .unwrap();
+    let err_rsp = extract_profile_qemu(&elf_path, &out_profraw, &cfg_rsp_drop, &tc).unwrap_err();
+    assert!(
+        err_rsp.contains("QEMU GDB-RSP"),
+        "expected RSP failure message:\n{err_rsp}"
+    );
+    assert!(err_rsp.contains("command:"), "err_rsp={err_rsp}");
+    assert!(
+        err_rsp.contains("qemu-mock: fatal guest crash during rsp"),
+        "expected captured stderr in RSP failure:\n{err_rsp}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn lookup_symbols_with_fallback_spawns_llvm_nm_at_most_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = env::temp_dir().join(format!("rustauto_cov_batch_nm_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let elf_bytes = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16)],
+        &[
+            ("_halt", 0x7010_0000, rustauto_elf::STT_FUNC),
+            ("g_prof_buf", 0x7010_0100, 1),
+        ],
+        &[],
+    );
+    let elf_path = tmp.join("test.elf");
+    fs::write(&elf_path, &elf_bytes).unwrap();
+
+    let counter_path = tmp.join("nm_calls.txt");
+    let fake_nm = tmp.join("fake-llvm-nm.sh");
+    let nm_script = format!(
+        "#!/bin/sh\necho x >> '{}'\nprintf '70100200 D g_prof_len\\n70100300 D HIL_MAILBOX\\n70100400 T extra_sym\\n'\n",
+        counter_path.display()
+    );
+    fs::write(&fake_nm, nm_script).unwrap();
+    let mut perms = fs::metadata(&fake_nm).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_nm, perms).unwrap();
+
+    // 1. All needed symbols present in .symtab -> 0 llvm-nm invocations.
+    let hit = lookup_symbols_with_fallback_bytes(
+        &elf_path,
+        &elf_bytes,
+        &["_halt", "g_prof_buf"],
+        2,
+        2,
+        &fake_nm,
+    )
+    .unwrap();
+    assert_eq!(hit, vec![Some(0x7010_0000), Some(0x7010_0100)]);
+    assert!(
+        !counter_path.exists(),
+        "llvm-nm must not be spawned when all symbols are in .symtab"
+    );
+
+    // 2. Multiple missing symbols -> llvm-nm spawned exactly ONCE.
+    let mixed = lookup_symbols_with_fallback_bytes(
+        &elf_path,
+        &elf_bytes,
+        &["_halt", "extra_sym", "g_prof_len", "HIL_MAILBOX"],
+        2,
+        3,
+        &fake_nm,
+    )
+    .unwrap();
+    assert_eq!(
+        mixed,
+        vec![
+            Some(0x7010_0000),
+            Some(0x7010_0400),
+            Some(0x7010_0200),
+            Some(0x7010_0300),
+        ]
+    );
+    let calls = fs::read_to_string(&counter_path).unwrap().lines().count();
+    assert_eq!(calls, 1, "expected exactly 1 llvm-nm invocation");
+
+    // 3. Optional symbol missing + failing llvm-nm -> required symbols still succeed.
+    let failing_nm = tmp.join("failing-llvm-nm.sh");
+    fs::write(&failing_nm, "#!/bin/sh\nexit 1\n").unwrap();
+    let mut perms2 = fs::metadata(&failing_nm).unwrap().permissions();
+    perms2.set_mode(0o755);
+    fs::set_permissions(&failing_nm, perms2).unwrap();
+
+    let opt_miss = lookup_symbols_with_fallback_bytes(
+        &elf_path,
+        &elf_bytes,
+        &["_halt", "g_prof_buf", "g_prof_len", "HIL_MAILBOX"],
+        2,
+        3,
+        &failing_nm,
+    )
+    .unwrap();
+    assert_eq!(
+        opt_miss,
+        vec![Some(0x7010_0000), Some(0x7010_0100), None, None]
+    );
+
+    // 4. Required symbol missing + failing llvm-nm -> returns Err.
+    let req_miss = lookup_symbols_with_fallback_bytes(
+        &elf_path,
+        &elf_bytes,
+        &["_halt", "missing_req"],
+        2,
+        2,
+        &failing_nm,
+    );
+    assert!(req_miss.is_err());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn detect_elf32_c_cpp_units_scans_stt_file_and_debug_str_fallback() {
+    let elf_with_stt_file = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16)],
+        &[
+            ("not_a_file.c", 0x7010_0000, rustauto_elf::STT_FUNC),
+            ("driver.c", 0, STT_FILE),
+            ("driver.c", 0, STT_FILE),
+            ("controller.cpp", 0, STT_FILE),
+            ("lib.rs", 0, STT_FILE),
+        ],
+        &[],
+    );
+    assert_eq!(
+        detect_elf32_c_cpp_units(&elf_with_stt_file),
+        vec!["controller.cpp", "driver.c"]
+    );
+
+    // When no STT_FILE C/C++ symbols exist, falls back to .debug_str.
+    let elf_debug_str = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16)],
+        &[("main.rs", 0, STT_FILE)],
+        &[(".debug_str", b"main.rs\0hal/can_bus.cxx\0-O2\0")],
+    );
+    assert_eq!(
+        detect_elf32_c_cpp_units(&elf_debug_str),
+        vec!["hal/can_bus.cxx"]
+    );
+}
+
+#[test]
+fn parse_build_target_and_rustflags_handle_quotes_comments_and_target_dir() {
+    let cfg = r#"
+[build]
+target-dir = "target/custom" # must not match `target`
+target = "tricore-tc18-unknown-none-eabi" # inline comment
+rustflags = "-C link-arg=-Map=global.map"
+
+[target.'tricore-tc18-unknown-none-eabi']
+rustflags = [
+  "-C", "link-arg=-Ttc4dx#ram.ld", # comment after string containing '#'
+  '-C', 'link-arg=-l:start.o',
+]
+
+[target."rh850-g4mh-unknown-none-eabi"]
+rustflags = ["-C", "link-arg=-Trh850.ld"]
+"#;
+    assert_eq!(
+        parse_build_target_from_config(cfg).as_deref(),
+        Some("tricore-tc18-unknown-none-eabi")
+    );
+    assert_eq!(
+        parse_target_rustflags_from_config(cfg, "tricore-tc18-unknown-none-eabi"),
+        vec![
+            "-C",
+            "link-arg=-Map=global.map",
+            "-C",
+            "link-arg=-Ttc4dx#ram.ld",
+            "-C",
+            "link-arg=-l:start.o",
+        ]
+    );
+    assert_eq!(
+        parse_target_rustflags_from_config(cfg, "rh850-g4mh-unknown-none-eabi"),
+        vec![
+            "-C",
+            "link-arg=-Map=global.map",
+            "-C",
+            "link-arg=-Trh850.ld",
+        ]
+    );
+    assert_eq!(
+        target_rustflags_env_var("tricore-tc18-unknown-none-eabi"),
+        "CARGO_TARGET_TRICORE_TC18_UNKNOWN_NONE_EABI_RUSTFLAGS"
+    );
+}
+
+#[test]
+fn cargo_config_target_precedence_and_manifest_path_ancestor_chain() {
+    let tmp = env::temp_dir().join(format!(
+        "rustauto_cov_target_precedence_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+
+    let cargo_home = tmp.join("cargo_home");
+    let standalone = tmp.join("standalone");
+    let legacy_dir = tmp.join("legacy_proj");
+    let ws_root = tmp.join("workspace");
+    let ws_member = ws_root.join("crates").join("ecu-app");
+    let local_override = ws_root.join("crates").join("local-app");
+    let unrelated_cwd = tmp.join("unrelated_cwd");
+
+    for dir in [
+        &cargo_home,
+        &standalone,
+        &legacy_dir,
+        &ws_member,
+        &local_override,
+        &unrelated_cwd,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::create_dir_all(legacy_dir.join(".cargo")).unwrap();
+    fs::create_dir_all(ws_root.join(".cargo")).unwrap();
+    fs::create_dir_all(local_override.join(".cargo")).unwrap();
+    fs::create_dir_all(unrelated_cwd.join(".cargo")).unwrap();
+
+    fs::write(
+        cargo_home.join("config.toml"),
+        "[build]\ntarget = \"rh850-g3m-unknown-none-eabi\"\n",
+    )
+    .unwrap();
+    fs::write(
+        legacy_dir.join(".cargo/config"),
+        "[build]\ntarget = \"tricore-tc18-unknown-none-eabi\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_root.join(".cargo/config.toml"),
+        "[build]\ntarget = \"tricore-tc18-unknown-none-eabi\"\n",
+    )
+    .unwrap();
+    fs::write(
+        local_override.join(".cargo/config.toml"),
+        "[build]\ntarget = \"rh850-g4mh-unknown-none-eabi\"\n",
+    )
+    .unwrap();
+    fs::write(
+        unrelated_cwd.join(".cargo/config.toml"),
+        "[build]\ntarget = \"rh850-g3m-unknown-none-ccrh\"\n",
+    )
+    .unwrap();
+    fs::write(ws_member.join("Cargo.toml"), "[package]\nname = \"ecu\"\n").unwrap();
+
+    let no_env = |_: &str| -> Option<String> { None };
+    let with_cargo_home = |k: &str| -> Option<String> {
+        (k == "CARGO_HOME").then(|| cargo_home.display().to_string())
+    };
+    let with_build_target_env = |k: &str| -> Option<String> {
+        match k {
+            "CARGO_BUILD_TARGET" => Some("rh850-g4mh-unknown-none-ccrh".to_string()),
+            "CARGO_HOME" => Some(cargo_home.display().to_string()),
+            _ => None,
+        }
+    };
+
+    // 1. DEFAULT_TARGET fallback when no config or env exists.
+    let mut cfg_default = parse_args(&[]).unwrap().unwrap();
+    cfg_default.resolve_cargo_config_with_env(&standalone, no_env);
+    assert_eq!(cfg_default.target, DEFAULT_TARGET);
+    assert_eq!(cfg_default.resolve_profile().unwrap(), &TC3XX_PROFILE);
+
+    // 2. $CARGO_HOME/config.toml fallback when no local/ancestor config exists.
+    let mut cfg_home = parse_args(&[]).unwrap().unwrap();
+    cfg_home.resolve_cargo_config_with_env(&standalone, with_cargo_home);
+    assert_eq!(cfg_home.target, "rh850-g3m-unknown-none-eabi");
+    assert_eq!(cfg_home.resolve_profile().unwrap(), &RH850_U2B24E_PROFILE);
+
+    // 3. Legacy `.cargo/config` works and beats $CARGO_HOME.
+    let mut cfg_legacy = parse_args(&[]).unwrap().unwrap();
+    cfg_legacy.resolve_cargo_config_with_env(&legacy_dir, with_cargo_home);
+    assert_eq!(cfg_legacy.target, "tricore-tc18-unknown-none-eabi");
+    assert_eq!(cfg_legacy.resolve_profile().unwrap(), &TC4D9XP_PROFILE);
+    assert_eq!(cfg_legacy.qemu_cpu, "tc49x");
+
+    // 4. Ancestor workspace `.cargo/config.toml` inherited by nested member crate.
+    let mut cfg_ws = parse_args(&[]).unwrap().unwrap();
+    cfg_ws.resolve_cargo_config_with_env(&ws_member, with_cargo_home);
+    assert_eq!(cfg_ws.target, "tricore-tc18-unknown-none-eabi");
+    assert_eq!(cfg_ws.resolve_profile().unwrap(), &TC4D9XP_PROFILE);
+
+    // 5. Local `.cargo/config.toml` beats ancestor workspace `.cargo/config.toml`.
+    let mut cfg_local = parse_args(&[]).unwrap().unwrap();
+    cfg_local.resolve_cargo_config_with_env(&local_override, with_cargo_home);
+    assert_eq!(cfg_local.target, "rh850-g4mh-unknown-none-eabi");
+    assert_eq!(cfg_local.resolve_profile().unwrap(), &RH850_U2B24E_PROFILE);
+    assert_eq!(cfg_local.winidea.mailbox_addr, RH850_U2B24E_MAILBOX_ADDR);
+
+    // 6. CARGO_BUILD_TARGET beats local `.cargo/config.toml`.
+    let mut cfg_env = parse_args(&[]).unwrap().unwrap();
+    cfg_env.resolve_cargo_config_with_env(&local_override, with_build_target_env);
+    assert_eq!(cfg_env.target, "rh850-g4mh-unknown-none-ccrh");
+
+    // 7. Explicit `--target` (even when equal to DEFAULT_TARGET) beats CARGO_BUILD_TARGET and config.
+    let mut cfg_explicit = parse_args(&svec(&["--target", DEFAULT_TARGET]))
+        .unwrap()
+        .unwrap();
+    assert!(cfg_explicit.has_explicit_target());
+    cfg_explicit.resolve_cargo_config_with_env(&local_override, with_build_target_env);
+    assert_eq!(cfg_explicit.target, DEFAULT_TARGET);
+    assert_eq!(cfg_explicit.resolve_profile().unwrap(), &TC3XX_PROFILE);
+
+    // 8. `--manifest-path` resolves relative to manifest's ancestor chain, ignoring unrelated CWD.
+    let rel_manifest = "../workspace/crates/ecu-app/Cargo.toml";
+    let mut cfg_manifest = parse_args(&svec(&["--manifest-path", rel_manifest]))
+        .unwrap()
+        .unwrap();
+    cfg_manifest.resolve_cargo_config_with_env(&unrelated_cwd, with_cargo_home);
+    assert_eq!(cfg_manifest.target, "tricore-tc18-unknown-none-eabi");
+    assert_eq!(cfg_manifest.resolve_profile().unwrap(), &TC4D9XP_PROFILE);
+
+    // 9. Explicit `--target-profile` override is preserved after config target resolution.
+    let mut cfg_profile_override = parse_args(&svec(&["--target-profile", "tc3xx"]))
+        .unwrap()
+        .unwrap();
+    cfg_profile_override.resolve_cargo_config_with_env(&ws_member, with_cargo_home);
+    assert_eq!(
+        cfg_profile_override.target,
+        "tricore-tc18-unknown-none-eabi"
+    );
+    assert_eq!(
+        cfg_profile_override.resolve_profile().unwrap(),
+        &TC3XX_PROFILE
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn build_cargo_mcdc_command_merges_ancestor_and_local_rustflags_and_env() {
+    let tmp = env::temp_dir().join(format!(
+        "rustauto_cov_mcdc_cmd_hierarchy_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+
+    let ws_root = tmp.join("ws");
+    let member_dir = ws_root.join("crates").join("tc18-ecu");
+    fs::create_dir_all(ws_root.join(".cargo")).unwrap();
+    fs::create_dir_all(member_dir.join(".cargo")).unwrap();
+    fs::write(member_dir.join("Cargo.toml"), "[package]\nname = \"ecu\"\n").unwrap();
+
+    fs::write(
+        ws_root.join(".cargo/config.toml"),
+        r#"
+[build]
+target = "tricore-tc18-unknown-none-eabi"
+rustflags = ["-C", "link-arg=-Map=ws.map"]
+
+[target.tricore-tc18-unknown-none-eabi]
+rustflags = ["-C", "link-arg=-Tws-tc4dx.ld"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        member_dir.join(".cargo/config.toml"),
+        r#"
+[target."tricore-tc18-unknown-none-eabi"]
+rustflags = ["-C", "link-arg=-l:member_start.o"]
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = parse_args(&svec(&[
+        "--manifest-path",
+        member_dir.join("Cargo.toml").to_str().unwrap(),
+    ]))
+    .unwrap()
+    .unwrap();
+    let tc = ToolchainPaths {
+        rustc: PathBuf::from("/nonexistent/rustc"),
+        llvm_profdata: PathBuf::from("llvm-profdata"),
+        llvm_cov: PathBuf::from("llvm-cov"),
+        llvm_nm: PathBuf::from("llvm-nm"),
+        toolchain_dir: None,
+    };
+    let env_lookup = |k: &str| -> Option<String> {
+        match k {
+            "CARGO_TARGET_TRICORE_TC18_UNKNOWN_NONE_EABI_RUSTFLAGS" => {
+                Some("-C link-arg=--gc-sections".to_string())
+            }
+            "RUSTFLAGS" => Some("-C target-cpu=tc49x".to_string()),
+            _ => None,
+        }
+    };
+
+    cfg.resolve_cargo_config_with_env(&tmp, env_lookup);
+    assert_eq!(cfg.target, "tricore-tc18-unknown-none-eabi");
+
+    let cmd = build_cargo_mcdc_command_with_env(&cfg, &tc, &tmp, env_lookup);
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--target", "tricore-tc18-unknown-none-eabi"]),
+        "expected resolved TC1.8 --target in args: {args:?}"
+    );
+
+    let envs: BTreeMap<String, String> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+        .collect();
+    let encoded = envs
+        .get("CARGO_ENCODED_RUSTFLAGS")
+        .expect("CARGO_ENCODED_RUSTFLAGS set");
+    let parts: Vec<&str> = encoded.split('\x1f').collect();
+    assert_eq!(
+        parts,
+        vec![
+            "-C",
+            "link-arg=-Map=ws.map",
+            "-C",
+            "link-arg=-Tws-tc4dx.ld",
+            "-C",
+            "link-arg=-l:member_start.o",
+            "-C",
+            "link-arg=--gc-sections",
+            "-C",
+            "target-cpu=tc49x",
+            "-C",
+            "instrument-coverage=mcdc",
+            "-C",
+            "opt-level=0",
+            "-g",
+        ]
+    );
+    assert!(
+        cmd.get_envs().any(
+            |(k, v)| k == "CARGO_TARGET_TRICORE_TC18_UNKNOWN_NONE_EABI_RUSTFLAGS" && v.is_none()
+        ),
+        "target-specific rustflags env var must be cleared on child command"
+    );
+    assert!(
+        !parts.iter().any(|p| p.starts_with("-Z")),
+        "must not contain -Z flags: {parts:?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn zero_flag_rh850_config_triggers_preflight_diagnostic_and_usage_mentions_config() {
+    let tmp = env::temp_dir().join(format!(
+        "rustauto_cov_rh850_zero_flag_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join(".cargo")).unwrap();
+    fs::write(
+            tmp.join(".cargo/config.toml"),
+            "[build]\ntarget = \"rh850-g4mh-unknown-none-eabi\"\n\n[target.rh850-g4mh-unknown-none-eabi]\nrustflags = [\"-C\", \"link-arg=-Tu2b24e.ld\"]\n",
+        )
+        .unwrap();
+
+    let mut cfg = parse_args(&[]).unwrap().unwrap();
+    cfg.resolve_cargo_config_with_env(&tmp, |_| None);
+    assert_eq!(cfg.target, "rh850-g4mh-unknown-none-eabi");
+    assert_eq!(cfg.resolve_profile().unwrap(), &RH850_U2B24E_PROFILE);
+
+    let err = validate_runner_preflight(&cfg).unwrap_err();
+    assert_eq!(
+        err,
+        format_unsupported_qemu_diagnostic("rh850-g4mh-unknown-none-eabi", &RH850_U2B24E_PROFILE)
+    );
+
+    let usage = usage_text();
+    assert!(
+        usage.contains("CARGO_BUILD_TARGET") && usage.contains(".cargo/config.toml"),
+        "usage_text should document config-first target resolution:\n{usage}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn discover_toolchain_uses_rustauto_home_without_home_fallback() {
+    let tmp = env::temp_dir().join(format!("rustauto_cov_rustauto_home_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+
+    let conflicting_home = tmp.join("home");
+    fs::create_dir_all(conflicting_home.join(".local/rustauto/current/bin")).unwrap();
+
+    let custom_home = tmp.join("custom_rustauto_home");
+    let custom_current = custom_home.join("current");
+    fs::create_dir_all(custom_current.join("bin")).unwrap();
+    fs::create_dir_all(custom_home.join("bin")).unwrap();
+
+    let outside = tmp.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+
+    let ctx = rustauto_targets::toolchain::ToolchainDiscoveryContext {
+        explicit: None,
+        current_exe: None,
+        current_dir: Some(&outside),
+        home_dir: Some(&conflicting_home),
+    };
+
+    // 1. Resolves ${RUSTAUTO_HOME}/current over conflicting HOME.
+    let paths = discover_toolchain_with_env(&ctx, |k| match k {
+        "RUSTAUTO_HOME" => Some(custom_home.display().to_string()),
+        "HOME" => Some(conflicting_home.display().to_string()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        paths.toolchain_dir.as_deref(),
+        Some(custom_current.as_path())
+    );
+    assert_eq!(paths.rustc, custom_current.join("bin/rustc"));
+
+    // 2. Falls back to ${RUSTAUTO_HOME} root when current is absent.
+    fs::remove_dir_all(&custom_current).unwrap();
+    let paths = discover_toolchain_with_env(&ctx, |k| match k {
+        "RUSTAUTO_HOME" => Some(custom_home.display().to_string()),
+        "HOME" => Some(conflicting_home.display().to_string()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(paths.toolchain_dir.as_deref(), Some(custom_home.as_path()));
+
+    // 3. Empty RUSTAUTO_HOME fails rather than falling back to conflicting HOME.
+    let empty_custom = tmp.join("empty_custom_home");
+    fs::create_dir_all(&empty_custom).unwrap();
+    let err = discover_toolchain_with_env(&ctx, |k| match k {
+        "RUSTAUTO_HOME" => Some(empty_custom.display().to_string()),
+        "HOME" => Some(conflicting_home.display().to_string()),
+        _ => None,
+    })
+    .unwrap_err();
+    assert!(
+        !err.contains(".local/rustauto/current"),
+        "must not fall back to ~/.local/rustauto when RUSTAUTO_HOME is set: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn validate_profraw_files_reads_bounded_header_for_large_short_and_corrupt_files() {
+    let tmp = env::temp_dir().join(format!(
+        "rustauto_cov_profraw_header_read_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Multi-megabyte valid .profraw validates via 128-byte header read.
+    let mut large_payload = vec![0xA5u8; 2 * 1024 * 1024];
+    let valid_header = make_valid_profraw_v10_bytes();
+    large_payload[..128].copy_from_slice(&valid_header[..128]);
+    let p_large = tmp.join("large_valid.profraw");
+    fs::write(&p_large, &large_payload).unwrap();
+    let infos = validate_profraw_files(std::slice::from_ref(&p_large)).unwrap();
+    assert_eq!(
+        infos,
+        vec![ProfRawHeaderInfo {
+            magic: PROF_RAW_MAGIC_32,
+            version: PROF_RAW_VERSION,
+            num_data: 1,
+            num_counters: 4,
+            num_bitmap_bytes: 2,
+            names_size: 16,
+        }]
+    );
+
+    // 2. Files shorter than 128 bytes (empty and partial) still reach header validation.
+    let p_empty = tmp.join("empty.profraw");
+    fs::write(&p_empty, b"").unwrap();
+    let err_empty = validate_profraw_files(&[p_empty]).unwrap_err();
+    assert!(
+        err_empty.contains("profraw payload too small (0 bytes"),
+        "unexpected error for empty profraw: {err_empty}"
+    );
+
+    let p_short = tmp.join("short.profraw");
+    fs::write(&p_short, &valid_header[..64]).unwrap();
+    let err_short = validate_profraw_files(&[p_short]).unwrap_err();
+    assert!(
+        err_short.contains("profraw payload too small (64 bytes"),
+        "unexpected error for short profraw: {err_short}"
+    );
+
+    // 3. Corrupt headers (bad magic and bad version) are rejected.
+    let p_bad_magic = tmp.join("bad_magic.profraw");
+    fs::write(&p_bad_magic, vec![0xFFu8; 256]).unwrap();
+    let err_magic = validate_profraw_files(&[p_bad_magic]).unwrap_err();
+    assert!(
+        err_magic.contains("invalid LLVM Raw Profile magic"),
+        "unexpected error for bad magic: {err_magic}"
+    );
+
+    let mut bad_ver = valid_header.clone();
+    bad_ver[8..16].copy_from_slice(&99u64.to_le_bytes());
+    let p_bad_ver = tmp.join("bad_version.profraw");
+    fs::write(&p_bad_ver, &bad_ver).unwrap();
+    let err_ver = validate_profraw_files(&[p_bad_ver]).unwrap_err();
+    assert!(
+        err_ver.contains("unsupported LLVM Raw Profile version"),
+        "unexpected error for bad version: {err_ver}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn generate_coverage_exports_runs_concurrently_with_single_text_export_and_deterministic_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = env::temp_dir().join(format!(
+        "rustauto_cov_concurrent_exports_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let write_script = |name: &str, body: &str| -> PathBuf {
+        let p = tmp.join(name);
+        fs::write(&p, body).unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
+        p
+    };
+
+    let elf = tmp.join("app.elf");
+    let profdata = tmp.join("coverage.profdata");
+    fs::write(&elf, b"ELF").unwrap();
+    fs::write(&profdata, b"PROFDATA").unwrap();
+
+    // 1. Barrier-synchronized mock proves html, lcov, and text execute concurrently
+    //    and that ReportFormat::ALL (and duplicates) invoke `export --format=text` once.
+    for (case_name, formats) in [
+        ("all", ReportFormat::ALL.to_vec()),
+        (
+            "dedup",
+            vec![
+                ReportFormat::Cobertura,
+                ReportFormat::Html,
+                ReportFormat::Lcov,
+                ReportFormat::LlvmJson,
+                ReportFormat::Html,
+                ReportFormat::Cobertura,
+            ],
+        ),
+    ] {
+        let case_dir = tmp.join(case_name);
+        let barrier_dir = case_dir.join("barrier");
+        let log_dir = case_dir.join("invocations");
+        let out_dir = case_dir.join("artifacts");
+        fs::create_dir_all(&barrier_dir).unwrap();
+        fs::create_dir_all(&log_dir).unwrap();
+
+        let script_body = format!(
+            r#"#!/bin/sh
+set -eu
+BARRIER="{barrier}"
+LOGDIR="{logdir}"
+subcmd="$1"
+shift
+tag=""
+outdir=""
+case "$subcmd" in
+  show)
+    tag="html"
+    for a in "$@"; do
+      case "$a" in
+        --output-dir=*) outdir="${{a#--output-dir=}}" ;;
+      esac
+    done
+    ;;
+  export)
+    for a in "$@"; do
+      case "$a" in
+        --format=*) tag="${{a#--format=}}" ;;
+      esac
+    done
+    ;;
+  *)
+    echo "unexpected subcmd: $subcmd" >&2
+    exit 1
+    ;;
+esac
+
+: > "$LOGDIR/${{tag}}_$$"
+: > "$BARRIER/started_${{tag}}"
+
+# Wait until all 3 independent exports have started concurrently.
+i=0
+while [ $i -lt 250 ]; do
+  if [ -f "$BARRIER/started_html" ] && [ -f "$BARRIER/started_lcov" ] && [ -f "$BARRIER/started_text" ]; then
+    break
+  fi
+  sleep 0.02
+  i=$((i + 1))
+done
+if [ ! -f "$BARRIER/started_html" ] || [ ! -f "$BARRIER/started_lcov" ] || [ ! -f "$BARRIER/started_text" ]; then
+  echo "exports did not run concurrently (tag=$tag)" >&2
+  exit 1
+fi
+
+case "$tag" in
+  html)
+    mkdir -p "$outdir"
+    printf '<html><body>MC/DC</body></html>\n' > "$outdir/index.html"
+    ;;
+  lcov)
+    printf 'SF:src/lib.rs\nDA:1,1\nend_of_record\n'
+    ;;
+  text)
+    printf '{{"type":"llvm.coverage.json.export","version":"2.0.1","data":[{{"files":[{{"filename":"src/lib.rs","segments":[[1,1,1,true,true,false]],"branches":[],"summary":{{"lines":{{"count":1,"covered":1,"percent":100.0}},"branches":{{"count":0,"covered":0,"notcovered":0,"percent":0.0}}}}}}],"totals":{{"lines":{{"count":1,"covered":1,"percent":100.0}},"branches":{{"count":0,"covered":0,"notcovered":0,"percent":0.0}}}}}}]}}\n'
+    ;;
+esac
+"#,
+            barrier = barrier_dir.display(),
+            logdir = log_dir.display(),
+        );
+        let mock_cov = write_script(&format!("mock_cov_{case_name}.sh"), &script_body);
+        let tc = ToolchainPaths {
+            rustc: PathBuf::from("rustc"),
+            llvm_profdata: PathBuf::from("llvm-profdata"),
+            llvm_cov: mock_cov,
+            llvm_nm: PathBuf::from("llvm-nm"),
+            toolchain_dir: None,
+        };
+
+        let artifacts =
+            generate_coverage_exports(&elf, &profdata, &out_dir, &formats, &[], &tc).unwrap();
+        assert_eq!(artifacts.html, Some(out_dir.join("html/index.html")));
+        assert_eq!(artifacts.lcov, Some(out_dir.join("coverage.info")));
+        assert_eq!(
+            artifacts.llvm_json,
+            Some(out_dir.join("coverage.llvm.json"))
+        );
+        assert_eq!(artifacts.cobertura, Some(out_dir.join("cobertura.xml")));
+        assert!(
+            fs::read_to_string(artifacts.html.as_ref().unwrap())
+                .unwrap()
+                .contains("MC/DC")
+        );
+        assert!(
+            fs::read_to_string(artifacts.lcov.as_ref().unwrap())
+                .unwrap()
+                .contains("end_of_record")
+        );
+        assert!(
+            fs::read_to_string(artifacts.llvm_json.as_ref().unwrap())
+                .unwrap()
+                .contains("llvm.coverage.json.export")
+        );
+        assert!(
+            fs::read_to_string(artifacts.cobertura.as_ref().unwrap())
+                .unwrap()
+                .contains("<coverage")
+        );
+
+        let mut html_calls = 0usize;
+        let mut lcov_calls = 0usize;
+        let mut text_calls = 0usize;
+        for entry in fs::read_dir(&log_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if name.starts_with("html_") {
+                html_calls += 1;
+            } else if name.starts_with("lcov_") {
+                lcov_calls += 1;
+            } else if name.starts_with("text_") {
+                text_calls += 1;
+            }
+        }
+        assert_eq!(html_calls, 1, "case={case_name}");
+        assert_eq!(lcov_calls, 1, "case={case_name}");
+        assert_eq!(text_calls, 1, "case={case_name}");
+    }
+
+    // 2. Deterministic error order (Html before Lcov) and all threads joined before return.
+    let err_dir = tmp.join("err_case");
+    fs::create_dir_all(&err_dir).unwrap();
+    let text_done = err_dir.join("text_done");
+    let err_script = write_script(
+        "mock_cov_err.sh",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+subcmd="$1"
+shift
+if [ "$subcmd" = "show" ]; then
+  sleep 0.05
+  echo "html boom" >&2
+  exit 1
+fi
+fmt=""
+for a in "$@"; do
+  case "$a" in
+    --format=*) fmt="${{a#--format=}}" ;;
+  esac
+done
+if [ "$fmt" = "lcov" ]; then
+  echo "lcov boom" >&2
+  exit 1
+fi
+sleep 0.08
+: > "{text_done}"
+printf '{{"type":"llvm.coverage.json.export","version":"2.0.1","data":[]}}\n'
+"#,
+            text_done = text_done.display(),
+        ),
+    );
+    let tc_err = ToolchainPaths {
+        rustc: PathBuf::from("rustc"),
+        llvm_profdata: PathBuf::from("llvm-profdata"),
+        llvm_cov: err_script,
+        llvm_nm: PathBuf::from("llvm-nm"),
+        toolchain_dir: None,
+    };
+    let err = generate_coverage_exports(
+        &elf,
+        &profdata,
+        &err_dir.join("out"),
+        &[
+            ReportFormat::Lcov,
+            ReportFormat::LlvmJson,
+            ReportFormat::Html,
+        ],
+        &[],
+        &tc_err,
+    )
+    .unwrap_err();
+    assert!(
+        err.starts_with("llvm-cov show --format=html failed:\n"),
+        "expected deterministic Html error first, got: {err}"
+    );
+    assert!(
+        text_done.exists(),
+        "expected text worker thread to be joined before returning error"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn gdb_runner_cli_parsing_env_fallback_and_preflight_validation() {
+    // 1. CLI parsing supports --runner gdb, --gdb-target, --gdb-no-load, and '=' syntax.
+    let cfg = parse_args(&svec(&[
+        "--target",
+        "rh850-g4mh-unknown-none-eabi",
+        "--runner=gdb",
+        "--gdb-target=127.0.0.1:2331",
+        "--gdb-no-load",
+        "--timeout-ms",
+        "1500",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert_eq!(cfg.runner, RunnerKind::Gdb);
+    assert_eq!(cfg.runner.as_str(), "gdb");
+    assert_eq!(cfg.gdb_target.as_deref(), Some("127.0.0.1:2331"));
+    assert!(cfg.gdb_no_load);
+    assert_eq!(cfg.winidea.timeout_ms, 1500);
+    assert!(validate_runner_preflight(&cfg).is_ok());
+
+    // --gdb-no-load rejects inline values.
+    assert!(parse_args(&svec(&["--gdb-no-load=1"])).is_err());
+
+    // Usage text documents --runner gdb, --gdb-target, and --gdb-no-load.
+    let usage = usage_text();
+    assert!(usage.contains("<qemu|gdb|winidea|none>"), "usage={usage}");
+    assert!(usage.contains("--gdb-target"), "usage={usage}");
+    assert!(usage.contains("--gdb-no-load"), "usage={usage}");
+    assert!(usage.contains("RUSTAUTO_GDB_TARGET"), "usage={usage}");
+
+    // format_unsupported_qemu_diagnostic lists --runner gdb.
+    let diag =
+        format_unsupported_qemu_diagnostic("rh850-g4mh-unknown-none-eabi", &RH850_U2B24E_PROFILE);
+    assert!(
+        diag.contains("--runner gdb --gdb-target <host:port>"),
+        "diag={diag}"
+    );
+
+    // 2. RUSTAUTO_GDB_TARGET fallback via resolve_cargo_config_with_env.
+    let mut cfg_env = parse_args(&svec(&[
+        "--target",
+        "rh850-g4mh-unknown-none-eabi",
+        "--runner",
+        "gdb",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert!(cfg_env.gdb_target.is_none());
+    let missing_err = validate_runner_preflight(&cfg_env).unwrap_err();
+    assert!(
+        missing_err.contains("--gdb-target") && missing_err.contains("RUSTAUTO_GDB_TARGET"),
+        "missing_err={missing_err}"
+    );
+
+    cfg_env.resolve_cargo_config_with_env(Path::new("."), |k| match k {
+        ENV_RUSTAUTO_GDB_TARGET => Some("  localhost:3333  ".to_string()),
+        _ => None,
+    });
+    assert_eq!(cfg_env.gdb_target.as_deref(), Some("localhost:3333"));
+    assert!(validate_runner_preflight(&cfg_env).is_ok());
+
+    // Explicit --gdb-target beats RUSTAUTO_GDB_TARGET.
+    let mut cfg_override = parse_args(&svec(&[
+        "--runner",
+        "gdb",
+        "--gdb-target",
+        "127.0.0.1:4444",
+    ]))
+    .unwrap()
+    .unwrap();
+    cfg_override.resolve_cargo_config_with_env(Path::new("."), |k| match k {
+        ENV_RUSTAUTO_GDB_TARGET => Some("localhost:3333".to_string()),
+        _ => None,
+    });
+    assert_eq!(cfg_override.gdb_target.as_deref(), Some("127.0.0.1:4444"));
+
+    // 3. Valid and invalid TCP target validation.
+    assert_eq!(
+        parse_gdb_tcp_target("127.0.0.1:2331").unwrap(),
+        "127.0.0.1:2331"
+    );
+    assert_eq!(parse_gdb_tcp_target(":2331").unwrap(), "127.0.0.1:2331");
+    assert_eq!(parse_gdb_tcp_target("[::1]:2331").unwrap(), "[::1]:2331");
+    for bad in [
+        "",
+        "|openocd",
+        "127.0.0.1",
+        "127.0.0.1:0",
+        "127.0.0.1:99999",
+        "127.0.0.1:abc",
+        "127.0.0.1:2331\nquit",
+        "127.0.0.1 :2331",
+        "-badhost:2331",
+        "[::1:2331",
+        "a:b:2331",
+    ] {
+        let mut bad_cfg = parse_args(&svec(&["--runner", "gdb", "--gdb-target", bad]))
+            .unwrap()
+            .unwrap();
+        bad_cfg.gdb_target = Some(bad.to_string());
+        assert!(
+            validate_runner_preflight(&bad_cfg).is_err(),
+            "expected invalid target '{bad}' to fail preflight"
+        );
+    }
+
+    // Offline --profraw skips live GDB target requirement.
+    let offline_gdb = parse_args(&svec(&[
+        "--target",
+        "rh850-g4mh-unknown-none-eabi",
+        "--runner",
+        "gdb",
+        "--profraw",
+        "capture.profraw",
+    ]))
+    .unwrap()
+    .unwrap();
+    assert!(validate_runner_preflight(&offline_gdb).is_ok());
+}
+
+#[test]
+fn extract_profile_gdb_tricore_loads_segments_reads_d2_and_detaches() {
+    let tmp = env::temp_dir().join(format!("rustauto_cov_gdb_tricore_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let halt_addr = 0x7010_0008u32;
+    let buf_addr = 0x7001_0000u32;
+    let elf_bytes = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16), (0x7001_0000, 8, 32)],
+        &[
+            ("_halt", halt_addr, rustauto_elf::STT_FUNC),
+            ("g_prof_buf", buf_addr, 1),
+        ],
+        &[],
+    );
+    let elf_path = tmp.join("tc3xx_app.elf");
+    fs::write(&elf_path, &elf_bytes).unwrap();
+    let out_profraw = tmp.join("out/tc3xx.profraw");
+
+    let payload: Vec<u8> = (0..192u32).map(|i| (i * 7 + 3) as u8).collect();
+    let server_payload = payload.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut r = BufReader::new(stream);
+        let mut seen_cmds = Vec::new();
+        let mut writes: Vec<(u32, Vec<u8>)> = Vec::new();
+        while let Ok(pkt) = recv_rsp_packet(&mut r) {
+            seen_cmds.push(pkt.clone());
+            if let Some(rest) = pkt.strip_prefix('M') {
+                let (meta, hex_data) = rest.split_once(':').unwrap();
+                let (addr_hex, len_hex) = meta.split_once(',').unwrap();
+                let w_addr = u32::from_str_radix(addr_hex, 16).unwrap();
+                let w_len = usize::from_str_radix(len_hex, 16).unwrap();
+                let bytes = decode_hex(hex_data).unwrap();
+                assert_eq!(bytes.len(), w_len);
+                writes.push((w_addr, bytes));
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+            } else if pkt == format!("Z0,{halt_addr:x},2") {
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+            } else if pkt == format!("c{:x}", 0x7010_0000u32) {
+                r.get_mut().write_all(&encode_rsp_packet("T05")).unwrap();
+            } else if pkt == format!("z0,{halt_addr:x},2") {
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+            } else if pkt == "g" {
+                // TriCore d0 (4B), d1 (4B), d2 (4B = payload.len()), d3 (4B)
+                let mut regs = [0u8; 16];
+                regs[8..12].copy_from_slice(&(server_payload.len() as u32).to_le_bytes());
+                r.get_mut()
+                    .write_all(&encode_rsp_packet(&encode_hex_lower(&regs)))
+                    .unwrap();
+            } else if pkt.starts_with('m') {
+                let (req_addr, req_len) = parse_rsp_mem_request(&pkt);
+                let off = (req_addr - buf_addr) as usize;
+                let reply = encode_hex_lower(&server_payload[off..off + req_len]);
+                r.get_mut().write_all(&encode_rsp_packet(&reply)).unwrap();
+            } else if pkt == "D" {
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                break;
+            } else {
+                panic!("unexpected RSP packet: {pkt}");
+            }
+        }
+        (seen_cmds, writes)
+    });
+
+    let cfg = parse_args(&svec(&[
+        "--target",
+        "tricore-tc162-unknown-none-eabi",
+        "--runner",
+        "gdb",
+        "--gdb-target",
+        &addr.to_string(),
+        "--timeout-ms",
+        "2000",
+    ]))
+    .unwrap()
+    .unwrap();
+    let tc = ToolchainPaths {
+        rustc: PathBuf::from("rustc"),
+        llvm_profdata: PathBuf::from("llvm-profdata"),
+        llvm_cov: PathBuf::from("llvm-cov"),
+        llvm_nm: PathBuf::from("llvm-nm"),
+        toolchain_dir: None,
+    };
+
+    let n = extract_profile_gdb_with_bytes(&elf_path, &elf_bytes, &out_profraw, &cfg, &tc).unwrap();
+    let (seen_cmds, writes) = server.join().unwrap();
+
+    assert_eq!(n, payload.len());
+    assert_eq!(fs::read(&out_profraw).unwrap(), payload);
+    assert_eq!(writes.len(), 2, "expected 2 PT_LOAD segment writes");
+    assert_eq!(writes[0].0, 0x7010_0000);
+    assert_eq!(writes[0].1.len(), 16);
+    assert_eq!(writes[1].0, 0x7001_0000);
+    assert_eq!(writes[1].1.len(), 32);
+    assert!(
+        writes[1].1[8..32].iter().all(|&b| b == 0),
+        "expected .bss tail zero-padded in M write"
+    );
+    assert!(
+        seen_cmds
+            .iter()
+            .any(|c| c == &format!("c{:x}", 0x7010_0000u32)),
+        "expected c<e_entry> packet when loading segments: {seen_cmds:?}"
+    );
+    assert!(seen_cmds.len() >= 2, "expected z0 before D: {seen_cmds:?}");
+    assert_eq!(
+        seen_cmds[seen_cmds.len() - 2],
+        format!("z0,{halt_addr:x},2"),
+        "expected z0 breakpoint removal immediately before D: {seen_cmds:?}"
+    );
+    assert!(
+        seen_cmds.last().map(String::as_str) == Some("D"),
+        "expected 'D' detach packet at end of remote GDB session: {seen_cmds:?}"
+    );
+    assert!(
+        !seen_cmds.iter().any(|c| c == "k"),
+        "remote GDB session must not kill external GDB server with 'k': {seen_cmds:?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn extract_profile_gdb_rh850_g_prof_len_no_load_z1_fallback_and_mailbox() {
+    let tmp = env::temp_dir().join(format!("rustauto_cov_gdb_rh850_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let tc = ToolchainPaths {
+        rustc: PathBuf::from("rustc"),
+        llvm_profdata: PathBuf::from("llvm-profdata"),
+        llvm_cov: PathBuf::from("llvm-cov"),
+        llvm_nm: PathBuf::from("llvm-nm"),
+        toolchain_dir: None,
+    };
+
+    // Case A: RH850 with g_prof_len, --gdb-no-load, Z0 rejected -> Z1 fallback, D detach.
+    let halt_addr = 0xFE00_0020u32;
+    let buf_addr = 0xFDE0_0400u32;
+    let len_addr = 0xFDE0_0100u32;
+    let elf_len = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_V800,
+        0xFE00_0000,
+        &[(0xFE00_0000, 16, 16)],
+        &[
+            ("_halt", halt_addr, rustauto_elf::STT_FUNC),
+            ("g_prof_buf", buf_addr, 1),
+            ("g_prof_len", len_addr, 1),
+        ],
+        &[],
+    );
+    let elf_len_path = tmp.join("rh850_len.elf");
+    fs::write(&elf_len_path, &elf_len).unwrap();
+    let out_a = tmp.join("rh850_len.profraw");
+
+    let payload_a: Vec<u8> = (0..256u32).map(|i| (i ^ 0x5A) as u8).collect();
+    let srv_payload_a = payload_a.clone();
+    let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+
+    let srv_a = thread::spawn(move || {
+        let (stream, _) = listener_a.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut r = BufReader::new(stream);
+        let mut seen = Vec::new();
+        while let Ok(pkt) = recv_rsp_packet(&mut r) {
+            seen.push(pkt.clone());
+            if pkt == format!("Z0,{halt_addr:x},2") {
+                // Simulate probe rejecting software breakpoint on flash.
+                r.get_mut().write_all(&encode_rsp_packet("E01")).unwrap();
+            } else if pkt == format!("Z1,{halt_addr:x},2") {
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+            } else if pkt == "c" {
+                r.get_mut().write_all(&encode_rsp_packet("T05")).unwrap();
+            } else if pkt == format!("z1,{halt_addr:x},2") {
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+            } else if pkt.starts_with('m') {
+                let (req_addr, req_len) = parse_rsp_mem_request(&pkt);
+                if req_addr == len_addr && req_len == 4 {
+                    let reply = encode_hex_lower(&(srv_payload_a.len() as u32).to_le_bytes());
+                    r.get_mut().write_all(&encode_rsp_packet(&reply)).unwrap();
+                } else {
+                    let off = (req_addr - buf_addr) as usize;
+                    let reply = encode_hex_lower(&srv_payload_a[off..off + req_len]);
+                    r.get_mut().write_all(&encode_rsp_packet(&reply)).unwrap();
+                }
+            } else if pkt == "D" {
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                break;
+            } else {
+                panic!("unexpected RSP packet in case A: {pkt}");
+            }
+        }
+        seen
+    });
+
+    let cfg_a = parse_args(&svec(&[
+        "--target",
+        "rh850-g4mh-unknown-none-eabi",
+        "--runner",
+        "gdb",
+        "--gdb-target",
+        &addr_a.to_string(),
+        "--gdb-no-load",
+        "--timeout-ms",
+        "2000",
+    ]))
+    .unwrap()
+    .unwrap();
+
+    let n_a = extract_profile_gdb_with_bytes(&elf_len_path, &elf_len, &out_a, &cfg_a, &tc).unwrap();
+    let seen_a = srv_a.join().unwrap();
+
+    assert_eq!(n_a, payload_a.len());
+    assert_eq!(fs::read(&out_a).unwrap(), payload_a);
+    assert!(
+        !seen_a.iter().any(|c| c.starts_with('M')),
+        "--gdb-no-load must skip M segment writes: {seen_a:?}"
+    );
+    assert!(
+        seen_a.iter().any(|c| c == &format!("Z1,{halt_addr:x},2")),
+        "expected Z1 hardware breakpoint fallback: {seen_a:?}"
+    );
+    assert!(
+        seen_a.iter().any(|c| c == "c"),
+        "expected bare 'c' packet with --gdb-no-load: {seen_a:?}"
+    );
+    assert_eq!(
+        seen_a[seen_a.len() - 2],
+        format!("z1,{halt_addr:x},2"),
+        "expected z1 breakpoint removal immediately before D: {seen_a:?}"
+    );
+    assert_eq!(seen_a.last().map(String::as_str), Some("D"));
+
+    // Case B: RH850 without g_prof_len falls back to HIL_MAILBOX.
+    let mbox_addr = RH850_U2B24E_MAILBOX_ADDR;
+    let elf_mb = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_V800,
+        0xFE00_0000,
+        &[(0xFE00_0000, 16, 16)],
+        &[
+            ("_halt", halt_addr, rustauto_elf::STT_FUNC),
+            ("g_prof_buf", buf_addr, 1),
+        ],
+        &[],
+    );
+    let elf_mb_path = tmp.join("rh850_mb.elf");
+    fs::write(&elf_mb_path, &elf_mb).unwrap();
+    let out_b = tmp.join("rh850_mb.profraw");
+
+    let payload_b: Vec<u8> = (0..160u32).map(|i| (i * 11 + 5) as u8).collect();
+    let srv_payload_b = payload_b.clone();
+    let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+
+    let srv_b = thread::spawn(move || {
+        let (stream, _) = listener_b.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut r = BufReader::new(stream);
+        let mut seen = Vec::new();
+        while let Ok(pkt) = recv_rsp_packet(&mut r) {
+            seen.push(pkt.clone());
+            if pkt == format!("Z0,{halt_addr:x},2") {
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+            } else if pkt == "c" {
+                r.get_mut().write_all(&encode_rsp_packet("S05")).unwrap();
+            } else if pkt == format!("z0,{halt_addr:x},2") {
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+            } else if pkt.starts_with('m') {
+                let (req_addr, req_len) = parse_rsp_mem_request(&pkt);
+                if req_addr == mbox_addr && req_len == 16 {
+                    let mut mb = Vec::with_capacity(16);
+                    mb.extend_from_slice(&WINIDEA_MAILBOX_MAGIC.to_le_bytes());
+                    mb.extend_from_slice(&(srv_payload_b.len() as u32).to_le_bytes());
+                    mb.extend_from_slice(&0u32.to_le_bytes());
+                    mb.extend_from_slice(&1u32.to_le_bytes());
+                    r.get_mut()
+                        .write_all(&encode_rsp_packet(&encode_hex_lower(&mb)))
+                        .unwrap();
+                } else {
+                    let off = (req_addr - buf_addr) as usize;
+                    let reply = encode_hex_lower(&srv_payload_b[off..off + req_len]);
+                    r.get_mut().write_all(&encode_rsp_packet(&reply)).unwrap();
+                }
+            } else if pkt == "D" {
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                break;
+            } else {
+                panic!("unexpected RSP packet in case B: {pkt}");
+            }
+        }
+        seen
+    });
+
+    let cfg_b = parse_args(&svec(&[
+        "--target",
+        "rh850-g4mh-unknown-none-eabi",
+        "--runner",
+        "gdb",
+        "--gdb-target",
+        &addr_b.to_string(),
+        "--gdb-no-load",
+        "--timeout-ms",
+        "2000",
+    ]))
+    .unwrap()
+    .unwrap();
+
+    let n_b = extract_profile_gdb_with_bytes(&elf_mb_path, &elf_mb, &out_b, &cfg_b, &tc).unwrap();
+    let seen_b = srv_b.join().unwrap();
+
+    assert_eq!(n_b, payload_b.len());
+    assert_eq!(fs::read(&out_b).unwrap(), payload_b);
+    assert!(
+        seen_b
+            .iter()
+            .any(|c| c == &format!("m{:x},10", RH850_U2B24E_MAILBOX_ADDR)),
+        "expected RH850 mailbox read: {seen_b:?}"
+    );
+    assert_eq!(
+        seen_b[seen_b.len() - 2],
+        format!("z0,{halt_addr:x},2"),
+        "expected z0 breakpoint removal immediately before D: {seen_b:?}"
+    );
+    assert_eq!(seen_b.last().map(String::as_str), Some("D"));
+
+    // Case C: Enforces configured --timeout-ms on stalled TCP read.
+    let listener_c = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_c = listener_c.local_addr().unwrap();
+    let srv_c = thread::spawn(move || {
+        let (_stream, _) = listener_c.accept().unwrap();
+        // Hold connection open without replying so client read times out.
+        thread::sleep(Duration::from_millis(400));
+    });
+    let cfg_c = parse_args(&svec(&[
+        "--target",
+        "rh850-g4mh-unknown-none-eabi",
+        "--runner",
+        "gdb",
+        "--gdb-target",
+        &addr_c.to_string(),
+        "--gdb-no-load",
+        "--timeout-ms",
+        "100",
+    ]))
+    .unwrap()
+    .unwrap();
+    let start = std::time::Instant::now();
+    let err_c =
+        extract_profile_gdb_with_bytes(&elf_len_path, &elf_len, &out_a, &cfg_c, &tc).unwrap_err();
+    let elapsed = start.elapsed();
+    srv_c.join().unwrap();
+    assert!(
+        elapsed < Duration::from_millis(350),
+        "expected timeout in ~100ms, took {elapsed:?}"
+    );
+    assert!(
+        err_c.contains(&addr_c.to_string()),
+        "expected remote target in timeout error: {err_c}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn parse_toml_string_literal_preserves_utf8() {
+    let (val, rest) = parse_toml_string_literal("\"café-🦀\" # comment").expect("utf8 literal");
+    assert_eq!(val, "café-🦀");
+    assert_eq!(rest, " # comment");
+}
+
+#[test]
+fn winidea_bridge_passes_workspace_bin_and_launch_args() {
+    assert!(WINIDEA_BRIDGE_PY.contains("sys.argv[12]"));
+    assert!(WINIDEA_BRIDGE_PY.contains("sys.argv[13]"));
+    assert!(WINIDEA_BRIDGE_PY.contains("sys.argv[14]"));
+    assert!(WINIDEA_BRIDGE_PY.contains("subprocess.Popen(cmd"));
+}

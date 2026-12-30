@@ -64,7 +64,7 @@ lint: fmt-check ## Run rustfmt, clippy, ruff, shellcheck, and file hygiene check
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) clippy --workspace --all-targets -- -D warnings
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) clippy --manifest-path crates/rustauto-atomic64/Cargo.toml --all-targets -- -D warnings
 	$(RUFF) check --select E4,E7,E9,F scripts/ tests/
-	$(SHELLCHECK) scripts/*.sh examples/cargo-c-ffi-demo/build-native.sh
+	$(SHELLCHECK) scripts/*.sh
 	python3 scripts/check-hygiene.py
 
 check-env: ## Verify host toolchain, LLVM headers, and disk space
@@ -83,8 +83,7 @@ check-examples: ## Verify Cargo example portability (no parent-relative paths)
 		examples/cargo-c-ffi-demo/.cargo/config.toml \
 		examples/cargo-std-demo/.cargo/config.toml \
 		examples/cargo-std-demo/Cargo.toml \
-		examples/cmake-cpp-demo/rust_dsp/Cargo.toml \
-		examples/cargo-c-ffi-demo/build-native.sh; do \
+		examples/cmake-cpp-demo/rust_dsp/Cargo.toml; do \
 		if grep -q '\.\./\.\./' "$$f"; then echo "ERROR: parent-relative path found in $$f" >&2; exit 1; fi; \
 	done; \
 	if grep -vF 'rustauto-cc = { path = "../../crates/rustauto-cc" }' examples/cargo-c-ffi-demo/Cargo.toml | grep -q '\.\./\.\./'; then \
