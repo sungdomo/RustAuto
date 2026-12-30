@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from typing import NoReturn
 
@@ -75,6 +76,39 @@ def resolve_tool(tool: str | Path, *, root: Path | None = None) -> str | None:
             return str(candidate)
         return None
     return shutil.which(raw)
+
+
+def find_tool(
+    override: str | Path | None,
+    default_path: str | Path,
+    name: str,
+    *,
+    root: Path | None = None,
+) -> str | None:
+    """Resolve an executable from an explicit override, a default path, or ``PATH``."""
+    if override:
+        return resolve_tool(override, root=root)
+    resolved_default = resolve_tool(default_path, root=root)
+    if resolved_default is not None:
+        return resolved_default
+    return resolve_tool(name, root=root)
+
+
+def run_checked(
+    cmd: Sequence[str | os.PathLike[str]],
+    *,
+    cwd: str | os.PathLike[str] | None = None,
+    allow_fail: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run a command capturing text output, raising ``RuntimeError`` on failure unless allowed."""
+    cmd_strs = [os.fspath(part) for part in cmd]
+    proc = subprocess.run(cmd_strs, cwd=cwd, text=True, capture_output=True)
+    if proc.returncode != 0 and not allow_fail:
+        raise RuntimeError(
+            f"Command failed ({proc.returncode}): {' '.join(cmd_strs)}\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    return proc
 
 
 def find_missing_tools(

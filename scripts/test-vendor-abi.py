@@ -12,20 +12,18 @@
 """
 
 import argparse
-import os
+from functools import partial
 import re
-import shutil
 import struct
-import subprocess
 import sys
 from pathlib import Path
 
+from cli_util import find_tool, run_checked
 from hil_common import (
     DSPR0_RANGE_VENDOR,
-    MAILBOX_ADDR,
-    WinIdeaSession,
     add_winidea_args,
     parse_elf32,
+    run_tc4d9_vendor_mailbox,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -51,22 +49,7 @@ TC_TEST_NAMES = (
 TC_EXPECTED = (20, 74, 28, 71, 80, 1, 1, 91, 150, 198)
 
 
-def find_tool(override: str | None, default_path: str, name: str) -> str | None:
-    if override:
-        return override if os.path.isfile(override) and os.access(override, os.X_OK) else None
-    if os.path.isfile(default_path) and os.access(default_path, os.X_OK):
-        return default_path
-    return shutil.which(name)
-
-
-def run(cmd: list[str], allow_fail: bool = False) -> subprocess.CompletedProcess:
-    proc = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True)
-    if proc.returncode != 0 and not allow_fail:
-        raise RuntimeError(
-            f"Command failed ({proc.returncode}): {' '.join(cmd)}\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-    return proc
+run = partial(run_checked, cwd=ROOT)
 
 
 def run_tricore_hil(
@@ -79,41 +62,21 @@ def run_tricore_hil(
     reboot_flash: bool,
     timeout_ms: int,
 ) -> tuple[int, int, int, list[int]]:
-    elf = parse_elf32(
+    raw = run_tc4d9_vendor_mailbox(
         elf_path,
-        check_ram=True,
-        dspr0_range=DSPR0_RANGE_VENDOR,
-        symbols=("_halt",),
-    )
-    halt_addr = elf.symbols["_halt"]
-
-    with WinIdeaSession(
         workspace=workspace,
         winidea=winidea,
         host=host,
         port=port,
         launch=launch,
-    ) as session:
-        session.halt_cpu0(reset=True)
-        session.write_segments(elf.segments)
-        session.zero_mailbox(64)
-        session.set_entry(elf.entry)
-
-        stopped = session.run_to_halt(halt_addr, timeout_ms, allow_fallback=False)
-        pc_post = session.read_register("PC")
-        if not stopped or pc_post != halt_addr:
-            raise RuntimeError(
-                f"Failed to stop at _halt=0x{halt_addr:08x} (stopped={stopped}, PC=0x{pc_post:08x})"
-            )
-
-        raw = session.read_memory(MAILBOX_ADDR, 64)
-        words = struct.unpack("<16I", raw)
-        magic, pass_mask, fail_mask = words[0], words[1], words[2]
-        values = list(words[3:13])
-
-        if reboot_flash:
-            session.reboot_flash()
-        return magic, pass_mask, fail_mask, values
+        reboot_flash=reboot_flash,
+        timeout_ms=timeout_ms,
+        strict_halt=True,
+    )
+    words = struct.unpack("<16I", raw)
+    magic, pass_mask, fail_mask = words[0], words[1], words[2]
+    values = list(words[3:13])
+    return magic, pass_mask, fail_mask, values
 
 
 def extract_asm_fn(asm: str, name: str) -> str:
