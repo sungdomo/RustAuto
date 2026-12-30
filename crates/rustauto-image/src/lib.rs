@@ -13,7 +13,7 @@ pub mod srec;
 use rustauto_elf::{EM_TRICORE, EM_V800, ET_EXEC, PT_LOAD, find_symbol_value_elf32, parse_elf32};
 
 pub use bin::{BinOptions, DEFAULT_MAX_BIN_BYTES, encode_bin};
-pub use crc::{Crc32Profile, CrcEndianness};
+pub use crc::{Crc16Profile, Crc32Profile, CrcEndianness, CrcProfile};
 pub use ihex::{DEFAULT_IHEX_WIDTH, DecodedIhex, IhexOptions, decode_ihex, encode_ihex};
 pub use srec::{
     DEFAULT_SREC_WIDTH, DecodedSrec, SrecOptions, SrecVariant, decode_srec, encode_srec,
@@ -187,7 +187,46 @@ pub struct CrcResult {
     pub checksum: u32,
 }
 
-/// Address-ordered, non-overlapping ECU flash image decoded from an ELF32 binary.
+/// Configuration for a single post-link CRC-32 or CRC-16 block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrcBlockConfig {
+    /// Address window `[start, end)` covered by the CRC calculation.
+    pub range: AddressRange,
+    /// Target address or ELF symbol where the checksum is written.
+    pub target: CrcTarget,
+    /// CRC-32 or CRC-16 profile (default: IEEE 802.3 CRC-32).
+    pub profile: CrcProfile,
+    /// Byte order of the stored checksum (default: little-endian).
+    pub endianness: CrcEndianness,
+    /// Fill byte substituted for any unpopulated gaps inside `range` (default: `0xFF`).
+    pub fill_byte: u8,
+}
+
+/// Result metadata produced when a CRC-32 or CRC-16 block is computed and written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrcBlockResult {
+    pub profile: CrcProfile,
+    pub endianness: CrcEndianness,
+    pub range: AddressRange,
+    pub target_addr: u32,
+    pub checksum: u32,
+}
+
+/// Named flash image paired with its input source label for overlap diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedImage {
+    pub source: String,
+    pub image: FlashImage,
+}
+
+/// Loaded ELF32 input buffer paired with its source label for symbol resolution.
+#[derive(Debug, Clone, Copy)]
+pub struct ElfSource<'a> {
+    pub source: &'a str,
+    pub bytes: &'a [u8],
+}
+
+/// Address-ordered, non-overlapping ECU flash image decoded from one or more inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlashImage {
     machine: u16,
@@ -270,6 +309,117 @@ impl FlashImage {
         })
     }
 
+    /// Construct a [`FlashImage`] by decoding Intel HEX text via [`decode_ihex`].
+    pub fn from_ihex(text: &str) -> Result<Self, String> {
+        let decoded = decode_ihex(text)?;
+        Ok(Self {
+            machine: 0,
+            entry: decoded.start_address.unwrap_or(0),
+            regions: decoded.regions,
+        })
+    }
+
+    /// Construct a [`FlashImage`] by decoding Motorola S-Record text via [`decode_srec`].
+    pub fn from_srec(text: &str) -> Result<Self, String> {
+        let decoded = decode_srec(text)?;
+        Ok(Self {
+            machine: 0,
+            entry: decoded.start_address.unwrap_or(0),
+            regions: decoded.regions,
+        })
+    }
+
+    /// Construct a [`FlashImage`] from raw binary bytes loaded at `base_addr`.
+    pub fn from_bin(base_addr: u32, bytes: &[u8]) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Err("raw binary input is empty".to_string());
+        }
+        let regions = merge_regions(vec![Region {
+            start: base_addr,
+            data: bytes.to_vec(),
+        }])?;
+        Ok(Self {
+            machine: 0,
+            entry: 0,
+            regions,
+        })
+    }
+
+    /// Merge one or more named [`FlashImage`] inputs into a single deterministic,
+    /// non-overlapping [`FlashImage`].
+    ///
+    /// Rejects conflicting byte ranges across any two inputs (naming both conflicting
+    /// sources and the overlapping address range) and rejects conflicting non-zero
+    /// ELF32 `e_machine` architectures.
+    pub fn merge_named(inputs: Vec<NamedImage>) -> Result<Self, String> {
+        if inputs.is_empty() {
+            return Err("at least one input image is required".to_string());
+        }
+
+        let mut machine: u16 = 0;
+        let mut machine_source: Option<String> = None;
+        let mut entry: Option<u32> = None;
+        let mut labeled_regions: Vec<(Region, String)> = Vec::new();
+
+        for input in inputs {
+            if input.image.machine != 0 {
+                if machine == 0 {
+                    machine = input.image.machine;
+                    machine_source = Some(input.source.clone());
+                } else if machine != input.image.machine {
+                    return Err(format!(
+                        "conflicting ELF32 architectures between '{}' (e_machine={machine}) and '{}' (e_machine={})",
+                        machine_source.as_deref().unwrap_or("<unknown>"),
+                        input.source,
+                        input.image.machine
+                    ));
+                }
+            }
+            if input.image.entry != 0 {
+                entry = Some(match entry {
+                    Some(prev) => prev.min(input.image.entry),
+                    None => input.image.entry,
+                });
+            }
+            for region in input.image.regions {
+                if !region.data.is_empty() {
+                    labeled_regions.push((region, input.source.clone()));
+                }
+            }
+        }
+
+        labeled_regions.sort_by(|(a, a_src), (b, b_src)| {
+            a.start
+                .cmp(&b.start)
+                .then_with(|| a.end().cmp(&b.end()))
+                .then_with(|| a_src.cmp(b_src))
+        });
+
+        for pair in labeled_regions.windows(2) {
+            let (prev, prev_src) = &pair[0];
+            let (cur, cur_src) = &pair[1];
+            let prev_end = prev.end();
+            let cur_start = u64::from(cur.start);
+            if cur_start < prev_end {
+                let overlap_end = prev_end.min(cur.end());
+                return Err(format!(
+                    "overlapping address range 0x{cur_start:08x}..0x{overlap_end:08x} between '{prev_src}' (0x{:08x}..0x{prev_end:08x}) and '{cur_src}' (0x{:08x}..0x{:08x})",
+                    prev.start,
+                    cur.start,
+                    cur.end()
+                ));
+            }
+        }
+
+        let raw_regions: Vec<Region> = labeled_regions.into_iter().map(|(r, _)| r).collect();
+        let regions = merge_regions(raw_regions)?;
+        Ok(Self {
+            machine,
+            entry: entry.unwrap_or(0),
+            regions,
+        })
+    }
+
     /// Construct a [`FlashImage`] directly from regions (used in tests and custom pipelines).
     pub fn from_regions(machine: u16, entry: u32, regions: Vec<Region>) -> Result<Self, String> {
         let merged = merge_regions(regions)?;
@@ -292,6 +442,7 @@ impl FlashImage {
         match self.machine {
             EM_TRICORE => "tricore".to_string(),
             EM_V800 => "rh850".to_string(),
+            0 => "generic".to_string(),
             other => format!("elf32({other})"),
         }
     }
@@ -489,76 +640,181 @@ impl FlashImage {
     /// Compute an application CRC-32 over `cfg.range` and write the 4-byte checksum
     /// at the configured address or ELF symbol.
     pub fn apply_crc32(&mut self, elf_bytes: &[u8], cfg: &CrcConfig) -> Result<CrcResult, String> {
-        let target_addr = match &cfg.target {
-            CrcTarget::Address(addr) => *addr,
-            CrcTarget::Symbol(sym) => {
-                find_symbol_value_elf32(elf_bytes, sym)?.ok_or_else(|| {
-                    format!("CRC target symbol '{sym}' not found in ELF32 symbol table")
-                })?
-            }
+        let block = CrcBlockConfig {
+            range: cfg.range,
+            target: cfg.target.clone(),
+            profile: CrcProfile::Crc32(cfg.profile),
+            endianness: cfg.endianness,
+            fill_byte: cfg.fill_byte,
         };
-
-        let target_end = u64::from(target_addr) + 4;
-        if target_end > 0x1_0000_0000 {
-            return Err(format!(
-                "CRC target address 0x{target_addr:08x} overflows 32-bit address space"
-            ));
-        }
-        let target_range = AddressRange::new(target_addr, target_end)?;
-        if cfg.range.overlaps(target_range) {
-            return Err(format!(
-                "CRC target 0x{target_addr:08x}..0x{target_end:08x} overlaps CRC input range 0x{:08x}..0x{:08x}",
-                cfg.range.start, cfg.range.end
-            ));
-        }
-
-        let fill_chunk = [cfg.fill_byte; 4096];
-        let feed_fill = |state: &mut u32, mut count: u64| {
-            while count > 0 {
-                let n = count.min(fill_chunk.len() as u64) as usize;
-                *state = cfg.profile.update(*state, &fill_chunk[..n]);
-                count -= n as u64;
-            }
-        };
-
-        let mut crc_state = cfg.profile.init();
-        let mut cursor = u64::from(cfg.range.start);
-        let win_end = cfg.range.end;
-        for region in &self.regions {
-            let r_start = u64::from(region.start);
-            let r_end = region.end();
-            if r_end <= cursor {
-                continue;
-            }
-            if r_start >= win_end {
-                break;
-            }
-            let lo = r_start.max(cursor);
-            let hi = r_end.min(win_end);
-            if lo > cursor {
-                feed_fill(&mut crc_state, lo - cursor);
-            }
-            let src_start = (lo - r_start) as usize;
-            let src_end = (hi - r_start) as usize;
-            crc_state = cfg
-                .profile
-                .update(crc_state, &region.data[src_start..src_end]);
-            cursor = hi;
-        }
-        if cursor < win_end {
-            feed_fill(&mut crc_state, win_end - cursor);
-        }
-        let checksum = cfg.profile.finalize(crc_state);
-        let encoded = cfg.endianness.to_bytes(checksum);
-        self.write_bytes(target_addr, &encoded)?;
-
+        let elf_sources = [ElfSource {
+            source: "<elf32>",
+            bytes: elf_bytes,
+        }];
+        let mut results = self.apply_crc_blocks(&elf_sources, &[block], None)?;
+        let res = results.remove(0);
         Ok(CrcResult {
             profile: cfg.profile,
-            endianness: cfg.endianness,
-            range: cfg.range,
-            target_addr,
-            checksum,
+            endianness: res.endianness,
+            range: res.range,
+            target_addr: res.target_addr,
+            checksum: res.checksum,
         })
+    }
+
+    /// Compute and write one or more CRC-32 or CRC-16 blocks in order.
+    ///
+    /// Resolves any symbol-based targets against `elf_sources` (rejecting missing or
+    /// ambiguous symbols across multiple ELF32 inputs) and validates every CRC target
+    /// against 32-bit overflow, its own input range, every other CRC target range,
+    /// and any active `output_window` before mutating the image.
+    pub fn apply_crc_blocks(
+        &mut self,
+        elf_sources: &[ElfSource<'_>],
+        blocks: &[CrcBlockConfig],
+        output_window: Option<AddressRange>,
+    ) -> Result<Vec<CrcBlockResult>, String> {
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut resolved_targets: Vec<(u32, AddressRange)> = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let target_addr = match &block.target {
+                CrcTarget::Address(addr) => *addr,
+                CrcTarget::Symbol(sym) => resolve_symbol_across_elfs(elf_sources, sym)?,
+            };
+
+            let width = block.profile.width_bytes() as u64;
+            let target_end = u64::from(target_addr) + width;
+            if target_end > 0x1_0000_0000 {
+                return Err(format!(
+                    "CRC target address 0x{target_addr:08x} ({width} bytes) overflows 32-bit address space"
+                ));
+            }
+            let target_range = AddressRange::new(target_addr, target_end)?;
+            if block.range.overlaps(target_range) {
+                return Err(format!(
+                    "CRC target 0x{target_addr:08x}..0x{target_end:08x} overlaps CRC input range 0x{:08x}..0x{:08x}",
+                    block.range.start, block.range.end
+                ));
+            }
+            if let Some(window) = output_window
+                && (u64::from(target_range.start) < u64::from(window.start)
+                    || target_range.end > window.end)
+            {
+                return Err(format!(
+                    "CRC target 0x{target_addr:08x}..0x{target_end:08x} falls outside output --range 0x{:08x}..0x{:08x}",
+                    window.start, window.end
+                ));
+            }
+            for &(_, prev_target) in &resolved_targets {
+                if prev_target.overlaps(target_range) {
+                    return Err(format!(
+                        "CRC target 0x{target_addr:08x}..0x{target_end:08x} overlaps another CRC target 0x{:08x}..0x{:08x}",
+                        prev_target.start, prev_target.end
+                    ));
+                }
+            }
+            resolved_targets.push((target_addr, target_range));
+        }
+
+        let mut results = Vec::with_capacity(blocks.len());
+        for (block, (target_addr, _)) in blocks.iter().zip(resolved_targets) {
+            let checksum = self.compute_crc_range(block.range, block.profile, block.fill_byte);
+            let encoded = block.profile.encode_checksum(checksum, block.endianness);
+            self.write_bytes(target_addr, &encoded)?;
+            results.push(CrcBlockResult {
+                profile: block.profile,
+                endianness: block.endianness,
+                range: block.range,
+                target_addr,
+                checksum,
+            });
+        }
+        Ok(results)
+    }
+
+    fn compute_crc_range(&self, range: AddressRange, profile: CrcProfile, fill_byte: u8) -> u32 {
+        let fill_chunk = [fill_byte; 4096];
+        match profile {
+            CrcProfile::Crc32(p32) => {
+                let mut state = p32.init();
+                let mut cursor = u64::from(range.start);
+                let win_end = range.end;
+                for region in &self.regions {
+                    let r_start = u64::from(region.start);
+                    let r_end = region.end();
+                    if r_end <= cursor {
+                        continue;
+                    }
+                    if r_start >= win_end {
+                        break;
+                    }
+                    let lo = r_start.max(cursor);
+                    let hi = r_end.min(win_end);
+                    if lo > cursor {
+                        let mut rem = lo - cursor;
+                        while rem > 0 {
+                            let n = rem.min(fill_chunk.len() as u64) as usize;
+                            state = p32.update(state, &fill_chunk[..n]);
+                            rem -= n as u64;
+                        }
+                    }
+                    let src_start = (lo - r_start) as usize;
+                    let src_end = (hi - r_start) as usize;
+                    state = p32.update(state, &region.data[src_start..src_end]);
+                    cursor = hi;
+                }
+                if cursor < win_end {
+                    let mut rem = win_end - cursor;
+                    while rem > 0 {
+                        let n = rem.min(fill_chunk.len() as u64) as usize;
+                        state = p32.update(state, &fill_chunk[..n]);
+                        rem -= n as u64;
+                    }
+                }
+                p32.finalize(state)
+            }
+            CrcProfile::Crc16(p16) => {
+                let mut state = p16.init();
+                let mut cursor = u64::from(range.start);
+                let win_end = range.end;
+                for region in &self.regions {
+                    let r_start = u64::from(region.start);
+                    let r_end = region.end();
+                    if r_end <= cursor {
+                        continue;
+                    }
+                    if r_start >= win_end {
+                        break;
+                    }
+                    let lo = r_start.max(cursor);
+                    let hi = r_end.min(win_end);
+                    if lo > cursor {
+                        let mut rem = lo - cursor;
+                        while rem > 0 {
+                            let n = rem.min(fill_chunk.len() as u64) as usize;
+                            state = p16.update(state, &fill_chunk[..n]);
+                            rem -= n as u64;
+                        }
+                    }
+                    let src_start = (lo - r_start) as usize;
+                    let src_end = (hi - r_start) as usize;
+                    state = p16.update(state, &region.data[src_start..src_end]);
+                    cursor = hi;
+                }
+                if cursor < win_end {
+                    let mut rem = win_end - cursor;
+                    while rem > 0 {
+                        let n = rem.min(fill_chunk.len() as u64) as usize;
+                        state = p16.update(state, &fill_chunk[..n]);
+                        rem -= n as u64;
+                    }
+                }
+                u32::from(p16.finalize(state))
+            }
+        }
     }
 
     /// Encode this image to Intel HEX (I32HEX).
@@ -574,6 +830,37 @@ impl FlashImage {
     /// Encode this image to raw binary (`.bin`).
     pub fn to_bin(&self, opts: &BinOptions) -> Result<Vec<u8>, String> {
         encode_bin(self, opts)
+    }
+}
+
+fn resolve_symbol_across_elfs(elf_sources: &[ElfSource<'_>], sym: &str) -> Result<u32, String> {
+    if elf_sources.is_empty() {
+        return Err(format!(
+            "CRC target symbol '{sym}' cannot be resolved because no ELF32 input was loaded"
+        ));
+    }
+    let mut matches: Vec<(&str, u32)> = Vec::new();
+    for elf in elf_sources {
+        if let Some(addr) = find_symbol_value_elf32(elf.bytes, sym)? {
+            matches.push((elf.source, addr));
+        }
+    }
+    match matches.as_slice() {
+        [] => Err(format!(
+            "CRC target symbol '{sym}' not found in ELF32 symbol table"
+        )),
+        [(_, addr)] => Ok(*addr),
+        _ => {
+            matches.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+            let details: Vec<String> = matches
+                .iter()
+                .map(|(src, addr)| format!("'{src}' (0x{addr:08x})"))
+                .collect();
+            Err(format!(
+                "CRC target symbol '{sym}' is ambiguous across multiple ELF32 inputs: {}",
+                details.join(", ")
+            ))
+        }
     }
 }
 
@@ -1073,5 +1360,240 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("exceeds limit:"), "{err}");
+    }
+
+    #[test]
+    fn merges_ihex_srec_elf_and_bin_deterministically_and_detects_overlaps() {
+        let boot_img = FlashImage::from_regions(
+            0,
+            0x8000_0000,
+            vec![Region {
+                start: 0x8000_0000,
+                data: vec![0xB0, 0x07, 0x10, 0xAD],
+            }],
+        )
+        .unwrap();
+        let boot_hex = boot_img.to_ihex(&IhexOptions::default()).unwrap();
+        let boot_decoded = FlashImage::from_ihex(&boot_hex).unwrap();
+
+        let app_elf_bytes = {
+            let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+            b.entry(0x8001_0000)
+                .add_phdr(ProgramHeaderSpec::load_bytes(0x8001_0000, &[0xA1; 16]));
+            b.add_text_section(".text", 0x8001_0000, SHF_ALLOC | SHF_EXECINSTR, &[0xA1; 16]);
+            b.build()
+        };
+        let app_img = FlashImage::from_elf32(&app_elf_bytes).unwrap();
+
+        let cal_img = FlashImage::from_bin(0x8002_0000, &[0xCA, 0x1B, 0x00, 0x01]).unwrap();
+
+        let extra_srec = FlashImage::from_regions(
+            0,
+            0,
+            vec![Region {
+                start: 0x8002_0100,
+                data: vec![0x55, 0xAA],
+            }],
+        )
+        .unwrap()
+        .to_srec(&SrecOptions::default())
+        .unwrap();
+        let extra_img = FlashImage::from_srec(&extra_srec).unwrap();
+
+        let merged_a = FlashImage::merge_named(vec![
+            NamedImage {
+                source: "boot.hex".to_string(),
+                image: boot_decoded.clone(),
+            },
+            NamedImage {
+                source: "app.elf".to_string(),
+                image: app_img.clone(),
+            },
+            NamedImage {
+                source: "cal.bin@0x80020000".to_string(),
+                image: cal_img.clone(),
+            },
+            NamedImage {
+                source: "extra.srec".to_string(),
+                image: extra_img.clone(),
+            },
+        ])
+        .unwrap();
+
+        let merged_b = FlashImage::merge_named(vec![
+            NamedImage {
+                source: "extra.srec".to_string(),
+                image: extra_img,
+            },
+            NamedImage {
+                source: "cal.bin@0x80020000".to_string(),
+                image: cal_img,
+            },
+            NamedImage {
+                source: "app.elf".to_string(),
+                image: app_img.clone(),
+            },
+            NamedImage {
+                source: "boot.hex".to_string(),
+                image: boot_decoded,
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(merged_a, merged_b);
+        assert_eq!(merged_a.arch_label(), "tricore");
+        assert_eq!(merged_a.entry(), 0x8000_0000);
+        assert_eq!(merged_a.regions().len(), 4);
+        assert_eq!(
+            merged_a.to_ihex(&IhexOptions::default()).unwrap(),
+            merged_b.to_ihex(&IhexOptions::default()).unwrap()
+        );
+        assert_eq!(
+            merged_a.to_srec(&SrecOptions::default()).unwrap(),
+            merged_b.to_srec(&SrecOptions::default()).unwrap()
+        );
+
+        // Overlap detection reports both conflicting sources and exact overlap range.
+        let overlapping_cal = FlashImage::from_bin(0x8001_0008, &[0xFF; 16]).unwrap();
+        let err = FlashImage::merge_named(vec![
+            NamedImage {
+                source: "app.elf".to_string(),
+                image: app_img,
+            },
+            NamedImage {
+                source: "cal.bin@0x80010008".to_string(),
+                image: overlapping_cal,
+            },
+        ])
+        .unwrap_err();
+        assert!(err.contains("0x80010008..0x80010010"), "{err}");
+        assert!(err.contains("app.elf"), "{err}");
+        assert!(err.contains("cal.bin@0x80010008"), "{err}");
+    }
+
+    #[test]
+    fn apply_crc_blocks_handles_crc32_crc16_ambiguity_and_target_collisions() {
+        let build_elf_with_sym = |addr: u32, sym_addr: u32| -> Vec<u8> {
+            let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+            b.entry(addr)
+                .add_phdr(ProgramHeaderSpec::load_bytes(addr, b"123456789"));
+            let idx = b.add_text_section(".text", addr, SHF_ALLOC | SHF_EXECINSTR, b"123456789");
+            b.add_symbol(SymbolSpec {
+                name: "__shared_crc".to_string(),
+                st_value: sym_addr,
+                st_size: 4,
+                st_info: (STB_GLOBAL << 4) | 1,
+                st_other: 0,
+                st_shndx: idx,
+            });
+            b.build()
+        };
+
+        let elf1 = build_elf_with_sym(0x8000_0000, 0x8000_0010);
+        let elf2 = build_elf_with_sym(0x8001_0000, 0x8001_0010);
+
+        let mut img = FlashImage::merge_named(vec![
+            NamedImage {
+                source: "boot.elf".to_string(),
+                image: FlashImage::from_elf32(&elf1).unwrap(),
+            },
+            NamedImage {
+                source: "app.elf".to_string(),
+                image: FlashImage::from_elf32(&elf2).unwrap(),
+            },
+        ])
+        .unwrap();
+
+        // Ambiguous symbol across two ELF inputs fails explicitly.
+        let ambig_err = img
+            .apply_crc_blocks(
+                &[
+                    ElfSource {
+                        source: "boot.elf",
+                        bytes: &elf1,
+                    },
+                    ElfSource {
+                        source: "app.elf",
+                        bytes: &elf2,
+                    },
+                ],
+                &[CrcBlockConfig {
+                    range: AddressRange::parse("0x80000000..0x80000009").unwrap(),
+                    target: CrcTarget::Symbol("__shared_crc".to_string()),
+                    profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                    endianness: CrcEndianness::Little,
+                    fill_byte: 0xFF,
+                }],
+                None,
+            )
+            .unwrap_err();
+        assert!(ambig_err.contains("ambiguous"), "{ambig_err}");
+        assert!(ambig_err.contains("boot.elf"), "{ambig_err}");
+        assert!(ambig_err.contains("app.elf"), "{ambig_err}");
+
+        // Overlapping CRC target ranges fail before mutating the image.
+        let overlap_err = img
+            .apply_crc_blocks(
+                &[],
+                &[
+                    CrcBlockConfig {
+                        range: AddressRange::parse("0x80000000..0x80000009").unwrap(),
+                        target: CrcTarget::Address(0x8000_0020),
+                        profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                        endianness: CrcEndianness::Little,
+                        fill_byte: 0xFF,
+                    },
+                    CrcBlockConfig {
+                        range: AddressRange::parse("0x80010000..0x80010009").unwrap(),
+                        target: CrcTarget::Address(0x8000_0022),
+                        profile: CrcProfile::Crc16(Crc16Profile::Ccitt),
+                        endianness: CrcEndianness::Big,
+                        fill_byte: 0xFF,
+                    },
+                ],
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            overlap_err.contains("overlaps another CRC target"),
+            "{overlap_err}"
+        );
+
+        // Valid CRC-32 + CRC-16 blocks in one pass.
+        let results = img
+            .apply_crc_blocks(
+                &[],
+                &[
+                    CrcBlockConfig {
+                        range: AddressRange::parse("0x80000000..0x80000009").unwrap(),
+                        target: CrcTarget::Address(0x8000_0020),
+                        profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                        endianness: CrcEndianness::Little,
+                        fill_byte: 0xFF,
+                    },
+                    CrcBlockConfig {
+                        range: AddressRange::parse("0x80010000..0x80010009").unwrap(),
+                        target: CrcTarget::Address(0x8001_0020),
+                        profile: CrcProfile::Crc16(Crc16Profile::Ccitt),
+                        endianness: CrcEndianness::Big,
+                        fill_byte: 0xFF,
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].checksum, 0xCBF4_3926);
+        assert_eq!(results[1].checksum, 0x29B1);
+        assert_eq!(
+            img.read_range(AddressRange::parse("0x80000020..0x80000024").unwrap(), 0)
+                .unwrap(),
+            0xCBF4_3926u32.to_le_bytes()
+        );
+        assert_eq!(
+            img.read_range(AddressRange::parse("0x80010020..0x80010022").unwrap(), 0)
+                .unwrap(),
+            0x29B1u16.to_be_bytes()
+        );
     }
 }
