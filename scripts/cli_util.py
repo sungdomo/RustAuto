@@ -8,14 +8,24 @@ actionable recovery hints instead of raw Python tracebacks.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import NoReturn
+from typing import Literal, NoReturn, overload
+
+
+SAFETY_ENV_VARS: tuple[str, ...] = (
+    "RUSTAUTO_SAFETY_PROFILE",
+    "RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS",
+    "RUSTAUTO_ACK_HOST_ONLY_TARGET",
+    "RUSTAUTO_AUDIT_MANIFEST",
+    "RUSTAUTO_AUDIT_CACHE",
+)
 
 
 def default_jobs(cap: int = 8) -> int:
@@ -154,3 +164,327 @@ def resolve_dwarfdump(env_var: str = "LLVM_DWARFDUMP") -> str:
     if shutil.which("llvm-dwarfdump-22") is not None:
         return "llvm-dwarfdump-22"
     return "llvm-dwarfdump"
+
+
+@overload
+def find_rustc(
+    root_dir: Path,
+    prefix: Path | None = None,
+    *,
+    prefer_stage1: bool = False,
+    required: Literal[True] = True,
+) -> Path: ...
+
+
+@overload
+def find_rustc(
+    root_dir: Path,
+    prefix: Path | None = None,
+    *,
+    prefer_stage1: bool = False,
+    required: Literal[False],
+) -> Path | None: ...
+
+
+@overload
+def find_rustc(
+    root_dir: Path,
+    prefix: Path | None = None,
+    *,
+    prefer_stage1: bool = False,
+    required: bool = True,
+) -> Path | None: ...
+
+
+def find_rustc(
+    root_dir: Path,
+    prefix: Path | None = None,
+    *,
+    prefer_stage1: bool = False,
+    required: bool = True,
+) -> Path | None:
+    """Locate the RustAuto cross-compiling ``rustc`` binary.
+
+    Checks ``prefix/bin/rustc`` first when ``prefix`` is provided, then
+    ``build/toolchain/bin/rustc`` and the stage-1 compiler (or stage-1 first
+    when ``prefer_stage1=True``).
+    """
+    candidates: list[Path] = []
+    if prefix is not None:
+        candidates.append(prefix / "bin" / "rustc")
+    toolchain_bin = root_dir / "build" / "toolchain" / "bin" / "rustc"
+    stage1_bin = (
+        root_dir
+        / "upstream"
+        / "rust"
+        / "build"
+        / "x86_64-unknown-linux-gnu"
+        / "stage1"
+        / "bin"
+        / "rustc"
+    )
+    if prefer_stage1:
+        candidates.extend([stage1_bin, toolchain_bin])
+    else:
+        candidates.extend([toolchain_bin, stage1_bin])
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    if required:
+        raise RuntimeError(f"Could not locate RustAuto rustc (checked: {candidates})")
+    return None
+
+
+def find_host_rustc(
+    *,
+    purpose: str = "",
+    error_message: str | None = None,
+) -> str:
+    """Locate the host ``rustc`` executable via ``RUSTC``, ``PATH``, or ``~/.cargo/bin/rustc``."""
+    env_rustc = os.environ.get("RUSTC")
+    if env_rustc and shutil.which(env_rustc):
+        return env_rustc
+    found = shutil.which("rustc")
+    if found:
+        return found
+    alt = Path.home() / ".cargo" / "bin" / "rustc"
+    if alt.is_file():
+        return str(alt)
+    if error_message is not None:
+        raise RuntimeError(error_message)
+    suffix = f" {purpose}" if purpose else ""
+    raise RuntimeError(f"Could not locate host rustc{suffix}.")
+
+
+@overload
+def find_sysroot(
+    root_dir: Path,
+    target: str,
+    prefix: Path | None = None,
+    *,
+    extra_rlibs: Sequence[str] = (),
+    require_alloc: bool = False,
+    prefer_build_sysroot: bool = False,
+    required: Literal[True] = True,
+) -> Path: ...
+
+
+@overload
+def find_sysroot(
+    root_dir: Path,
+    target: str,
+    prefix: Path | None = None,
+    *,
+    extra_rlibs: Sequence[str] = (),
+    require_alloc: bool = False,
+    prefer_build_sysroot: bool = False,
+    required: Literal[False],
+) -> Path | None: ...
+
+
+@overload
+def find_sysroot(
+    root_dir: Path,
+    target: str,
+    prefix: Path | None = None,
+    *,
+    extra_rlibs: Sequence[str] = (),
+    require_alloc: bool = False,
+    prefer_build_sysroot: bool = False,
+    required: bool = True,
+) -> Path | None: ...
+
+
+def find_sysroot(
+    root_dir: Path,
+    target: str,
+    prefix: Path | None = None,
+    *,
+    extra_rlibs: Sequence[str] = (),
+    require_alloc: bool = False,
+    prefer_build_sysroot: bool = False,
+    required: bool = True,
+) -> Path | None:
+    """Locate the compiled RustAuto sysroot ``lib/`` directory for ``target``.
+
+    Verifies that ``libcore.rlib``, ``libcompiler_builtins.rlib``, and any
+    requested extra rlibs (such as ``liballoc.rlib``) exist in the candidate
+    directory.
+    """
+    candidates: list[Path] = []
+    if prefix is not None:
+        candidates.append(prefix / "lib" / "rustlib" / target / "lib")
+    toolchain_sys = root_dir / "build" / "toolchain" / "lib" / "rustlib" / target / "lib"
+    build_sys = root_dir / "build" / "sysroot" / target
+    if prefer_build_sysroot:
+        candidates.extend([build_sys, toolchain_sys])
+    else:
+        candidates.extend([toolchain_sys, build_sys])
+
+    req_rlibs: list[str] = ["libcore.rlib", "libcompiler_builtins.rlib"]
+    if require_alloc and "liballoc.rlib" not in req_rlibs:
+        req_rlibs.append("liballoc.rlib")
+    for rlib in extra_rlibs:
+        if rlib not in req_rlibs:
+            req_rlibs.append(rlib)
+
+    for cand in candidates:
+        if all((cand / rlib).is_file() for rlib in req_rlibs):
+            return cand
+    if required:
+        label = "core/alloc sysroot" if "liballoc.rlib" in req_rlibs else "sysroot"
+        raise RuntimeError(f"Could not locate {label} for {target} (checked: {candidates})")
+    return None
+
+
+@overload
+def find_binary(
+    name: str,
+    *,
+    candidates: Sequence[str | Path] = (),
+    env_var: str | None = None,
+    path_names: Sequence[str] | None = None,
+    post_path_candidates: Sequence[str | Path] = (),
+    env_requires_which: bool = False,
+    check_cargo_bin: bool = False,
+    required: Literal[True] = True,
+    error_message: str | None = None,
+) -> Path: ...
+
+
+@overload
+def find_binary(
+    name: str,
+    *,
+    candidates: Sequence[str | Path] = (),
+    env_var: str | None = None,
+    path_names: Sequence[str] | None = None,
+    post_path_candidates: Sequence[str | Path] = (),
+    env_requires_which: bool = False,
+    check_cargo_bin: bool = False,
+    required: Literal[False],
+    error_message: str | None = None,
+) -> Path | None: ...
+
+
+@overload
+def find_binary(
+    name: str,
+    *,
+    candidates: Sequence[str | Path] = (),
+    env_var: str | None = None,
+    path_names: Sequence[str] | None = None,
+    post_path_candidates: Sequence[str | Path] = (),
+    env_requires_which: bool = False,
+    check_cargo_bin: bool = False,
+    required: bool = True,
+    error_message: str | None = None,
+) -> Path | None: ...
+
+
+def find_binary(
+    name: str,
+    *,
+    candidates: Sequence[str | Path] = (),
+    env_var: str | None = None,
+    path_names: Sequence[str] | None = None,
+    post_path_candidates: Sequence[str | Path] = (),
+    env_requires_which: bool = False,
+    check_cargo_bin: bool = False,
+    required: bool = True,
+    error_message: str | None = None,
+) -> Path | None:
+    """Locate an executable checking optional env override, explicit paths, and ``PATH``."""
+    if env_var:
+        env_val = os.environ.get(env_var)
+        if env_val:
+            if env_requires_which:
+                if shutil.which(env_val):
+                    return Path(env_val)
+            else:
+                env_path = Path(env_val)
+                if env_path.is_file():
+                    return env_path
+
+    for cand in candidates:
+        p = Path(cand)
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+
+    lookup_names = (name,) if path_names is None else tuple(path_names)
+    for lookup in lookup_names:
+        found = shutil.which(lookup)
+        if found:
+            return Path(found)
+
+    for cand in post_path_candidates:
+        p = Path(cand)
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+
+    if check_cargo_bin:
+        cargo_name = lookup_names[0] if lookup_names else name
+        alt = Path.home() / ".cargo" / "bin" / cargo_name
+        if alt.is_file():
+            return alt
+
+    if required:
+        raise RuntimeError(error_message or f"Could not locate {name}")
+    return None
+
+
+def run_captured(
+    cmd: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: str | Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``cmd`` capturing UTF-8 text stdout/stderr without raising on non-zero exit."""
+    return subprocess.run(
+        list(cmd),
+        env=env,
+        cwd=cwd,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def verify_dwarf(
+    dwarfdump: str,
+    elf_path: str | Path,
+    *,
+    max_output_chars: int = 300,
+) -> str | None:
+    """Run ``llvm-dwarfdump --verify`` on ``elf_path``; return error string or ``None``."""
+    proc = run_captured([dwarfdump, "--verify", str(elf_path)])
+    if proc.returncode != 0:
+        detail = (proc.stdout + proc.stderr).strip()[:max_output_chars]
+        return f"llvm-dwarfdump --verify failed: {detail}"
+    return None
+
+
+def sha256_file(path: str | Path, *, chunk_size: int = 1 << 20) -> str:
+    """Compute the lowercase hex SHA-256 digest of ``path`` using 1 MiB streaming reads."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def clean_safety_env(
+    extra: Mapping[str, str] | None = None,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a copy of the environment with all canonical ``RUSTAUTO_*`` safety vars scrubbed."""
+    env = dict(os.environ if base_env is None else base_env)
+    for key in SAFETY_ENV_VARS:
+        env.pop(key, None)
+    if extra:
+        env.update(extra)
+    return env

@@ -16,24 +16,13 @@ import argparse
 from dataclasses import asdict, dataclass
 import importlib.util
 import json
-import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
-
-_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
-
-from rustauto_tools.toolchain import (  # noqa: E402
-    find_sysroot as _ra_find_sysroot,
-    verify_dwarf as _ra_verify_dwarf,
-)
 
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -79,44 +68,6 @@ def _load_cdiff():
     return mod
 
 
-def _find_bin(name: str, env_key: str | None = None) -> Path:
-    if env_key and os.environ.get(env_key):
-        p = Path(os.environ[env_key])
-        if p.is_file():
-            return p
-    for base in (
-        ROOT_DIR / "build" / "toolchain" / "bin",
-        ROOT_DIR / "build" / "llvm-rustc" / "bin",
-    ):
-        cand = base / name
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-    found = shutil.which(name)
-    if found:
-        return Path(found)
-    raise RuntimeError(f"Could not locate {name}")
-
-
-def _find_host_tool(env_key: str, fallbacks: tuple[str, ...]) -> str:
-    env_val = os.environ.get(env_key)
-    if env_val and shutil.which(env_val):
-        return env_val
-    for name in fallbacks:
-        found = shutil.which(name)
-        if found:
-            return found
-    alt = Path.home() / ".cargo" / "bin" / fallbacks[0]
-    if alt.is_file():
-        return str(alt)
-    raise RuntimeError(f"Could not locate host tool ({', '.join(fallbacks)})")
-
-
-def _find_sysroot(target: str) -> Path:
-    return _ra_find_sysroot(ROOT_DIR, target)
-
-def _verify_dwarf(dwarfdump: str, elf_path: Path) -> str | None:
-    return _ra_verify_dwarf(dwarfdump, elf_path)
-
 def _run_self_test() -> int:
     assert build_opt_matrix(["0", "2", "z"]) == [
         ("0", "0"),
@@ -147,10 +98,41 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --opt-levels must be non-empty", file=sys.stderr)
         return 2
 
-    rustc_target = _find_bin("rustc")
-    clang_target = _find_bin("clang", "CLANG_CC")
-    host_cc = _find_host_tool("HOST_CC", ("clang", "cc", "gcc"))
-    host_rustc = _find_host_tool("RUSTC", ("rustc",))
+    rustc_target = cli_util.find_binary(
+        "rustc",
+        candidates=[
+            ROOT_DIR / "build" / "toolchain" / "bin" / "rustc",
+            ROOT_DIR / "build" / "llvm-rustc" / "bin" / "rustc",
+        ],
+    )
+    clang_target = cli_util.find_binary(
+        "clang",
+        env_var="CLANG_CC",
+        candidates=[
+            ROOT_DIR / "build" / "toolchain" / "bin" / "clang",
+            ROOT_DIR / "build" / "llvm-rustc" / "bin" / "clang",
+        ],
+    )
+    host_cc = str(
+        cli_util.find_binary(
+            "clang",
+            env_var="HOST_CC",
+            path_names=("clang", "cc", "gcc"),
+            env_requires_which=True,
+            check_cargo_bin=True,
+            error_message="Could not locate host tool (clang, cc, gcc)",
+        )
+    )
+    host_rustc = str(
+        cli_util.find_binary(
+            "rustc",
+            env_var="RUSTC",
+            path_names=("rustc",),
+            env_requires_which=True,
+            check_cargo_bin=True,
+            error_message="Could not locate host tool (rustc)",
+        )
+    )
     dwarfdump = cli_util.resolve_dwarfdump()
     cli_util.require_tools(
         [
@@ -175,10 +157,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     sysroots = {
-        TC162_TARGET: _find_sysroot(TC162_TARGET),
-        TC18_TARGET: _find_sysroot(TC18_TARGET),
-        RH850_TARGET: _find_sysroot(RH850_TARGET),
-        RH850_CCRH_TARGET: _find_sysroot(RH850_CCRH_TARGET),
+        TC162_TARGET: cli_util.find_sysroot(ROOT_DIR, TC162_TARGET),
+        TC18_TARGET: cli_util.find_sysroot(ROOT_DIR, TC18_TARGET),
+        RH850_TARGET: cli_util.find_sysroot(ROOT_DIR, RH850_TARGET),
+        RH850_CCRH_TARGET: cli_util.find_sysroot(ROOT_DIR, RH850_CCRH_TARGET),
     }
     cdiff = _load_cdiff()
     results: list[CaseResult] = []
@@ -324,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             if elf is None:
                 continue
-            derr = _verify_dwarf(dwarfdump, elf)
+            derr = cli_util.verify_dwarf(dwarfdump, elf)
             if derr:
                 results.append(CaseResult(cid, TC162_TARGET, f"O{c_opt}", f"O{r_opt}", False, derr))
                 continue
@@ -379,7 +361,7 @@ def main(argv: list[str] | None = None) -> int:
             if elf is None:
                 continue
             ef = read_elf32_flags(str(elf))
-            derr = _verify_dwarf(dwarfdump, elf)
+            derr = cli_util.verify_dwarf(dwarfdump, elf)
             ok = ef == want_ef and derr is None
             detail = f"e_flags=0x{ef:x}" + (f" {derr}" if derr else " dwarf=ok")
             if ok and r_tgt in (RH850_TARGET, RH850_CCRH_TARGET):

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,6 +24,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import cli_util  # noqa: E402
 from elf32_util import find_symbol, read_elf32_section_headers  # noqa: E402
 
 QEMU_NOSTD_SRC = """#![no_std]
@@ -69,17 +69,6 @@ pub extern "C" fn check_bounds(x: i32, lo: i32, hi: i32) -> bool {
 """
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while True:
-            chunk = f.read(1 << 20)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def _timestamp_utc(epoch: int | None) -> str:
     if epoch is not None:
         return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime(
@@ -103,41 +92,10 @@ def _collect_binaries(prefix: Path) -> list[dict[str, str]]:
             entries.append(
                 {
                     "name": item.name,
-                    "sha256": _sha256_file(item),
+                    "sha256": cli_util.sha256_file(item),
                 }
             )
     return entries
-
-
-def _run(
-    cmd: list[str],
-    *,
-    env: dict[str, str] | None = None,
-    cwd: Path | None = None,
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd,
-        env=env,
-        cwd=cwd,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-
-
-def _clean_safety_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    for key in (
-        "RUSTAUTO_SAFETY_PROFILE",
-        "RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS",
-        "RUSTAUTO_ACK_HOST_ONLY_TARGET",
-        "RUSTAUTO_AUDIT_MANIFEST",
-        "RUSTAUTO_AUDIT_CACHE",
-    ):
-        env.pop(key, None)
-    if extra:
-        env.update(extra)
-    return env
 
 
 def _gate_self_test(prefix: Path, skip_compile: bool) -> dict:
@@ -152,7 +110,7 @@ def _gate_self_test(prefix: Path, skip_compile: bool) -> dict:
     cmd = [str(self_test_bin), "--prefix", str(prefix), "--json"]
     if skip_compile:
         cmd.append("--skip-compile-check")
-    proc = _run(cmd)
+    proc = cli_util.run_captured(cmd)
     parsed_verdict = None
     try:
         doc = json.loads(proc.stdout)
@@ -194,7 +152,7 @@ def _gate_safety_check(prefix: Path, target: str) -> dict:
         # (and avoids multicall-binary basename checks on coreutils `true`).
         mock_rustc = tmp / "rustc"
         _write_exec(mock_rustc, f"#!{sys.executable}\nimport sys\nsys.exit(0)\n")
-        pos_env = _clean_safety_env(
+        pos_env = cli_util.clean_safety_env(
             {
                 "RUSTAUTO_SAFETY_PROFILE": "release",
                 "RUSTAUTO_AUDIT_MANIFEST": str(manifest_path),
@@ -222,7 +180,7 @@ def _gate_safety_check(prefix: Path, target: str) -> dict:
             str(dummy_rs),
         ]
 
-        pos = _run(pos_cmd, env=pos_env)
+        pos = cli_util.run_captured(pos_cmd, env=pos_env)
         if pos.returncode != 0 or not manifest_path.is_file():
             return {
                 "id": "QKIT-SAFETY-CHECK",
@@ -244,7 +202,7 @@ def _gate_safety_check(prefix: Path, target: str) -> dict:
                 "detail": f"invalid audit manifest JSON: {exc}",
             }
 
-        neg_unwind = _run(
+        neg_unwind = cli_util.run_captured(
             [
                 str(sc_bin),
                 str(mock_rustc),
@@ -262,7 +220,7 @@ def _gate_safety_check(prefix: Path, target: str) -> dict:
                 "emit-stack-sizes",
                 str(dummy_rs),
             ],
-            env=_clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         )
         if neg_unwind.returncode == 0:
             return {
@@ -272,7 +230,7 @@ def _gate_safety_check(prefix: Path, target: str) -> dict:
                 "detail": "negative check failed: -C panic=unwind was accepted",
             }
 
-        neg_overflow = _run(
+        neg_overflow = cli_util.run_captured(
             [
                 str(sc_bin),
                 str(mock_rustc),
@@ -288,7 +246,7 @@ def _gate_safety_check(prefix: Path, target: str) -> dict:
                 "emit-stack-sizes",
                 str(dummy_rs),
             ],
-            env=_clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         )
         if neg_overflow.returncode == 0:
             return {
@@ -361,7 +319,7 @@ def _gate_repro_compile(
                     "-o",
                     str(out),
                 ]
-                proc = _run(cmd, cwd=work)
+                proc = cli_util.run_captured(cmd, cwd=work)
                 if proc.returncode != 0 or not out.is_file():
                     return {
                         "id": "QKIT-REPRO-COMPILE",
@@ -380,7 +338,7 @@ def _gate_repro_compile(
                         "status": "FAIL",
                         "detail": f"-O{opt} ({run_idx}) output missing .stack_sizes section",
                     }
-                hashes.append(_sha256_file(out))
+                hashes.append(cli_util.sha256_file(out))
 
             if hashes[0] != hashes[1]:
                 return {
@@ -394,7 +352,7 @@ def _gate_repro_compile(
         bad_src = base / "bad.rs"
         bad_out = base / "bad.o"
         bad_src.write_text("#![no_std]\npub fn broken( {\n", encoding="utf-8")
-        bad_proc = _run(
+        bad_proc = cli_util.run_captured(
             [
                 str(rustc),
                 "--target",
@@ -558,7 +516,7 @@ def _gate_qemu_tricore(prefix: Path) -> dict:
                     "detail": "missing tricore_start_qemu.o or llvm-mc to assemble start_qemu.s",
                 }
             start_obj = work / "tricore_start_qemu.o"
-            asm_proc = _run(
+            asm_proc = cli_util.run_captured(
                 [
                     llvm_mc,
                     "-triple=tricore-unknown-none-eabi",
@@ -585,7 +543,7 @@ def _gate_qemu_tricore(prefix: Path) -> dict:
         elf = work / "qkit_qemu.elf"
         log_path = work / "qemu.log"
         src.write_text(QEMU_NOSTD_SRC, encoding="utf-8")
-        comp = _run(
+        comp = cli_util.run_captured(
             [
                 str(rustc),
                 "--target",

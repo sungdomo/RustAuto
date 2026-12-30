@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 import json
-import os
 from pathlib import Path
 import shutil
 import struct
@@ -22,16 +21,10 @@ import tempfile
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
 
-_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
-
-from rustauto_tools.toolchain import (  # noqa: E402
-    find_rustc as _ra_find_rustc,
-)
-
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+
+import cli_util  # noqa: E402
 
 DEFAULT_TC18_TARGET = "tricore-tc18-unknown-none-eabi"
 DEFAULT_RH850_TARGET = "rh850-g4mh-unknown-none-eabi"
@@ -48,44 +41,17 @@ class CaseResult:
     detail: str
 
 
-def _find_host_bin(name: str, prefix: Path | None) -> Path | None:
-    candidates: list[Path] = []
-    if prefix is not None:
-        candidates.append(prefix / "bin" / name)
-    candidates.append(ROOT_DIR / "target" / "release" / name)
-    candidates.append(ROOT_DIR / "target" / "debug" / name)
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-    found = shutil.which(name)
-    return Path(found) if found else None
-
-
-def _find_rustc(prefix: Path | None) -> Path | None:
-    return _ra_find_rustc(ROOT_DIR, prefix, prefer_stage1=True, required=False)
-
-def _find_sysroot_dir(target: str, prefix: Path | None) -> Path | None:
-    candidates: list[Path] = []
-    if prefix is not None:
-        candidates.append(prefix / "lib" / "rustlib" / target / "lib")
-    candidates.append(ROOT_DIR / "build" / "sysroot" / target)
-    candidates.append(
-        ROOT_DIR / "build" / "toolchain" / "lib" / "rustlib" / target / "lib"
-    )
-    for cand in candidates:
-        if (cand / "libcore.rlib").is_file() and (
-            cand / "libcompiler_builtins.rlib"
-        ).is_file():
-            return cand
-    return None
-
-
 def _ensure_host_bins(prefix: Path | None) -> dict[str, Path]:
     names = ("rustauto-safety-check", "rustauto-stack-analyzer", "cargo-rustauto-cov")
     resolved: dict[str, Path] = {}
     missing: list[str] = []
     for name in names:
-        p = _find_host_bin(name, prefix)
+        candidates: list[Path] = []
+        if prefix is not None:
+            candidates.append(prefix / "bin" / name)
+        candidates.append(ROOT_DIR / "target" / "release" / name)
+        candidates.append(ROOT_DIR / "target" / "debug" / name)
+        p = cli_util.find_binary(name, candidates=candidates, required=False)
         if p is not None:
             resolved[name] = p
         else:
@@ -110,7 +76,14 @@ def _ensure_host_bins(prefix: Path | None) -> dict[str, Path]:
             ]
             subprocess.run(cmd, cwd=ROOT_DIR, check=True)
             for name in list(missing):
-                p = _find_host_bin(name, None)
+                p = cli_util.find_binary(
+                    name,
+                    candidates=[
+                        ROOT_DIR / "target" / "release" / name,
+                        ROOT_DIR / "target" / "debug" / name,
+                    ],
+                    required=False,
+                )
                 if p is not None:
                     resolved[name] = p
                     missing.remove(name)
@@ -120,37 +93,6 @@ def _ensure_host_bins(prefix: Path | None) -> dict[str, Path]:
             f"Missing required host qualification binaries: {', '.join(missing)}"
         )
     return resolved
-
-
-def _run(
-    cmd: list[str],
-    *,
-    env: dict[str, str] | None = None,
-    cwd: Path | None = None,
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd,
-        env=env,
-        cwd=cwd,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-
-
-def _base_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    for key in (
-        "RUSTAUTO_SAFETY_PROFILE",
-        "RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS",
-        "RUSTAUTO_ACK_HOST_ONLY_TARGET",
-        "RUSTAUTO_AUDIT_MANIFEST",
-        "RUSTAUTO_AUDIT_CACHE",
-    ):
-        env.pop(key, None)
-    if extra:
-        env.update(extra)
-    return env
 
 
 def _expect_fail(
@@ -164,7 +106,7 @@ def _expect_fail(
     forbid_output: Path | None = None,
     forbid_substr: str | None = None,
 ) -> CaseResult:
-    proc = _run(cmd, env=env, cwd=cwd)
+    proc = cli_util.run_captured(cmd, env=env, cwd=cwd)
     combined = (proc.stderr + "\n" + proc.stdout).strip()
     if proc.returncode == 0:
         return CaseResult(
@@ -277,7 +219,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "emit-stack-sizes",
                 str(dummy_rs),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-02",
@@ -296,7 +238,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "emit-stack-sizes",
                 str(dummy_rs),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-03",
@@ -316,7 +258,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "emit-stack-sizes",
                 str(dummy_rs),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-04",
@@ -335,7 +277,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "--remap-path-prefix=/a=/src",
                 str(dummy_rs),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-05A",
@@ -356,7 +298,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "emit-stack-sizes",
                 str(dummy_rs),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-05B",
@@ -373,7 +315,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "-c",
                 str(dummy_c),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-05C",
@@ -390,7 +332,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "-c",
                 str(dummy_c),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-06A",
@@ -409,7 +351,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "-c",
                 str(dummy_cpp),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-06B",
@@ -428,7 +370,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "-c",
                 str(dummy_cpp),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-07",
@@ -449,7 +391,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "emit-stack-sizes",
                 str(dummy_rs),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-08",
@@ -472,7 +414,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "stack-protector=bogus",
                 str(dummy_rs),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SA-01",
@@ -533,7 +475,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "emit-stack-sizes",
                 str(dummy_rs),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-10",
@@ -558,7 +500,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "emit-stack-sizes",
                 str(dummy_rs),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-11",
@@ -583,28 +525,28 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "emit-stack-sizes",
                 str(dummy_rs),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-12",
             "safety-check",
             "Expand rustc @response-file and reject hidden -C panic=unwind",
             [safety, "rustc", f"@{rsp_unwind}"],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-13",
             "safety-check",
             "Reject cyclic @response-file references",
             [safety, "rustc", f"@{rsp_cyc_a}"],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-14",
             "safety-check",
             "Expand clang++ @response-file and reject hidden -O3 / -fexceptions",
             [safety, "clang++", f"@{rsp_clang}"],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-15",
@@ -622,7 +564,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "opt-level=0",
                 str(dummy_rs),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "release"}),
         ),
         _expect_fail(
             "NEG-SC-16",
@@ -640,7 +582,7 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
                 "opt-level=2",
                 str(dummy_rs),
             ],
-            env=_base_env({"RUSTAUTO_SAFETY_PROFILE": "bogus"}),
+            env=cli_util.clean_safety_env({"RUSTAUTO_SAFETY_PROFILE": "bogus"}),
         ),
         _expect_fail(
             "NEG-SA-03",
@@ -705,26 +647,21 @@ def run_host_cases(bins: dict[str, Path], tmp: Path) -> list[CaseResult]:
     return results
 
 
-def _find_llvm_tool(name: str, prefix: Path | None) -> Path | None:
-    candidates: list[Path] = []
-    if prefix is not None:
-        candidates.append(prefix / "bin" / name)
-    candidates.append(ROOT_DIR / "build" / "toolchain" / "bin" / name)
-    candidates.append(ROOT_DIR / "build" / "llvm-rustc" / "bin" / name)
-    for c in candidates:
-        if c.is_file() and os.access(c, os.X_OK):
-            return c
-    found = shutil.which(name)
-    return Path(found) if found else None
-
-
 def _run_adv_stack_and_mcdc(
     bins: dict[str, Path], prefix: Path | None, tmp: Path
 ) -> list[CaseResult]:
-    clang = _find_llvm_tool("clang", prefix)
-    llvm_mc = _find_llvm_tool("llvm-mc", prefix)
-    lld = _find_llvm_tool("lld", prefix)
-    llvm_nm = _find_llvm_tool("llvm-nm", prefix)
+    def _llvm_candidates(tool_name: str) -> list[Path]:
+        cands: list[Path] = []
+        if prefix is not None:
+            cands.append(prefix / "bin" / tool_name)
+        cands.append(ROOT_DIR / "build" / "toolchain" / "bin" / tool_name)
+        cands.append(ROOT_DIR / "build" / "llvm-rustc" / "bin" / tool_name)
+        return cands
+
+    clang = cli_util.find_binary("clang", candidates=_llvm_candidates("clang"), required=False)
+    llvm_mc = cli_util.find_binary("llvm-mc", candidates=_llvm_candidates("llvm-mc"), required=False)
+    lld = cli_util.find_binary("lld", candidates=_llvm_candidates("lld"), required=False)
+    llvm_nm = cli_util.find_binary("llvm-nm", candidates=_llvm_candidates("llvm-nm"), required=False)
     qemu_bin = shutil.which("qemu-system-tricore")
     if clang is None or llvm_mc is None or lld is None:
         return [
@@ -744,7 +681,7 @@ def _run_adv_stack_and_mcdc(
 
     tc4_ld = ROOT_DIR / "bsp" / "tricore-tc4xx" / "ram-hil.x"
     tc4_start = tmp / "tc4_start_ram.o"
-    _run(
+    cli_util.run_captured(
         [
             str(llvm_mc),
             "-triple=tricore-unknown-none-eabi",
@@ -764,7 +701,7 @@ def _run_adv_stack_and_mcdc(
     st_obj = tmp / "tc_stack.o"
     ns_obj = tmp / "tc_nosize.o"
     st_elf = tmp / "tc_stack.elf"
-    _run(
+    cli_util.run_captured(
         [
             str(clang),
             "--target=tricore-unknown-none-eabi",
@@ -780,7 +717,7 @@ def _run_adv_stack_and_mcdc(
             str(st_obj),
         ]
     )
-    _run(
+    cli_util.run_captured(
         [
             str(clang),
             "--target=tricore-unknown-none-eabi",
@@ -795,7 +732,7 @@ def _run_adv_stack_and_mcdc(
             str(ns_obj),
         ]
     )
-    _run(
+    cli_util.run_captured(
         [
             str(lld),
             "-flavor",
@@ -849,7 +786,7 @@ def _run_adv_stack_and_mcdc(
     )
     rec_obj = tmp / "rec_cycle.o"
     rec_elf = tmp / "rec_cycle.elf"
-    _run(
+    cli_util.run_captured(
         [
             str(clang),
             "--target=tricore-unknown-none-eabi",
@@ -865,7 +802,7 @@ def _run_adv_stack_and_mcdc(
             str(rec_obj),
         ]
     )
-    _run(
+    cli_util.run_captured(
         [
             str(lld),
             "-flavor",
@@ -920,7 +857,7 @@ def _run_adv_stack_and_mcdc(
         encoding="utf-8",
     )
     mcdc5_o = tmp / "mcdc5.o"
-    _run(
+    cli_util.run_captured(
         [
             str(clang),
             "--target=tricore-unknown-none-eabi",
@@ -942,7 +879,7 @@ def _run_adv_stack_and_mcdc(
     tc3_start = ROOT_DIR / "build" / "bsp" / "tricore_start_qemu.o"
     if not tc3_start.is_file():
         tc3_start = tmp / "tc3_start_qemu.o"
-        _run(
+        cli_util.run_captured(
             [
                 str(llvm_mc),
                 "-triple=tricore-unknown-none-eabi",
@@ -988,7 +925,7 @@ def _run_adv_stack_and_mcdc(
         drv_o = tmp / f"drv5_{tag}.o"
         elf = tmp / f"mcdc5_{tag}.elf"
         profraw = tmp / f"mcdc5_{tag}.profraw"
-        _run(
+        cli_util.run_captured(
             [
                 str(clang),
                 "--target=tricore-unknown-none-eabi",
@@ -1005,7 +942,7 @@ def _run_adv_stack_and_mcdc(
                 str(drv_o),
             ]
         )
-        _run(
+        cli_util.run_captured(
             [
                 str(lld),
                 "-flavor",
@@ -1039,7 +976,7 @@ def _run_adv_stack_and_mcdc(
     partial_vecs = full_vecs[:-2] + [(0, 0, 0, 0, 0)]  # missing e=1 true-only vector
 
     elf_full, pr_full = build_and_dump_5("full", full_vecs)
-    full_proc = _run(
+    full_proc = cli_util.run_captured(
         [
             cov,
             "--elf",
@@ -1112,9 +1049,21 @@ def _run_adv_stack_and_mcdc(
 
 
 def run_compiler_cases(prefix: Path | None, tmp: Path) -> list[CaseResult]:
-    rustc = _find_rustc(prefix)
-    tc18_sys = _find_sysroot_dir(DEFAULT_TC18_TARGET, prefix)
-    rh850_sys = _find_sysroot_dir(DEFAULT_RH850_TARGET, prefix)
+    rustc = cli_util.find_rustc(ROOT_DIR, prefix, prefer_stage1=True, required=False)
+    tc18_sys = cli_util.find_sysroot(
+        ROOT_DIR,
+        DEFAULT_TC18_TARGET,
+        prefix,
+        prefer_build_sysroot=True,
+        required=False,
+    )
+    rh850_sys = cli_util.find_sysroot(
+        ROOT_DIR,
+        DEFAULT_RH850_TARGET,
+        prefix,
+        prefer_build_sysroot=True,
+        required=False,
+    )
     if rustc is None or tc18_sys is None or rh850_sys is None:
         return [
             CaseResult(

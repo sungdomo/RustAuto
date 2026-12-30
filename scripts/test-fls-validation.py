@@ -24,16 +24,6 @@ import tempfile
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
 
-_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
-
-from rustauto_tools.toolchain import (  # noqa: E402
-    find_host_rustc as _ra_find_host_rustc,
-    find_rustc as _ra_find_rustc,
-    find_sysroot as _ra_find_sysroot,
-)
-
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -116,29 +106,6 @@ def _load_qemu_runner():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
-
-def _find_rustc(prefix: Path | None) -> Path:
-    return _ra_find_rustc(ROOT_DIR, prefix)
-
-def _find_host_rustc() -> str:
-    return _ra_find_host_rustc("for differential oracle")
-
-def _find_sysroot(target: str, prefix: Path | None) -> Path:
-    return _ra_find_sysroot(ROOT_DIR, target, prefix)
-
-def _find_llvm_nm(prefix: Path | None) -> str:
-    candidates: list[Path] = []
-    if prefix is not None:
-        candidates.append(prefix / "bin" / "llvm-nm")
-    candidates.append(ROOT_DIR / "build" / "llvm-rustc" / "bin" / "llvm-nm")
-    for c in candidates:
-        if c.is_file() and os.access(c, os.X_OK):
-            return str(c)
-    found = shutil.which("llvm-nm")
-    if found:
-        return found
-    raise RuntimeError("Could not locate llvm-nm")
 
 
 def _build_report(cases: list[FlsCaseResult], opt_levels: list[str]) -> dict:
@@ -322,12 +289,16 @@ def run_suite(
         ],
         root=ROOT_DIR,
     )
-    rustc = _find_rustc(prefix)
-    host_rustc = _find_host_rustc()
-    tc162_sys = _find_sysroot(TC162_TARGET, prefix)
-    tc18_sys = _find_sysroot(TC18_TARGET, prefix)
+    rustc = cli_util.find_rustc(ROOT_DIR, prefix)
+    host_rustc = cli_util.find_host_rustc(purpose="for differential oracle")
+    tc162_sys = cli_util.find_sysroot(ROOT_DIR, TC162_TARGET, prefix)
+    tc18_sys = cli_util.find_sysroot(ROOT_DIR, TC18_TARGET, prefix)
     dwarfdump = cli_util.resolve_dwarfdump()
-    llvm_nm = _find_llvm_nm(prefix)
+    nm_candidates: list[Path] = []
+    if prefix is not None:
+        nm_candidates.append(prefix / "bin" / "llvm-nm")
+    nm_candidates.append(ROOT_DIR / "build" / "llvm-rustc" / "bin" / "llvm-nm")
+    llvm_nm = str(cli_util.find_binary("llvm-nm", candidates=nm_candidates))
     qemu = _load_qemu_runner()
 
     suite_rs = ROOT_DIR / "tests" / "validation" / "val_fls_suite.rs"
@@ -480,7 +451,7 @@ def run_suite(
         rh_start = ROOT_DIR / "build" / "bsp" / "rh850_start.o"
         rh_ld = ROOT_DIR / "bsp" / "rh850-u2x" / "memory.x"
         if qemu_rh is not None and rh_start.is_file() and rh_ld.is_file():
-            rh_sys = _find_sysroot(RH850_TARGET, prefix)
+            rh_sys = cli_util.find_sysroot(ROOT_DIR, RH850_TARGET, prefix)
             for opt in opt_levels:
                 work = tmp / f"rh850_O{opt}"
                 work.mkdir()

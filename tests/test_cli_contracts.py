@@ -170,6 +170,298 @@ class TestCliUtil(unittest.TestCase):
             self.assertEqual(allowed.stdout.strip(), "out")
             self.assertEqual(allowed.stderr.strip(), "err")
 
+    def test_find_rustc_precedence_and_missing_handling(self) -> None:
+        def _mk_exec(path: Path) -> Path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            path.chmod(0o755)
+            return path
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = root / "prefix"
+            stage1 = (
+                root
+                / "upstream"
+                / "rust"
+                / "build"
+                / "x86_64-unknown-linux-gnu"
+                / "stage1"
+                / "bin"
+                / "rustc"
+            )
+            toolchain = root / "build" / "toolchain" / "bin" / "rustc"
+            prefix_bin = prefix / "bin" / "rustc"
+
+            # Missing tool: required=False returns None, required=True raises RuntimeError.
+            self.assertIsNone(cli_util.find_rustc(root, required=False))
+            with self.assertRaises(RuntimeError) as ctx:
+                cli_util.find_rustc(root)
+            self.assertIn("Could not locate RustAuto rustc", str(ctx.exception))
+
+            # Non-executable file is ignored.
+            toolchain.parent.mkdir(parents=True, exist_ok=True)
+            toolchain.write_text("not executable", encoding="utf-8")
+            toolchain.chmod(0o644)
+            self.assertIsNone(cli_util.find_rustc(root, required=False))
+
+            # Executable stage1 and toolchain: default prefers toolchain, prefer_stage1 prefers stage1.
+            _mk_exec(stage1)
+            _mk_exec(toolchain)
+            self.assertEqual(cli_util.find_rustc(root), toolchain)
+            self.assertEqual(cli_util.find_rustc(root, prefer_stage1=True), stage1)
+
+            # Explicit prefix takes highest precedence even when prefer_stage1=True.
+            _mk_exec(prefix_bin)
+            self.assertEqual(cli_util.find_rustc(root, prefix), prefix_bin)
+            self.assertEqual(cli_util.find_rustc(root, prefix, prefer_stage1=True), prefix_bin)
+
+    def test_find_host_rustc_env_path_cargo_and_custom_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td) / "home"
+            cargo_rustc = fake_home / ".cargo" / "bin" / "rustc"
+            cargo_rustc.parent.mkdir(parents=True, exist_ok=True)
+            cargo_rustc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            cargo_rustc.chmod(0o755)
+
+            # 1. RUSTC env override wins when resolvable via shutil.which.
+            with mock.patch.dict(os.environ, {"RUSTC": "/custom/rustc"}, clear=False):
+                with mock.patch("shutil.which", side_effect=lambda name: name if name == "/custom/rustc" else None):
+                    self.assertEqual(cli_util.find_host_rustc(), "/custom/rustc")
+
+            # 2. PATH fallback when RUSTC unset.
+            with mock.patch.dict(os.environ, {"RUSTC": ""}, clear=False):
+                with mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/rustc" if name == "rustc" else None):
+                    self.assertEqual(cli_util.find_host_rustc(), "/usr/bin/rustc")
+
+            # 3. ~/.cargo/bin/rustc fallback when PATH has no rustc.
+            with mock.patch.dict(os.environ, {"RUSTC": ""}, clear=False):
+                with mock.patch("shutil.which", return_value=None):
+                    with mock.patch("pathlib.Path.home", return_value=fake_home):
+                        self.assertEqual(cli_util.find_host_rustc(), str(cargo_rustc))
+
+            # 4. Missing everywhere: purpose and custom error_message.
+            empty_home = Path(td) / "empty_home"
+            empty_home.mkdir()
+            with mock.patch.dict(os.environ, {"RUSTC": ""}, clear=False):
+                with mock.patch("shutil.which", return_value=None):
+                    with mock.patch("pathlib.Path.home", return_value=empty_home):
+                        with self.assertRaises(RuntimeError) as ctx_purpose:
+                            cli_util.find_host_rustc(purpose="for differential oracle")
+                        self.assertEqual(
+                            str(ctx_purpose.exception),
+                            "Could not locate host rustc for differential oracle.",
+                        )
+                        with self.assertRaises(RuntimeError) as ctx_custom:
+                            cli_util.find_host_rustc(error_message="custom host rustc error")
+                        self.assertEqual(str(ctx_custom.exception), "custom host rustc error")
+
+    def test_find_sysroot_precedence_extra_rlibs_and_missing_handling(self) -> None:
+        target = "tricore-tc18-unknown-none-eabi"
+
+        def _populate_sysroot(path: Path, rlibs: tuple[str, ...]) -> Path:
+            path.mkdir(parents=True, exist_ok=True)
+            for name in rlibs:
+                (path / name).write_bytes(b"rlib")
+            return path
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = root / "prefix"
+            tc_sys = root / "build" / "toolchain" / "lib" / "rustlib" / target / "lib"
+            build_sys = root / "build" / "sysroot" / target
+            prefix_sys = prefix / "lib" / "rustlib" / target / "lib"
+
+            self.assertIsNone(cli_util.find_sysroot(root, target, required=False))
+            with self.assertRaises(RuntimeError) as ctx:
+                cli_util.find_sysroot(root, target)
+            self.assertIn(f"Could not locate sysroot for {target}", str(ctx.exception))
+
+            # Incomplete sysroot (missing libcompiler_builtins.rlib) is rejected.
+            _populate_sysroot(tc_sys, ("libcore.rlib",))
+            self.assertIsNone(cli_util.find_sysroot(root, target, required=False))
+
+            # Complete toolchain and build sysroots: default prefers toolchain, prefer_build_sysroot prefers build/sysroot.
+            _populate_sysroot(tc_sys, ("libcore.rlib", "libcompiler_builtins.rlib"))
+            _populate_sysroot(build_sys, ("libcore.rlib", "libcompiler_builtins.rlib", "liballoc.rlib"))
+            self.assertEqual(cli_util.find_sysroot(root, target), tc_sys)
+            self.assertEqual(cli_util.find_sysroot(root, target, prefer_build_sysroot=True), build_sys)
+
+            # require_alloc=True skips tc_sys (no liballoc.rlib) and selects build_sys.
+            self.assertEqual(cli_util.find_sysroot(root, target, require_alloc=True), build_sys)
+
+            # extra_rlibs enforces arbitrary additional archive requirements.
+            self.assertIsNone(
+                cli_util.find_sysroot(root, target, extra_rlibs=("libstd.rlib",), required=False)
+            )
+            with self.assertRaises(RuntimeError) as ctx_alloc:
+                cli_util.find_sysroot(
+                    root,
+                    "rh850-g4mh-unknown-none-eabi",
+                    require_alloc=True,
+                )
+            self.assertIn("core/alloc sysroot", str(ctx_alloc.exception))
+
+            # Explicit prefix wins over both build/toolchain and build/sysroot.
+            _populate_sysroot(prefix_sys, ("libcore.rlib", "libcompiler_builtins.rlib"))
+            self.assertEqual(cli_util.find_sysroot(root, target, prefix), prefix_sys)
+            self.assertEqual(
+                cli_util.find_sysroot(root, target, prefix, prefer_build_sysroot=True),
+                prefix_sys,
+            )
+
+    def test_find_binary_env_candidates_path_and_post_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_bin = root / "env_tool"
+            env_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            env_bin.chmod(0o755)
+            cand_bin = root / "cand_tool"
+            cand_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            cand_bin.chmod(0o755)
+            post_bin = root / "post_tool"
+            post_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            post_bin.chmod(0o755)
+
+            # 1. env_var file override takes precedence over explicit candidates.
+            with mock.patch.dict(os.environ, {"TEST_TOOL_BIN": str(env_bin)}, clear=False):
+                self.assertEqual(
+                    cli_util.find_binary("mytool", env_var="TEST_TOOL_BIN", candidates=[cand_bin]),
+                    env_bin,
+                )
+
+            # 2. Explicit candidate takes precedence over PATH.
+            with mock.patch("shutil.which", return_value="/usr/bin/mytool"):
+                self.assertEqual(cli_util.find_binary("mytool", candidates=[cand_bin]), cand_bin)
+
+            # 3. PATH fallback via path_names.
+            with mock.patch(
+                "shutil.which",
+                side_effect=lambda name: "/usr/bin/FileCheck-22" if name == "FileCheck-22" else None,
+            ):
+                self.assertEqual(
+                    cli_util.find_binary(
+                        "FileCheck",
+                        candidates=[root / "missing"],
+                        path_names=("FileCheck", "FileCheck-22"),
+                        post_path_candidates=[post_bin],
+                    ),
+                    Path("/usr/bin/FileCheck-22"),
+                )
+
+            # 4. post_path_candidates fallback when PATH lookup fails.
+            with mock.patch("shutil.which", return_value=None):
+                self.assertEqual(
+                    cli_util.find_binary(
+                        "FileCheck",
+                        candidates=[root / "missing"],
+                        path_names=("FileCheck", "FileCheck-22"),
+                        post_path_candidates=[post_bin],
+                    ),
+                    post_bin,
+                )
+
+            # 5. Missing binary: required=False returns None; required=True raises custom message.
+            with mock.patch("shutil.which", return_value=None):
+                self.assertIsNone(
+                    cli_util.find_binary("missing-tool", candidates=[root / "missing"], required=False)
+                )
+                with self.assertRaises(RuntimeError) as ctx:
+                    cli_util.find_binary(
+                        "missing-tool",
+                        candidates=[root / "missing"],
+                        error_message="custom missing binary",
+                    )
+                self.assertEqual(str(ctx.exception), "custom missing binary")
+
+    def test_verify_dwarf_pass_and_configurable_truncation(self) -> None:
+        long_err = "E" * 500
+        with mock.patch.object(
+            cli_util,
+            "run_captured",
+            return_value=subprocess.CompletedProcess(["llvm-dwarfdump"], 0, stdout="", stderr=""),
+        ):
+            self.assertIsNone(cli_util.verify_dwarf("llvm-dwarfdump", Path("/tmp/ok.elf")))
+
+        with mock.patch.object(
+            cli_util,
+            "run_captured",
+            return_value=subprocess.CompletedProcess(["llvm-dwarfdump"], 1, stdout=long_err, stderr=""),
+        ):
+            err_300 = cli_util.verify_dwarf("llvm-dwarfdump", Path("/tmp/bad.elf"))
+            err_400 = cli_util.verify_dwarf(
+                "llvm-dwarfdump",
+                Path("/tmp/bad.elf"),
+                max_output_chars=400,
+            )
+            assert err_300 is not None and err_400 is not None
+            self.assertEqual(err_300, f"llvm-dwarfdump --verify failed: {'E' * 300}")
+            self.assertEqual(err_400, f"llvm-dwarfdump --verify failed: {'E' * 400}")
+
+    def test_sha256_file_streams_empty_and_multichunk_files(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty = root / "empty.bin"
+            empty.write_bytes(b"")
+            self.assertEqual(cli_util.sha256_file(empty), hashlib.sha256(b"").hexdigest())
+
+            # Larger than 1 MiB to exercise multiple streaming chunks.
+            payload = (b"RustAuto-SHA256-Stream-" * 60000)
+            self.assertGreater(len(payload), 1 << 20)
+            large = root / "large.bin"
+            large.write_bytes(payload)
+            self.assertEqual(cli_util.sha256_file(large), hashlib.sha256(payload).hexdigest())
+
+    def test_run_captured_forwards_env_and_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            proc = cli_util.run_captured(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, sys; print(os.getcwd()); print(os.environ.get('TEST_KEY', '')); sys.stderr.write('err\\n'); sys.exit(3)",
+                ],
+                env={**os.environ, "TEST_KEY": "ok-val"},
+                cwd=work,
+            )
+            self.assertEqual(proc.returncode, 3)
+            lines = proc.stdout.splitlines()
+            self.assertEqual(Path(lines[0]).resolve(), work.resolve())
+            self.assertEqual(lines[1], "ok-val")
+            self.assertEqual(proc.stderr.strip(), "err")
+
+    def test_clean_safety_env_scrubs_all_canonical_vars_and_applies_extra(self) -> None:
+        self.assertEqual(
+            cli_util.SAFETY_ENV_VARS,
+            (
+                "RUSTAUTO_SAFETY_PROFILE",
+                "RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS",
+                "RUSTAUTO_ACK_HOST_ONLY_TARGET",
+                "RUSTAUTO_AUDIT_MANIFEST",
+                "RUSTAUTO_AUDIT_CACHE",
+            ),
+        )
+        dirty = {
+            "KEEP_ME": "1",
+            "RUSTAUTO_SAFETY_PROFILE": "dev",
+            "RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS": "1",
+            "RUSTAUTO_ACK_HOST_ONLY_TARGET": "1",
+            "RUSTAUTO_AUDIT_MANIFEST": "/tmp/m.json",
+            "RUSTAUTO_AUDIT_CACHE": "1",
+        }
+        cleaned = cli_util.clean_safety_env(
+            {"RUSTAUTO_SAFETY_PROFILE": "release"},
+            base_env=dirty,
+        )
+        self.assertEqual(cleaned["KEEP_ME"], "1")
+        self.assertEqual(cleaned["RUSTAUTO_SAFETY_PROFILE"], "release")
+        for key in cli_util.SAFETY_ENV_VARS[1:]:
+            self.assertNotIn(key, cleaned)
+        # Original mapping must not be mutated.
+        self.assertEqual(dirty["RUSTAUTO_SAFETY_PROFILE"], "dev")
+
 
 class TestCliContracts(unittest.TestCase):
     def test_help_exits_zero_for_all_nine_scripts(self) -> None:
@@ -681,6 +973,7 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
                 p.chmod(0o755)
 
         for base in (archive_dir / "scripts", archive_dir / "toolchain" / "scripts"):
+            (base / "cli_util.py").write_text(f"# cli_util {version}\n", encoding="utf-8")
             (base / "elf32_util.py").write_text(f"# elf32_util {version}\n", encoding="utf-8")
 
         for tool in self.REQUIRED_TOOLS:
