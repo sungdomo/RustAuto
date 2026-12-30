@@ -174,3 +174,128 @@ fn cli_supports_rh850_elf32_images() {
         code
     );
 }
+
+#[test]
+fn cli_bin_with_crc_range_defaults_gap_fill_to_0xff_and_matches_crc() {
+    let code: Vec<u8> = (0u8..32).collect();
+    let rodata = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x8000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0040, &rodata));
+    let elf = b.build();
+
+    let td = PrivateTempDir::new("rustauto-image-crc-bin").unwrap();
+    let elf_path = td.path().join("ecu.elf");
+    let bin_path = td.path().join("ecu.bin");
+    fs::write(&elf_path, &elf).unwrap();
+
+    let out = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--bin",
+            &bin_path.display().to_string(),
+            "--crc-range",
+            "0x80000000..0x800000FC",
+            "--crc-addr",
+            "0x800000FC",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let bin_bytes = fs::read(&bin_path).unwrap();
+    assert_eq!(bin_bytes.len(), 0x100);
+    assert_eq!(&bin_bytes[0..32], &code[..]);
+    assert!(bin_bytes[32..0x40].iter().all(|&byte| byte == 0xFF));
+    assert_eq!(&bin_bytes[0x40..0x48], &rodata[..]);
+    assert!(bin_bytes[0x48..0xFC].iter().all(|&byte| byte == 0xFF));
+
+    let expected_crc = ieee802_3_crc32(&bin_bytes[0..0xFC]);
+    assert_eq!(&bin_bytes[0xFC..0x100], &expected_crc.to_le_bytes());
+}
+
+#[test]
+fn cli_bare_bin_defaults_gap_fill_to_0x00() {
+    let seg1 = [0x11u8; 16];
+    let seg2 = [0x22u8; 8];
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x8000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &seg1))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0020, &seg2));
+    let elf = b.build();
+
+    let td = PrivateTempDir::new("rustauto-image-bare-bin").unwrap();
+    let elf_path = td.path().join("bare.elf");
+    let bin_path = td.path().join("bare.bin");
+    fs::write(&elf_path, &elf).unwrap();
+
+    let out = Command::new(BIN)
+        .arg(&elf_path)
+        .args(["--bin", &bin_path.display().to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let bin_bytes = fs::read(&bin_path).unwrap();
+    assert_eq!(bin_bytes.len(), 0x28);
+    assert_eq!(&bin_bytes[0..0x10], &seg1[..]);
+    assert!(bin_bytes[0x10..0x20].iter().all(|&byte| byte == 0x00));
+    assert_eq!(&bin_bytes[0x20..0x28], &seg2[..]);
+}
+
+#[test]
+fn cli_rejects_invalid_srec_width_during_arg_parsing() {
+    let td = PrivateTempDir::new("rustauto-image-bad-srec-width").unwrap();
+    let nonexistent_elf = td.path().join("does-not-exist.elf");
+    let srec_path = td.path().join("out.srec");
+
+    let out = Command::new(BIN)
+        .arg(&nonexistent_elf)
+        .args(["--srec", &srec_path.display().to_string(), "--width", "251"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("s37") && stderr.contains("250"), "{stderr}");
+    assert!(!srec_path.exists());
+}
+
+#[test]
+fn cli_rejects_empty_range_without_writing_bin_file() {
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x8000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &[0xAA; 16]));
+    let elf = b.build();
+
+    let td = PrivateTempDir::new("rustauto-image-empty-range").unwrap();
+    let elf_path = td.path().join("ecu.elf");
+    let bin_path = td.path().join("empty.bin");
+    fs::write(&elf_path, &elf).unwrap();
+
+    let out = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--bin",
+            &bin_path.display().to_string(),
+            "--range",
+            "0x90000000..0x90001000",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--range 0x90000000..0x90001000"),
+        "{stderr}"
+    );
+    assert!(!bin_path.exists());
+}

@@ -66,6 +66,12 @@ impl SrecVariant {
         }
     }
 
+    /// Maximum data payload bytes per S-Record line for this address width.
+    #[must_use]
+    pub const fn max_record_width(self) -> usize {
+        255 - self.addr_bytes() - 1
+    }
+
     #[must_use]
     pub const fn max_addr(self) -> u64 {
         match self {
@@ -168,7 +174,7 @@ fn encode_addr(addr: u32, variant: SrecVariant) -> [u8; 4] {
 /// Emits a fixed constant header (`S0030000FC`) with no embedded build paths or timestamps.
 pub fn encode_srec(image: &FlashImage, opts: &SrecOptions) -> Result<String, String> {
     let addr_len = opts.variant.addr_bytes();
-    let max_width = 255 - addr_len - 1;
+    let max_width = opts.variant.max_record_width();
     if opts.record_width == 0 || opts.record_width > max_width {
         return Err(format!(
             "invalid S-Record width {} for {} (expected 1..={max_width})",
@@ -532,5 +538,12 @@ mod tests {
         // Bad checksum.
         let err = decode_srec("S1040000AA00\nS9030000FC\n").unwrap_err();
         assert!(err.contains("checksum mismatch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn srec_variant_max_record_width_matches_address_length() {
+        assert_eq!(SrecVariant::S19.max_record_width(), 252);
+        assert_eq!(SrecVariant::S28.max_record_width(), 251);
+        assert_eq!(SrecVariant::S37.max_record_width(), 250);
     }
 }
