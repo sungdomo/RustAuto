@@ -2835,18 +2835,27 @@ fn zero_flag_rh850_config_triggers_preflight_diagnostic_and_usage_mentions_confi
     let _ = fs::remove_dir_all(&tmp);
 }
 
+fn make_mock_cov_toolchain(dir: &Path) -> PathBuf {
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(dir.join("lib/rustlib")).unwrap();
+    fs::write(bin.join("rustc"), "").unwrap();
+    fs::write(bin.join("llvm-profdata"), "").unwrap();
+    fs::write(bin.join("llvm-cov"), "").unwrap();
+    dir.to_path_buf()
+}
+
 #[test]
 fn discover_toolchain_uses_rustauto_home_without_home_fallback() {
     let _tmp_guard = PrivateTempDir::new("rustauto_cov_rustauto_home").unwrap();
     let tmp = _tmp_guard.path().to_path_buf();
 
     let conflicting_home = tmp.join("home");
-    fs::create_dir_all(conflicting_home.join(".local/rustauto/current/bin")).unwrap();
+    make_mock_cov_toolchain(&conflicting_home.join(".local/rustauto/current"));
 
     let custom_home = tmp.join("custom_rustauto_home");
-    let custom_current = custom_home.join("current");
-    fs::create_dir_all(custom_current.join("bin")).unwrap();
-    fs::create_dir_all(custom_home.join("bin")).unwrap();
+    let custom_current = make_mock_cov_toolchain(&custom_home.join("current"));
+    make_mock_cov_toolchain(&custom_home);
 
     let outside = tmp.join("outside");
     fs::create_dir_all(&outside).unwrap();
@@ -2896,6 +2905,111 @@ fn discover_toolchain_uses_rustauto_home_without_home_fallback() {
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn discover_toolchain_skips_standalone_cargo_bin_and_prefers_staged_prefix() {
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_standalone").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
+
+    // Mock ~/.cargo/bin containing standalone cargo-rustauto-cov and rustup shims.
+    let cargo_prefix = tmp.join("cargo");
+    fs::create_dir_all(cargo_prefix.join("bin")).unwrap();
+    fs::write(cargo_prefix.join("bin/rustc"), "").unwrap();
+    fs::write(cargo_prefix.join("bin/cargo"), "").unwrap();
+    let cargo_exe = cargo_prefix.join("bin/cargo-rustauto-cov");
+    fs::write(&cargo_exe, "").unwrap();
+
+    let home = tmp.join("home");
+    let home_current = make_mock_cov_toolchain(&home.join(".local/rustauto/current"));
+
+    let custom_home = tmp.join("custom_rustauto_home");
+    let custom_current = make_mock_cov_toolchain(&custom_home.join("current"));
+
+    let staged_prefix = make_mock_cov_toolchain(&tmp.join("staged_rc"));
+    let staged_exe = staged_prefix.join("bin/cargo-rustauto-cov");
+    fs::write(&staged_exe, "").unwrap();
+
+    let outside = tmp.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+
+    // 1. Standalone binary in ~/.cargo/bin skips ~/.cargo and resolves ${RUSTAUTO_HOME}/current.
+    let ctx_cargo = rustauto_targets::toolchain::ToolchainDiscoveryContext {
+        explicit: None,
+        current_exe: Some(&cargo_exe),
+        current_dir: Some(&outside),
+        home_dir: Some(&home),
+    };
+    let paths = discover_toolchain_with_env(&ctx_cargo, |k| match k {
+        "RUSTAUTO_HOME" => Some(custom_home.display().to_string()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        paths.toolchain_dir.as_deref(),
+        Some(custom_current.as_path())
+    );
+
+    // 2. Without RUSTAUTO_HOME, standalone binary resolves ~/.local/rustauto/current.
+    let paths = discover_toolchain_with_env(&ctx_cargo, |_| None).unwrap();
+    assert_eq!(paths.toolchain_dir.as_deref(), Some(home_current.as_path()));
+
+    // 3. Staged binary inside a valid RustAuto prefix beats ${RUSTAUTO_HOME}/current.
+    let ctx_staged = rustauto_targets::toolchain::ToolchainDiscoveryContext {
+        explicit: None,
+        current_exe: Some(&staged_exe),
+        current_dir: Some(&outside),
+        home_dir: Some(&home),
+    };
+    let paths = discover_toolchain_with_env(&ctx_staged, |k| match k {
+        "RUSTAUTO_HOME" => Some(custom_home.display().to_string()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        paths.toolchain_dir.as_deref(),
+        Some(fs::canonicalize(&staged_prefix).unwrap().as_path())
+    );
+
+    // 4. Invalid explicit --toolchain-dir or RUSTAUTO_TOOLCHAIN_DIR fails closed.
+    let ctx_bad_explicit = rustauto_targets::toolchain::ToolchainDiscoveryContext {
+        explicit: Some(&cargo_prefix),
+        current_exe: Some(&staged_exe),
+        current_dir: Some(&outside),
+        home_dir: Some(&home),
+    };
+    let err_explicit = discover_toolchain_with_env(&ctx_bad_explicit, |_| None).unwrap_err();
+    assert!(
+        err_explicit.contains(&cargo_prefix.display().to_string()),
+        "expected invalid explicit path in error: {err_explicit}"
+    );
+
+    let err_env = discover_toolchain_with_env(&ctx_staged, |k| match k {
+        "RUSTAUTO_TOOLCHAIN_DIR" => Some(cargo_prefix.display().to_string()),
+        _ => None,
+    })
+    .unwrap_err();
+    assert!(
+        err_env.contains("RUSTAUTO_TOOLCHAIN_DIR"),
+        "expected RUSTAUTO_TOOLCHAIN_DIR in error: {err_env}"
+    );
+
+    // 5. Missing llvm-profdata/llvm-cov in a toolchain prefix causes implicit candidate to be skipped.
+    let no_cov_prefix = tmp.join("no_cov_prefix");
+    fs::create_dir_all(no_cov_prefix.join("bin")).unwrap();
+    fs::create_dir_all(no_cov_prefix.join("lib/rustlib")).unwrap();
+    fs::write(no_cov_prefix.join("bin/rustc"), "").unwrap();
+    fs::write(no_cov_prefix.join("bin/clang"), "").unwrap();
+    let no_cov_exe = no_cov_prefix.join("bin/cargo-rustauto-cov");
+    fs::write(&no_cov_exe, "").unwrap();
+    let ctx_no_cov = rustauto_targets::toolchain::ToolchainDiscoveryContext {
+        explicit: None,
+        current_exe: Some(&no_cov_exe),
+        current_dir: Some(&outside),
+        home_dir: Some(&home),
+    };
+    let paths = discover_toolchain_with_env(&ctx_no_cov, |_| None).unwrap();
+    assert_eq!(paths.toolchain_dir.as_deref(), Some(home_current.as_path()));
 }
 
 #[test]

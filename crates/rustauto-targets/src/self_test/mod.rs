@@ -4,7 +4,8 @@ use crate::json::{JsonValue, parse_json};
 use crate::sha256::sha256_file_nofollow;
 use crate::temp_fs::{PrivateTempDir, write_atomic_file, write_private_file};
 use crate::toolchain::{
-    ToolchainDiscoveryContext, ToolchainDiscoveryError, discover_toolchain_root_with_env,
+    ToolchainDiscoveryContext, ToolchainDiscoveryError, ToolchainSource,
+    discover_toolchain_root_with_env, is_toolchain_root,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -298,6 +299,10 @@ pub fn resolve_default_prefix(
 
 /// Deterministic helper backing [`resolve_default_prefix`] that delegates directly to
 /// [`discover_toolchain_root_with_env`].
+///
+/// Explicit overrides (`--prefix`/`--toolchain-dir` and toolchain environment variables) accept
+/// any existing directory so `rustauto-self-test` can diagnose incomplete prefixes, whereas
+/// implicit discovery candidates must satisfy [`is_toolchain_root`].
 pub fn resolve_default_prefix_with_env<F>(
     ctx: &ToolchainDiscoveryContext<'_>,
     get_env: F,
@@ -305,8 +310,14 @@ pub fn resolve_default_prefix_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    discover_toolchain_root_with_env(ctx, get_env, |path, _source| path.is_dir())
-        .map(|resolved| resolved.root)
+    discover_toolchain_root_with_env(ctx, get_env, |path, source| match source {
+        ToolchainSource::CliFlag | ToolchainSource::EnvVar(_) => path.is_dir(),
+        ToolchainSource::CurrentExe
+        | ToolchainSource::HomeCurrent
+        | ToolchainSource::HomeDefault
+        | ToolchainSource::RepoBuildToolchain => is_toolchain_root(path),
+    })
+    .map(|resolved| resolved.root)
 }
 
 pub fn run_self_test(options: &SelfTestOptions) -> SelfTestReport {

@@ -82,9 +82,23 @@ impl fmt::Display for ToolchainDiscoveryError {
 impl std::error::Error for ToolchainDiscoveryError {}
 
 /// Default structural predicate checking whether `path` looks like a staged RustAuto
-/// toolchain root (contains a `bin/` directory).
+/// toolchain root.
+///
+/// Requires `bin/rustc` alongside genuine RustAuto toolchain markers that cannot be satisfied
+/// by generic binary prefixes such as `~/.cargo` (which contains a rustup `bin/rustc` shim) or
+/// `/usr/local` (which may contain system `bin/clang`):
+/// - `lib/rustlib/` together with `bin/clang` or `bin/llvm-cov`, or
+/// - `share/rustauto/`.
 pub fn is_toolchain_root(path: &Path) -> bool {
-    path.join("bin").is_dir()
+    let bin = path.join("bin");
+    if !bin.is_dir() || !bin.join("rustc").is_file() {
+        return false;
+    }
+    let has_llvm_tool = bin.join("clang").is_file() || bin.join("llvm-cov").is_file();
+    let has_rustlib = path.join("lib").join("rustlib").is_dir();
+    let has_share_rustauto = path.join("share").join("rustauto").is_dir();
+
+    (has_rustlib && has_llvm_tool) || has_share_rustauto
 }
 
 /// Discover the RustAuto toolchain root from the current process environment using
@@ -196,13 +210,16 @@ where
             && let Some(prefix) = bin_dir.parent()
         {
             let source = ToolchainSource::CurrentExe;
-            checked.push(format!("current_exe parent ({})", prefix.display()));
             if is_valid(prefix, source) {
                 return Ok(ResolvedToolchain {
                     root: prefix.to_path_buf(),
                     source,
                 });
             }
+            checked.push(format!(
+                "current_exe parent ({}, skipped: missing RustAuto toolchain markers)",
+                prefix.display()
+            ));
         }
     }
 
@@ -280,7 +297,12 @@ mod tests {
     use crate::temp_fs::PrivateTempDir;
 
     fn make_tc_root(dir: &Path) -> PathBuf {
-        fs::create_dir_all(dir.join("bin")).unwrap();
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(dir.join("lib/rustlib")).unwrap();
+        fs::create_dir_all(dir.join("share/rustauto")).unwrap();
+        fs::write(bin.join("rustc"), "").unwrap();
+        fs::write(bin.join("clang"), "").unwrap();
         dir.to_path_buf()
     }
 
@@ -620,5 +642,141 @@ mod tests {
             conflicting_home.join(".local/rustauto/current")
         );
         assert_eq!(resolved.source, ToolchainSource::HomeCurrent);
+    }
+
+    #[test]
+    fn is_toolchain_root_requires_genuine_rustauto_markers() {
+        let base_guard = PrivateTempDir::new("rustauto_toolchain_markers").unwrap();
+        let base = base_guard.path();
+
+        // Empty bin/ directory is rejected.
+        let bin_only = base.join("bin_only");
+        fs::create_dir_all(bin_only.join("bin")).unwrap();
+        assert!(!is_toolchain_root(&bin_only));
+
+        // Mock ~/.cargo with rustup rustc and cargo shims is rejected.
+        let cargo_home = base.join("cargo_home");
+        fs::create_dir_all(cargo_home.join("bin")).unwrap();
+        fs::write(cargo_home.join("bin/rustc"), "").unwrap();
+        fs::write(cargo_home.join("bin/cargo"), "").unwrap();
+        assert!(!is_toolchain_root(&cargo_home));
+
+        // Mock /usr/local with system clang and llvm-cov (no rustc/rustlib) is rejected.
+        let usr_local = base.join("usr_local");
+        fs::create_dir_all(usr_local.join("bin")).unwrap();
+        fs::write(usr_local.join("bin/clang"), "").unwrap();
+        fs::write(usr_local.join("bin/llvm-cov"), "").unwrap();
+        assert!(!is_toolchain_root(&usr_local));
+
+        // Standard rustup-like prefix (bin/rustc + lib/rustlib without clang/llvm-cov/share/rustauto) is rejected.
+        let rustup_only = base.join("rustup_only");
+        fs::create_dir_all(rustup_only.join("bin")).unwrap();
+        fs::create_dir_all(rustup_only.join("lib/rustlib")).unwrap();
+        fs::write(rustup_only.join("bin/rustc"), "").unwrap();
+        assert!(!is_toolchain_root(&rustup_only));
+
+        // Valid staged toolchain with bin/rustc + lib/rustlib + bin/clang is accepted.
+        let tc_clang = base.join("tc_clang");
+        fs::create_dir_all(tc_clang.join("bin")).unwrap();
+        fs::create_dir_all(tc_clang.join("lib/rustlib")).unwrap();
+        fs::write(tc_clang.join("bin/rustc"), "").unwrap();
+        fs::write(tc_clang.join("bin/clang"), "").unwrap();
+        assert!(is_toolchain_root(&tc_clang));
+
+        // Valid staged toolchain with bin/rustc + lib/rustlib + bin/llvm-cov is accepted.
+        let tc_cov = base.join("tc_cov");
+        fs::create_dir_all(tc_cov.join("bin")).unwrap();
+        fs::create_dir_all(tc_cov.join("lib/rustlib")).unwrap();
+        fs::write(tc_cov.join("bin/rustc"), "").unwrap();
+        fs::write(tc_cov.join("bin/llvm-cov"), "").unwrap();
+        assert!(is_toolchain_root(&tc_cov));
+
+        // Valid staged toolchain with bin/rustc + share/rustauto is accepted.
+        let tc_share = base.join("tc_share");
+        fs::create_dir_all(tc_share.join("bin")).unwrap();
+        fs::create_dir_all(tc_share.join("share/rustauto")).unwrap();
+        fs::write(tc_share.join("bin/rustc"), "").unwrap();
+        assert!(is_toolchain_root(&tc_share));
+    }
+
+    #[test]
+    fn skips_standalone_cargo_and_usr_local_prefixes_and_records_skip_context() {
+        let base_guard = PrivateTempDir::new("rustauto_standalone_exe").unwrap();
+        let base = base_guard.path();
+
+        // Mock ~/.cargo/bin containing standalone CLI alongside rustup rustc/cargo shims.
+        let cargo_prefix = base.join("cargo");
+        fs::create_dir_all(cargo_prefix.join("bin")).unwrap();
+        fs::write(cargo_prefix.join("bin/rustc"), "").unwrap();
+        fs::write(cargo_prefix.join("bin/cargo"), "").unwrap();
+        let cargo_exe = cargo_prefix.join("bin/cargo-rustauto-cov");
+        fs::write(&cargo_exe, "").unwrap();
+
+        // Mock /usr/local/bin containing standalone CLI alongside system clang.
+        let usr_local = base.join("usr_local");
+        fs::create_dir_all(usr_local.join("bin")).unwrap();
+        fs::write(usr_local.join("bin/clang"), "").unwrap();
+        let usr_local_exe = usr_local.join("bin/rustauto-self-test");
+        fs::write(&usr_local_exe, "").unwrap();
+
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        let home = base.join("home");
+        let home_current = make_tc_root(&home.join(".local/rustauto/current"));
+
+        let custom_home = base.join("custom_rustauto_home");
+        let custom_current = make_tc_root(&custom_home.join("current"));
+
+        // 1. Standalone binary in ~/.cargo/bin skips ~/.cargo and resolves ${RUSTAUTO_HOME}/current.
+        let ctx_cargo = ToolchainDiscoveryContext {
+            explicit: None,
+            current_exe: Some(&cargo_exe),
+            current_dir: Some(&outside),
+            home_dir: Some(&home),
+        };
+        let resolved = discover_toolchain_root_with_env(
+            &ctx_cargo,
+            |k| (k == ENV_RUSTAUTO_HOME).then(|| custom_home.display().to_string()),
+            |p, _| is_toolchain_root(p),
+        )
+        .unwrap();
+        assert_eq!(resolved.root, custom_current);
+        assert_eq!(resolved.source, ToolchainSource::HomeCurrent);
+
+        // 2. Standalone binary in /usr/local/bin skips /usr/local and resolves ~/.local/rustauto/current.
+        let ctx_usr_local = ToolchainDiscoveryContext {
+            explicit: None,
+            current_exe: Some(&usr_local_exe),
+            current_dir: Some(&outside),
+            home_dir: Some(&home),
+        };
+        let resolved =
+            discover_toolchain_root_with_env(&ctx_usr_local, |_| None, |p, _| is_toolchain_root(p))
+                .unwrap();
+        assert_eq!(resolved.root, home_current);
+        assert_eq!(resolved.source, ToolchainSource::HomeCurrent);
+
+        // 3. When no managed toolchain exists, rejected CurrentExe is recorded in checked with skip context.
+        let empty_home = base.join("empty_home");
+        fs::create_dir_all(&empty_home).unwrap();
+        let ctx_missing = ToolchainDiscoveryContext {
+            explicit: None,
+            current_exe: Some(&cargo_exe),
+            current_dir: Some(&outside),
+            home_dir: Some(&empty_home),
+        };
+        let err =
+            discover_toolchain_root_with_env(&ctx_missing, |_| None, |p, _| is_toolchain_root(p))
+                .unwrap_err();
+        let canonical_cargo = fs::canonicalize(&cargo_prefix).unwrap();
+        assert!(
+            err.checked.iter().any(|entry| {
+                entry.contains(&canonical_cargo.display().to_string())
+                    && entry.contains("skipped: missing RustAuto toolchain markers")
+            }),
+            "expected rejected CurrentExe skip context in checked: {:?}",
+            err.checked
+        );
     }
 }

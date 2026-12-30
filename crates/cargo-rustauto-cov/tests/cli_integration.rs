@@ -31,6 +31,8 @@ fn write_executable(path: &Path, content: &str) {
 fn create_mock_toolchain(root: &Path, mcdc_pct: &str) -> PathBuf {
     let bin_dir = root.join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(root.join("lib/rustlib")).unwrap();
+    write_executable(&bin_dir.join("rustc"), "#!/bin/sh\nexit 0\n");
 
     // Mock llvm-profdata: record args to <out>.args and create <out> file.
     write_executable(
