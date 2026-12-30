@@ -4,6 +4,10 @@
 //! (`SMU_KEYS` guarded by TC3xx Safety `ENDINIT` or TC4xx `PROT`), alarm
 //! reaction configuration (`AGxCF0..2`), and SMU command dispatch (`SMU_CMD`).
 
+use core::ptr::{read_volatile, write_volatile};
+
+use crate::dsync;
+
 /// Error returned by SMU configuration or alarm status operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmuError {
@@ -138,16 +142,129 @@ pub const fn update_bit(reg_val: u32, mask: u32, set: bool) -> u32 {
     if set { reg_val | mask } else { reg_val & !mask }
 }
 
+struct SmuRegs {
+    cmd: usize,
+    keys: usize,
+    ag0cf0: usize,
+    agcf_stride: usize,
+    ag0: usize,
+    max_alarm_groups: u8,
+}
+
+impl SmuRegs {
+    #[inline(always)]
+    const fn ag_status_addr(&self, group: u8) -> Result<usize, SmuError> {
+        if group >= self.max_alarm_groups {
+            return Err(SmuError::InvalidAlarmGroup);
+        }
+        Ok(self.ag0 + (group as usize) * 4)
+    }
+
+    #[inline(always)]
+    const fn ag_cf_addrs(&self, group: u8) -> Result<(usize, usize, usize), SmuError> {
+        if group >= self.max_alarm_groups {
+            return Err(SmuError::InvalidAlarmGroup);
+        }
+        let base = self.ag0cf0 + (group as usize) * self.agcf_stride;
+        Ok((base, base + 4, base + 8))
+    }
+
+    #[inline]
+    unsafe fn unlock_config(
+        &self,
+        with_unlocked: impl FnOnce(&mut dyn FnMut()) -> Result<(), SmuError>,
+    ) -> Result<(), SmuError> {
+        let keys = self.keys as *mut u32;
+        let mut readback = 0u32;
+        with_unlocked(&mut || unsafe {
+            write_volatile(keys, KEYS_CFGLCK_UNLOCK);
+            dsync();
+            readback = read_volatile(keys);
+        })?;
+        if (readback & KEYS_CFGLCK_MASK) != KEYS_CFGLCK_UNLOCK {
+            return Err(SmuError::Locked);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    unsafe fn lock_config(
+        &self,
+        with_unlocked: impl FnOnce(&mut dyn FnMut()) -> Result<(), SmuError>,
+    ) -> Result<(), SmuError> {
+        let keys = self.keys as *mut u32;
+        with_unlocked(&mut || unsafe {
+            write_volatile(keys, KEYS_CFGLCK_LOCK);
+            dsync();
+        })
+    }
+
+    #[inline]
+    unsafe fn send_command(&self, cmd: SmuCommand, arg: u8) {
+        unsafe {
+            write_volatile(self.cmd as *mut u32, encode_cmd(cmd, arg));
+            dsync();
+        }
+    }
+
+    #[inline]
+    unsafe fn start(&self) {
+        unsafe { self.send_command(SmuCommand::Start, 0) }
+    }
+
+    #[inline]
+    unsafe fn read_alarm_group(&self, group: u8) -> Result<u32, SmuError> {
+        let addr = self.ag_status_addr(group)?;
+        Ok(unsafe { read_volatile(addr as *const u32) })
+    }
+
+    #[inline]
+    unsafe fn clear_alarm(
+        &self,
+        alarm: AlarmId,
+        with_unlocked: impl FnOnce(&mut dyn FnMut()) -> Result<(), SmuError>,
+    ) -> Result<(), SmuError> {
+        alarm.validate(self.max_alarm_groups)?;
+        let addr = self.ag_status_addr(alarm.group)? as *mut u32;
+        unsafe {
+            self.send_command(SmuCommand::Asce, 0);
+        }
+        with_unlocked(&mut || unsafe {
+            write_volatile(addr, alarm.bit_mask());
+            dsync();
+        })?;
+        Ok(())
+    }
+
+    #[inline]
+    unsafe fn configure_alarm_reaction(
+        &self,
+        alarm: AlarmId,
+        reaction: AlarmReaction,
+        with_unlocked: impl FnOnce(&mut dyn FnMut()) -> Result<(), SmuError>,
+    ) -> Result<(), SmuError> {
+        alarm.validate(self.max_alarm_groups)?;
+        let (cf0_addr, cf1_addr, cf2_addr) = self.ag_cf_addrs(alarm.group)?;
+        let mask = alarm.bit_mask();
+        let (b0, b1, b2) = reaction.cf_bits();
+        with_unlocked(&mut || unsafe {
+            let p0 = cf0_addr as *mut u32;
+            let p1 = cf1_addr as *mut u32;
+            let p2 = cf2_addr as *mut u32;
+            write_volatile(p0, update_bit(read_volatile(p0), mask, b0));
+            write_volatile(p1, update_bit(read_volatile(p1), mask, b1));
+            write_volatile(p2, update_bit(read_volatile(p2), mask, b2));
+            dsync();
+        })?;
+        Ok(())
+    }
+}
+
 /// AURIX TC3xx (`TC1.6.2`) Safety Management Unit (`SMU`) helpers.
 pub mod tc3xx {
     use core::marker::PhantomData;
-    use core::ptr::{read_volatile, write_volatile};
 
-    use super::{
-        AlarmId, AlarmReaction, KEYS_CFGLCK_LOCK, KEYS_CFGLCK_MASK, KEYS_CFGLCK_UNLOCK, SmuCommand,
-        SmuError, encode_cmd, update_bit,
-    };
-    use crate::dsync;
+    use super::{AlarmId, AlarmReaction, SmuCommand, SmuError, SmuRegs};
     use crate::endinit::tc3xx as endinit;
 
     /// Base address of the AURIX TC3xx `SMU` module (`0xF003_6800`).
@@ -173,23 +290,25 @@ pub mod tc3xx {
     /// Number of TC3xx SMU alarm groups (`AG0..AG11`).
     pub const MAX_ALARM_GROUPS: u8 = 12;
 
+    const REGS: SmuRegs = SmuRegs {
+        cmd: SMU_CMD,
+        keys: SMU_KEYS,
+        ag0cf0: SMU_AG0CF0,
+        agcf_stride: SMU_AGCF_STRIDE,
+        ag0: SMU_AG0,
+        max_alarm_groups: MAX_ALARM_GROUPS,
+    };
+
     /// Return the MMIO address of `SMU_AG<group>` alarm status register.
     #[inline(always)]
     pub const fn ag_status_addr(group: u8) -> Result<usize, SmuError> {
-        if group >= MAX_ALARM_GROUPS {
-            return Err(SmuError::InvalidAlarmGroup);
-        }
-        Ok(SMU_AG0 + (group as usize) * 4)
+        REGS.ag_status_addr(group)
     }
 
     /// Return the MMIO addresses `(CF0, CF1, CF2)` for alarm `group`.
     #[inline(always)]
     pub const fn ag_cf_addrs(group: u8) -> Result<(usize, usize, usize), SmuError> {
-        if group >= MAX_ALARM_GROUPS {
-            return Err(SmuError::InvalidAlarmGroup);
-        }
-        let base = SMU_AG0CF0 + (group as usize) * SMU_AGCF_STRIDE;
-        Ok((base, base + 4, base + 8))
+        REGS.ag_cf_addrs(group)
     }
 
     /// Unlock TC3xx SMU configuration registers by writing `0xBC` to `SMU_KEYS`
@@ -203,19 +322,11 @@ pub mod tc3xx {
     /// via [`lock_config`] after completing configuration writes.
     #[inline]
     pub unsafe fn unlock_config() -> Result<(), SmuError> {
-        let keys = SMU_KEYS as *mut u32;
-        let readback = unsafe {
-            endinit::try_with_safety_endinit_unlocked(|| {
-                write_volatile(keys, KEYS_CFGLCK_UNLOCK);
-                dsync();
-                read_volatile(keys)
+        unsafe {
+            REGS.unlock_config(|f| {
+                endinit::try_with_safety_endinit_unlocked(f).map_err(|_| SmuError::ProtectionDenied)
             })
         }
-        .map_err(|_| SmuError::ProtectionDenied)?;
-        if (readback & KEYS_CFGLCK_MASK) != KEYS_CFGLCK_UNLOCK {
-            return Err(SmuError::Locked);
-        }
-        Ok(())
     }
 
     /// Lock TC3xx SMU configuration registers by clearing `SMU_KEYS.CFGLCK`
@@ -225,14 +336,11 @@ pub mod tc3xx {
     /// Requires TC3xx silicon and supervisor privilege.
     #[inline]
     pub unsafe fn lock_config() -> Result<(), SmuError> {
-        let keys = SMU_KEYS as *mut u32;
         unsafe {
-            endinit::try_with_safety_endinit_unlocked(|| {
-                write_volatile(keys, KEYS_CFGLCK_LOCK);
-                dsync();
+            REGS.lock_config(|f| {
+                endinit::try_with_safety_endinit_unlocked(f).map_err(|_| SmuError::ProtectionDenied)
             })
         }
-        .map_err(|_| SmuError::ProtectionDenied)
     }
 
     /// Scoped RAII guard that unlocks TC3xx SMU configuration registers on entry
@@ -271,10 +379,7 @@ pub mod tc3xx {
     /// Requires TC3xx silicon and supervisor privilege.
     #[inline]
     pub unsafe fn send_command(cmd: SmuCommand, arg: u8) {
-        unsafe {
-            write_volatile(SMU_CMD as *mut u32, encode_cmd(cmd, arg));
-            dsync();
-        }
+        unsafe { REGS.send_command(cmd, arg) }
     }
 
     /// Transition the TC3xx SMU from START state to RUN state (`SMU_Start`).
@@ -284,7 +389,7 @@ pub mod tc3xx {
     /// be configured before starting the SMU.
     #[inline]
     pub unsafe fn start() {
-        unsafe { send_command(SmuCommand::Start, 0) }
+        unsafe { REGS.start() }
     }
 
     /// Read the 32-bit alarm status bitmask for `group` (`0..=11`).
@@ -293,8 +398,7 @@ pub mod tc3xx {
     /// Requires TC3xx silicon and supervisor privilege.
     #[inline]
     pub unsafe fn read_alarm_group(group: u8) -> Result<u32, SmuError> {
-        let addr = ag_status_addr(group)?;
-        Ok(unsafe { read_volatile(addr as *const u32) })
+        unsafe { REGS.read_alarm_group(group) }
     }
 
     /// Clear a latched alarm flag by issuing `SMU_ASCE` and writing `1 << index`
@@ -304,17 +408,11 @@ pub mod tc3xx {
     /// Requires TC3xx silicon and supervisor privilege.
     #[inline]
     pub unsafe fn clear_alarm(alarm: AlarmId) -> Result<(), SmuError> {
-        alarm.validate(MAX_ALARM_GROUPS)?;
-        let addr = ag_status_addr(alarm.group)? as *mut u32;
         unsafe {
-            send_command(SmuCommand::Asce, 0);
-            endinit::try_with_safety_endinit_unlocked(|| {
-                write_volatile(addr, alarm.bit_mask());
-                dsync();
+            REGS.clear_alarm(alarm, |f| {
+                endinit::try_with_safety_endinit_unlocked(f).map_err(|_| SmuError::ProtectionDenied)
             })
-            .map_err(|_| SmuError::ProtectionDenied)?;
         }
-        Ok(())
     }
 
     /// Configure the internal reaction for `alarm` across `SMU_AG<g>CF0..2`
@@ -331,36 +429,19 @@ pub mod tc3xx {
         alarm: AlarmId,
         reaction: AlarmReaction,
     ) -> Result<(), SmuError> {
-        alarm.validate(MAX_ALARM_GROUPS)?;
-        let (cf0_addr, cf1_addr, cf2_addr) = ag_cf_addrs(alarm.group)?;
-        let mask = alarm.bit_mask();
-        let (b0, b1, b2) = reaction.cf_bits();
         unsafe {
-            endinit::try_with_safety_endinit_unlocked(|| {
-                let p0 = cf0_addr as *mut u32;
-                let p1 = cf1_addr as *mut u32;
-                let p2 = cf2_addr as *mut u32;
-                write_volatile(p0, update_bit(read_volatile(p0), mask, b0));
-                write_volatile(p1, update_bit(read_volatile(p1), mask, b1));
-                write_volatile(p2, update_bit(read_volatile(p2), mask, b2));
-                dsync();
+            REGS.configure_alarm_reaction(alarm, reaction, |f| {
+                endinit::try_with_safety_endinit_unlocked(f).map_err(|_| SmuError::ProtectionDenied)
             })
-            .map_err(|_| SmuError::ProtectionDenied)?;
         }
-        Ok(())
     }
 }
 
 /// AURIX TC4xx (`TC1.8`) Safety Management Unit (`SMU_SAFE0`) helpers using `PROT`.
 pub mod tc4xx {
     use core::marker::PhantomData;
-    use core::ptr::{read_volatile, write_volatile};
 
-    use super::{
-        AlarmId, AlarmReaction, KEYS_CFGLCK_LOCK, KEYS_CFGLCK_MASK, KEYS_CFGLCK_UNLOCK, SmuCommand,
-        SmuError, encode_cmd, update_bit,
-    };
-    use crate::dsync;
+    use super::{AlarmId, AlarmReaction, SmuCommand, SmuError, SmuRegs};
     use crate::endinit::tc4xx as prot;
 
     /// Base address of the AURIX TC4xx `SMU_SAFE0` module (`0xF002_8000`).
@@ -384,23 +465,25 @@ pub mod tc4xx {
     /// Number of TC4xx `SMU_SAFE0` alarm groups (`AG0..AG15`).
     pub const MAX_ALARM_GROUPS: u8 = 16;
 
+    const REGS: SmuRegs = SmuRegs {
+        cmd: SMU_CMD,
+        keys: SMU_KEYS,
+        ag0cf0: SMU_AG0CF0,
+        agcf_stride: SMU_AGCF_STRIDE,
+        ag0: SMU_AG0,
+        max_alarm_groups: MAX_ALARM_GROUPS,
+    };
+
     /// Return the MMIO address of `SMU_AG<group>` alarm status register.
     #[inline(always)]
     pub const fn ag_status_addr(group: u8) -> Result<usize, SmuError> {
-        if group >= MAX_ALARM_GROUPS {
-            return Err(SmuError::InvalidAlarmGroup);
-        }
-        Ok(SMU_AG0 + (group as usize) * 4)
+        REGS.ag_status_addr(group)
     }
 
     /// Return the MMIO addresses `(CF0, CF1, CF2)` for alarm `group`.
     #[inline(always)]
     pub const fn ag_cf_addrs(group: u8) -> Result<(usize, usize, usize), SmuError> {
-        if group >= MAX_ALARM_GROUPS {
-            return Err(SmuError::InvalidAlarmGroup);
-        }
-        let base = SMU_AG0CF0 + (group as usize) * SMU_AGCF_STRIDE;
-        Ok((base, base + 4, base + 8))
+        REGS.ag_cf_addrs(group)
     }
 
     /// Unlock TC4xx SMU configuration registers by writing `0xBC` to `SMU_KEYS`
@@ -410,19 +493,11 @@ pub mod tc4xx {
     /// Requires TC4xx silicon and bus-master permission on `SMU_PROTSE`.
     #[inline]
     pub unsafe fn unlock_config() -> Result<(), SmuError> {
-        let keys = SMU_KEYS as *mut u32;
-        let readback = unsafe {
-            prot::try_with_prot_config(SMU_PROTSE, || {
-                write_volatile(keys, KEYS_CFGLCK_UNLOCK);
-                dsync();
-                read_volatile(keys)
+        unsafe {
+            REGS.unlock_config(|f| {
+                prot::try_with_prot_config(SMU_PROTSE, f).map_err(|_| SmuError::ProtectionDenied)
             })
         }
-        .map_err(|_| SmuError::ProtectionDenied)?;
-        if (readback & KEYS_CFGLCK_MASK) != KEYS_CFGLCK_UNLOCK {
-            return Err(SmuError::Locked);
-        }
-        Ok(())
     }
 
     /// Lock TC4xx SMU configuration registers by clearing `SMU_KEYS.CFGLCK`
@@ -432,14 +507,11 @@ pub mod tc4xx {
     /// Requires TC4xx silicon and bus-master permission on `SMU_PROTSE`.
     #[inline]
     pub unsafe fn lock_config() -> Result<(), SmuError> {
-        let keys = SMU_KEYS as *mut u32;
         unsafe {
-            prot::try_with_prot_config(SMU_PROTSE, || {
-                write_volatile(keys, KEYS_CFGLCK_LOCK);
-                dsync();
+            REGS.lock_config(|f| {
+                prot::try_with_prot_config(SMU_PROTSE, f).map_err(|_| SmuError::ProtectionDenied)
             })
         }
-        .map_err(|_| SmuError::ProtectionDenied)
     }
 
     /// Scoped RAII guard that unlocks TC4xx SMU configuration registers on entry
@@ -478,10 +550,7 @@ pub mod tc4xx {
     /// Requires TC4xx silicon and supervisor privilege.
     #[inline]
     pub unsafe fn send_command(cmd: SmuCommand, arg: u8) {
-        unsafe {
-            write_volatile(SMU_CMD as *mut u32, encode_cmd(cmd, arg));
-            dsync();
-        }
+        unsafe { REGS.send_command(cmd, arg) }
     }
 
     /// Transition the TC4xx SMU from START state to RUN state (`SMU_Start`).
@@ -490,7 +559,7 @@ pub mod tc4xx {
     /// Requires TC4xx silicon and supervisor privilege.
     #[inline]
     pub unsafe fn start() {
-        unsafe { send_command(SmuCommand::Start, 0) }
+        unsafe { REGS.start() }
     }
 
     /// Read the 32-bit alarm status bitmask for `group` (`0..=15`).
@@ -499,8 +568,7 @@ pub mod tc4xx {
     /// Requires TC4xx silicon and supervisor privilege.
     #[inline]
     pub unsafe fn read_alarm_group(group: u8) -> Result<u32, SmuError> {
-        let addr = ag_status_addr(group)?;
-        Ok(unsafe { read_volatile(addr as *const u32) })
+        unsafe { REGS.read_alarm_group(group) }
     }
 
     /// Clear a latched alarm flag by issuing `SMU_ASCE` and writing `1 << index`
@@ -510,17 +578,11 @@ pub mod tc4xx {
     /// Requires TC4xx silicon and bus-master permission on `SMU_PROTSE`.
     #[inline]
     pub unsafe fn clear_alarm(alarm: AlarmId) -> Result<(), SmuError> {
-        alarm.validate(MAX_ALARM_GROUPS)?;
-        let addr = ag_status_addr(alarm.group)? as *mut u32;
         unsafe {
-            send_command(SmuCommand::Asce, 0);
-            prot::try_with_prot_config(SMU_PROTSE, || {
-                write_volatile(addr, alarm.bit_mask());
-                dsync();
+            REGS.clear_alarm(alarm, |f| {
+                prot::try_with_prot_config(SMU_PROTSE, f).map_err(|_| SmuError::ProtectionDenied)
             })
-            .map_err(|_| SmuError::ProtectionDenied)?;
         }
-        Ok(())
     }
 
     /// Configure the internal reaction for `alarm` across `SMU_AG<g>CF0..2`
@@ -537,22 +599,10 @@ pub mod tc4xx {
         alarm: AlarmId,
         reaction: AlarmReaction,
     ) -> Result<(), SmuError> {
-        alarm.validate(MAX_ALARM_GROUPS)?;
-        let (cf0_addr, cf1_addr, cf2_addr) = ag_cf_addrs(alarm.group)?;
-        let mask = alarm.bit_mask();
-        let (b0, b1, b2) = reaction.cf_bits();
         unsafe {
-            prot::try_with_prot_config(SMU_PROTSE, || {
-                let p0 = cf0_addr as *mut u32;
-                let p1 = cf1_addr as *mut u32;
-                let p2 = cf2_addr as *mut u32;
-                write_volatile(p0, update_bit(read_volatile(p0), mask, b0));
-                write_volatile(p1, update_bit(read_volatile(p1), mask, b1));
-                write_volatile(p2, update_bit(read_volatile(p2), mask, b2));
-                dsync();
+            REGS.configure_alarm_reaction(alarm, reaction, |f| {
+                prot::try_with_prot_config(SMU_PROTSE, f).map_err(|_| SmuError::ProtectionDenied)
             })
-            .map_err(|_| SmuError::ProtectionDenied)?;
         }
-        Ok(())
     }
 }
