@@ -212,6 +212,44 @@ static int check_containers_and_sstream() {
   if (n != 123 || tok != "ok")
     return 54;
 
+  /* istringstream 32-bit and 64-bit integer extractions across dec, hex, oct */
+  {
+    std::istringstream is32("-42 2147483647 4294967295 305419896");
+    int si = 0;
+    long sl = 0;
+    unsigned int ui = 0u;
+    unsigned long ul = 0UL;
+    is32 >> si >> sl >> ui >> ul;
+    if (!is32 || si != -42 || sl != 2147483647L || ui != 4294967295u || ul != 305419896UL)
+      return 56;
+
+    std::istringstream isbase("77 -077 ff 0x1a2b 12345678901234 18446744073709551615");
+    int oct_pos = 0;
+    long oct_neg = 0;
+    unsigned int hex_u = 0u;
+    unsigned long hex_ul = 0UL;
+    long long sll = 0LL;
+    unsigned long long ull = 0ULL;
+    isbase >> std::oct >> oct_pos >> oct_neg >> std::hex >> hex_u >> hex_ul >> std::dec >> sll >> ull;
+    if (!isbase || oct_pos != 63 || oct_neg != -63 || hex_u != 0xffu || hex_ul != 0x1a2bUL ||
+        sll != 12345678901234LL || ull != 18446744073709551615ULL)
+      return 57;
+
+    /* Failure on non-numeric input preserves destination and sets failbit */
+    std::istringstream isfail("not_a_num");
+    int keep_i = 777;
+    isfail >> keep_i;
+    if (!isfail.fail() || isfail.eof() || keep_i != 777)
+      return 58;
+
+    /* Exhausted stream sets eofbit | failbit */
+    std::istringstream iseof("   ");
+    unsigned long keep_ul = 888UL;
+    iseof >> keep_ul;
+    if (!iseof.fail() || !iseof.eof() || keep_ul != 888UL)
+      return 59;
+  }
+
 #ifdef __cpp_exceptions
   bool caught = false;
   try {
