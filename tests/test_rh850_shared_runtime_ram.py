@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
@@ -12,20 +11,11 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
-
-def _load_elf32_util():
-    spec = importlib.util.spec_from_file_location(
-        "elf32_util", ROOT / "scripts" / "elf32_util.py"
-    )
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-elf32_util = _load_elf32_util()
+import elf32_util  # noqa: E402
 
 SHT_PROGBITS = 1
 SHT_NOBITS = 8
