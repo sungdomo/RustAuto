@@ -163,13 +163,30 @@ impl TrapInfo {
     }
 }
 
-/// Global diagnostic record populated by the default BSP trap stubs
-/// (`_default_trap_handler` / `_default_hv_trap_handler`) in
-/// `bsp/common/tricore_traptab.inc` and by Class 3 (`ContextManagement`)
-/// handlers before halting or dispatching.
+// Global diagnostic record populated by the default BSP trap stubs
+// (`_default_trap_handler` / `_default_hv_trap_handler`) in
+// `bsp/common/tricore_traptab.inc` and by Class 3 (`ContextManagement`)
+// handlers before halting or dispatching.
+//
+// Defined weakly by `bsp/common/tricore_traptab.inc` and
+// `runtime/c/crt/tricore_crt0.s` on TriCore targets so crates embedding
+// startup assembly via `global_asm!` remain fat-LTO-safe without duplicate
+// symbol collisions. On non-TriCore hosts, a zero-initialized definition is
+// provided for unit tests.
+//
+// Exported as `_rustauto_last_trap` so GDB, TRACE32, and
+// `bsp/common/rustauto_gdb.py` can inspect it directly.
+#[cfg(target_arch = "tricore")]
+unsafe extern "C" {
+    /// Target-side weak 44-byte diagnostic record provided by startup assembly.
+    pub static mut _rustauto_last_trap: TrapInfo;
+}
+
+/// Global diagnostic record backing [`last_trap`] on non-TriCore hosts.
 ///
-/// Exported as `#[unsafe(no_mangle)]` so GDB, TRACE32, and
-/// `bsp/common/rustauto_gdb.py` can inspect `_rustauto_last_trap` directly.
+/// Defined weakly by `bsp/common/tricore_traptab.inc` and
+/// `runtime/c/crt/tricore_crt0.s` on TriCore targets.
+#[cfg(not(target_arch = "tricore"))]
 #[unsafe(no_mangle)]
 pub static mut _rustauto_last_trap: TrapInfo = TrapInfo::empty();
 

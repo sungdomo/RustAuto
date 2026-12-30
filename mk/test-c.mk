@@ -139,10 +139,10 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 		grep -qx "CTGT=rh850-unknown-none-ccrh" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
 		grep -qx "CXXTGT=rh850-unknown-none-ccrh" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
 		grep -qx "ASMTGT=rh850-unknown-none-ccrh" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
-		grep -q "^CFLAGS=-mcpu=$$cpu -mabi=ccrh -fstack-size-section" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
-		grep -q "^CXXFLAGS=-mcpu=$$cpu -mabi=ccrh -fno-exceptions -fno-rtti -fstack-size-section" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
+		grep -q "^CFLAGS=-mcpu=$$cpu -mabi=ccrh -ffunction-sections -fdata-sections -fstack-size-section" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
+		grep -q "^CXXFLAGS=-mcpu=$$cpu -mabi=ccrh -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -fstack-size-section" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
 		grep -qx "ASMFLAGS=-mcpu=$$cpu -mabi=ccrh" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
-		grep -qx "LDFLAGS=-mcpu=$$cpu -mabi=ccrh" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
+		grep -qx "LDFLAGS=-mcpu=$$cpu -mabi=ccrh -Wl,--gc-sections" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
 		! grep -q "include/autosar" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
 	done; \
 	for spec in \

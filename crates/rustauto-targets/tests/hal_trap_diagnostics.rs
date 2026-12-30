@@ -103,6 +103,8 @@ pub use trap::{TrapClass, TrapInfo};
                 "--edition=2024",
                 "--crate-name=tc_trap",
                 "--crate-type=lib",
+                "--check-cfg",
+                "cfg(target_arch, values(\"tricore\"))",
                 "-D",
                 "warnings",
                 "-o",
@@ -123,6 +125,8 @@ pub use trap::{TrapClass, TrapInfo};
                     "--edition=2024",
                     "--crate-name=tc_trap",
                     "--crate-type=lib",
+                    "--check-cfg",
+                    "cfg(target_arch, values(\"tricore\"))",
                     "-D",
                     "warnings",
                     "-o",
@@ -270,7 +274,12 @@ fn main() {{
     fs::write(&bin_src, harness).expect("write tc_trap_runtime.rs");
 
     let compile = Command::new("rustc")
-        .args(["--edition=2024", "-o"])
+        .args([
+            "--edition=2024",
+            "--check-cfg",
+            "cfg(target_arch, values(\"tricore\"))",
+            "-o",
+        ])
         .arg(&bin_exe)
         .arg(&bin_src)
         .output()
@@ -395,6 +404,8 @@ pub use exception::{ExceptionInfo, ExceptionVector};
                 "--edition=2024",
                 "--crate-name=rh_exc",
                 "--crate-type=lib",
+                "--check-cfg",
+                "cfg(target_arch, values(\"rh850\"))",
                 "-D",
                 "warnings",
                 "-o",
@@ -415,6 +426,8 @@ pub use exception::{ExceptionInfo, ExceptionVector};
                     "--edition=2024",
                     "--crate-name=rh_exc",
                     "--crate-type=lib",
+                    "--check-cfg",
+                    "cfg(target_arch, values(\"rh850\"))",
                     "-D",
                     "warnings",
                     "-o",
@@ -580,7 +593,12 @@ fn main() {{
     fs::write(&bin_src, harness).expect("write rh_exc_runtime.rs");
 
     let compile = Command::new("rustc")
-        .args(["--edition=2024", "-o"])
+        .args([
+            "--edition=2024",
+            "--check-cfg",
+            "cfg(target_arch, values(\"rh850\"))",
+            "-o",
+        ])
         .arg(&bin_exe)
         .arg(&bin_src)
         .output()

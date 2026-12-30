@@ -274,12 +274,27 @@ impl ExceptionInfo {
     }
 }
 
-/// Global diagnostic record populated by `_default_exception_handler` in
-/// `bsp/common/rh850_vectors.inc` before halting.
+// Global diagnostic record populated by `_default_exception_handler` in
+// `bsp/common/rh850_vectors.inc` before halting.
+//
+// Defined weakly by `bsp/common/rh850_vectors.inc` (included in `start.s`,
+// `start_ram.s`, and `runtime/c/crt/rh850_crt0.s`) on RH850 targets so crates
+// embedding startup assembly via `global_asm!` remain fat-LTO-safe without
+// duplicate symbol collisions. On non-RH850 hosts, a zero-initialized
+// definition is provided for unit tests.
+//
+// Exported as `_rustauto_last_exception` so GDB, TRACE32, and
+// `bsp/common/rustauto_gdb.py` can inspect it directly.
+#[cfg(target_arch = "rh850")]
+unsafe extern "C" {
+    /// Target-side weak 36-byte diagnostic record provided by startup assembly.
+    pub static mut _rustauto_last_exception: ExceptionInfo;
+}
+
+/// Global diagnostic record backing [`last_exception`] on non-RH850 hosts.
 ///
-/// Exported as `#[unsafe(no_mangle)]` so GDB, TRACE32, and
-/// `bsp/common/rustauto_gdb.py` can inspect `_rustauto_last_exception`
-/// directly.
+/// Defined weakly by `bsp/common/rh850_vectors.inc` on RH850 targets.
+#[cfg(not(target_arch = "rh850"))]
 #[unsafe(no_mangle)]
 pub static mut _rustauto_last_exception: ExceptionInfo = ExceptionInfo::empty();
 

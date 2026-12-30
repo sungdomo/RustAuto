@@ -15,3 +15,10 @@ _start:
 	.globl _halt
 _halt:
 	j _halt
+
+	/* Weak 44-byte diagnostic record matching rustauto_tricore::TrapInfo. */
+	.section .bss._rustauto_last_trap,"aw",@nobits
+	.weak _rustauto_last_trap
+	.p2align 2
+_rustauto_last_trap:
+	.space 44

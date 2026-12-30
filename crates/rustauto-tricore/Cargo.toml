@@ -30,3 +30,6 @@ bringup-safety = ["bringup-sram-ecc", "bringup-cache-default"]
 
 [lib]
 crate-type = ["rlib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("tricore"))'] }
