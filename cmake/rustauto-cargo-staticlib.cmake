@@ -12,6 +12,15 @@
 #   )
 #   target_link_libraries(my_firmware.elf PRIVATE rust_dsp)
 #
+# Workspace member mode:
+#   rustauto_add_rust_staticlib(rust_dsp
+#     MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
+#     PACKAGE rust_dsp
+#     HEADER "rust_dsp.h"
+#     # Optional explicit override (otherwise resolved via `cargo metadata`):
+#     # PACKAGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/crates/rust_dsp"
+#   )
+#
 # Single-file rustc mode (without Cargo):
 #   rustauto_add_rust_staticlib(rust_atomic64
 #     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/atomic64.rs"
@@ -110,6 +119,8 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
   set(oneValueArgs
     CRATE_DIR
     MANIFEST_PATH
+    PACKAGE
+    PACKAGE_DIR
     SOURCE
     CRATE_NAME
     TARGET
@@ -147,6 +158,11 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
   if(NOT _has_cargo AND NOT RARS_SOURCE)
     message(FATAL_ERROR
       "rustauto_add_rust_staticlib(${TARGET_NAME}): requires either CRATE_DIR, MANIFEST_PATH, or SOURCE."
+    )
+  endif()
+  if(NOT _has_cargo AND (RARS_PACKAGE OR RARS_PACKAGE_DIR))
+    message(FATAL_ERROR
+      "rustauto_add_rust_staticlib(${TARGET_NAME}): PACKAGE and PACKAGE_DIR are only valid with CRATE_DIR or MANIFEST_PATH (not SOURCE)."
     )
   endif()
 
@@ -211,6 +227,8 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
 
   if(RARS_CRATE_NAME)
     set(_crate_name "${RARS_CRATE_NAME}")
+  elseif(RARS_PACKAGE)
+    string(REPLACE "-" "_" _crate_name "${RARS_PACKAGE}")
   else()
     string(REPLACE "-" "_" _crate_name "${TARGET_NAME}")
   endif()
@@ -356,6 +374,68 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
       )
     endif()
 
+    set(_cbindgen_input_dir "${_crate_dir}")
+    if(RARS_PACKAGE_DIR)
+      get_filename_component(_cbindgen_input_dir "${RARS_PACKAGE_DIR}" ABSOLUTE)
+      if(NOT IS_DIRECTORY "${_cbindgen_input_dir}" OR NOT EXISTS "${_cbindgen_input_dir}/Cargo.toml")
+        message(FATAL_ERROR
+          "rustauto_add_rust_staticlib(${TARGET_NAME}): PACKAGE_DIR '${_cbindgen_input_dir}' must be an existing directory containing Cargo.toml."
+        )
+      endif()
+    elseif(RARS_PACKAGE AND RARS_HEADER)
+      set(_meta_cmd
+        "${_ra_cargo}" "metadata"
+        "--no-deps"
+        "--format-version" "1"
+        "--manifest-path" "${_manifest}"
+      )
+      if(RARS_OFFLINE)
+        list(APPEND _meta_cmd "--offline")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E env "RUSTC=${_ra_rustc}" ${_meta_cmd}
+        WORKING_DIRECTORY "${_crate_dir}"
+        OUTPUT_VARIABLE _cargo_meta_json
+        ERROR_VARIABLE _cargo_meta_err
+        RESULT_VARIABLE _cargo_meta_rc
+      )
+      if(NOT _cargo_meta_rc EQUAL 0)
+        message(FATAL_ERROR
+          "rustauto_add_rust_staticlib(${TARGET_NAME}): failed to resolve member crate directory for "
+          "PACKAGE '${RARS_PACKAGE}' from '${_manifest}' via 'cargo metadata' (exit code ${_cargo_meta_rc}). "
+          "Pass PACKAGE_DIR <dir> explicitly or verify the Cargo workspace manifest.\n${_cargo_meta_err}"
+        )
+      endif()
+      string(JSON _pkg_count ERROR_VARIABLE _json_err LENGTH "${_cargo_meta_json}" "packages")
+      if(_json_err)
+        message(FATAL_ERROR
+          "rustauto_add_rust_staticlib(${TARGET_NAME}): failed to parse 'cargo metadata' JSON for "
+          "PACKAGE '${RARS_PACKAGE}' from '${_manifest}': ${_json_err}. Pass PACKAGE_DIR <dir> explicitly."
+        )
+      endif()
+      set(_resolved_pkg_dir "")
+      if(_pkg_count GREATER 0)
+        math(EXPR _pkg_last "${_pkg_count} - 1")
+        foreach(_pkg_idx RANGE 0 ${_pkg_last})
+          string(JSON _pkg_name ERROR_VARIABLE _name_err GET "${_cargo_meta_json}" "packages" ${_pkg_idx} "name")
+          if(NOT _name_err AND "${_pkg_name}" STREQUAL "${RARS_PACKAGE}")
+            string(JSON _pkg_manifest ERROR_VARIABLE _mp_err GET "${_cargo_meta_json}" "packages" ${_pkg_idx} "manifest_path")
+            if(NOT _mp_err AND NOT "${_pkg_manifest}" STREQUAL "")
+              get_filename_component(_resolved_pkg_dir "${_pkg_manifest}" DIRECTORY)
+            endif()
+            break()
+          endif()
+        endforeach()
+      endif()
+      if("${_resolved_pkg_dir}" STREQUAL "" OR NOT IS_DIRECTORY "${_resolved_pkg_dir}")
+        message(FATAL_ERROR
+          "rustauto_add_rust_staticlib(${TARGET_NAME}): PACKAGE '${RARS_PACKAGE}' was not found in "
+          "Cargo workspace metadata for '${_manifest}'. Verify the package name or pass PACKAGE_DIR <dir> explicitly."
+        )
+      endif()
+      set(_cbindgen_input_dir "${_resolved_pkg_dir}")
+    endif()
+
     set(_ra_opt_level "")
     set(_ra_overflow_checks "")
     set(_ra_panic "")
@@ -419,7 +499,7 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
       list(APPEND _cargo_cbindgen_args
         "-DRA_CBINDGEN=${_ra_cbindgen}"
         "-DRA_CBINDGEN_CONFIG=${_cb_cfg}"
-        "-DRA_CBINDGEN_INPUT=${_crate_dir}"
+        "-DRA_CBINDGEN_INPUT=${_cbindgen_input_dir}"
         "-DRA_TEMP_HEADER=${_temp_header_path}"
         "-DRA_STAGED_HEADER=${_header_path}"
       )
@@ -431,6 +511,7 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
         "-DRA_RUSTC=${_ra_rustc}"
         "-DRA_SAFETY_CHECK=${_ra_safety_check}"
         "-DRA_MANIFEST=${_manifest}"
+        "-DRA_PACKAGE=${RARS_PACKAGE}"
         "-DRA_TARGET=${_rust_triple}"
         "-DRA_TARGET_DIR=${_cargo_target_dir}"
         "-DRA_WORKING_DIR=${_crate_dir}"

@@ -135,7 +135,7 @@ pub fn render_rust_toolchain_toml(rustup_toolchain: &str) -> String {
     )
 }
 
-pub fn render_cargo_config(
+fn render_cargo_config_target_section(
     target: &CatalogTarget,
     cpu: &str,
     board: BoardMode,
@@ -143,10 +143,7 @@ pub fn render_cargo_config(
 ) -> String {
     let bsp = select_bsp(target, cpu, board);
     let is_std = target.os == "rustauto";
-    let mut out = format!(
-        "[build]\ntarget = \"{}\"\n\n[target.{}]\n",
-        target.triple, target.triple
-    );
+    let mut out = format!("[target.{}]\n", target.triple);
 
     if board == BoardMode::Qemu && target.arch == Architecture::TriCore {
         out.push_str(&format!("runner = \"rustauto-runner --cpu {cpu}\"\n"));
@@ -185,6 +182,170 @@ pub fn render_cargo_config(
         );
     }
 
+    out
+}
+
+pub fn render_cargo_config(
+    target: &CatalogTarget,
+    cpu: &str,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+) -> String {
+    let target_section = render_cargo_config_target_section(target, cpu, board, assets);
+    format!(
+        "[build]\ntarget = \"{}\"\n\n{target_section}",
+        target.triple
+    )
+}
+
+pub fn render_workspace_root_cargo_toml(rustauto_bmhd_path: Option<&Path>, cores: usize) -> String {
+    let mut members = vec!["\"crates/core\"".to_string()];
+    if cores > 1 {
+        for idx in 0..cores {
+            members.push(format!("\"crates/core{idx}\""));
+        }
+    } else {
+        members.push("\"crates/firmware\"".to_string());
+    }
+    let members_body = members
+        .iter()
+        .map(|m| format!("    {m},"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut out = format!(
+        r#"[workspace]
+resolver = "2"
+members = [
+{members_body}
+]
+default-members = [
+    "crates/core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+"#
+    );
+
+    if let Some(bmhd_path) = rustauto_bmhd_path {
+        out.push_str(&format!(
+            "\n[workspace.dependencies]\nrustauto-bmhd = {{ path = \"{}\" }}\n",
+            escape_quoted(&path_str(bmhd_path))
+        ));
+    }
+
+    out.push_str(
+        r#"
+[profile.release]
+opt-level = "z"
+panic = "abort"
+lto = false
+overflow-checks = true
+
+[workspace.lints.clippy]
+panic = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+undocumented_unsafe_blocks = "deny"
+"#,
+    );
+
+    out
+}
+
+pub fn render_workspace_core_cargo_toml(package_name: &str) -> String {
+    let core_pkg = workspace_core_package_name(package_name);
+    format!(
+        r#"[package]
+name = "{}"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+"#,
+        escape_quoted(&core_pkg)
+    )
+}
+
+pub fn render_workspace_firmware_cargo_toml(
+    package_name: &str,
+    core_index: Option<usize>,
+    include_bmhd: bool,
+) -> String {
+    let core_pkg = workspace_core_package_name(package_name);
+    let fw_pkg = workspace_firmware_package_name(package_name, core_index);
+    let bmhd_dep = if include_bmhd {
+        "rustauto-bmhd = { workspace = true }\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"[package]
+name = "{fw_pkg}"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "{fw_pkg}"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+{core_pkg} = {{ path = "../core" }}
+{bmhd_dep}
+[lints]
+workspace = true
+"#,
+        fw_pkg = escape_quoted(&fw_pkg),
+        core_pkg = escape_quoted(&core_pkg),
+    )
+}
+
+pub fn render_workspace_cargo_config(
+    package_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+    cores: usize,
+) -> String {
+    let primary_fw = workspace_primary_firmware_package_name(package_name, cores);
+    let escaped_primary = escape_quoted(&primary_fw);
+    let triple = target.triple;
+
+    let mut out = String::from(
+        "# No global [build] target so plain `cargo test` runs on the host.\n\
+# Use the [alias] commands below (or pass `--target <triple>`) for firmware builds.\n\n\
+[alias]\n",
+    );
+    out.push_str(&format!(
+        "build-fw = \"build -p {escaped_primary} --target {triple}\"\n"
+    ));
+    out.push_str(&format!(
+        "build-fw-release = \"build -p {escaped_primary} --target {triple} --release\"\n"
+    ));
+    out.push_str(&format!(
+        "run-fw = \"run -p {escaped_primary} --target {triple}\"\n"
+    ));
+    out.push_str(&format!(
+        "clippy-fw = \"clippy -p {escaped_primary} --target {triple}\"\n"
+    ));
+    if cores > 1 {
+        for idx in 0..cores {
+            let core_pkg = escape_quoted(&workspace_firmware_package_name(package_name, Some(idx)));
+            out.push_str(&format!(
+                "build-core{idx} = \"build -p {core_pkg} --target {triple}\"\n"
+            ));
+        }
+    }
+    out.push('\n');
+    out.push_str(&render_cargo_config_target_section(
+        target, cpu, board, assets,
+    ));
     out
 }
 

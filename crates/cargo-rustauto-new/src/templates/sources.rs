@@ -86,6 +86,112 @@ pub fn render_nostd_main_rs_for(target: &CatalogTarget, board: BoardMode) -> Str
     }
 }
 
+pub fn render_workspace_core_lib_rs() -> &'static str {
+    r#"#![cfg_attr(not(test), no_std)]
+
+/// Hardware-independent control logic compiled `#![no_std]` on MCU targets
+/// and tested natively on the host with `cargo test`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlConfig {
+    pub gain: i32,
+    pub offset: i32,
+    pub min_out: i32,
+    pub max_out: i32,
+}
+
+impl ControlConfig {
+    pub const fn default_ecu() -> Self {
+        Self {
+            gain: 3,
+            offset: 10,
+            min_out: 0,
+            max_out: 1000,
+        }
+    }
+
+    pub const fn evaluate(&self, sample: i32) -> i32 {
+        let scaled = sample.saturating_mul(self.gain).saturating_add(self.offset);
+        if scaled < self.min_out {
+            self.min_out
+        } else if scaled > self.max_out {
+            self.max_out
+        } else {
+            scaled
+        }
+    }
+}
+
+pub const fn step_core_workload(core_id: u32, sample: i32) -> u32 {
+    let cfg = ControlConfig::default_ecu();
+    let output = cfg.evaluate(sample);
+    let clamped = if output < 0 { 0 } else { output as u32 };
+    clamped.wrapping_add(core_id.wrapping_mul(16))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluates_within_bounds() {
+        let cfg = ControlConfig::default_ecu();
+        assert_eq!(cfg.evaluate(20), 70);
+    }
+
+    #[test]
+    fn clamps_low_and_high_outputs() {
+        let cfg = ControlConfig::default_ecu();
+        assert_eq!(cfg.evaluate(-100), 0);
+        assert_eq!(cfg.evaluate(1000), 1000);
+    }
+
+    #[test]
+    fn distinguishes_per_core_workloads() {
+        assert_eq!(step_core_workload(0, 20), 70);
+        assert_eq!(step_core_workload(1, 20), 86);
+    }
+}
+"#
+}
+
+pub fn render_workspace_firmware_main_rs_for(
+    package_name: &str,
+    target: &CatalogTarget,
+    board: BoardMode,
+    core_index: Option<usize>,
+) -> String {
+    let core_crate_ident = workspace_core_package_name(package_name).replace('-', "_");
+    let core_id = core_index.unwrap_or(0);
+    let include_boot_header = board == BoardMode::Silicon && core_id == 0;
+    let base = format!(
+        r#"#![no_std]
+#![no_main]
+
+use core::hint::black_box;
+use core::panic::PanicInfo;
+use {core_crate_ident}::step_core_workload;
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {{
+    loop {{
+        core::hint::spin_loop();
+    }}
+}}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_main() -> u32 {{
+    step_core_workload({core_id}, black_box(20))
+}}
+"#
+    );
+    if include_boot_header {
+        let header = render_silicon_boot_header(target, board);
+        format!("{base}{header}")
+    } else {
+        base
+    }
+}
+
 pub fn render_std_main_rs_for(target: &CatalogTarget, board: BoardMode) -> String {
     let base = render_std_main_rs();
     let header = render_silicon_boot_header(target, board);

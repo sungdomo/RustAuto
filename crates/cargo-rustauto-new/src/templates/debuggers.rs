@@ -22,7 +22,8 @@ pub fn render_debug_cmm_with_cores(
     cores: usize,
 ) -> String {
     let profile = DebuggerProfile::resolve_with_cores(target, cpu, template, board, cores);
-    let default_elf = default_debug_elf(project_name, target, template);
+    let default_elf =
+        DebuggerProfile::artifacts_with_cores(project_name, target, template, cores).debug_elf;
     let entry_sym = profile.entry_symbol;
     let banner = profile.t32_banner;
     let trap_bp_blocks = trap_breakpoints(target)
@@ -314,7 +315,8 @@ pub fn render_pls_ude_wsx_with_cores(
     cores: usize,
 ) -> String {
     let profile = DebuggerProfile::resolve_with_cores(target, cpu, template, board, cores);
-    let default_elf = default_debug_elf(project_name, target, template);
+    let default_elf =
+        DebuggerProfile::artifacts_with_cores(project_name, target, template, cores).debug_elf;
     let entry_sym = profile.entry_symbol;
     let arch_name = profile.arch_label;
     let device_name = profile.device_name;
@@ -417,7 +419,8 @@ pub fn render_winidea_xjrf_with_cores(
     cores: usize,
 ) -> String {
     let profile = DebuggerProfile::resolve_with_cores(target, cpu, template, board, cores);
-    let default_elf = default_debug_elf(project_name, target, template);
+    let default_elf =
+        DebuggerProfile::artifacts_with_cores(project_name, target, template, cores).debug_elf;
     let entry_sym = profile.entry_symbol;
     let arch_name = profile.arch_label;
     let device_name = profile.device_name;
@@ -511,7 +514,7 @@ pub fn render_csplus_mtpj_with_cores(
     cores: usize,
 ) -> String {
     let profile = DebuggerProfile::resolve_with_cores(target, cpu, template, board, cores);
-    let artifacts = DebuggerProfile::artifacts(project_name, target, template);
+    let artifacts = DebuggerProfile::artifacts_with_cores(project_name, target, template, cores);
     let default_elf = artifacts.debug_elf;
     let entry_sym = profile.entry_symbol;
     let device_id = profile.device_name;

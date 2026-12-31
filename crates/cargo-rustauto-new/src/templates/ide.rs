@@ -6,9 +6,11 @@ use rustauto_targets::catalog::CatalogTarget;
 fn compilation_database_dir(template: TemplateKind) -> &'static str {
     match template {
         TemplateKind::CmakeCpp | TemplateKind::AutosarSwc => "build",
-        TemplateKind::CFfi | TemplateKind::NoStd | TemplateKind::Std | TemplateKind::MultiCore => {
-            "target/rustauto"
-        }
+        TemplateKind::CFfi
+        | TemplateKind::NoStd
+        | TemplateKind::Std
+        | TemplateKind::MultiCore
+        | TemplateKind::Workspace => "target/rustauto",
     }
 }
 
@@ -30,9 +32,11 @@ pub fn render_vscode_settings(
     let linked_crate = match template {
         TemplateKind::AutosarSwc => Some("rust_swc/Cargo.toml"),
         TemplateKind::CmakeCpp => Some("rust_dsp/Cargo.toml"),
-        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::MultiCore | TemplateKind::CFfi => {
-            None
-        }
+        TemplateKind::NoStd
+        | TemplateKind::Std
+        | TemplateKind::MultiCore
+        | TemplateKind::CFfi
+        | TemplateKind::Workspace => None,
     };
     if let Some(linked_crate) = linked_crate {
         entries.push(format!(
@@ -40,8 +44,26 @@ pub fn render_vscode_settings(
         ));
     }
 
-    entries.push(format!(
-        r#"  "rust-analyzer.cargo.target": "{triple}",
+    if template == TemplateKind::Workspace {
+        entries.push(format!(
+            r#"  "rust-analyzer.cargo.allTargets": true,
+  "rust-analyzer.cargo.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "{tc}"
+  }},
+  "rust-analyzer.server.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "{tc}"
+  }},
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.check.allTargets": true,
+  "rust-analyzer.check.workspace": false,
+  "rust-analyzer.check.extraArgs": [
+    "--offline"
+  ],
+  "rust-analyzer.procMacro.enable": true"#
+        ));
+    } else {
+        entries.push(format!(
+            r#"  "rust-analyzer.cargo.target": "{triple}",
   "rust-analyzer.cargo.allTargets": false,
   "rust-analyzer.cargo.extraEnv": {{
     "RUSTUP_TOOLCHAIN": "{tc}"
@@ -49,19 +71,20 @@ pub fn render_vscode_settings(
   "rust-analyzer.server.extraEnv": {{
     "RUSTUP_TOOLCHAIN": "{tc}"
   }}"#,
-        triple = target.triple,
-    ));
+            triple = target.triple,
+        ));
 
-    if !template.is_cmake() {
-        entries.push(
-            r#"  "rust-analyzer.check.command": "clippy",
+        if !template.is_cmake() {
+            entries.push(
+                r#"  "rust-analyzer.check.command": "clippy",
   "rust-analyzer.check.allTargets": false,
   "rust-analyzer.check.extraArgs": [
     "--offline"
   ],
   "rust-analyzer.procMacro.enable": true"#
-                .to_string(),
-        );
+                    .to_string(),
+            );
+        }
     }
 
     if matches!(
@@ -100,7 +123,10 @@ pub fn render_vscode_extensions(template: TemplateKind) -> String {
             recs.push("llvm-vs-code-extensions.vscode-clangd");
             recs.push("ms-vscode.cmake-tools");
         }
-        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::MultiCore => {}
+        TemplateKind::NoStd
+        | TemplateKind::Std
+        | TemplateKind::MultiCore
+        | TemplateKind::Workspace => {}
     }
     let items = recs
         .iter()
@@ -150,7 +176,7 @@ pub fn render_vscode_tasks_with_cores(
 ) -> String {
     let bsp = select_bsp(target, cpu, board);
     let mut tasks: Vec<String> = Vec::new();
-    let artifacts = DebuggerProfile::artifacts(project_name, target, template);
+    let artifacts = DebuggerProfile::artifacts_with_cores(project_name, target, template, cores);
     let debug_elf = artifacts.vscode_debug_elf();
     let release_elf = artifacts.vscode_release_elf();
 
@@ -232,6 +258,89 @@ pub fn render_vscode_tasks_with_cores(
                     llvm_target = target.llvm_target,
                 ));
             }
+        }
+        TemplateKind::Workspace => {
+            let primary_fw = escape_quoted(&workspace_primary_firmware_package_name(
+                project_name,
+                cores,
+            ));
+            let triple = target.triple;
+            tasks.push(format!(
+                r#"    {{
+      "label": "{TASK_BUILD_DEBUG}",
+      "type": "shell",
+      "command": "cargo",
+      "args": [
+        "build",
+        "-p",
+        "{primary_fw}",
+        "--target",
+        "{triple}",
+        "--offline"
+      ],
+      "group": {{
+        "kind": "build",
+        "isDefault": true
+      }},
+      "problemMatcher": [
+        "$rustc"
+      ]
+    }}"#
+            ));
+            tasks.push(format!(
+                r#"    {{
+      "label": "{TASK_BUILD_RELEASE}",
+      "type": "shell",
+      "command": "cargo",
+      "args": [
+        "build",
+        "-p",
+        "{primary_fw}",
+        "--target",
+        "{triple}",
+        "--offline",
+        "--release"
+      ],
+      "group": "build",
+      "problemMatcher": [
+        "$rustc"
+      ]
+    }}"#
+            ));
+            tasks.push(
+                r#"    {
+      "label": "RustAuto: Host Unit Tests",
+      "type": "shell",
+      "command": "cargo",
+      "args": [
+        "test",
+        "--offline"
+      ],
+      "group": "test",
+      "problemMatcher": [
+        "$rustc"
+      ]
+    }"#
+                .to_string(),
+            );
+            tasks.push(format!(
+                r#"    {{
+      "label": "RustAuto: Clippy (Firmware)",
+      "type": "shell",
+      "command": "cargo",
+      "args": [
+        "clippy",
+        "-p",
+        "{primary_fw}",
+        "--target",
+        "{triple}",
+        "--offline"
+      ],
+      "problemMatcher": [
+        "$rustc"
+      ]
+    }}"#
+            ));
         }
         TemplateKind::CmakeCpp | TemplateKind::AutosarSwc => {
             tasks.push(
@@ -458,14 +567,6 @@ pub fn render_vscode_tasks_with_cores(
     )
 }
 
-pub(super) fn default_debug_elf(
-    project_name: &str,
-    target: &CatalogTarget,
-    template: TemplateKind,
-) -> String {
-    DebuggerProfile::artifacts(project_name, target, template).debug_elf
-}
-
 pub(super) fn render_launch_setup_commands(
     target: &CatalogTarget,
     entry_sym: Option<&str>,
@@ -552,7 +653,7 @@ pub fn render_vscode_launch_with_cores(
     } else {
         (TASK_BUILD_DEBUG, TASK_BUILD_RELEASE)
     };
-    let artifacts = DebuggerProfile::artifacts(project_name, target, template);
+    let artifacts = DebuggerProfile::artifacts_with_cores(project_name, target, template, cores);
     let debug_program = artifacts.vscode_debug_elf();
     let release_program = artifacts.vscode_release_elf();
     let gdb_helper = resolved_gdb_helper_path(assets);

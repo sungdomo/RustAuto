@@ -99,6 +99,10 @@ cargo rustauto-new my-cpp-app --template cmake-cpp --target tricore-tc162-unknow
 
 # AUTOSAR Classic SWC CMake firmware (enables -DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON in CMakePresets.json)
 cargo rustauto-new my-autosar-swc --template autosar-swc --target tricore-tc18-unknown-none-eabi
+
+# Multi-crate Cargo workspace (host-testable core library + bare-metal firmware crate(s))
+cargo rustauto-new my-ecu-ws --template workspace --target tricore-tc162-unknown-none-eabi
+cargo rustauto-new my-mc-ws --template workspace --target tricore-tc18-unknown-none-eabi --cores 2
 ```
 
 ### Minimal `.vscode/settings.json` for `#![no_std]` Rust Firmware
@@ -120,6 +124,27 @@ Key notes:
 - Change `"rust-analyzer.cargo.target"` to match your MCU (`tricore-tc162-unknown-none-eabi`, `tricore-tc18-unknown-none-eabi`, `rh850-g3m-unknown-none-eabi`, `rh850-g4mh-unknown-none-eabi`, `rh850-g3m-unknown-none-ccrh`, or `rh850-g4mh-unknown-none-ccrh`).
 - Keep `"rust-analyzer.cargo.allTargets": false` and `"rust-analyzer.check.allTargets": false` on `#![no_std]` targets so `rust-analyzer` does not attempt to build host unit-test harnesses.
 - `rust-analyzer` automatically resolves `core`, `alloc`, and proc-macros from the linked `rustauto` sysroot (`lib/rustlib/src/rust/library` and `libexec/rust-analyzer-proc-macro-srv`) with zero manual sysroot overrides.
+
+### Multi-Crate Workspace Settings (`--template workspace`)
+
+When separating hardware-independent logic (`crates/core` using `#![cfg_attr(not(test), no_std)]`) from bare-metal MCU entry points (`crates/firmware`, or per-core `crates/core0`/`crates/core1` with `--cores N`), omit `"rust-analyzer.cargo.target"` so `rust-analyzer` analyzes `crates/core` on the host with unit tests enabled:
+
+```json
+{
+  "rust-analyzer.cargo.allTargets": true,
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.check.allTargets": true,
+  "rust-analyzer.check.workspace": false,
+  "rust-analyzer.check.extraArgs": [
+    "--offline"
+  ],
+  "rust-analyzer.procMacro.enable": true
+}
+```
+
+Key notes:
+- Root `Cargo.toml` sets `default-members = ["crates/core"]` and `.cargo/config.toml` omits `[build] target`, so plain `cargo test` executes host unit tests immediately.
+- `"rust-analyzer.check.workspace": false` prevents `rust-analyzer` from running host checks against the `#![no_std]` firmware member crates, while the generated `.vscode/tasks.json` (`RustAuto: Build Debug`, `RustAuto: Clippy (Firmware)`) and Cargo aliases (`cargo build-fw`, `cargo clippy-fw`, `cargo run-fw`) check and build the firmware crates for the MCU target.
 
 ## 3. `clangd` Setup for C11 / C++17 Firmware
 

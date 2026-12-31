@@ -41,6 +41,10 @@ set(_cmd
   "--target-dir" "${RA_TARGET_DIR}"
 )
 
+if(DEFINED RA_PACKAGE AND NOT "${RA_PACKAGE}" STREQUAL "")
+  list(APPEND _cmd "-p" "${RA_PACKAGE}")
+endif()
+
 if("${RA_PROFILE}" STREQUAL "dev" OR "${RA_PROFILE}" STREQUAL "debug" OR "${RA_PROFILE}" STREQUAL "")
   set(_profile_name "dev")
 elseif("${RA_PROFILE}" STREQUAL "release")
@@ -198,9 +202,13 @@ if(DEFINED RA_CBINDGEN AND NOT "${RA_CBINDGEN}" STREQUAL "")
   file(MAKE_DIRECTORY "${_temp_hdr_dir}")
   list(APPEND _cb_cmd "--output" "${RA_TEMP_HEADER}" "${RA_CBINDGEN_INPUT}")
 
+  set(_cb_work_dir "${RA_WORKING_DIR}")
+  if(IS_DIRECTORY "${RA_CBINDGEN_INPUT}")
+    set(_cb_work_dir "${RA_CBINDGEN_INPUT}")
+  endif()
   execute_process(
     COMMAND ${_cb_cmd}
-    WORKING_DIRECTORY "${RA_WORKING_DIR}"
+    WORKING_DIRECTORY "${_cb_work_dir}"
     RESULT_VARIABLE _cb_rc
   )
   if(NOT _cb_rc EQUAL 0)

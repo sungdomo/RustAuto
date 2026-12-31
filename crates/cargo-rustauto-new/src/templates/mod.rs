@@ -118,8 +118,36 @@ pub struct ArtifactPaths {
     pub release_flash_base: String,
 }
 
+pub fn workspace_core_package_name(project_name: &str) -> String {
+    format!("{project_name}-core")
+}
+
+pub fn workspace_firmware_package_name(project_name: &str, core_index: Option<usize>) -> String {
+    match core_index {
+        Some(idx) => format!("{project_name}-core{idx}"),
+        None => format!("{project_name}-firmware"),
+    }
+}
+
+pub fn workspace_primary_firmware_package_name(project_name: &str, cores: usize) -> String {
+    if cores > 1 {
+        workspace_firmware_package_name(project_name, Some(0))
+    } else {
+        workspace_firmware_package_name(project_name, None)
+    }
+}
+
 impl ArtifactPaths {
     pub fn resolve(project_name: &str, target: &CatalogTarget, template: TemplateKind) -> Self {
+        Self::resolve_with_cores(project_name, target, template, 1)
+    }
+
+    pub fn resolve_with_cores(
+        project_name: &str,
+        target: &CatalogTarget,
+        template: TemplateKind,
+        cores: usize,
+    ) -> Self {
         if template.is_cmake() {
             Self {
                 debug_elf: format!("build/{project_name}.elf"),
@@ -128,8 +156,13 @@ impl ArtifactPaths {
                 release_flash_base: format!("build-release/{project_name}"),
             }
         } else {
-            let debug_base = format!("target/{}/debug/{project_name}", target.triple);
-            let release_base = format!("target/{}/release/{project_name}", target.triple);
+            let bin_name = if template == TemplateKind::Workspace {
+                workspace_primary_firmware_package_name(project_name, cores)
+            } else {
+                project_name.to_string()
+            };
+            let debug_base = format!("target/{}/debug/{bin_name}", target.triple);
+            let release_base = format!("target/{}/release/{bin_name}", target.triple);
             Self {
                 debug_elf: debug_base.clone(),
                 release_elf: release_base.clone(),
@@ -273,6 +306,15 @@ impl DebuggerProfile {
         template: TemplateKind,
     ) -> ArtifactPaths {
         ArtifactPaths::resolve(project_name, target, template)
+    }
+
+    pub fn artifacts_with_cores(
+        project_name: &str,
+        target: &CatalogTarget,
+        template: TemplateKind,
+        cores: usize,
+    ) -> ArtifactPaths {
+        ArtifactPaths::resolve_with_cores(project_name, target, template, cores)
     }
 
     pub fn active_ude_cores(&self) -> &'static [&'static str] {
@@ -489,8 +531,10 @@ pub fn render_gitignore(template: TemplateKind) -> &'static str {
     match template {
         TemplateKind::CmakeCpp => "/build\n/build-release\n/build-analyze\n/rust_dsp/target\n",
         TemplateKind::AutosarSwc => "/build\n/build-release\n/build-analyze\n/rust_swc/target\n",
-        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::CFfi | TemplateKind::MultiCore => {
-            "/target\n"
-        }
+        TemplateKind::NoStd
+        | TemplateKind::Std
+        | TemplateKind::CFfi
+        | TemplateKind::MultiCore
+        | TemplateKind::Workspace => "/target\n",
     }
 }
