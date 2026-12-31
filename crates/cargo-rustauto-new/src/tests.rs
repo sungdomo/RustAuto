@@ -5346,3 +5346,337 @@ fn vscode_settings_and_written_files_match_exact_snapshots_across_all_templates(
         );
     }
 }
+
+#[test]
+fn workspace_template_cli_parsing_help_and_std_target_rejection() {
+    assert_eq!(
+        TemplateKind::parse("workspace").unwrap(),
+        TemplateKind::Workspace
+    );
+    assert_eq!(TemplateKind::Workspace.as_str(), "workspace");
+    assert_eq!(
+        TemplateKind::Workspace.default_target(),
+        "tricore-tc162-unknown-none-eabi"
+    );
+    assert!(!TemplateKind::Workspace.is_cmake());
+    assert!(usage_text().contains("workspace"));
+
+    let CliAction::Run(cfg) = parse_cli_args(&svec(&[
+        "rustauto-new",
+        "my-ws",
+        "--template",
+        "workspace",
+        "--cores",
+        "2",
+    ]))
+    .unwrap() else {
+        panic!("expected Run action");
+    };
+    assert_eq!(cfg.template, TemplateKind::Workspace);
+    assert_eq!(cfg.cores, Some(2));
+
+    let bad_std = resolve_target_and_cpu(&CliConfig {
+        target: Some("tricore-tc162-unknown-rustauto-eabi".to_string()),
+        ..cfg
+    })
+    .unwrap_err();
+    assert!(
+        bad_std.contains("template 'workspace' requires a no_std target"),
+        "unexpected error: {bad_std}"
+    );
+}
+
+#[test]
+fn scaffolds_workspace_single_core_and_multicore_with_board_modes_and_vendor_crates() {
+    let root_guard =
+        PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "workspace_scaffold").unwrap();
+    let root = root_guard.path().to_path_buf();
+    let prefix = make_mock_prefix(&root);
+
+    // 1. Single-core TriCore QEMU workspace
+    let ws1_dir = root.join("my-ecu");
+    let ws1_summary = scaffold_project(&CliConfig {
+        project_dir: ws1_dir.clone(),
+        package_name: None,
+        target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+        template: TemplateKind::Workspace,
+        board: Some(BoardMode::Qemu),
+        cpu: None,
+        cores: None,
+        prefix: Some(prefix.clone()),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+    })
+    .unwrap();
+    assert_eq!(ws1_summary.template, TemplateKind::Workspace);
+    assert_eq!(ws1_summary.cores, 1);
+
+    for path in &ws1_summary.written_files {
+        let content = fs::read_to_string(path).unwrap();
+        assert!(
+            !content.contains("../../"),
+            "unexpected parent-relative path in {}",
+            path.display()
+        );
+    }
+
+    let root_toml = fs::read_to_string(ws1_dir.join("Cargo.toml")).unwrap();
+    assert!(root_toml.contains("[workspace]"));
+    assert!(root_toml.contains("resolver = \"2\""));
+    assert!(root_toml.contains("\"crates/core\""));
+    assert!(root_toml.contains("\"crates/firmware\""));
+    assert!(root_toml.contains("default-members = ["));
+    assert!(root_toml.contains("[workspace.package]"));
+    assert!(root_toml.contains("[workspace.lints.clippy]"));
+    assert!(root_toml.contains("overflow-checks = true"));
+    assert!(!root_toml.contains("[profile.dev]"));
+
+    let cargo_cfg = fs::read_to_string(ws1_dir.join(".cargo/config.toml")).unwrap();
+    assert!(
+        !cargo_cfg.lines().any(|line| line.trim() == "[build]"),
+        "{cargo_cfg}"
+    );
+    assert!(!cargo_cfg.contains("target = \""), "{cargo_cfg}");
+    assert!(
+        cargo_cfg.contains(
+            "build-fw = \"build -p my-ecu-firmware --target tricore-tc162-unknown-none-eabi\""
+        ),
+        "{cargo_cfg}"
+    );
+    assert!(
+        cargo_cfg.contains(
+            "run-fw = \"run -p my-ecu-firmware --target tricore-tc162-unknown-none-eabi\""
+        ),
+        "{cargo_cfg}"
+    );
+    assert!(
+        cargo_cfg.contains(
+            "clippy-fw = \"clippy -p my-ecu-firmware --target tricore-tc162-unknown-none-eabi\""
+        ),
+        "{cargo_cfg}"
+    );
+    assert!(
+        cargo_cfg.contains("[target.tricore-tc162-unknown-none-eabi]"),
+        "{cargo_cfg}"
+    );
+    assert!(
+        cargo_cfg.contains("runner = \"rustauto-runner --cpu tc37x\""),
+        "{cargo_cfg}"
+    );
+
+    // Release safety-check validation on generated workspace flags
+    let release_args = effective_rustc_args(
+        &root_toml,
+        &cargo_cfg,
+        "tricore-tc162-unknown-none-eabi",
+        true,
+    );
+    let safety_report = rustauto_targets::validate_rustc_args_detailed(
+        &release_args,
+        &rustauto_targets::SafetyCheckConfig::default(),
+    );
+    assert!(
+        safety_report.errors.is_empty(),
+        "workspace release safety validation failed: {:?}",
+        safety_report.errors
+    );
+
+    let core_lib = fs::read_to_string(ws1_dir.join("crates/core/src/lib.rs")).unwrap();
+    assert!(core_lib.contains("#![cfg_attr(not(test), no_std)]"));
+    assert!(core_lib.contains("#[cfg(test)]"));
+
+    let fw_toml = fs::read_to_string(ws1_dir.join("crates/firmware/Cargo.toml")).unwrap();
+    assert!(fw_toml.contains("name = \"my-ecu-firmware\""));
+    assert!(fw_toml.contains("my-ecu-core = { path = \"../core\" }"));
+    assert!(fw_toml.contains("test = false"));
+    assert!(!ws1_dir.join("crates/firmware/build.rs").exists());
+
+    let fw_main = fs::read_to_string(ws1_dir.join("crates/firmware/src/main.rs")).unwrap();
+    assert!(fw_main.contains("#![no_std]"));
+    assert!(fw_main.contains("#![no_main]"));
+    assert!(fw_main.contains("use my_ecu_core::step_core_workload;"));
+
+    let settings_raw = fs::read_to_string(ws1_dir.join(".vscode/settings.json")).unwrap();
+    let settings_json = rustauto_targets::json::parse_json(&settings_raw).unwrap();
+    assert!(settings_json.as_object().is_some());
+    assert!(!settings_raw.contains("\"rust-analyzer.cargo.target\""));
+    assert!(settings_raw.contains("\"rust-analyzer.cargo.allTargets\": true"));
+    assert!(settings_raw.contains("\"rust-analyzer.check.allTargets\": true"));
+    assert!(settings_raw.contains("\"rust-analyzer.check.workspace\": false"));
+
+    let tasks_raw = fs::read_to_string(ws1_dir.join(".vscode/tasks.json")).unwrap();
+    assert!(rustauto_targets::json::parse_json(&tasks_raw).is_ok());
+    assert!(tasks_raw.contains("RustAuto: Host Unit Tests"));
+    assert!(tasks_raw.contains("RustAuto: Clippy (Firmware)"));
+    assert!(tasks_raw.contains("my-ecu-firmware"));
+
+    let launch_raw = fs::read_to_string(ws1_dir.join(".vscode/launch.json")).unwrap();
+    assert!(rustauto_targets::json::parse_json(&launch_raw).is_ok());
+    assert!(launch_raw.contains("target/tricore-tc162-unknown-none-eabi/debug/my-ecu-firmware"));
+
+    let next_steps = render_next_steps(&ws1_summary);
+    assert!(next_steps.contains("cargo test"), "{next_steps}");
+    assert!(next_steps.contains("cargo build-fw"), "{next_steps}");
+    assert!(next_steps.contains("cargo run-fw"), "{next_steps}");
+
+    // 2. Multi-core (--cores 2) TC1.8 Silicon workspace with vendored rustauto-bmhd
+    let ws2_dir = root.join("my-mc");
+    let ws2_summary = scaffold_project(&CliConfig {
+        project_dir: ws2_dir.clone(),
+        package_name: None,
+        target: Some("tricore-tc18-unknown-none-eabi".to_string()),
+        template: TemplateKind::Workspace,
+        board: Some(BoardMode::Silicon),
+        cpu: None,
+        cores: Some(2),
+        prefix: Some(prefix.clone()),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: true,
+        force: false,
+    })
+    .unwrap();
+    assert_eq!(ws2_summary.cores, 2);
+
+    for path in &ws2_summary.written_files {
+        let content = fs::read_to_string(path).unwrap();
+        assert!(
+            !content.contains("../../"),
+            "unexpected parent-relative path in {}",
+            path.display()
+        );
+    }
+
+    let ws2_root_toml = fs::read_to_string(ws2_dir.join("Cargo.toml")).unwrap();
+    assert!(ws2_root_toml.contains("\"crates/core\""));
+    assert!(ws2_root_toml.contains("\"crates/core0\""));
+    assert!(ws2_root_toml.contains("\"crates/core1\""));
+    assert!(!ws2_root_toml.contains("\"crates/firmware\""));
+    assert!(ws2_root_toml.contains("rustauto-bmhd = { path = \"vendor/rustauto-bmhd\" }"));
+    assert!(ws2_dir.join("vendor/rustauto-bmhd/Cargo.toml").is_file());
+
+    let core0_toml = fs::read_to_string(ws2_dir.join("crates/core0/Cargo.toml")).unwrap();
+    assert!(core0_toml.contains("name = \"my-mc-core0\""));
+    assert!(core0_toml.contains("my-mc-core = { path = \"../core\" }"));
+    assert!(core0_toml.contains("rustauto-bmhd = { workspace = true }"));
+    assert!(ws2_dir.join("crates/core0/build.rs").is_file());
+    let core0_main = fs::read_to_string(ws2_dir.join("crates/core0/src/main.rs")).unwrap();
+    assert!(core0_main.contains("Tc4xxBmhd"));
+    assert!(core0_main.contains("step_core_workload(0,"));
+
+    let core1_toml = fs::read_to_string(ws2_dir.join("crates/core1/Cargo.toml")).unwrap();
+    assert!(core1_toml.contains("name = \"my-mc-core1\""));
+    assert!(core1_toml.contains("my-mc-core = { path = \"../core\" }"));
+    assert!(!core1_toml.contains("rustauto-bmhd"));
+    assert!(ws2_dir.join("crates/core1/build.rs").is_file());
+    let core1_main = fs::read_to_string(ws2_dir.join("crates/core1/src/main.rs")).unwrap();
+    assert!(!core1_main.contains("Tc4xxBmhd"));
+    assert!(core1_main.contains("step_core_workload(1,"));
+
+    let ws2_cfg = fs::read_to_string(ws2_dir.join(".cargo/config.toml")).unwrap();
+    assert!(ws2_cfg.contains(
+        "build-core0 = \"build -p my-mc-core0 --target tricore-tc18-unknown-none-eabi\""
+    ));
+    assert!(ws2_cfg.contains(
+        "build-core1 = \"build -p my-mc-core1 --target tricore-tc18-unknown-none-eabi\""
+    ));
+    assert!(ws2_cfg.contains("bsp/tricore-tc4xx/memory.x"));
+
+    let ws2_cmm = fs::read_to_string(ws2_dir.join("debug.cmm")).unwrap();
+    assert!(ws2_cmm.contains("target/tricore-tc18-unknown-none-eabi/debug/my-mc-core0"));
+    let ws2_launch = fs::read_to_string(ws2_dir.join(".vscode/launch.json")).unwrap();
+    assert!(ws2_launch.contains("target/tricore-tc18-unknown-none-eabi/debug/my-mc-core0"));
+
+    let ws2_next = render_next_steps(&ws2_summary);
+    assert!(ws2_next.contains("cargo test"), "{ws2_next}");
+    assert!(ws2_next.contains("cargo build-fw"), "{ws2_next}");
+    assert!(ws2_next.contains("cargo build-core1"), "{ws2_next}");
+
+    // 3. RH850 ISS workspace
+    let ws3_dir = root.join("rh850-ws");
+    scaffold_project(&CliConfig {
+        project_dir: ws3_dir.clone(),
+        package_name: None,
+        target: Some("rh850-g4mh-unknown-none-eabi".to_string()),
+        template: TemplateKind::Workspace,
+        board: Some(BoardMode::Iss),
+        cpu: None,
+        cores: None,
+        prefix: Some(prefix),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+    })
+    .unwrap();
+    let ws3_cfg = fs::read_to_string(ws3_dir.join(".cargo/config.toml")).unwrap();
+    assert!(
+        ws3_cfg.contains("runner = \"rustauto-runner --backend renesas-iss --cpu rh850g4mh\""),
+        "{ws3_cfg}"
+    );
+    assert!(ws3_dir.join("crates/firmware/build.rs").is_file());
+}
+
+#[test]
+fn workspace_scaffold_runs_host_cargo_test_without_target_flag() {
+    let root_guard =
+        PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "workspace_host_test").unwrap();
+    let root = root_guard.path().to_path_buf();
+    let prefix = make_mock_prefix(&root);
+    let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+
+    for (name, cores) in [("ws-single", 1usize), ("ws-dual", 2usize)] {
+        let dest = root.join(name);
+        scaffold_project(&CliConfig {
+            project_dir: dest.clone(),
+            package_name: None,
+            target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+            template: TemplateKind::Workspace,
+            board: Some(BoardMode::Qemu),
+            cpu: None,
+            cores: Some(cores),
+            prefix: Some(prefix.clone()),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::none(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+
+        // Remove rust-toolchain.toml only for the host-sandbox test invocation if the
+        // `rustauto` rustup toolchain is not linked on the CI/dev host; the workspace
+        // manifest and .cargo/config.toml remain untouched.
+        let _ = fs::remove_file(dest.join("rust-toolchain.toml"));
+
+        let out = std::process::Command::new(&cargo_bin)
+            .current_dir(&dest)
+            .args(["test", "--offline"])
+            .output()
+            .expect("failed to execute cargo test on scaffolded workspace");
+        assert!(
+            out.status.success(),
+            "host cargo test failed for {name} (cores={cores}):\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("evaluates_within_bounds ... ok"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("clamps_low_and_high_outputs ... ok"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("distinguishes_per_core_workloads ... ok"),
+            "{stdout}"
+        );
+    }
+}

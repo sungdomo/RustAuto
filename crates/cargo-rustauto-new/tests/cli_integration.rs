@@ -110,3 +110,53 @@ fn cli_fails_closed_on_missing_prefix_and_allows_explicit_opt_in() {
     assert!(dest_opt_in.join("Cargo.toml").is_file());
     assert!(dest_opt_in.join("build.rs").is_file());
 }
+
+#[test]
+fn cli_scaffolds_workspace_template_with_multiple_cores() {
+    let base_guard =
+        PrivateTempDir::new_with_suffix("cargo_rustauto_new_cli_test", "workspace_cli").unwrap();
+    let base = base_guard.path();
+    let empty_home = base.join("empty_home");
+    let outside = base.join("outside");
+    fs::create_dir_all(&empty_home).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let dest = base.join("ecu-workspace");
+    let out = Command::new(new_bin())
+        .current_dir(&outside)
+        .env_remove("RUSTAUTO_TOOLCHAIN_DIR")
+        .env_remove("RUSTAUTO_PREFIX")
+        .env_remove("RUSTAUTO_TOOLCHAIN")
+        .env_remove("RUSTAUTO_HOME")
+        .env("HOME", &empty_home)
+        .args([
+            dest.to_str().unwrap(),
+            "--template",
+            "workspace",
+            "--cores",
+            "2",
+            "--allow-missing-prefix",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dest.join("Cargo.toml").is_file());
+    assert!(dest.join(".cargo/config.toml").is_file());
+    assert!(dest.join("rust-toolchain.toml").is_file());
+    assert!(dest.join("crates/core/Cargo.toml").is_file());
+    assert!(dest.join("crates/core/src/lib.rs").is_file());
+    assert!(dest.join("crates/core0/Cargo.toml").is_file());
+    assert!(dest.join("crates/core1/Cargo.toml").is_file());
+    assert!(dest.join(".vscode/settings.json").is_file());
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Created workspace project"), "{stdout}");
+    assert!(stdout.contains("cargo test"), "{stdout}");
+    assert!(stdout.contains("cargo build-fw"), "{stdout}");
+}

@@ -11,6 +11,7 @@ pub enum TemplateKind {
     CmakeCpp,
     AutosarSwc,
     MultiCore,
+    Workspace,
 }
 
 impl TemplateKind {
@@ -22,8 +23,9 @@ impl TemplateKind {
             "cmake-cpp" => Ok(Self::CmakeCpp),
             "autosar-swc" => Ok(Self::AutosarSwc),
             "multicore" => Ok(Self::MultiCore),
+            "workspace" => Ok(Self::Workspace),
             other => Err(format!(
-                "unsupported template '{other}' (expected one of: nostd, std, c-ffi, cmake-cpp, autosar-swc, multicore)"
+                "unsupported template '{other}' (expected one of: nostd, std, c-ffi, cmake-cpp, autosar-swc, multicore, workspace)"
             )),
         }
     }
@@ -36,15 +38,19 @@ impl TemplateKind {
             Self::CmakeCpp => "cmake-cpp",
             Self::AutosarSwc => "autosar-swc",
             Self::MultiCore => "multicore",
+            Self::Workspace => "workspace",
         }
     }
 
     pub fn default_target(self) -> &'static str {
         match self {
             Self::Std => "tricore-tc162-unknown-rustauto-eabi",
-            Self::NoStd | Self::CFfi | Self::CmakeCpp | Self::AutosarSwc | Self::MultiCore => {
-                "tricore-tc162-unknown-none-eabi"
-            }
+            Self::NoStd
+            | Self::CFfi
+            | Self::CmakeCpp
+            | Self::AutosarSwc
+            | Self::MultiCore
+            | Self::Workspace => "tricore-tc162-unknown-none-eabi",
         }
     }
 
@@ -265,7 +271,7 @@ Arguments:
 Options:
   -t, --target <TRIPLE>           Target triple (default: tricore-tc162-unknown-none-eabi,
                                   or tricore-tc162-unknown-rustauto-eabi for --template std)
-      --template <KIND>           Starter template: nostd, std, c-ffi, cmake-cpp, autosar-swc, multicore
+      --template <KIND>           Starter template: nostd, std, c-ffi, cmake-cpp, autosar-swc, multicore, workspace
                                   (default: nostd)
       --board <MODE>              Target board profile: qemu, iss, silicon, ram-hil
                                   (default: qemu for TriCore, silicon for RH850; iss is RH850-only)
@@ -486,6 +492,12 @@ pub fn resolve_target_and_cpu(
         TemplateKind::MultiCore if target.os != "none" => {
             return Err(format!(
                 "template 'multicore' requires a no_std target (*-unknown-none-*), got '{}' (multi-core std runtime is not yet supported)",
+                target.triple
+            ));
+        }
+        TemplateKind::Workspace if target.os != "none" => {
+            return Err(format!(
+                "template 'workspace' requires a no_std target (*-unknown-none-*), got '{}'",
                 target.triple
             ));
         }

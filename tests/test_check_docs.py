@@ -286,7 +286,7 @@ class TestCheckDocs(unittest.TestCase):
         self.assertEqual(errors, [])
         for flag in ("-t", "--target", "--template", "--board", "--prefix", "--toolchain-dir", "--debuggers", "--force"):
             self.assertIn(flag, flags)
-        self.assertEqual(templates, ["nostd", "std", "c-ffi", "cmake-cpp", "autosar-swc", "multicore"])
+        self.assertEqual(templates, ["nostd", "std", "c-ffi", "cmake-cpp", "autosar-swc", "multicore", "workspace"])
         self.assertEqual(boards, ["qemu", "iss", "silicon", "ram-hil"])
         self.assertEqual(debuggers, ["trace32", "gdb", "ude", "winidea", "csplus", "e2studio"])
 

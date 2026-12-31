@@ -764,6 +764,111 @@ where
             )?;
             write_clang_config_files(&cfg.project_dir, target, cpu, cfg.template, &mut written)?;
         }
+        TemplateKind::Workspace => {
+            write_project_file(
+                &cfg.project_dir,
+                "Cargo.toml",
+                &templates::render_workspace_root_cargo_toml(rustauto_bmhd_dep.as_deref(), cores),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "rust-toolchain.toml",
+                &rust_toolchain_toml,
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                ".cargo/config.toml",
+                &templates::render_workspace_cargo_config(
+                    &package_name,
+                    target,
+                    cpu,
+                    board,
+                    &assets,
+                    cores,
+                ),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "crates/core/Cargo.toml",
+                &templates::render_workspace_core_cargo_toml(&package_name),
+                &mut written,
+            )?;
+            write_project_file(
+                &cfg.project_dir,
+                "crates/core/src/lib.rs",
+                templates::render_workspace_core_lib_rs(),
+                &mut written,
+            )?;
+
+            if cores > 1 {
+                for core_idx in 0..cores {
+                    let member_dir = format!("crates/core{core_idx}");
+                    let include_bmhd = rustauto_bmhd_dep.is_some() && core_idx == 0;
+                    write_project_file(
+                        &cfg.project_dir,
+                        &format!("{member_dir}/Cargo.toml"),
+                        &templates::render_workspace_firmware_cargo_toml(
+                            &package_name,
+                            Some(core_idx),
+                            include_bmhd,
+                        ),
+                        &mut written,
+                    )?;
+                    if bsp.needs_custom_link {
+                        write_project_file(
+                            &cfg.project_dir,
+                            &format!("{member_dir}/build.rs"),
+                            &templates::render_bsp_build_rs(target, cpu, board, &assets),
+                            &mut written,
+                        )?;
+                    }
+                    write_project_file(
+                        &cfg.project_dir,
+                        &format!("{member_dir}/src/main.rs"),
+                        &templates::render_workspace_firmware_main_rs_for(
+                            &package_name,
+                            target,
+                            board,
+                            Some(core_idx),
+                        ),
+                        &mut written,
+                    )?;
+                }
+            } else {
+                write_project_file(
+                    &cfg.project_dir,
+                    "crates/firmware/Cargo.toml",
+                    &templates::render_workspace_firmware_cargo_toml(
+                        &package_name,
+                        None,
+                        rustauto_bmhd_dep.is_some(),
+                    ),
+                    &mut written,
+                )?;
+                if bsp.needs_custom_link {
+                    write_project_file(
+                        &cfg.project_dir,
+                        "crates/firmware/build.rs",
+                        &templates::render_bsp_build_rs(target, cpu, board, &assets),
+                        &mut written,
+                    )?;
+                }
+                write_project_file(
+                    &cfg.project_dir,
+                    "crates/firmware/src/main.rs",
+                    &templates::render_workspace_firmware_main_rs_for(
+                        &package_name,
+                        target,
+                        board,
+                        None,
+                    ),
+                    &mut written,
+                )?;
+            }
+        }
         TemplateKind::AutosarSwc => {
             write_project_file(
                 &cfg.project_dir,
@@ -1027,6 +1132,29 @@ pub fn render_next_steps(summary: &ScaffoldSummary) -> String {
                     "  # Flash or debug target/{}/debug/{} with {}",
                     summary.target_triple,
                     summary.package_name,
+                    debugger_list.join(", ")
+                ));
+            }
+        }
+        TemplateKind::Workspace => {
+            let primary_fw = templates::workspace_primary_firmware_package_name(
+                &summary.package_name,
+                summary.cores,
+            );
+            lines.push("  cargo test".to_string());
+            lines.push("  cargo build-fw".to_string());
+            if summary.cores > 1 {
+                for idx in 1..summary.cores {
+                    lines.push(format!("  cargo build-core{idx}"));
+                }
+            }
+            if matches!(summary.board, BoardMode::Qemu | BoardMode::Iss) {
+                lines.push("  cargo run-fw".to_string());
+            } else if !debugger_list.is_empty() {
+                lines.push(format!(
+                    "  # Flash or debug target/{}/debug/{} with {}",
+                    summary.target_triple,
+                    primary_fw,
                     debugger_list.join(", ")
                 ));
             }

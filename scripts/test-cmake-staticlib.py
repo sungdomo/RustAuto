@@ -1173,8 +1173,236 @@ def test_safety_check_fail_closed_and_warnings(tmp: pathlib.Path) -> None:
         assert f"CXX_LAUNCHER={expected_bin}\n" in launchers, f"{tag} missing CXX launcher: {launchers}"
 
 
+def test_workspace_package_and_cbindgen(tmp: pathlib.Path, triple: str) -> None:
+    """Verify rustauto_add_rust_staticlib() PACKAGE and PACKAGE_DIR support for Cargo workspaces."""
+    real_rustc = shutil.which("rustc")
+    real_cargo = shutil.which("cargo")
+    assert real_rustc and real_cargo, "host rustc and cargo must be on PATH"
+
+    rustc_wrap = tmp / "rustc-wrap-ws.sh"
+    write_exec(
+        rustc_wrap,
+        f'#!/bin/sh\nRUSTC_BOOTSTRAP=1 exec "{real_rustc}" "$@"\n',
+    )
+
+    cargo_wrap = tmp / "cargo-wrap-ws.sh"
+    write_exec(
+        cargo_wrap,
+        "#!/bin/sh\n"
+        'if [ -n "${CARGO_WRAP_LOG:-}" ]; then\n'
+        '  printf "%s\\n" "$*" >> "$CARGO_WRAP_LOG"\n'
+        "fi\n"
+        f'exec "{real_cargo}" "$@"\n',
+    )
+
+    dyn_cbindgen = tmp / "ws-cbindgen.py"
+    write_exec(
+        dyn_cbindgen,
+        "#!/usr/bin/env python3\n"
+        "import os, pathlib, sys\n"
+        "out = None\n"
+        "inp = None\n"
+        "args = sys.argv[1:]\n"
+        "i = 0\n"
+        "while i < len(args):\n"
+        "    if args[i] == '--output':\n"
+        "        out = pathlib.Path(args[i + 1])\n"
+        "        i += 2\n"
+        "    elif args[i] in ('--lang', '--config'):\n"
+        "        i += 2\n"
+        "    else:\n"
+        "        inp = pathlib.Path(args[i])\n"
+        "        i += 1\n"
+        "log_path = os.environ.get('CBINDGEN_LOG')\n"
+        "if log_path:\n"
+        "    with open(log_path, 'a', encoding='utf-8') as f:\n"
+        "        f.write(f'INPUT={inp} CWD={os.getcwd()}\\n')\n"
+        "lib_rs = inp / 'src' / 'lib.rs'\n"
+        "if not lib_rs.is_file():\n"
+        "    sys.stderr.write(f'expected member crate dir with src/lib.rs, got {inp}\\n')\n"
+        "    sys.exit(2)\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "out.write_text(\n"
+        "    '#ifndef DSP_FFI_H\\n#define DSP_FFI_H\\n'\n"
+        "    'int ws_dsp_eval(int x);\\n'\n"
+        "    '#endif\\n',\n"
+        "    encoding='utf-8',\n"
+        ")\n",
+    )
+
+    proj = tmp / "ws-proj"
+    helper_dir = proj / "crates" / "ws_helper"
+    member_dir = proj / "crates" / "dsp_ffi"
+    (helper_dir / "src").mkdir(parents=True)
+    (member_dir / "src").mkdir(parents=True)
+
+    (proj / "Cargo.toml").write_text(
+        '[workspace]\nresolver = "2"\nmembers = ["crates/ws_helper", "crates/dsp_ffi"]\n',
+        encoding="utf-8",
+    )
+    (helper_dir / "Cargo.toml").write_text(
+        '[package]\nname = "ws-helper"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    (helper_dir / "src" / "lib.rs").write_text(
+        "pub fn add_bias(x: i32) -> i32 { x + 7 }\n",
+        encoding="utf-8",
+    )
+    (member_dir / "Cargo.toml").write_text(
+        '[package]\nname = "dsp-ffi"\nversion = "0.1.0"\nedition = "2021"\n'
+        '[lib]\ncrate-type = ["staticlib"]\n'
+        '[dependencies]\nws-helper = { path = "../ws_helper" }\n',
+        encoding="utf-8",
+    )
+    (member_dir / "src" / "lib.rs").write_text(
+        "#[no_mangle]\n"
+        'pub extern "C" fn ws_dsp_eval(x: i32) -> i32 { ws_helper::add_bias(x * 3) }\n',
+        encoding="utf-8",
+    )
+    run([real_cargo, "generate-lockfile", "--offline"], cwd=proj)
+
+    (proj / "main.c").write_text(
+        '#include <stdio.h>\n'
+        '#include "dsp_ffi.h"\n'
+        'int main(void) { printf("%d\\n", ws_dsp_eval(10)); return 0; }\n',
+        encoding="utf-8",
+    )
+    (proj / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\n"
+        "project(ws_proj LANGUAGES C)\n"
+        f'include("{CMAKE_DIR / "rustauto-cargo-staticlib.cmake"}")\n'
+        'if(DEFINED WS_MODE AND WS_MODE STREQUAL "EXPLICIT_DIR")\n'
+        "  rustauto_add_rust_staticlib(ws_dsp_target\n"
+        '    MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"\n'
+        '    PACKAGE "dsp-ffi"\n'
+        '    PACKAGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/crates/dsp_ffi"\n'
+        f'    TARGET "{triple}"\n'
+        '    HEADER "dsp_ffi.h"\n'
+        "    OFFLINE\n"
+        "  )\n"
+        'elseif(DEFINED WS_MODE AND WS_MODE STREQUAL "BAD_PACKAGE")\n'
+        "  rustauto_add_rust_staticlib(ws_dsp_target\n"
+        '    MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"\n'
+        '    PACKAGE "nonexistent-member"\n'
+        f'    TARGET "{triple}"\n'
+        '    HEADER "dsp_ffi.h"\n'
+        "    OFFLINE\n"
+        "  )\n"
+        'elseif(DEFINED WS_MODE AND WS_MODE STREQUAL "SOURCE_WITH_PACKAGE")\n'
+        "  rustauto_add_rust_staticlib(ws_dsp_target\n"
+        '    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/crates/dsp_ffi/src/lib.rs"\n'
+        '    PACKAGE "dsp-ffi"\n'
+        f'    TARGET "{triple}"\n'
+        "  )\n"
+        "else()\n"
+        "  rustauto_add_rust_staticlib(ws_dsp_target\n"
+        '    MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"\n'
+        '    PACKAGE "dsp-ffi"\n'
+        f'    TARGET "{triple}"\n'
+        '    HEADER "dsp_ffi.h"\n'
+        "    OFFLINE\n"
+        "  )\n"
+        "endif()\n"
+        "add_executable(app main.c)\n"
+        "target_link_libraries(app PRIVATE ws_dsp_target)\n",
+        encoding="utf-8",
+    )
+
+    # 1. Auto-resolved workspace member directory via `cargo metadata`
+    bdir_auto = tmp / "ws-build-auto"
+    cargo_log = tmp / "ws-cargo-auto.log"
+    cb_log = tmp / "ws-cbindgen-auto.log"
+    run(
+        [
+            "cmake",
+            "-S",
+            str(proj),
+            "-B",
+            str(bdir_auto),
+            "-DCMAKE_BUILD_TYPE=Release",
+            f"-DRUSTAUTO_RUSTC={rustc_wrap}",
+            f"-DRUSTAUTO_CARGO={cargo_wrap}",
+            f"-DRUSTAUTO_CBINDGEN={dyn_cbindgen}",
+        ]
+    )
+    run(
+        ["cmake", "--build", str(bdir_auto)],
+        env={"CARGO_WRAP_LOG": str(cargo_log), "CBINDGEN_LOG": str(cb_log)},
+    )
+    cargo_log_text = cargo_log.read_text(encoding="utf-8")
+    assert "-p dsp-ffi" in cargo_log_text, f"missing -p dsp-ffi in cargo args: {cargo_log_text}"
+    cb_log_text = cb_log.read_text(encoding="utf-8")
+    expected_member = str(member_dir.resolve())
+    assert f"INPUT={expected_member}" in cb_log_text, (
+        f"cbindgen did not receive member crate dir {expected_member}: {cb_log_text}"
+    )
+    assert f"CWD={expected_member}" in cb_log_text, (
+        f"cbindgen CWD was not member crate dir {expected_member}: {cb_log_text}"
+    )
+    assert run([str(bdir_auto / "app")]).stdout.strip() == "37"
+
+    # 2. Explicit PACKAGE_DIR override
+    bdir_dir = tmp / "ws-build-dir"
+    cb_log_dir = tmp / "ws-cbindgen-dir.log"
+    run(
+        [
+            "cmake",
+            "-S",
+            str(proj),
+            "-B",
+            str(bdir_dir),
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DWS_MODE=EXPLICIT_DIR",
+            f"-DRUSTAUTO_RUSTC={rustc_wrap}",
+            f"-DRUSTAUTO_CARGO={cargo_wrap}",
+            f"-DRUSTAUTO_CBINDGEN={dyn_cbindgen}",
+        ]
+    )
+    run(["cmake", "--build", str(bdir_dir)], env={"CBINDGEN_LOG": str(cb_log_dir)})
+    assert f"INPUT={expected_member}" in cb_log_dir.read_text(encoding="utf-8")
+    assert run([str(bdir_dir / "app")]).stdout.strip() == "37"
+
+    # 3. Unknown PACKAGE with HEADER fails closed at configure time
+    bad_pkg = run(
+        [
+            "cmake",
+            "-S",
+            str(proj),
+            "-B",
+            str(tmp / "ws-build-bad-pkg"),
+            "-DWS_MODE=BAD_PACKAGE",
+            f"-DRUSTAUTO_RUSTC={rustc_wrap}",
+            f"-DRUSTAUTO_CARGO={cargo_wrap}",
+            f"-DRUSTAUTO_CBINDGEN={dyn_cbindgen}",
+        ],
+        check=False,
+    )
+    assert bad_pkg.returncode != 0, "expected unknown PACKAGE with HEADER to fail closed"
+    assert "nonexistent-member" in bad_pkg.stderr and "PACKAGE_DIR" in bad_pkg.stderr, (
+        f"unexpected diagnostic for bad PACKAGE: {bad_pkg.stderr}"
+    )
+
+    # 4. PACKAGE with SOURCE fails closed at configure time
+    bad_src = run(
+        [
+            "cmake",
+            "-S",
+            str(proj),
+            "-B",
+            str(tmp / "ws-build-bad-src"),
+            "-DWS_MODE=SOURCE_WITH_PACKAGE",
+            f"-DRUSTAUTO_RUSTC={rustc_wrap}",
+        ],
+        check=False,
+    )
+    assert bad_src.returncode != 0, "expected PACKAGE with SOURCE to fail closed"
+    assert "PACKAGE" in bad_src.stderr and "SOURCE" in bad_src.stderr, (
+        f"unexpected diagnostic for SOURCE+PACKAGE: {bad_src.stderr}"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
-    num_tasks = 5
+    num_tasks = 6
     default_jobs = _default_jobs(num_tasks)
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -1228,6 +1456,11 @@ def main(argv: list[str] | None = None) -> int:
                 "test_cargo_header_only_ffi_edit",
                 "cargo-header-only-ffi",
                 lambda sub: test_cargo_header_only_ffi_edit(sub, triple),
+            ),
+            (
+                "test_workspace_package_and_cbindgen",
+                "workspace-package-cbindgen",
+                lambda sub: test_workspace_package_and_cbindgen(sub, triple),
             ),
         ]
 

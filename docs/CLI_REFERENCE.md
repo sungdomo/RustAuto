@@ -8,7 +8,7 @@ Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current
 | :--- | :--- | :--- |
 | `rustauto-up` | — | Persistent toolchain lifecycle manager (`list`, `activate`, `rollback`, `verify`, `uninstall`), project manifest runner (`which`, `run`), and offline bundle manager (`install`, `archive`) |
 | `rustauto-self-test` | — | Verify toolchain prefix binaries, sysroots, multilibs, `MANIFEST.sha256`, `SBOM.spdx.json`, and compile-link health |
-| `cargo-rustauto-new` | `cargo rustauto-new` | Offline project scaffolding for `nostd`, `std`, `c-ffi`, `cmake-cpp`, `autosar-swc`, and `multicore` across all 10 targets, 4 board profiles, and 6 debugger configs |
+| `cargo-rustauto-new` | `cargo rustauto-new` | Offline project scaffolding for `nostd`, `std`, `c-ffi`, `cmake-cpp`, `autosar-swc`, `multicore`, and `workspace` across all 10 targets, 4 board profiles, and 6 debugger configs |
 | `rustauto-runner` | `cargo run` (via `.cargo/config.toml`) | Execute TriCore & RH850 ELF32 images on QEMU, remote GDB, or external simulators and flashers |
 | `rustauto-image` | — | Deterministic ECU flash image generator (Intel HEX I32HEX, Motorola S-Record S19/S28/S37, raw `.bin`) with Flash gap fill and post-link CRC-32 patching |
 | `rustauto-size` | — | Per-region Flash and RAM utilization reporter and CI budget gate for TriCore and RH850 ELF32 binaries (table, JSON, CSV, `--sections`) |
@@ -110,7 +110,7 @@ cargo-rustauto-new <PATH> [OPTIONS]
 | :--- | :--- |
 | `<PATH>` | Destination directory for the new project (required) |
 | `-t`, `--target <TRIPLE>` | Target triple (default: `tricore-tc162-unknown-none-eabi`, or `tricore-tc162-unknown-rustauto-eabi` for `--template std`) |
-| `--template <KIND>` | Starter template: `nostd` (default), `std`, `c-ffi`, `cmake-cpp`, `autosar-swc` (enables `-DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON` in `CMakePresets.json`), or `multicore` (`no_std`-only; enables `bringup-flash-smp` and `SyncBarrier` entry points for TriCore `CPU0..5` / RH850 `PE0..3`) |
+| `--template <KIND>` | Starter template: `nostd` (default), `std`, `c-ffi`, `cmake-cpp`, `autosar-swc` (enables `-DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON` in `CMakePresets.json`), `multicore` (`no_std`-only; enables `bringup-flash-smp` and `SyncBarrier` entry points for TriCore `CPU0..5` / RH850 `PE0..3`), or `workspace` (`no_std`-only Cargo workspace with host-testable `crates/core` library and bare-metal `crates/firmware` or per-core `crates/core0..N` members) |
 | `--board <MODE>` | Target board profile: `qemu`, `iss` (RH850-only Renesas ISS), `silicon`, or `ram-hil` (default: `qemu` for TriCore, `silicon` for RH850) |
 | `--cpu <CPU>` | Override CPU derivative (validated against target catalog) |
 | `--cores <N>` | Number of SMP cores to configure in debugger and VS Code files (default: `1`; validated against target CPU core limit) |
@@ -154,6 +154,10 @@ cargo rustauto-new tc4d9-swc --target tricore-tc18-unknown-none-eabi --template 
 # Scaffold a multi-core AURIX or RH850/U2x project with SyncBarrier and bringup-flash-smp
 cargo rustauto-new my-mc-ecu --target tricore-tc162-unknown-none-eabi --template multicore --board silicon
 cargo rustauto-new my-rh850-mc --target rh850-g4mh-unknown-none-eabi --template multicore --vendor-crates
+
+# Scaffold a Cargo workspace with host-testable core library and single- or multi-core firmware crates
+cargo rustauto-new my-ecu-ws --target tricore-tc162-unknown-none-eabi --template workspace --board qemu
+cargo rustauto-new my-mc-ws --target tricore-tc18-unknown-none-eabi --template workspace --cores 2 --board silicon
 ```
 
 ---
