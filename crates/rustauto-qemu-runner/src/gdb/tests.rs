@@ -2119,3 +2119,183 @@ for raw in sys.stdin:
         assert!(err.contains(expected), "missing '{expected}' in:\n{err}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn mock_gdb_mi_pre_injection_timeout_drains_rtt_and_captures_diagnostics() {
+    use rustauto_elf::test_support::{SHF_ALLOC, STB_GLOBAL, SymbolSpec};
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = PrivateTempDir::new("rustauto-gdb-mi-pre-inject-timeout").unwrap();
+    let elf_path = temp_dir.path().join("pre_inject_hang_tc.elf");
+    let mock_gdb = temp_dir.path().join("mock-gdb-mi-pre-inject-timeout.py");
+
+    let code = [0x00u8; 16];
+    let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_TRICORE);
+    builder
+        .entry(0x8000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+    let text_idx = builder.add_text(0x8000_0000, rustauto_elf::SHF_EXECINSTR | SHF_ALLOC, &code);
+    builder
+        .add_symbol(SymbolSpec::typed(
+            "rust_main",
+            0x8000_0008,
+            4,
+            (STB_GLOBAL << 4) | 2,
+            text_idx,
+        ))
+        .add_symbol(SymbolSpec::typed(
+            "_halt",
+            0x8000_000C,
+            4,
+            (STB_GLOBAL << 4) | 2,
+            text_idx,
+        ))
+        .add_symbol(SymbolSpec::typed(
+            SEGGER_RTT_SYMBOL,
+            0x7000_0100,
+            72,
+            (STB_GLOBAL << 4) | 1,
+            text_idx,
+        ));
+    let elf_bytes = builder.build();
+    write_private_file(&elf_path, &elf_bytes).unwrap();
+
+    let mock_script = r##"#!/usr/bin/env python3
+import struct, sys
+
+CB_ADDR = 0x70000100
+UP_ADDR = 0x70000200
+UP_SZ = 256
+BOOT_MSG = b"boot-hang-before-main\n"
+
+cb = bytearray(72)
+cb[0:10] = b"SEGGER RTT"
+struct.pack_into("<ii", cb, 16, 1, 1)
+struct.pack_into("<IIIIII", cb, 24, 0x80001000, UP_ADDR, UP_SZ, len(BOOT_MSG), 0, 0)
+up_ram = bytearray(UP_SZ)
+up_ram[0:len(BOOT_MSG)] = BOOT_MSG
+
+REGS = {
+    "$pc": "0x80000004",
+    "$psw": "0x00000b80",
+    "$fcx": "0x00070010",
+    "$pcxi": "0x0047000f",
+}
+
+def read_mem(addr, length):
+    if CB_ADDR <= addr and addr + length <= CB_ADDR + len(cb):
+        off = addr - CB_ADDR
+        return bytes(cb[off:off + length])
+    if UP_ADDR <= addr and addr + length <= UP_ADDR + len(up_ram):
+        off = addr - UP_ADDR
+        return bytes(up_ram[off:off + length])
+    return b"\x00" * length
+
+def write_mem(addr, data):
+    if CB_ADDR <= addr and addr + len(data) <= CB_ADDR + len(cb):
+        off = addr - CB_ADDR
+        cb[off:off + len(data)] = data
+
+saw_tbreak = False
+sys.stdout.write("(gdb)\n")
+sys.stdout.flush()
+
+for raw in sys.stdin:
+    cmd = raw.strip()
+    if not cmd:
+        continue
+    if cmd == "-break-insert -t *0x80000008":
+        saw_tbreak = True
+        sys.stdout.write('^done,bkpt={number="2",disp="del",addr="0x80000008"}\n(gdb)\n')
+    elif cmd == "-exec-continue":
+        assert saw_tbreak, "expected deferred entry tbreak before -exec-continue"
+        # Hang before hitting rust_main so wait_for_stop times out.
+        sys.stdout.write("^running\n(gdb)\n")
+    elif cmd == "-exec-interrupt":
+        sys.stdout.write('^done\n(gdb)\n*stopped,reason="signal-received",signal-name="SIGINT"\n(gdb)\n')
+    elif cmd.startswith("-data-read-memory-bytes "):
+        parts = cmd.split()
+        addr = int(parts[1], 0)
+        length = int(parts[2], 0)
+        data = read_mem(addr, length)
+        sys.stdout.write(f'^done,memory=[{{begin="0x{addr:08x}",offset="0x00000000",end="0x{addr+length:08x}",contents="{data.hex()}"}}]\n(gdb)\n')
+    elif cmd.startswith("-data-write-memory-bytes "):
+        parts = cmd.split()
+        addr = int(parts[1], 0)
+        data = bytes.fromhex(parts[2])
+        write_mem(addr, data)
+        sys.stdout.write("^done\n(gdb)\n")
+    elif cmd.startswith("-data-evaluate-expression "):
+        val = None
+        for reg, reg_val in sorted(REGS.items(), key=lambda kv: -len(kv[0])):
+            if reg in cmd:
+                val = reg_val
+                break
+        if val is not None:
+            sys.stdout.write(f'^done,value="{val}"\n(gdb)\n')
+        else:
+            sys.stdout.write("^done\n(gdb)\n")
+    elif cmd == '-interpreter-exec console "info registers"':
+        sys.stdout.write('~"d2             0xdeadbeef\\t-559038737\\n"\n^done\n(gdb)\n')
+    elif cmd == '-interpreter-exec console "bt 16"':
+        sys.stdout.write('~"#0  0x80000004 in _start ()\\n"\n^done\n(gdb)\n')
+    elif cmd == "-gdb-exit":
+        sys.stdout.write("^exit\n")
+        sys.stdout.flush()
+        break
+    else:
+        sys.stdout.write("^done\n(gdb)\n")
+    sys.stdout.flush()
+"##;
+    write_private_file(&mock_gdb, mock_script.as_bytes()).unwrap();
+    let mut perms = fs::metadata(&mock_gdb).unwrap().permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(&mock_gdb, perms).unwrap();
+
+    let cfg = GdbConfig {
+        target: "localhost:3333".to_string(),
+        gdb_bin: Some(mock_gdb.display().to_string()),
+        mode: GdbMode::Batch,
+        probe: GdbProbe::OpenOcd,
+        halt_symbol: "_halt".to_string(),
+        timeout_ms: 400,
+        capture_rtt: true,
+        stream_rtt: true,
+        stdin_data: b"hello\n".to_vec(),
+        flash: false,
+        no_load: false,
+        rtt_entry_symbol: None,
+        rtt_poll_interval_ms: 1000,
+    };
+
+    let mut streamed = Vec::new();
+    let err = run_elf_gdb_with_stream(
+        &elf_path,
+        &elf_bytes,
+        Architecture::TriCore,
+        &cfg,
+        Some(&mut streamed),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("timed out or disconnected before RTT stdin injection while running"),
+        "{err}"
+    );
+    assert!(
+        err.contains("RTT_CONSOLE:\nboot-hang-before-main\n"),
+        "{err}"
+    );
+    assert_eq!(streamed, b"boot-hang-before-main\n");
+    assert!(err.contains("TIMEOUT_DIAGNOSTICS:"), "{err}");
+    for expected in [
+        "$pc = 0x80000004",
+        "$psw = 0x00000b80",
+        "$fcx = 0x00070010",
+        "$pcxi = 0x0047000f",
+        "d2             0xdeadbeef",
+        "in _start ()",
+    ] {
+        assert!(err.contains(expected), "missing '{expected}' in:\n{err}");
+    }
+}

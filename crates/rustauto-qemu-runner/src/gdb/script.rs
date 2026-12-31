@@ -191,6 +191,40 @@ fn append_rtt_up_dump_lines(
     Ok(())
 }
 
+fn finalize_gdb_batch_script(
+    mut lines: Vec<String>,
+    return_register: &str,
+    mailbox_out: Option<(u32, &Path)>,
+    rtt: Option<GdbRttScriptConfig<'_>>,
+) -> Result<String, String> {
+    lines.push("continue".to_string());
+    lines.push(format!(
+        "printf \"RUSTAUTO_RET=0x%08x\\n\", (unsigned int)${return_register}"
+    ));
+    if let Some((mb_addr, out_bin)) = mailbox_out {
+        let mb_end = mb_addr.wrapping_add(HIL_MAILBOX_SIZE as u32);
+        lines.push(format!(
+            "dump binary memory {} 0x{mb_addr:08x} 0x{mb_end:08x}",
+            format_gdb_path(out_bin)?
+        ));
+    }
+    if let Some(rtt_cfg) = rtt {
+        if let (Some(cb_out), Some(up_out)) = (rtt_cfg.cb_out, rtt_cfg.up_out) {
+            append_rtt_up_dump_lines(&mut lines, rtt_cfg.cb_addr, cb_out, up_out)?;
+        }
+        if let Some(dropped_addr) = rtt_cfg.dropped_addr {
+            lines.push(format!(
+                "printf \"RUSTAUTO_RTT_DROPPED=%u\\n\", *(unsigned int *)0x{dropped_addr:08x}"
+            ));
+        }
+    }
+    lines.push("detach".to_string());
+    lines.push("quit".to_string());
+    let mut script = lines.join("\n");
+    script.push('\n');
+    Ok(script)
+}
+
 /// Builds a GDB batch command script that connects to a remote target, loads all
 /// `PT_LOAD` segments, sets `$pc` to `e_entry`, breaks at `halt_symbol`, runs to
 /// completion, prints the return register, optionally dumps `HIL_MAILBOX`, and detaches.
@@ -248,32 +282,12 @@ pub fn build_gdb_batch_script_with_rtt(
             rtt_cfg.down_inject_addr,
         )?;
     }
-    lines.push("continue".to_string());
-    lines.push(format!(
-        "printf \"RUSTAUTO_RET=0x%08x\\n\", (unsigned int)${return_register}"
-    ));
-    if let Some((mb_addr, _zero_bin, out_bin)) = mailbox {
-        let mb_end = mb_addr.wrapping_add(HIL_MAILBOX_SIZE as u32);
-        lines.push(format!(
-            "dump binary memory {} 0x{mb_addr:08x} 0x{mb_end:08x}",
-            format_gdb_path(out_bin)?
-        ));
-    }
-    if let Some(rtt_cfg) = rtt {
-        if let (Some(cb_out), Some(up_out)) = (rtt_cfg.cb_out, rtt_cfg.up_out) {
-            append_rtt_up_dump_lines(&mut lines, rtt_cfg.cb_addr, cb_out, up_out)?;
-        }
-        if let Some(dropped_addr) = rtt_cfg.dropped_addr {
-            lines.push(format!(
-                "printf \"RUSTAUTO_RTT_DROPPED=%u\\n\", *(unsigned int *)0x{dropped_addr:08x}"
-            ));
-        }
-    }
-    lines.push("detach".to_string());
-    lines.push("quit".to_string());
-    let mut script = lines.join("\n");
-    script.push('\n');
-    Ok(script)
+    finalize_gdb_batch_script(
+        lines,
+        return_register,
+        mailbox.map(|(mb_addr, _zero_bin, out_bin)| (mb_addr, out_bin)),
+        rtt,
+    )
 }
 
 /// Builds a GDB initialization script for interactive debugging (`--gdb-mode interactive`).
@@ -333,33 +347,8 @@ pub fn build_gdb_attach_batch_script_with_rtt(
     mailbox_out: Option<(u32, &Path)>,
     rtt: Option<GdbRttScriptConfig<'_>>,
 ) -> Result<String, String> {
-    let mut lines = build_gdb_script_preamble(target, None, halt_symbol, halt_addr, &[], None)?;
-    lines.push("continue".to_string());
-    lines.push(format!(
-        "printf \"RUSTAUTO_RET=0x%08x\\n\", (unsigned int)${return_register}"
-    ));
-    if let Some((mb_addr, out_bin)) = mailbox_out {
-        let mb_end = mb_addr.wrapping_add(HIL_MAILBOX_SIZE as u32);
-        lines.push(format!(
-            "dump binary memory {} 0x{mb_addr:08x} 0x{mb_end:08x}",
-            format_gdb_path(out_bin)?
-        ));
-    }
-    if let Some(rtt_cfg) = rtt {
-        if let (Some(cb_out), Some(up_out)) = (rtt_cfg.cb_out, rtt_cfg.up_out) {
-            append_rtt_up_dump_lines(&mut lines, rtt_cfg.cb_addr, cb_out, up_out)?;
-        }
-        if let Some(dropped_addr) = rtt_cfg.dropped_addr {
-            lines.push(format!(
-                "printf \"RUSTAUTO_RTT_DROPPED=%u\\n\", *(unsigned int *)0x{dropped_addr:08x}"
-            ));
-        }
-    }
-    lines.push("detach".to_string());
-    lines.push("quit".to_string());
-    let mut script = lines.join("\n");
-    script.push('\n');
-    Ok(script)
+    let lines = build_gdb_script_preamble(target, None, halt_symbol, halt_addr, &[], None)?;
+    finalize_gdb_batch_script(lines, return_register, mailbox_out, rtt)
 }
 
 /// Builds a non-destructive GDB interactive attach script (`--attach --gdb-mode interactive`)
@@ -401,9 +390,7 @@ pub fn build_gdb_timeout_diag_script(target: &str, arch: Architecture) -> Result
     Ok(script)
 }
 
-/// Builds a GDB batch script for Flash programming (`--flash`), using GDB `load`,
-/// `compare-sections`, and probe-specific target reset commands instead of RAM-only `restore`.
-pub fn build_gdb_flash_batch_script(target: &str, probe: GdbProbe) -> Result<String, String> {
+fn build_gdb_flash_preamble(target: &str, probe: GdbProbe) -> Result<Vec<String>, String> {
     validate_gdb_target(target)?;
     let mut lines = vec![
         "set pagination off".to_string(),
@@ -415,6 +402,13 @@ pub fn build_gdb_flash_batch_script(target: &str, probe: GdbProbe) -> Result<Str
     }
     lines.push("load".to_string());
     lines.push("compare-sections".to_string());
+    Ok(lines)
+}
+
+/// Builds a GDB batch script for Flash programming (`--flash`), using GDB `load`,
+/// `compare-sections`, and probe-specific target reset commands instead of RAM-only `restore`.
+pub fn build_gdb_flash_batch_script(target: &str, probe: GdbProbe) -> Result<String, String> {
+    let mut lines = build_gdb_flash_preamble(target, probe)?;
     if let Some(cmd) = probe.post_load_batch_reset_cmd() {
         lines.push(cmd.to_string());
     }
@@ -434,18 +428,8 @@ pub fn build_gdb_flash_interactive_script(
     halt_addr: Option<u32>,
     probe: GdbProbe,
 ) -> Result<String, String> {
-    validate_gdb_target(target)?;
+    let mut lines = build_gdb_flash_preamble(target, probe)?;
     validate_halt_symbol(halt_symbol)?;
-    let mut lines = vec![
-        "set pagination off".to_string(),
-        "set confirm off".to_string(),
-        format!("target remote {target}"),
-    ];
-    if let Some(cmd) = probe.pre_load_reset_cmd() {
-        lines.push(cmd.to_string());
-    }
-    lines.push("load".to_string());
-    lines.push("compare-sections".to_string());
     if let Some(cmd) = probe.post_load_interactive_reset_cmd() {
         lines.push(cmd.to_string());
     }
