@@ -102,7 +102,7 @@ In CMake projects using `cmake/rh850-rustauto.cmake`, pass `-DRUSTAUTO_ABI=ccrh`
 
 | Check | Status | Coverage |
 | :--- | :---: | :--- |
-| TableGen & Host Workspace | **PASS** | `TriCore.td` / `RH850.td` verification + **498** workspace unit/integration tests (+ 3 doctests) across all 13 workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`, `rustauto-profile`, `rustauto-bmhd`, `cargo-rustauto-cov`, `cargo-rustauto-new`, `rustauto-cc`, `rustauto-image`, `rustauto-size`, `rustauto-prof`; zero external crate deps) |
+| TableGen & Host Workspace | **PASS** | `TriCore.td` / `RH850.td` verification + **498** workspace unit/integration tests (+ 3 doctests) across all 14 workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-capture`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`, `rustauto-profile`, `rustauto-bmhd`, `cargo-rustauto-cov`, `cargo-rustauto-new`, `rustauto-cc`, `rustauto-image`, `rustauto-size`, `rustauto-prof`; zero external crate deps) |
 | `llvm-lit` Regression Suite | **85/85 PASS** | Target ABI, interrupt attributes, iLLD ISA encodings (+11 16-bit ops), large-frame BOL subwords/diagnostics, `i64` stack arguments, `-Oz` commutative PHI binop folding, RH850 `LOOP32`/`isr-large-frame`/`dynamic-alloca-align`, loop density (`density-v2.ll`), aligned `R_TRICORE_16SM=5`, and `multilib.yaml` selection |
 | Static Stack & Call-Graph | **PASS** | `make test-stack-analyzer` v2 (disasm fallback, ISR preemption-priority nesting + CSA, JSON `--config`/`--isr`/`stack_overrides`; TriCore `152 B`/`6` CSA, RH850 `160 B`, strict/negative checks) |
 | C/C++17 Differential Torture | **84/84 PASS** | 28 C11/C++17 tests × (`-O0`, `-O2`, `-Oz`) live on QEMU `tc37x` + `tc49x`/`fxu` ELF+DWARF |
@@ -214,7 +214,7 @@ make hil-u2b24e hil-u2b24e-ext hil-u2b24e-hv
 
 ```text
 RustAuto/
-├── Cargo.toml                  # Offline host workspace (13 host crates + 4 excluded target crates)
+├── Cargo.toml                  # Offline host workspace (14 host crates + 4 excluded target crates)
 ├── Makefile                    # Entry-point Makefile (includes mk/*.mk fragments)
 ├── mk/
 │   ├── common.mk               # Shared toolchain variables, target lists, Make macros & BSP startup
@@ -237,6 +237,7 @@ RustAuto/
 ├── crates/
 │   ├── rustauto-targets/       # Target spec parser & safety policy validator
 │   ├── rustauto-elf/           # ELF32 builder, parser & architecture header validator
+│   ├── rustauto-capture/       # Shared target-capture library (QEMU, GDB-RSP, winIDEA HIL, profiles & chunk reassembly)
 │   ├── rustauto-abi-harness/   # TriCore EABI & RH850 ELF-EABI calling convention oracle
 │   ├── rustauto-qemu-runner/   # Live qemu-system-tricore TC37x execution harness
 │   ├── rustauto-stack-analyzer/# Static worst-case stack, CSA & call-graph analyzer

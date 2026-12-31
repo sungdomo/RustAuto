@@ -6,6 +6,7 @@ version = 4
 name = "cargo-rustauto-cov"
 version = "0.1.0"
 dependencies = [
+ "rustauto-capture",
  "rustauto-elf",
  "rustauto-targets",
 ]
@@ -24,6 +25,15 @@ version = "0.1.0"
 [[package]]
 name = "rustauto-bmhd"
 version = "0.1.0"
+
+[[package]]
+name = "rustauto-capture"
+version = "0.1.0"
+dependencies = [
+ "rustauto-elf",
+ "rustauto-profile",
+ "rustauto-targets",
+]
 
 [[package]]
 name = "rustauto-cc"
@@ -46,6 +56,7 @@ dependencies = [
 name = "rustauto-prof"
 version = "0.1.0"
 dependencies = [
+ "rustauto-capture",
  "rustauto-elf",
  "rustauto-profile",
  "rustauto-targets",
