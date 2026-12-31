@@ -2163,70 +2163,269 @@ float nextafterf(float x, float y) {
   return u32_to_f32(ux);
 }
 
-static double erf_taylor_d(double ax) {
-  const double two_over_sqrt_pi = 1.12837916709551257390;
-  double x2 = ax * ax;
-  double term = ax;
-  double sum = ax;
-  for (int k = 1; k <= 30; ++k) {
-    term *= -x2 / (double)k;
-    double add = term / (double)(2 * k + 1);
-    sum += add;
-    if (fabs(add) <= fabs(sum) * 0x1.0p-55)
-      break;
-  }
-  return two_over_sqrt_pi * sum;
+/* FDLIBM-style piecewise minimax rational approximations for erf/erfc. */
+static double erf_small_ratio_d(double z) {
+  const double pp0 =  1.28379167095512558561e-01;
+  const double pp1 = -3.25042107247001499370e-01;
+  const double pp2 = -2.84817495755985104766e-02;
+  const double pp3 = -5.77027029648944159157e-03;
+  const double pp4 = -2.37630166566501626084e-05;
+  const double qq1 =  3.97917223959155352819e-01;
+  const double qq2 =  6.50222499887672944485e-02;
+  const double qq3 =  5.08130628187576562776e-03;
+  const double qq4 =  1.32494738004321644526e-04;
+  const double qq5 = -3.96022827877536812320e-06;
+  double r = pp0 + z * (pp1 + z * (pp2 + z * (pp3 + z * pp4)));
+  double s = 1.0 + z * (qq1 + z * (qq2 + z * (qq3 + z * (qq4 + z * qq5))));
+  return r / s;
 }
 
-static double erfc_cf_d(double ax) {
-  const double inv_sqrt_pi = 0.56418958354775628695;
-  /* Laplace continued fraction: erfc(x) = (exp(-x^2)/sqrt(pi)) * 1/(x + (1/2)/(x + 1/(x + ...))) */
-  int steps = (ax < 2.0) ? 90 : ((ax < 4.0) ? 45 : 24);
-  double cf = 0.0;
-  for (int k = steps; k >= 1; --k)
-    cf = (0.5 * (double)k) / (ax + cf);
-  /* Split x into exact high/low parts so exp(-x^2) avoids rounding loss for large x. */
-  double z = trunc(ax * 16.0) * 0.0625;
-  double e = exp(-z * z) * exp(-(ax - z) * (ax + z));
-  return (e * inv_sqrt_pi) / (ax + cf);
+static double erf_mid_delta_d(double s) {
+  const double pa0 = -2.36211856075265944077e-03;
+  const double pa1 =  4.14856118683748331666e-01;
+  const double pa2 = -3.72207876035701323847e-01;
+  const double pa3 =  3.18346619901161753674e-01;
+  const double pa4 = -1.10894694282396677476e-01;
+  const double pa5 =  3.54783043256182359371e-02;
+  const double pa6 = -2.16637559486879084300e-03;
+  const double qa1 =  1.06420880400844228286e-01;
+  const double qa2 =  5.40397917702171048937e-01;
+  const double qa3 =  7.18286544141962662868e-02;
+  const double qa4 =  1.26171219808761642112e-01;
+  const double qa5 =  1.36370839120290507362e-02;
+  const double qa6 =  1.19844998467991074170e-02;
+  double p = pa0 + s * (pa1 + s * (pa2 + s * (pa3 + s * (pa4 + s * (pa5 + s * pa6)))));
+  double q = 1.0 + s * (qa1 + s * (qa2 + s * (qa3 + s * (qa4 + s * (qa5 + s * qa6)))));
+  return p / q;
+}
+
+static double erfc_tail_d(double ax) {
+  const double ra0 = -9.86494403484714822705e-03;
+  const double ra1 = -6.93858572707181764372e-01;
+  const double ra2 = -1.05586262253232909814e+01;
+  const double ra3 = -6.23753324503260060396e+01;
+  const double ra4 = -1.62396669462573470355e+02;
+  const double ra5 = -1.84605092906711035994e+02;
+  const double ra6 = -8.12874355063065934246e+01;
+  const double ra7 = -9.81432934416914548592e+00;
+  const double sa1 =  1.96512716674392571292e+01;
+  const double sa2 =  1.37657754143519042600e+02;
+  const double sa3 =  4.34565877475229228821e+02;
+  const double sa4 =  6.45387271733267880336e+02;
+  const double sa5 =  4.29008140027567833386e+02;
+  const double sa6 =  1.08635005541779435134e+02;
+  const double sa7 =  6.57024977031928170135e+00;
+  const double sa8 = -6.04244152148580987438e-02;
+  const double rb0 = -9.86494292470009928597e-03;
+  const double rb1 = -7.99283237680523006574e-01;
+  const double rb2 = -1.77579549177547519889e+01;
+  const double rb3 = -1.60636384855821916062e+02;
+  const double rb4 = -6.37566443368389627722e+02;
+  const double rb5 = -1.02509513161107724954e+03;
+  const double rb6 = -4.83519191608651397019e+02;
+  const double sb1 =  3.03380607434824582924e+01;
+  const double sb2 =  3.25792512996573918826e+02;
+  const double sb3 =  1.53672958608443695994e+03;
+  const double sb4 =  3.19985821950859553908e+03;
+  const double sb5 =  2.55305040643316442583e+03;
+  const double sb6 =  4.74528541206955367215e+02;
+  const double sb7 = -2.24409524465858183362e+01;
+  double inv_ax = 1.0 / ax;
+  double s = inv_ax * inv_ax;
+  double r, q;
+  if (ax < 2.857142857142857) {
+    r = ra0 + s * (ra1 + s * (ra2 + s * (ra3 + s * (ra4 + s * (ra5 + s * (ra6 + s * ra7))))));
+    q = 1.0 + s * (sa1 + s * (sa2 + s * (sa3 + s * (sa4 + s * (sa5 + s * (sa6 + s * (sa7 + s * sa8)))))));
+  } else {
+    r = rb0 + s * (rb1 + s * (rb2 + s * (rb3 + s * (rb4 + s * (rb5 + s * rb6)))));
+    q = 1.0 + s * (sb1 + s * (sb2 + s * (sb3 + s * (sb4 + s * (sb5 + s * (sb6 + s * sb7))))));
+  }
+  /* Truncate ax to 21 mantissa bits so z*z is exact and avoids rounding loss for large x. */
+  double z = u64_to_f64(f64_to_u64(ax) & 0xFFFFFFFF00000000ULL);
+  double e = exp(-z * z - 0.5625) * exp(-(ax - z) * (ax + z) + r / q);
+  return e * inv_ax;
 }
 
 double erf(double x) {
+  const double erx = 8.45062911510467529297e-01;
+  const double efx8 = 1.02703333676410069053e+00;
   if (isnan(x) || x == 0.0)
     return x;
   if (isinf(x))
     return copysign(1.0, x);
   double ax = fabs(x);
-  double res;
+  if (ax < 0.84375) {
+    if (ax < 0x1.0p-28)
+      return 0.125 * (8.0 * x + efx8 * x);
+    return x + x * erf_small_ratio_d(x * x);
+  }
+  if (ax < 1.25)
+    return copysign(erx + erf_mid_delta_d(ax - 1.0), x);
   if (ax >= 6.0)
-    res = 1.0;
-  else if (ax <= 1.25)
-    res = erf_taylor_d(ax);
-  else
-    res = 1.0 - erfc_cf_d(ax);
-  return copysign(res, x);
-}
-
-float erff(float x) {
-  return (float)erf((double)x);
+    return copysign(1.0, x);
+  return copysign(1.0 - erfc_tail_d(ax), x);
 }
 
 double erfc(double x) {
+  const double erx = 8.45062911510467529297e-01;
   if (isnan(x))
     return x;
   if (x == 0.0)
     return 1.0;
   if (isinf(x))
     return (x > 0.0) ? 0.0 : 2.0;
+  double ax = fabs(x);
+  if (ax < 0.84375) {
+    if (ax < 0x1.0p-56)
+      return 1.0 - x;
+    double y = erf_small_ratio_d(x * x);
+    if (x < 0.25)
+      return 1.0 - (x + x * y);
+    return 0.5 - ((x - 0.5) + x * y);
+  }
+  if (ax < 1.25) {
+    double d = erf_mid_delta_d(ax - 1.0);
+    if (x >= 0.0)
+      return (1.0 - erx) - d;
+    return 1.0 + (erx + d);
+  }
   if (x < -6.0)
     return 2.0;
   if (x >= 28.0)
     return 0.0;
-  double ax = fabs(x);
-  double pos_erfc = (ax <= 1.25) ? (1.0 - erf_taylor_d(ax)) : erfc_cf_d(ax);
-  return (x < 0.0) ? (2.0 - pos_erfc) : pos_erfc;
+  double tail = erfc_tail_d(ax);
+  return (x < 0.0) ? (2.0 - tail) : tail;
+}
+
+static float erf_small_ratio_f(float z) {
+  const float pp0 =  1.2837916613e-01f;
+  const float pp1 = -3.2504209876e-01f;
+  const float pp2 = -2.8481749818e-02f;
+  const float pp3 = -5.7702702470e-03f;
+  const float pp4 = -2.3763017452e-05f;
+  const float qq1 =  3.9791721106e-01f;
+  const float qq2 =  6.5022252500e-02f;
+  const float qq3 =  5.0813062117e-03f;
+  const float qq4 =  1.3249473704e-04f;
+  const float qq5 = -3.9602282413e-06f;
+  float r = pp0 + z * (pp1 + z * (pp2 + z * (pp3 + z * pp4)));
+  float s = 1.0f + z * (qq1 + z * (qq2 + z * (qq3 + z * (qq4 + z * qq5))));
+  return r / s;
+}
+
+static float erf_mid_delta_f(float s) {
+  const float pa0 = -2.3621185683e-03f;
+  const float pa1 =  4.1485610604e-01f;
+  const float pa2 = -3.7220788002e-01f;
+  const float pa3 =  3.1834661961e-01f;
+  const float pa4 = -1.1089469492e-01f;
+  const float pa5 =  3.5478305072e-02f;
+  const float pa6 = -2.1663755178e-03f;
+  const float qa1 =  1.0642088205e-01f;
+  const float qa2 =  5.4039794207e-01f;
+  const float qa3 =  7.1828655899e-02f;
+  const float qa4 =  1.2617121637e-01f;
+  const float qa5 =  1.3637083583e-02f;
+  const float qa6 =  1.1984500103e-02f;
+  float p = pa0 + s * (pa1 + s * (pa2 + s * (pa3 + s * (pa4 + s * (pa5 + s * pa6)))));
+  float q = 1.0f + s * (qa1 + s * (qa2 + s * (qa3 + s * (qa4 + s * (qa5 + s * qa6)))));
+  return p / q;
+}
+
+static float erfc_tail_f(float ax) {
+  const float ra0 = -9.8649440333e-03f;
+  const float ra1 = -6.9385856390e-01f;
+  const float ra2 = -1.0558626175e+01f;
+  const float ra3 = -6.2375331879e+01f;
+  const float ra4 = -1.6239666748e+02f;
+  const float ra5 = -1.8460508728e+02f;
+  const float ra6 = -8.1287437439e+01f;
+  const float ra7 = -9.8143291473e+00f;
+  const float sa1 =  1.9651271820e+01f;
+  const float sa2 =  1.3765776062e+02f;
+  const float sa3 =  4.3456588745e+02f;
+  const float sa4 =  6.4538726807e+02f;
+  const float sa5 =  4.2900814819e+02f;
+  const float sa6 =  1.0863500214e+02f;
+  const float sa7 =  6.5702495575e+00f;
+  const float sa8 = -6.0424413532e-02f;
+  const float rb0 = -9.8649431020e-03f;
+  const float rb1 = -7.9928326607e-01f;
+  const float rb2 = -1.7757955551e+01f;
+  const float rb3 = -1.6063638306e+02f;
+  const float rb4 = -6.3756646729e+02f;
+  const float rb5 = -1.0250950928e+03f;
+  const float rb6 = -4.8351919556e+02f;
+  const float sb1 =  3.0338060379e+01f;
+  const float sb2 =  3.2579251099e+02f;
+  const float sb3 =  1.5367296143e+03f;
+  const float sb4 =  3.1998581543e+03f;
+  const float sb5 =  2.5530502930e+03f;
+  const float sb6 =  4.7452853394e+02f;
+  const float sb7 = -2.2440952301e+01f;
+  float inv_ax = 1.0f / ax;
+  float s = inv_ax * inv_ax;
+  float r, q;
+  if (ax < 2.8571429253f) {
+    r = ra0 + s * (ra1 + s * (ra2 + s * (ra3 + s * (ra4 + s * (ra5 + s * (ra6 + s * ra7))))));
+    q = 1.0f + s * (sa1 + s * (sa2 + s * (sa3 + s * (sa4 + s * (sa5 + s * (sa6 + s * (sa7 + s * sa8)))))));
+  } else {
+    r = rb0 + s * (rb1 + s * (rb2 + s * (rb3 + s * (rb4 + s * (rb5 + s * rb6)))));
+    q = 1.0f + s * (sb1 + s * (sb2 + s * (sb3 + s * (sb4 + s * (sb5 + s * (sb6 + s * sb7))))));
+  }
+  /* Truncate ax to 11 significand bits (10 explicit + 1 implicit) so -z*z-0.5625 is exact. */
+  float z = u32_to_f32(f32_to_u32(ax) & 0xFFFFE000u);
+  float e = expf(-z * z - 0.5625f) * expf(-(ax - z) * (ax + z) + r / q);
+  return e * inv_ax;
+}
+
+float erff(float x) {
+  const float erx = 8.4506291151e-01f;
+  const float efx8 = 1.0270333290e+00f;
+  if (isnan(x) || x == 0.0f)
+    return x;
+  if (isinf(x))
+    return copysignf(1.0f, x);
+  float ax = fabsf(x);
+  if (ax < 0.84375f) {
+    if (ax < 0x1.0p-14f)
+      return 0.125f * (8.0f * x + efx8 * x);
+    return x + x * erf_small_ratio_f(x * x);
+  }
+  if (ax < 1.25f)
+    return copysignf(erx + erf_mid_delta_f(ax - 1.0f), x);
+  if (ax >= 4.0f)
+    return copysignf(1.0f, x);
+  return copysignf(1.0f - erfc_tail_f(ax), x);
 }
 
 float erfcf(float x) {
-  return (float)erfc((double)x);
+  const float erx = 8.4506291151e-01f;
+  if (isnan(x))
+    return x;
+  if (x == 0.0f)
+    return 1.0f;
+  if (isinf(x))
+    return (x > 0.0f) ? 0.0f : 2.0f;
+  float ax = fabsf(x);
+  if (ax < 0.84375f) {
+    if (ax < 0x1.0p-26f)
+      return 1.0f - x;
+    float y = erf_small_ratio_f(x * x);
+    if (x < 0.25f)
+      return 1.0f - (x + x * y);
+    return 0.5f - ((x - 0.5f) + x * y);
+  }
+  if (ax < 1.25f) {
+    float d = erf_mid_delta_f(ax - 1.0f);
+    if (x >= 0.0f)
+      return (1.0f - erx) - d;
+    return 1.0f + (erx + d);
+  }
+  if (x < -4.0f)
+    return 2.0f;
+  if (x >= 10.1f)
+    return 0.0f;
+  float tail = erfc_tail_f(ax);
+  return (x < 0.0f) ? (2.0f - tail) : tail;
 }
