@@ -900,6 +900,230 @@ pub fn render_cmake_presets(
     )
 }
 
+pub fn render_imported_workspace_cargo_toml() -> &'static str {
+    r#"[workspace]
+members = ["rust_dsp"]
+resolver = "2"
+"#
+}
+
+pub struct ImportedCmakeParams<'a> {
+    pub project_name: &'a str,
+    pub target: &'static CatalogTarget,
+    pub cpu: &'a str,
+    pub assets: &'a ResolvedAssets,
+    pub source_files: &'a [String],
+    pub include_paths: &'a [String],
+    pub macros: &'a [String],
+    pub compile_flags: &'a [String],
+    pub link_flags: &'a [String],
+    pub linker_script_rel: Option<&'a str>,
+    pub source_ide_label: &'a str,
+}
+
+fn escape_cmake_quoted(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace(';', "\\;")
+}
+
+pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
+    let project_name = params.project_name;
+    let target = params.target;
+    let cpu = params.cpu;
+    let assets = params.assets;
+    let source_files = params.source_files;
+    let include_paths = params.include_paths;
+    let macros = params.macros;
+    let compile_flags = params.compile_flags;
+    let link_flags = params.link_flags;
+    let linker_script_rel = params.linker_script_rel;
+    let source_ide_label = params.source_ide_label;
+    let cmake_ident = sanitize_cmake_ident(project_name);
+    let toolchain_file = assets
+        .cmake_dir
+        .join(cmake_toolchain_file_name(target.arch));
+    let toolchain_dir = sanitize_comment(&path_str(&assets.prefix_dir));
+
+    let has_cxx = source_files.iter().any(|s| {
+        let lower = s.to_ascii_lowercase();
+        lower.ends_with(".cpp") || lower.ends_with(".cc") || lower.ends_with(".cxx")
+    });
+    let has_asm = source_files.iter().any(|s| {
+        let lower = s.to_ascii_lowercase();
+        lower.ends_with(".s") || lower.ends_with(".asm")
+    });
+
+    let mut langs = vec!["C"];
+    if has_cxx {
+        langs.push("CXX");
+    }
+    if has_asm {
+        langs.push("ASM");
+    }
+    let project_languages = langs.join(" ");
+    let cxx_standard_block = if has_cxx {
+        "\nset(CMAKE_CXX_STANDARD 17)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)"
+    } else {
+        ""
+    };
+
+    let memory_profile = if target.arch == Architecture::Rh850 {
+        "rh850-u2x"
+    } else if target.triple.contains("tc18") {
+        "tricore-tc4xx"
+    } else {
+        "tricore-tc3xx"
+    };
+
+    let sources_block = if source_files.is_empty() {
+        "  # No C/C++ source files were discovered in the vendor project\n".to_string()
+    } else {
+        source_files
+            .iter()
+            .map(|s| format!("  \"imported/{}\"\n", escape_cmake_quoted(s)))
+            .collect::<String>()
+    };
+
+    let includes_block = if include_paths.is_empty() {
+        String::new()
+    } else {
+        let items: String = include_paths
+            .iter()
+            .map(|inc| {
+                format!(
+                    "  \"${{CMAKE_CURRENT_SOURCE_DIR}}/imported/{}\"\n",
+                    escape_cmake_quoted(inc)
+                )
+            })
+            .collect();
+        format!("target_include_directories({project_name}.elf PRIVATE\n{items})\n\n")
+    };
+
+    let macros_block = if macros.is_empty() {
+        String::new()
+    } else {
+        let items: String = macros
+            .iter()
+            .map(|m| format!("  \"{}\"\n", escape_cmake_quoted(m)))
+            .collect();
+        format!("target_compile_definitions({project_name}.elf PRIVATE\n{items})\n\n")
+    };
+
+    let compile_opts_block = if compile_flags.is_empty() {
+        String::new()
+    } else {
+        let items: String = compile_flags
+            .iter()
+            .map(|f| format!("  \"{}\"\n", escape_cmake_quoted(f)))
+            .collect();
+        format!("target_compile_options({project_name}.elf PRIVATE\n{items})\n\n")
+    };
+
+    let mut link_opts: Vec<String> = link_flags
+        .iter()
+        .map(|f| format!("  \"{}\"\n", escape_cmake_quoted(f)))
+        .collect();
+    if let Some(ld_rel) = linker_script_rel {
+        link_opts.push(format!(
+            "  \"-T${{CMAKE_CURRENT_SOURCE_DIR}}/{}\"\n",
+            escape_cmake_quoted(ld_rel)
+        ));
+    }
+    let link_opts_block = if link_opts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "target_link_options({project_name}.elf PRIVATE\n{})\n\n",
+            link_opts.concat()
+        )
+    };
+
+    let clang_tidy_preset = if has_cxx { "cpp17" } else { "c11" };
+
+    format!(
+        r#"cmake_minimum_required(VERSION 3.20)
+# Imported from {ide_comment} by cargo-rustauto-new --from-ide.
+# See IMPORT_REPORT.md for translated flags, linker script status, and manual review notes.
+#
+# Configure and build with CMakePresets.json:
+#   cmake --preset debug && cmake --build --preset debug
+#   cmake --preset release && cmake --build --preset release
+#   cmake --preset analyze && cmake --build --preset analyze
+#
+# Manual configure fallback:
+#   cmake -S . -B build \
+#     -DCMAKE_TOOLCHAIN_FILE="{toolchain_file}" \
+#     -DRUSTAUTO_TOOLCHAIN_DIR="{toolchain_dir}" \
+#     -DRUSTAUTO_CPU={cpu} \
+#     -DCMAKE_BUILD_TYPE=Release
+project({cmake_ident} LANGUAGES {project_languages})
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON){cxx_standard_block}
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+add_executable({project_name}.elf
+{sources_block})
+
+{includes_block}{macros_block}{compile_opts_block}{link_opts_block}option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust staticlib into {project_name}.elf" OFF)
+option(RUSTAUTO_ENABLE_THIN_LTO "Enable cross-language ThinLTO between C/C++ and Rust staticlib" OFF)
+if(RUSTAUTO_ENABLE_RUST_STATICLIB AND COMMAND rustauto_add_rust_staticlib)
+  set(_rust_dsp_extra_args "")
+  if(RUSTAUTO_ENABLE_THIN_LTO)
+    list(APPEND _rust_dsp_extra_args THIN_LTO)
+  endif()
+  rustauto_add_rust_staticlib(rust_dsp
+    CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_dsp"
+    HEADER "rust_dsp.h"
+    CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_dsp/cbindgen.toml"
+    OFFLINE
+    ${{_rust_dsp_extra_args}}
+  )
+  target_link_libraries({project_name}.elf PRIVATE rust_dsp)
+  target_compile_definitions({project_name}.elf PRIVATE RUSTAUTO_WITH_RUST_STATICLIB=1)
+endif()
+
+option(RUSTAUTO_ENABLE_STACK_CHECK "Run rustauto-stack-analyzer --strict after linking" OFF)
+if(RUSTAUTO_ENABLE_STACK_CHECK AND COMMAND rustauto_add_stack_check)
+  rustauto_add_stack_check({project_name}.elf
+    CSV "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.stack.csv"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.stack.sarif"
+  )
+endif()
+
+option(RUSTAUTO_ENABLE_FLASH_IMAGES "Generate .hex and .srec flash images via rustauto-image after linking" ON)
+if(RUSTAUTO_ENABLE_FLASH_IMAGES AND COMMAND rustauto_add_flash_images)
+  rustauto_add_flash_images({project_name}.elf
+    HEX "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.hex"
+    SREC "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.srec"
+  )
+endif()
+
+option(RUSTAUTO_ENABLE_MEMORY_REPORT "Report per-region Flash and RAM usage via rustauto-size after linking" ON)
+if(RUSTAUTO_ENABLE_MEMORY_REPORT AND COMMAND rustauto_add_memory_report)
+  rustauto_add_memory_report({project_name}.elf
+    PROFILE {memory_profile}
+    JSON "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.size.json"
+  )
+endif()
+
+option(RUSTAUTO_ENABLE_CLANG_TIDY "Run clang-tidy automotive safety checks on imported C/C++ sources" OFF)
+if(RUSTAUTO_ENABLE_CLANG_TIDY AND COMMAND rustauto_add_clang_tidy)
+  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  rustauto_add_clang_tidy({project_name}.elf
+    PRESET {clang_tidy_preset}
+    TEXT "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.clang-tidy.txt"
+    SARIF "${{CMAKE_CURRENT_BINARY_DIR}}/{project_name}.clang-tidy.sarif"
+  )
+endif()
+"#,
+        ide_comment = sanitize_comment(source_ide_label),
+        toolchain_file = sanitize_comment(&path_str(&toolchain_file)),
+    )
+}
+
 pub fn render_cmake_dsp_h() -> &'static str {
     r#"#ifndef RUSTAUTO_DSP_C_H
 #define RUSTAUTO_DSP_C_H

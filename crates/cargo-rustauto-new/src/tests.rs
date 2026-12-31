@@ -142,6 +142,10 @@ fn scaffolds_tc3xx_silicon_nostd_project_without_qemu_defaults() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     };
     let summary = scaffold_project(&cfg).unwrap();
     assert_eq!(summary.package_name, "my-ecu");
@@ -194,6 +198,10 @@ fn scaffolds_rh850_c_ffi_with_prefix_and_vendor_crates() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     };
     let summary = scaffold_project(&cfg).unwrap();
     assert_eq!(summary.board, BoardMode::Silicon);
@@ -265,6 +273,10 @@ fn scaffolds_all_ten_targets_and_four_templates_with_zero_parent_relative_paths(
                 debuggers: DebuggerSelection::all(),
                 vendor_crates: false,
                 force: false,
+                from_ide: None,
+                ide: VendorIde::Auto,
+                config: None,
+                dry_run: false,
             };
             let summary = scaffold_project(&cfg).unwrap();
             for path in &summary.written_files {
@@ -303,6 +315,10 @@ fn refuses_non_empty_directory_without_force_and_allows_with_force() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     };
     let err = scaffold_project(&cfg).unwrap_err();
     assert!(err.contains("--force"), "err={err}");
@@ -332,6 +348,10 @@ fn rejects_mismatched_template_and_target_or_invalid_cpu() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     };
     assert!(resolve_target_and_cpu(&cfg).is_err());
 
@@ -367,6 +387,10 @@ fn scaffolds_cmake_cpp_and_ram_hil_and_ccrh_configs() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     };
     scaffold_project(&cfg_cmake).unwrap();
 
@@ -407,6 +431,10 @@ fn scaffolds_cmake_cpp_and_ram_hil_and_ccrh_configs() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     };
     scaffold_project(&cfg_hil).unwrap();
     let hil_cfg = fs::read_to_string(dest_hil.join(".cargo/config.toml")).unwrap();
@@ -430,6 +458,10 @@ fn scaffolds_cmake_cpp_and_ram_hil_and_ccrh_configs() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     };
     scaffold_project(&cfg_std).unwrap();
     let std_cfg = fs::read_to_string(dest_std.join(".cargo/config.toml")).unwrap();
@@ -469,6 +501,10 @@ fn rejects_control_characters_in_prefix_env_and_rustup_toolchain() {
             debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         };
         let err = scaffold_project(&cfg_prefix).unwrap_err();
         assert!(err.contains("--prefix"), "label={label}, err={err}");
@@ -493,6 +529,10 @@ fn rejects_control_characters_in_prefix_env_and_rustup_toolchain() {
             debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         };
         let err = scaffold_project(&cfg_tc).unwrap_err();
         assert!(
@@ -520,6 +560,10 @@ fn rejects_control_characters_in_prefix_env_and_rustup_toolchain() {
             debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         };
         let bad_env_val = OsString::from(format!("/tmp/rustauto-prefix{bad_suffix}"));
         let err = scaffold_project_with_env(&cfg_env, |k| {
@@ -553,6 +597,10 @@ fn rejects_control_characters_in_prefix_env_and_rustup_toolchain() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     };
     let err = scaffold_project_with_env(&cfg_home, |k| {
         if k == "HOME" {
@@ -776,6 +824,10 @@ fn scaffolds_valid_paths_with_spaces_and_quotes() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     };
     scaffold_project(&cfg).unwrap();
 
@@ -837,6 +889,10 @@ fn scaffolds_rust_toolchain_toml_for_all_templates() {
             debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         };
         scaffold_project(&cfg).unwrap();
         let tc_content = fs::read_to_string(dest.join(expected_rel)).unwrap();
@@ -877,6 +933,10 @@ fn renders_cpu_flag_in_tricore_qemu_runner_and_respects_cpu_override() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     };
     let summary = scaffold_project(&cfg).unwrap();
     assert_eq!(summary.board, BoardMode::Qemu);
@@ -907,6 +967,10 @@ fn rh850_defaults_to_silicon_omits_runner_and_rejects_qemu() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     };
     let summary = scaffold_project(&cfg_default).unwrap();
     assert_eq!(summary.board, BoardMode::Silicon);
@@ -949,6 +1013,10 @@ fn renders_template_appropriate_next_steps() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     let tc_steps = render_next_steps(&tc_summary);
@@ -976,6 +1044,10 @@ fn renders_template_appropriate_next_steps() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     let rh_steps = render_next_steps(&rh_summary);
@@ -1001,6 +1073,10 @@ fn renders_template_appropriate_next_steps() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     let cm_steps = render_next_steps(&cm_summary);
@@ -1087,6 +1163,10 @@ fn validates_json_and_prelaunch_task_wiring_across_all_templates_and_architectur
             allow_missing_prefix: false,
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         };
         scaffold_project(&cfg).unwrap();
 
@@ -1310,6 +1390,10 @@ fn scaffolds_clang_tidy_for_c_and_cpp_templates_and_cmake_integration() {
             allow_missing_prefix: false,
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         };
         scaffold_project(&cfg).unwrap();
         assert_eq!(dest.join(".clang-tidy").is_file(), expect_clang_tidy);
@@ -1352,6 +1436,10 @@ fn scaffolds_pls_ude_and_winidea_and_supports_debuggers_filtering() {
         allow_missing_prefix: false,
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     assert!(tc_dest.join("debug.cmm").is_file());
@@ -1435,6 +1523,10 @@ fn detects_versioned_rustup_toolchain_from_build_metadata_and_respects_override(
         allow_missing_prefix: false,
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     assert_eq!(summary_fallback.rustup_toolchain, "rustauto");
@@ -1464,6 +1556,10 @@ fn detects_versioned_rustup_toolchain_from_build_metadata_and_respects_override(
         allow_missing_prefix: false,
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     assert_eq!(summary_pinned.rustup_toolchain, "rustauto-0.4.0");
@@ -1490,6 +1586,10 @@ fn detects_versioned_rustup_toolchain_from_build_metadata_and_respects_override(
         allow_missing_prefix: false,
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     assert_eq!(summary_override.rustup_toolchain, "rustauto-custom");
@@ -1714,6 +1814,10 @@ fn scaffolded_nostd_and_c_ffi_projects_pass_safety_check_release_and_debug() {
                     debuggers: DebuggerSelection::default(),
                     vendor_crates: false,
                     force: false,
+                    from_ide: None,
+                    ide: VendorIde::Auto,
+                    config: None,
+                    dry_run: false,
                 };
                 scaffold_project(&cfg).unwrap();
 
@@ -1823,6 +1927,10 @@ fn std_templates_do_not_add_nostd_safety_release_flags() {
                 debuggers: DebuggerSelection::default(),
                 vendor_crates: false,
                 force: false,
+                from_ide: None,
+                ide: VendorIde::Auto,
+                config: None,
+                dry_run: false,
             };
             scaffold_project(&cfg).unwrap();
 
@@ -2013,6 +2121,10 @@ fn generated_bsp_build_rs_uses_result_and_passes_clippy_lints() {
             debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         };
         scaffold_project(&cfg).unwrap();
 
@@ -2117,6 +2229,10 @@ fn fails_closed_on_missing_prefix_and_supports_allow_missing_prefix() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     };
     let err_cli =
         scaffold_project_with_context(&cfg_cli, None, Some(&outside), |_| None).unwrap_err();
@@ -2235,6 +2351,10 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     let tc3_toml = fs::read_to_string(tc3_dir.join("Cargo.toml")).unwrap();
@@ -2266,6 +2386,10 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         debuggers: DebuggerSelection::all(),
         vendor_crates: true,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     let tc4_toml = fs::read_to_string(tc4_dir.join("Cargo.toml")).unwrap();
@@ -2294,6 +2418,10 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     let rh_toml = fs::read_to_string(rh_dir.join("Cargo.toml")).unwrap();
@@ -2321,6 +2449,10 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     assert!(
@@ -2349,6 +2481,10 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     assert!(
@@ -2435,6 +2571,10 @@ fn bsp_and_c_ffi_build_rs_pass_parent_and_common_include_paths_and_share_llvm_mc
                 debuggers: DebuggerSelection::none(),
                 vendor_crates: false,
                 force: false,
+                from_ide: None,
+                ide: VendorIde::Auto,
+                config: None,
+                dry_run: false,
             };
             scaffold_project(&cfg).unwrap();
 
@@ -2541,6 +2681,10 @@ fn bsp_and_c_ffi_build_rs_pass_parent_and_common_include_paths_and_share_llvm_mc
             debuggers: DebuggerSelection::none(),
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         })
         .unwrap();
         let build_rs = fs::read_to_string(dest.join("build.rs")).unwrap();
@@ -2648,6 +2792,10 @@ fn generated_c_ffi_build_rs_passes_clippy_lints() {
             debuggers: DebuggerSelection::none(),
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         })
         .unwrap();
 
@@ -2942,6 +3090,10 @@ fn silicon_tricore_scaffolds_align_bmhd_stad_with_pflash_start_origin() {
             debuggers: DebuggerSelection::none(),
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         })
         .unwrap();
 
@@ -3225,6 +3377,10 @@ fn scaffolds_tc39x_silicon_and_rh850_ccrh_end_to_end_debugger_configs() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
 
@@ -3266,6 +3422,10 @@ fn scaffolds_tc39x_silicon_and_rh850_ccrh_end_to_end_debugger_configs() {
             debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         })
         .unwrap();
 
@@ -3337,6 +3497,10 @@ fn scaffold_templates_wire_rustauto_image_in_cmake_and_vscode_tasks() {
         debuggers: DebuggerSelection::none(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     let cmake_lists = fs::read_to_string(cmake_dir.join("CMakeLists.txt")).unwrap();
@@ -3383,6 +3547,10 @@ fn scaffold_templates_wire_rustauto_image_in_cmake_and_vscode_tasks() {
         debuggers: DebuggerSelection::none(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     let rust_tasks = fs::read_to_string(rust_dir.join(".vscode/tasks.json")).unwrap();
@@ -3427,6 +3595,10 @@ fn test_scaffold_autosar_swc_tricore_and_rh850() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     assert_eq!(tc_summary.template, TemplateKind::AutosarSwc);
@@ -3630,6 +3802,10 @@ fn test_scaffold_autosar_swc_tricore_and_rh850() {
         debuggers: DebuggerSelection::none(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     assert_eq!(rh_summary.template, TemplateKind::AutosarSwc);
@@ -3745,6 +3921,10 @@ fn scaffolds_rh850_iss_with_csplus_and_e2studio_templates_and_runner() {
         debuggers: DebuggerSelection::parse("cs+,e2").unwrap(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     let std_launch = fs::read_to_string(std_dest.join("debug-e2studio.launch")).unwrap();
@@ -3766,6 +3946,10 @@ fn scaffolds_rh850_iss_with_csplus_and_e2studio_templates_and_runner() {
         debuggers: DebuggerSelection::parse("csplus,e2studio").unwrap(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     let g3m_mtpj = fs::read_to_string(g3m_dest.join("debug_csplus.mtpj")).unwrap();
@@ -3793,6 +3977,10 @@ fn scaffolds_rh850_iss_with_csplus_and_e2studio_templates_and_runner() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap_err();
     assert!(
@@ -3815,6 +4003,10 @@ fn scaffolds_rh850_iss_with_csplus_and_e2studio_templates_and_runner() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     assert!(!tc_ok.join("debug_csplus.mtpj").exists());
@@ -3887,6 +4079,10 @@ fn scaffolds_svd_views_gdb_trap_decoders_and_vendor_sfr_views_across_all_cpu_pro
             debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         })
         .unwrap();
 
@@ -4652,6 +4848,10 @@ fn multicore_template_cli_parsing_and_std_target_rejection() {
             debuggers: DebuggerSelection::none(),
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         };
         let err = resolve_target_and_cpu(&bad_cfg).unwrap_err();
         assert!(
@@ -4685,6 +4885,10 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     };
     let tc_summary = scaffold_project(&tc_cfg).unwrap();
     assert_eq!(tc_summary.template, TemplateKind::MultiCore);
@@ -4750,6 +4954,10 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: true,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     };
     let rh_summary = scaffold_project(&rh_cfg).unwrap();
     assert_eq!(rh_summary.template, TemplateKind::MultiCore);
@@ -4874,6 +5082,10 @@ fn scaffolds_smp_multicore_tricore_and_rh850_and_validates_cores_limits() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     assert_eq!(tc3_summary.cores, 3);
@@ -4941,6 +5153,10 @@ fn scaffolds_smp_multicore_tricore_and_rh850_and_validates_cores_limits() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     assert_eq!(rh2_summary.cores, 2);
@@ -4999,6 +5215,10 @@ fn scaffolds_smp_multicore_tricore_and_rh850_and_validates_cores_limits() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     let sc_cmm = fs::read_to_string(sc_dir.join("debug.cmm")).unwrap();
@@ -5023,6 +5243,10 @@ fn scaffolds_smp_multicore_tricore_and_rh850_and_validates_cores_limits() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap_err();
     assert!(
@@ -5044,6 +5268,10 @@ fn scaffolds_smp_multicore_tricore_and_rh850_and_validates_cores_limits() {
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap_err();
     assert!(
@@ -5323,6 +5551,10 @@ fn vscode_settings_and_written_files_match_exact_snapshots_across_all_templates(
             debuggers: DebuggerSelection::none(),
             vendor_crates,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         })
         .unwrap_or_else(|e| panic!("{dir_name}: scaffold failed: {e}"));
 
@@ -5379,7 +5611,7 @@ fn workspace_template_cli_parsing_help_and_std_target_rejection() {
 
     let bad_std = resolve_target_and_cpu(&CliConfig {
         target: Some("tricore-tc162-unknown-rustauto-eabi".to_string()),
-        ..cfg
+        ..*cfg
     })
     .unwrap_err();
     assert!(
@@ -5411,6 +5643,10 @@ fn scaffolds_workspace_single_core_and_multicore_with_board_modes_and_vendor_cra
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     assert_eq!(ws1_summary.template, TemplateKind::Workspace);
@@ -5540,6 +5776,10 @@ fn scaffolds_workspace_single_core_and_multicore_with_board_modes_and_vendor_cra
         debuggers: DebuggerSelection::all(),
         vendor_crates: true,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     assert_eq!(ws2_summary.cores, 2);
@@ -5614,6 +5854,10 @@ fn scaffolds_workspace_single_core_and_multicore_with_board_modes_and_vendor_cra
         debuggers: DebuggerSelection::all(),
         vendor_crates: false,
         force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
     })
     .unwrap();
     let ws3_cfg = fs::read_to_string(ws3_dir.join(".cargo/config.toml")).unwrap();
@@ -5648,6 +5892,10 @@ fn workspace_scaffold_runs_host_cargo_test_without_target_flag() {
             debuggers: DebuggerSelection::none(),
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         })
         .unwrap();
 
@@ -5737,6 +5985,10 @@ fn scaffolded_cargo_configs_enable_print_memory_usage_by_default() {
             debuggers: DebuggerSelection::all(),
             vendor_crates: false,
             force: false,
+            from_ide: None,
+            ide: VendorIde::Auto,
+            config: None,
+            dry_run: false,
         })
         .unwrap();
 

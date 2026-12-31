@@ -2,6 +2,7 @@ use crate::cli::{
     BoardMode, CliConfig, DebuggerSelection, TemplateKind, resolve_board, resolve_cores,
     resolve_target_and_cpu, validate_package_name,
 };
+use crate::ide_import;
 use crate::templates;
 use rustauto_targets::Architecture;
 use rustauto_targets::catalog::{CatalogTarget, lookup_target};
@@ -37,6 +38,10 @@ pub struct ScaffoldSummary {
     pub rustup_toolchain: String,
     pub debuggers: DebuggerSelection,
     pub written_files: Vec<PathBuf>,
+    pub warnings: Vec<String>,
+    pub dry_run: bool,
+    pub import_report_path: Option<PathBuf>,
+    pub import_next_steps: Vec<String>,
 }
 
 pub(super) fn validate_no_control_chars_str(label: &str, value: &str) -> Result<(), String> {
@@ -436,6 +441,16 @@ pub(super) fn scaffold_project_with_context<F>(
 where
     F: Fn(&str) -> Option<OsString>,
 {
+    if let Some(from_ide) = cfg.from_ide.as_deref() {
+        return scaffold_imported_project_with_context(
+            cfg,
+            from_ide,
+            current_exe,
+            current_dir,
+            get_env,
+        );
+    }
+
     let (target, cpu) = resolve_target_and_cpu(cfg)?;
     let board = resolve_board(target, cfg.board)?;
     let cores = resolve_cores(target, cpu, cfg.cores)?;
@@ -1102,6 +1117,399 @@ where
         rustup_toolchain,
         debuggers: cfg.debuggers,
         written_files: written,
+        warnings: Vec::new(),
+        dry_run: false,
+        import_report_path: None,
+        import_next_steps: Vec::new(),
+    })
+}
+
+fn scaffold_imported_project_with_context<F>(
+    cfg: &CliConfig,
+    from_ide: &Path,
+    current_exe: Option<&Path>,
+    current_dir: Option<&Path>,
+    get_env: F,
+) -> Result<ScaffoldSummary, String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let mut prepared = ide_import::prepare_import(
+        from_ide,
+        cfg.ide,
+        cfg.config.as_deref(),
+        cfg.target.as_deref(),
+        cfg.cpu.as_deref(),
+    )?;
+    let target = prepared.target;
+    let cpu = prepared.cpu;
+    let template = TemplateKind::CmakeCpp;
+    let board = resolve_board(target, cfg.board)?;
+    let cores = resolve_cores(target, cpu, cfg.cores)?;
+
+    let package_name = match &cfg.package_name {
+        Some(n) => n.clone(),
+        None => cfg
+            .project_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| {
+                format!(
+                    "cannot derive project name from '{}' (pass --name <name>)",
+                    cfg.project_dir.display()
+                )
+            })?
+            .to_string(),
+    };
+    validate_package_name(&package_name)?;
+    validate_no_control_chars_path("destination path", &cfg.project_dir)?;
+    if let Some(explicit_tc) = cfg.rustup_toolchain.as_deref() {
+        validate_no_control_chars_str("--rustup-toolchain", explicit_tc)?;
+    }
+    if let Some(prefix) = cfg.prefix.as_deref() {
+        validate_no_control_chars_path("--prefix", prefix)?;
+    } else {
+        for env_key in [
+            "RUSTAUTO_PREFIX",
+            "RUSTAUTO_TOOLCHAIN_DIR",
+            "RUSTAUTO_TOOLCHAIN",
+            "RUSTAUTO_HOME",
+        ] {
+            if let Some(val) = get_env(env_key)
+                && !val.is_empty()
+            {
+                validate_no_control_chars_path(env_key, Path::new(&val))?;
+            }
+        }
+        if let Some(val) = get_env("HOME")
+            && !val.is_empty()
+        {
+            validate_no_control_chars_path("resolved prefix_dir (HOME)", Path::new(&val))?;
+        }
+    }
+
+    if !cfg.dry_run {
+        check_destination_dir(&cfg.project_dir, cfg.force)?;
+    }
+
+    let home_dir = get_env("HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let ctx = ToolchainDiscoveryContext {
+        explicit: cfg.prefix.as_deref(),
+        current_exe,
+        current_dir,
+        home_dir: home_dir.as_deref(),
+    };
+    let get_env_str = |k: &str| get_env(k).and_then(|v| v.into_string().ok());
+    let assets = match discover_assets_with_env(&ctx, get_env_str) {
+        Ok(found) => found,
+        Err(_) if cfg.allow_missing_prefix => fallback_assets_with_env(&ctx, get_env_str),
+        Err(err) => {
+            return Err(format!(
+                "{err} Pass --allow-missing-prefix to scaffold without an installed toolchain."
+            ));
+        }
+    };
+    validate_resolved_assets(&assets)?;
+
+    let rustup_toolchain = match cfg.rustup_toolchain.as_deref() {
+        Some(explicit) => explicit.to_string(),
+        None => detect_rustup_toolchain(&assets.prefix_dir),
+    };
+    validate_no_control_chars_str("--rustup-toolchain", &rustup_toolchain)?;
+
+    let mut written = Vec::new();
+    let linker_script_rel = ide_import::process_linker_script(
+        &mut prepared,
+        &cfg.project_dir,
+        &assets,
+        cfg.dry_run,
+        &mut written,
+    )?;
+
+    let warnings: Vec<String> = prepared
+        .project
+        .warnings
+        .iter()
+        .map(|w| format!("[{}] {}: {}", w.category, w.message, w.remediation))
+        .collect();
+
+    let mut import_next_steps = Vec::new();
+    if let Some(ls) = &prepared.project.linker_script
+        && ls.translated_ld_rel_path.is_none()
+        && let Some(cmd) = &ls.translation_command
+    {
+        import_next_steps.push(format!("  # Translate linker script: {cmd}"));
+    }
+
+    if cfg.dry_run {
+        return Ok(ScaffoldSummary {
+            project_dir: cfg.project_dir.clone(),
+            package_name,
+            target_triple: target.triple.to_string(),
+            cpu: cpu.to_string(),
+            cores,
+            template,
+            board,
+            prefix_dir: assets.prefix_dir,
+            cmake_dir: assets.cmake_dir,
+            rustup_toolchain,
+            debuggers: cfg.debuggers,
+            written_files: Vec::new(),
+            warnings,
+            dry_run: true,
+            import_report_path: None,
+            import_next_steps,
+        });
+    }
+
+    fs::create_dir_all(&cfg.project_dir).map_err(|e| {
+        format!(
+            "failed to create project directory '{}': {e}",
+            cfg.project_dir.display()
+        )
+    })?;
+
+    // Copy imported sources and headers into <DEST>/imported/ without mutating source dir
+    ide_import::copy_imported_sources(&prepared.project, &cfg.project_dir, &mut written)?;
+
+    let rust_toolchain_toml = templates::render_rust_toolchain_toml(&rustup_toolchain);
+    let cmake_lists = templates::render_imported_cmake_lists(&templates::ImportedCmakeParams {
+        project_name: &package_name,
+        target,
+        cpu,
+        assets: &assets,
+        source_files: &prepared.project.source_files,
+        include_paths: &prepared.project.include_paths,
+        macros: &prepared.project.macros,
+        compile_flags: &prepared.flags.compile_flags,
+        link_flags: &prepared.flags.link_flags,
+        linker_script_rel: linker_script_rel.as_deref(),
+        source_ide_label: prepared.project.ide.display_name(),
+    });
+
+    write_project_file(
+        &cfg.project_dir,
+        "CMakeLists.txt",
+        &cmake_lists,
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        "CMakePresets.json",
+        &templates::render_cmake_presets(&package_name, target, cpu, &assets),
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        "Cargo.toml",
+        templates::render_imported_workspace_cargo_toml(),
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        "rust-toolchain.toml",
+        &rust_toolchain_toml,
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        ".cargo/config.toml",
+        &templates::render_cargo_config(target, cpu, board, &assets),
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        "rust_dsp/Cargo.toml",
+        templates::render_rust_dsp_cargo_toml(),
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        "rust_dsp/rust-toolchain.toml",
+        &rust_toolchain_toml,
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        "rust_dsp/cbindgen.toml",
+        &templates::render_rust_dsp_cbindgen_toml(&package_name),
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        "rust_dsp/src/lib.rs",
+        templates::render_rust_dsp_lib_rs(),
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        ".clangd",
+        &templates::render_clangd(target, cpu, template),
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        ".clang-tidy",
+        templates::render_clang_tidy(),
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        ".vscode/settings.json",
+        &templates::render_vscode_settings(target, template, &rustup_toolchain, &assets),
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        ".vscode/extensions.json",
+        &templates::render_vscode_extensions(template),
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        ".vscode/tasks.json",
+        &templates::render_vscode_tasks_with_cores(
+            &package_name,
+            target,
+            cpu,
+            template,
+            board,
+            &assets,
+            cores,
+        ),
+        &mut written,
+    )?;
+    write_project_file(
+        &cfg.project_dir,
+        ".vscode/launch.json",
+        &templates::render_vscode_launch_with_cores(
+            &package_name,
+            target,
+            cpu,
+            template,
+            board,
+            &assets,
+            cores,
+        ),
+        &mut written,
+    )?;
+    if cfg.debuggers.trace32 {
+        write_project_file(
+            &cfg.project_dir,
+            "debug.cmm",
+            &templates::render_debug_cmm_with_cores(
+                &package_name,
+                target,
+                cpu,
+                template,
+                board,
+                cores,
+            ),
+            &mut written,
+        )?;
+    }
+    if cfg.debuggers.gdb {
+        write_project_file(
+            &cfg.project_dir,
+            ".gdbinit",
+            &templates::render_gdbinit(&package_name, target, template, board, &assets),
+            &mut written,
+        )?;
+    }
+    if cfg.debuggers.ude {
+        write_project_file(
+            &cfg.project_dir,
+            "debug.wsx",
+            &templates::render_pls_ude_wsx_with_cores(
+                &package_name,
+                target,
+                cpu,
+                template,
+                board,
+                &assets,
+                cores,
+            ),
+            &mut written,
+        )?;
+    }
+    if cfg.debuggers.winidea {
+        write_project_file(
+            &cfg.project_dir,
+            "debug.xjrf",
+            &templates::render_winidea_xjrf_with_cores(
+                &package_name,
+                target,
+                cpu,
+                template,
+                board,
+                &assets,
+                cores,
+            ),
+            &mut written,
+        )?;
+    }
+    if target.arch == Architecture::Rh850 && cfg.debuggers.csplus {
+        write_project_file(
+            &cfg.project_dir,
+            "debug_csplus.mtpj",
+            &templates::render_csplus_mtpj_with_cores(
+                &package_name,
+                target,
+                cpu,
+                template,
+                board,
+                cores,
+            ),
+            &mut written,
+        )?;
+        write_project_file(
+            &cfg.project_dir,
+            "debug_csplus.py",
+            &templates::render_csplus_debug_py(&package_name, target, cpu, template, board),
+            &mut written,
+        )?;
+    }
+    if target.arch == Architecture::Rh850 && cfg.debuggers.e2studio {
+        write_project_file(
+            &cfg.project_dir,
+            "debug-e2studio.launch",
+            &templates::render_e2studio_launch(&package_name, target, cpu, template, board),
+            &mut written,
+        )?;
+    }
+    write_project_file(
+        &cfg.project_dir,
+        ".gitignore",
+        templates::render_gitignore(template),
+        &mut written,
+    )?;
+
+    let report_content = ide_import::render_import_report(&prepared, &package_name);
+    write_project_file(
+        &cfg.project_dir,
+        "IMPORT_REPORT.md",
+        &report_content,
+        &mut written,
+    )?;
+    let report_path = cfg.project_dir.join("IMPORT_REPORT.md");
+
+    Ok(ScaffoldSummary {
+        project_dir: cfg.project_dir.clone(),
+        package_name,
+        target_triple: target.triple.to_string(),
+        cpu: cpu.to_string(),
+        cores,
+        template,
+        board,
+        prefix_dir: assets.prefix_dir,
+        cmake_dir: assets.cmake_dir,
+        rustup_toolchain,
+        debuggers: cfg.debuggers,
+        written_files: written,
+        warnings,
+        dry_run: false,
+        import_report_path: Some(report_path),
+        import_next_steps,
     })
 }
 
@@ -1195,6 +1603,13 @@ pub fn render_next_steps(summary: &ScaffoldSummary) -> String {
             "  # Debugger configs: {}",
             debugger_list.join(", ")
         ));
+    }
+
+    for step in &summary.import_next_steps {
+        lines.push(step.clone());
+    }
+    if let Some(report) = &summary.import_report_path {
+        lines.push(format!("  # Review migration report: {}", report.display()));
     }
 
     lines.join("\n")

@@ -1,0 +1,812 @@
+use super::*;
+use crate::xml::parse_xml;
+use crate::{
+    CliAction, CliConfig, DebuggerSelection, TemplateKind, parse_cli_args, scaffold_project,
+};
+use rustauto_targets::temp_fs::PrivateTempDir;
+use std::fs;
+use std::path::PathBuf;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn svec(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[test]
+fn xml_parser_handles_bom_comments_cdata_entities_and_errors() {
+    let doc = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+        <!-- header comment -->\n\
+        <root attr=\"a &amp; b &lt; c &quot;d&quot; &#65; &#x42;\">\n\
+          <child empty=\"true\"/>\n\
+          <text><![CDATA[x < y & z]]></text>\n\
+        </root>";
+    let root = parse_xml(doc).expect("valid XML should parse");
+    assert_eq!(root.name, "root");
+    assert_eq!(root.attr("attr"), Some("a & b < c \"d\" A B"));
+    assert_eq!(
+        root.first_child("child").and_then(|c| c.attr("empty")),
+        Some("true")
+    );
+    assert_eq!(
+        root.first_child("text")
+            .map(crate::xml::XmlElement::text_content),
+        Some("x < y & z".to_string())
+    );
+
+    assert!(parse_xml("<root><child></root>").is_err());
+    assert!(parse_xml("<root><!-- unterminated").is_err());
+    assert!(parse_xml("<root>unclosed").is_err());
+}
+
+#[test]
+fn mcu_mapper_resolves_tricore_and_rh850_and_rejects_ambiguous_or_unknown() {
+    let tc37 = mcu::map_mcu_to_target("TC377TP-96F300S").unwrap();
+    assert_eq!(tc37.target.triple, "tricore-tc162-unknown-none-eabi");
+    assert_eq!(tc37.cpu, "tc37x");
+
+    let tc39 = mcu::map_mcu_to_target("AURIX TC397XP").unwrap();
+    assert_eq!(tc39.target.triple, "tricore-tc162-unknown-none-eabi");
+    assert_eq!(tc39.cpu, "tc39x");
+
+    let tc4d = mcu::map_mcu_to_target("TC4D9XP").unwrap();
+    assert_eq!(tc4d.target.triple, "tricore-tc18-unknown-none-eabi");
+    assert_eq!(tc4d.cpu, "tc4dx");
+
+    let g3m = mcu::map_mcu_to_target("R7F701587").unwrap();
+    assert_eq!(g3m.target.triple, "rh850-g3m-unknown-none-eabi");
+    assert_eq!(g3m.cpu, "rh850g3m");
+
+    let g4mh = mcu::map_mcu_to_target("R7F702544").unwrap();
+    assert_eq!(g4mh.target.triple, "rh850-g4mh-unknown-none-eabi");
+    assert_eq!(g4mh.cpu, "rh850g4mh");
+
+    let g4fxu = mcu::map_mcu_to_target("RH850G4MH-FXU").unwrap();
+    assert_eq!(g4fxu.target.triple, "rh850-g4mh-unknown-none-eabi");
+    assert_eq!(g4fxu.cpu, "rh850g4mh-fxu");
+
+    let ambig_err = mcu::map_mcu_to_target("TC3xx").unwrap_err();
+    assert!(ambig_err.contains("--target") && ambig_err.contains("--cpu"));
+
+    let unknown_err = mcu::map_mcu_to_target("MYSTERY_MCU_9000").unwrap_err();
+    assert!(unknown_err.contains("--target") && unknown_err.contains("--cpu"));
+
+    // Explicit CLI override works even if detected MCU is unknown
+    let overridden = mcu::resolve_imported_target_and_cpu(
+        Some("MYSTERY_MCU_9000"),
+        Some("rh850-g4mh-unknown-none-ccrh"),
+        Some("rh850g4mh"),
+    )
+    .unwrap();
+    assert_eq!(overridden.target.triple, "rh850-g4mh-unknown-none-ccrh");
+    assert_eq!(overridden.cpu, "rh850g4mh");
+}
+
+#[test]
+fn flag_translator_maps_tasking_hightec_ccrh_and_records_unmapped() {
+    let ads_res = flags::translate_vendor_flags(
+        VendorIde::Ads,
+        &svec(&["-Ot", "--iso=99", "--uchar", "--debug-info", "--tradeoff=4"]),
+    );
+    assert!(ads_res.compile_flags.contains(&"-O2".to_string()));
+    assert!(ads_res.compile_flags.contains(&"-std=c99".to_string()));
+    assert!(
+        ads_res
+            .compile_flags
+            .contains(&"-funsigned-char".to_string())
+    );
+    assert!(ads_res.compile_flags.contains(&"-g".to_string()));
+    assert_eq!(ads_res.unmapped.len(), 1);
+    assert_eq!(ads_res.unmapped[0].vendor_flag, "--tradeoff=4");
+
+    let ht_res = flags::translate_vendor_flags(
+        VendorIde::HighTec,
+        &svec(&[
+            "-O2",
+            "-g3",
+            "-ffunction-sections",
+            "-Wl,--gc-sections",
+            "-maligned-data-sections",
+        ]),
+    );
+    assert!(ht_res.compile_flags.contains(&"-O2".to_string()));
+    assert!(
+        ht_res
+            .compile_flags
+            .contains(&"-ffunction-sections".to_string())
+    );
+    assert!(ht_res.link_flags.contains(&"-Wl,--gc-sections".to_string()));
+    assert_eq!(ht_res.unmapped.len(), 1);
+    assert_eq!(ht_res.unmapped[0].vendor_flag, "-maligned-data-sections");
+
+    let ccrh_res = flags::translate_vendor_flags(
+        VendorIde::CsPlus,
+        &svec(&["-Ospeed", "-goptimize", "-Xchar=unsigned", "-Xpack=4"]),
+    );
+    assert!(ccrh_res.compile_flags.contains(&"-O2".to_string()));
+    assert!(ccrh_res.compile_flags.contains(&"-g".to_string()));
+    assert!(
+        ccrh_res
+            .compile_flags
+            .contains(&"-funsigned-char".to_string())
+    );
+    assert_eq!(ccrh_res.unmapped.len(), 1);
+    assert_eq!(ccrh_res.unmapped[0].vendor_flag, "-Xpack=4");
+}
+
+#[test]
+fn cli_parses_import_flags_and_rejects_misuse() {
+    let parsed = parse_cli_args(&svec(&[
+        "my-imported",
+        "--from-ide",
+        "/tmp/ads_proj",
+        "--ide",
+        "ads",
+        "--config",
+        "Release",
+        "--dry-run",
+    ]))
+    .unwrap();
+    let CliAction::Run(cfg) = parsed else {
+        panic!("expected CliAction::Run");
+    };
+    assert_eq!(cfg.from_ide, Some(PathBuf::from("/tmp/ads_proj")));
+    assert_eq!(cfg.ide, VendorIde::Ads);
+    assert_eq!(cfg.config.as_deref(), Some("Release"));
+    assert!(cfg.dry_run);
+
+    assert!(parse_cli_args(&svec(&["my-app", "--ide", "ads"])).is_err());
+    assert!(parse_cli_args(&svec(&["my-app", "--config", "Debug"])).is_err());
+    assert!(parse_cli_args(&svec(&["my-app", "--dry-run"])).is_err());
+    assert!(parse_cli_args(&svec(&["my-app", "--from-ide", "/tmp/x", "--ide", "iar"])).is_err());
+}
+
+fn create_ads_fixture(root: &Path) {
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("inc")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(root.join("ld")).unwrap();
+
+    fs::write(
+        root.join("inc/app.h"),
+        "#ifndef APP_H\n#define APP_H\nint app_step(int x);\n#endif\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.c"),
+        "#include \"app.h\"\n#pragma section code \"my_fast_code\"\nint main(void) { return app_step(1); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/ctrl.c"),
+        "#include \"app.h\"\nint app_step(int x) { return x + 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/excluded_test.c"),
+        "int excluded_fn(void) { return 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("ld/tc37x.lsl"),
+        r#"
+memory pflash0 {
+    mau = 8;
+    size = 2M;
+    type = rom;
+    map (dest=bus:spe:fpi_bus, dest_offset=0x80000000, size=2M);
+}
+memory dspr0 {
+    mau = 8;
+    size = 240K;
+    type = ram;
+    map (dest=bus:spe:fpi_bus, dest_offset=0x70000000, size=240K);
+}
+section_layout :vtc:linear {
+    group code (ordered, run_addr=mem:pflash0) {
+        select ".text*";
+    }
+    group data (ordered, run_addr=mem:dspr0) {
+        select ".bss*";
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>AdsMotorCtrl</name>
+  <natures>
+    <nature>com.infineon.aurix.buildsystem.aurixnature</nature>
+  </natures>
+  <linkedResources>
+    <link>
+      <name>ext/missing_driver.c</name>
+      <type>1</type>
+      <locationURI>PROJECT_LOC/ext/missing_driver.c</locationURI>
+    </link>
+  </linkedResources>
+</projectDescription>
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="ads.debug">
+      <storageModule moduleId="cdtBuildSystem">
+        <configuration name="Debug" id="ads.debug">
+          <sourceEntries>
+            <entry kind="sourcePath" name="" excluding="tests/"/>
+          </sourceEntries>
+          <toolChain id="com.infineon.aurix.toolchain" superClass="com.infineon.aurix.toolchain">
+            <option id="com.tasking.tricore.cpu" superClass="com.tasking.tricore.cpu" value="com.tasking.tricore.cpu.TC377TP"/>
+            <tool id="com.tasking.tricore.compiler" superClass="com.tasking.tricore.compiler">
+              <option id="inc" valueType="includePath">
+                <listOptionValue value="&quot;${workspace_loc:/${ProjName}/inc}&quot;"/>
+              </option>
+              <option id="defs" valueType="definedSymbols">
+                <listOptionValue value="AURIX_TC37X=1"/>
+                <listOptionValue value="USE_CAN"/>
+              </option>
+              <option id="opt" superClass="com.tasking.tricore.optimization.level" value="com.tasking.tricore.optimization.level.more"/>
+              <option id="misc" superClass="com.tasking.tricore.otherFlags" value="--iso=99 --uchar --tradeoff=4"/>
+            </tool>
+            <tool id="com.tasking.tricore.linker" superClass="com.tasking.tricore.linker">
+              <option id="lsl" superClass="com.tasking.tricore.linker.lsl" value="${workspace_loc:/${ProjName}/ld/tc37x.lsl}"/>
+            </tool>
+          </toolChain>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn imports_ads_project_with_lsl_translation_exclusions_and_report() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "ads").unwrap();
+    let src = tmp.path().join("ads_src");
+    let dest = tmp.path().join("ads-migrated");
+    create_ads_fixture(&src);
+
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::NoStd,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: Some("rustauto-test".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src.clone()),
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
+    };
+
+    let summary = scaffold_project(&cfg).expect("ADS import should succeed");
+    assert_eq!(summary.target_triple, "tricore-tc162-unknown-none-eabi");
+    assert_eq!(summary.cpu, "tc37x");
+    assert!(!summary.warnings.is_empty());
+
+    let cmake = fs::read_to_string(dest.join("CMakeLists.txt")).unwrap();
+    assert!(cmake.contains("imported/src/main.c"));
+    assert!(cmake.contains("imported/src/ctrl.c"));
+    assert!(!cmake.contains("excluded_test.c"));
+    assert!(cmake.contains("${CMAKE_CURRENT_SOURCE_DIR}/imported/inc"));
+    assert!(cmake.contains("AURIX_TC37X=1"));
+    assert!(cmake.contains("USE_CAN"));
+    assert!(cmake.contains("-O2"));
+    assert!(cmake.contains("-std=c99"));
+    assert!(cmake.contains("-funsigned-char"));
+    // lsl-to-ld.py ran and wired linker/tc37x.ld
+    if repo_root().join("scripts/lsl-to-ld.py").is_file() {
+        assert!(dest.join("linker/tc37x.ld").is_file());
+        assert!(cmake.contains("-T${CMAKE_CURRENT_SOURCE_DIR}/linker/tc37x.ld"));
+    }
+
+    assert!(dest.join("CMakePresets.json").is_file());
+    assert!(dest.join("Cargo.toml").is_file());
+    assert!(dest.join(".cargo/config.toml").is_file());
+    assert!(dest.join(".vscode/settings.json").is_file());
+    assert!(dest.join(".clangd").is_file());
+    assert!(dest.join(".clang-tidy").is_file());
+    assert!(dest.join("debug.cmm").is_file());
+
+    let report = fs::read_to_string(dest.join("IMPORT_REPORT.md")).unwrap();
+    assert!(report.contains("Infineon AURIX Development Studio (ADS)"));
+    assert!(report.contains("--tradeoff=4"));
+    assert!(report.contains("ext/missing_driver.c"));
+    assert!(report.contains("#pragma section"));
+    // Source directory must remain untouched (no generated files written into src)
+    assert!(!src.join("CMakeLists.txt").exists());
+    assert!(!src.join("IMPORT_REPORT.md").exists());
+}
+
+#[test]
+fn imports_hightec_multiconfig_with_config_selection_and_gnu_ld() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "hightec").unwrap();
+    let src = tmp.path().join("ht_src");
+    let dest = tmp.path().join("ht-migrated");
+    fs::create_dir_all(src.join("app")).unwrap();
+    fs::create_dir_all(src.join("ld")).unwrap();
+
+    fs::write(src.join("app/main.cpp"), "int main() { return 0; }\n").unwrap();
+    fs::write(
+        src.join("ld/tc39x.ld"),
+        "SECTIONS { .text : { *(.text) } }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription><name>HighTecApp</name><natures><nature>com.rt.hightec.nature</nature></natures></projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="ht.debug">
+      <storageModule moduleId="cdtBuildSystem">
+        <configuration name="Debug" id="ht.debug">
+          <sourceEntries><entry kind="sourcePath" name="app"/></sourceEntries>
+          <toolChain id="com.rt.hightec.toolchain">
+            <option id="cpu" superClass="com.rt.hightec.cpu" value="TC397XP"/>
+            <tool id="cc">
+              <option id="defs" valueType="definedSymbols"><listOptionValue value="BUILD_DEBUG=1"/></option>
+            </tool>
+          </toolChain>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+    <cconfiguration id="ht.release">
+      <storageModule moduleId="cdtBuildSystem">
+        <configuration name="Release" id="ht.release">
+          <sourceEntries><entry kind="sourcePath" name="app"/></sourceEntries>
+          <toolChain id="com.rt.hightec.toolchain">
+            <option id="cpu" superClass="com.rt.hightec.cpu" value="TC397XP"/>
+            <tool id="cc">
+              <option id="defs" valueType="definedSymbols"><listOptionValue value="BUILD_RELEASE=1"/></option>
+              <option id="flags" superClass="com.rt.hightec.otherFlags" value="-O2 -ffunction-sections -Wl,--gc-sections -T ld/tc39x.ld"/>
+            </tool>
+          </toolChain>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>"#,
+    )
+    .unwrap();
+
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::NoStd,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src),
+        ide: VendorIde::Auto,
+        config: Some("Release".to_string()),
+        dry_run: false,
+    };
+
+    let summary = scaffold_project(&cfg).expect("HighTec import should succeed");
+    assert_eq!(summary.target_triple, "tricore-tc162-unknown-none-eabi");
+    assert_eq!(summary.cpu, "tc39x");
+
+    let cmake = fs::read_to_string(dest.join("CMakeLists.txt")).unwrap();
+    assert!(cmake.contains("LANGUAGES C CXX"));
+    assert!(cmake.contains("imported/app/main.cpp"));
+    assert!(cmake.contains("BUILD_RELEASE=1"));
+    assert!(!cmake.contains("BUILD_DEBUG=1"));
+    assert!(cmake.contains("-T${CMAKE_CURRENT_SOURCE_DIR}/linker/tc39x.ld"));
+    assert!(dest.join("linker/tc39x.ld").is_file());
+}
+
+#[test]
+fn imports_e2studio_and_csplus_rh850_projects_with_sub_translation() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "rh850").unwrap();
+
+    // 1. Renesas e2 studio fixture
+    let e2_src = tmp.path().join("e2_src");
+    let e2_dest = tmp.path().join("e2-migrated");
+    fs::create_dir_all(e2_src.join("src")).unwrap();
+    fs::create_dir_all(e2_src.join("inc")).unwrap();
+    fs::write(e2_src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        e2_src.join("link.sub"),
+        "-start=.text,.rodata/00000000,.data,.bss/FDE00000\n-entry=_start\n",
+    )
+    .unwrap();
+    fs::write(
+        e2_src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription><name>E2Rh850</name><natures><nature>com.renesas.cdt.managedbuild.nature</nature></natures></projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        e2_src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="e2.dbg">
+      <storageModule moduleId="cdtBuildSystem">
+        <configuration name="HardwareDebug" id="e2.dbg">
+          <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+          <toolChain id="com.renesas.cdt.ccrh">
+            <option id="dev" superClass="com.renesas.cdt.device" value="R7F702544"/>
+            <tool id="cc">
+              <option id="inc" valueType="includePath"><listOptionValue value="inc"/></option>
+              <option id="defs" valueType="definedSymbols"><listOptionValue value="RH850_U2B=1"/></option>
+              <option id="misc" superClass="com.renesas.cdt.otherFlags" value="-Ospeed -subcommand=link.sub"/>
+            </tool>
+          </toolChain>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>"#,
+    )
+    .unwrap();
+
+    let e2_cfg = CliConfig {
+        project_dir: e2_dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::NoStd,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(e2_src),
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
+    };
+    let e2_summary = scaffold_project(&e2_cfg).expect("e2 studio import should succeed");
+    assert_eq!(e2_summary.target_triple, "rh850-g4mh-unknown-none-eabi");
+    assert_eq!(e2_summary.cpu, "rh850g4mh");
+    assert!(e2_dest.join("debug-e2studio.launch").is_file());
+    assert!(e2_dest.join("debug_csplus.mtpj").is_file());
+    if repo_root().join("scripts/rlink-to-ld.py").is_file() {
+        assert!(e2_dest.join("linker/link.ld").is_file());
+    }
+
+    // 2. Renesas CS+ .mtpj fixture
+    let cs_src = tmp.path().join("cs_src");
+    let cs_dest = tmp.path().join("cs-migrated");
+    fs::create_dir_all(cs_src.join("src")).unwrap();
+    fs::create_dir_all(cs_src.join("inc")).unwrap();
+    fs::write(cs_src.join("src/app.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        cs_src.join("src/unused.c"),
+        "int unused(void) { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        cs_src.join("rlink.sub"),
+        "-start=.text,.rodata/00000000,.data,.bss/FDE00000\n-entry=_start\n",
+    )
+    .unwrap();
+    let mtpj = cs_src.join("BodyCtrl.mtpj");
+    fs::write(
+        &mtpj,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<MicomToolCommonProjectFile Version="1.00">
+  <Project Name="BodyCtrl">
+    <Device>R7F701587</Device>
+    <Files>
+      <File Path="src\app.c" />
+      <File Path="src\unused.c" Exclude="true" />
+      <File Path="rlink.sub" />
+    </Files>
+    <BuildMode Name="DefaultBuild" Active="true">
+      <IncludePath>inc</IncludePath>
+      <MacroDefinition>CSPLUS_BUILD=1;USE_LIN</MacroDefinition>
+      <CompilerOptions>-Osize -Xchar=unsigned -Xpack=4</CompilerOptions>
+    </BuildMode>
+  </Project>
+</MicomToolCommonProjectFile>
+"#,
+    )
+    .unwrap();
+
+    let cs_cfg = CliConfig {
+        project_dir: cs_dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::NoStd,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(mtpj),
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
+    };
+    let cs_summary = scaffold_project(&cs_cfg).expect("CS+ import should succeed");
+    assert_eq!(cs_summary.target_triple, "rh850-g3m-unknown-none-eabi");
+    assert_eq!(cs_summary.cpu, "rh850g3m");
+    let cs_cmake = fs::read_to_string(cs_dest.join("CMakeLists.txt")).unwrap();
+    assert!(cs_cmake.contains("imported/src/app.c"));
+    assert!(!cs_cmake.contains("unused.c"));
+    assert!(cs_cmake.contains("CSPLUS_BUILD=1"));
+    assert!(cs_cmake.contains("USE_LIN"));
+    assert!(cs_cmake.contains("-Os"));
+    assert!(cs_cmake.contains("-funsigned-char"));
+    assert!(cs_dest.join("debug_csplus.mtpj").is_file());
+    assert!(cs_dest.join("debug_csplus.py").is_file());
+    assert!(cs_summary.warnings.iter().any(|w| w.contains("-Xpack=4")));
+}
+
+#[test]
+fn dry_run_writes_no_files_and_path_traversal_is_rejected() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "dry_and_sec").unwrap();
+    let src = tmp.path().join("ads_dry");
+    let dest = tmp.path().join("should_not_exist");
+    create_ads_fixture(&src);
+
+    let dry_cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::NoStd,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src),
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: true,
+    };
+    let summary = scaffold_project(&dry_cfg).expect("dry-run should succeed");
+    assert!(summary.dry_run);
+    assert!(summary.written_files.is_empty());
+    assert!(!dest.exists());
+
+    // Path traversal in include path must be rejected
+    let evil_src = tmp.path().join("evil_proj");
+    fs::create_dir_all(&evil_src).unwrap();
+    fs::write(
+        evil_src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <toolChain><option id="cpu" superClass="cpu" value="TC377TP"/>
+      <tool id="cc"><option id="inc" valueType="includePath"><listOptionValue value="../../etc/passwd"/></option></tool>
+    </toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+    let err = parse_vendor_project(&evil_src, VendorIde::Ads, None).unwrap_err();
+    assert!(err.contains("path traversal"));
+}
+
+#[test]
+fn rejects_linker_script_traversal_and_absolute_paths_after_normalization() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "sec_paths").unwrap();
+
+    // Fix 2: normalize_rel_path must preserve root/drive prefixes so validation rejects them.
+    for abs in ["/etc/passwd", "\\Windows\\System32\\a.c", "C:\\foo\\bar.c"] {
+        let norm = normalize_rel_path(abs);
+        assert!(
+            validate_safe_relative_path(&norm).is_err(),
+            "expected rejection for raw={abs:?} norm={norm:?}"
+        );
+        assert!(
+            validate_safe_relative_path(abs).is_err(),
+            "expected rejection for raw={abs:?}"
+        );
+    }
+
+    // Fix 1: Linker script path traversal is rejected by parse_vendor_project().
+    let ld_src = tmp.path().join("evil_ld");
+    fs::create_dir_all(&ld_src).unwrap();
+    fs::write(
+        ld_src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <toolChain><option id="cpu" superClass="cpu" value="TC377TP"/>
+      <tool id="ld"><option id="script" superClass="linker.script" value="../../etc/passwd"/></tool>
+    </toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+    let err = parse_vendor_project(&ld_src, VendorIde::Ads, None).unwrap_err();
+    assert!(err.contains("path traversal"), "unexpected err: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlink_sources_and_linker_scripts() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "sec_symlink").unwrap();
+    let outside = tmp.path().join("secret.c");
+    let outside_ld = tmp.path().join("secret.ld");
+    fs::write(&outside, "int secret(void) { return 42; }\n").unwrap();
+    fs::write(&outside_ld, "SECTIONS {}\n").unwrap();
+
+    let src = tmp.path().join("sym_proj");
+    let dest = tmp.path().join("sym_dest");
+    fs::create_dir_all(src.join("src")).unwrap();
+    symlink(&outside, src.join("src/leak.c")).unwrap();
+    symlink(&outside_ld, src.join("leak.ld")).unwrap();
+
+    let project = ImportedProject {
+        ide: VendorIde::Ads,
+        project_name: "sym".to_string(),
+        source_root: src.clone(),
+        selected_config: "Debug".to_string(),
+        available_configs: vec!["Debug".to_string()],
+        detected_mcu: Some("TC377TP".to_string()),
+        source_files: vec!["src/leak.c".to_string()],
+        excluded_patterns: Vec::new(),
+        include_paths: Vec::new(),
+        macros: Vec::new(),
+        raw_flags: Vec::new(),
+        linker_script: Some(LinkerScriptInfo {
+            kind: LinkerScriptKind::GnuLd,
+            raw_reference: "leak.ld".to_string(),
+            source_path: Some(src.join("leak.ld")),
+            copied_rel_path: None,
+            translated_ld_rel_path: None,
+            translation_command: None,
+        }),
+        linked_resources: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    let mut written = Vec::new();
+    let err = copy_imported_sources(&project, &dest, &mut written).unwrap_err();
+    assert!(err.contains("symlink"), "unexpected err: {err}");
+
+    let assets = ResolvedAssets {
+        prefix_dir: tmp.path().to_path_buf(),
+        bsp_dir: tmp.path().join("bsp"),
+        cmake_dir: tmp.path().join("cmake"),
+        crates_dir: tmp.path().join("crates"),
+    };
+    let mut prepared = PreparedImport {
+        project,
+        flags: FlagTranslationResult::default(),
+        pragma_findings: Vec::new(),
+        target: rustauto_targets::catalog::lookup_target("tricore-tc162-unknown-none-eabi")
+            .unwrap(),
+        cpu: "tc37x",
+    };
+    let ld_err =
+        process_linker_script(&mut prepared, &dest, &assets, true, &mut written).unwrap_err();
+    assert!(ld_err.contains("symlink"), "unexpected ld_err: {ld_err}");
+}
+
+#[test]
+fn validates_control_chars_escapes_cmake_and_selects_cpp17_preset() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "sec_cmake").unwrap();
+
+    // Control characters in compiler flags must be rejected.
+    let ctrl_src = tmp.path().join("ctrl_proj");
+    fs::create_dir_all(&ctrl_src).unwrap();
+    fs::write(
+        ctrl_src.join(".cproject"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<cproject><storageModule><cconfiguration><storageModule>\n\
+  <configuration name=\"Debug\">\n\
+    <toolChain><option id=\"cpu\" superClass=\"cpu\" value=\"TC377TP\"/>\n\
+      <tool id=\"cc\"><option id=\"other\" superClass=\"otherflags\" value=\"-O2&#27;evil\"/></tool>\n\
+    </toolChain>\n\
+  </configuration>\n\
+</storageModule></cconfiguration></storageModule></cproject>",
+    )
+    .unwrap();
+    let err = parse_vendor_project(&ctrl_src, VendorIde::Ads, None).unwrap_err();
+    assert!(
+        err.contains("control") || err.contains("flag"),
+        "unexpected err: {err}"
+    );
+
+    // `$` and `;` must be escaped and `.cpp` selects `PRESET cpp17`.
+    let assets = ResolvedAssets {
+        prefix_dir: tmp.path().to_path_buf(),
+        bsp_dir: tmp.path().join("bsp"),
+        cmake_dir: tmp.path().join("cmake"),
+        crates_dir: tmp.path().join("crates"),
+    };
+    let target =
+        rustauto_targets::catalog::lookup_target("tricore-tc162-unknown-none-eabi").unwrap();
+    let rendered =
+        crate::templates::render_imported_cmake_lists(&crate::templates::ImportedCmakeParams {
+            project_name: "cpp_imp",
+            target,
+            cpu: "tc37x",
+            assets: &assets,
+            source_files: &["src/app.cpp".to_string()],
+            include_paths: &["inc$dir;x".to_string()],
+            macros: &["FOO=1;BAR=$ENV{PATH}".to_string()],
+            compile_flags: &["-DTEST=$x;y".to_string()],
+            link_flags: &["-Wl,--defsym=A=1;B=$z".to_string()],
+            linker_script_rel: Some("linker/a$b;c.ld"),
+            source_ide_label: "ADS",
+        });
+    assert!(rendered.contains("inc\\$dir\\;x"), "{rendered}");
+    assert!(rendered.contains("FOO=1\\;BAR=\\$ENV{PATH}"), "{rendered}");
+    assert!(rendered.contains("-DTEST=\\$x\\;y"), "{rendered}");
+    assert!(rendered.contains("-Wl,--defsym=A=1\\;B=\\$z"), "{rendered}");
+    assert!(rendered.contains("linker/a\\$b\\;c.ld"), "{rendered}");
+    assert!(rendered.contains("PRESET cpp17"), "{rendered}");
+}
+
+#[test]
+fn eclipse_boolean_option_does_not_overwrite_detected_mcu() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "eclipse_bool").unwrap();
+    let src = tmp.path().join("bool_proj");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <toolChain>
+      <option id="cpu" superClass="cpu" value="TC377TP"/>
+      <option id="enable_cpu_workaround" superClass="cpu.workaround" valueType="boolean" value="true"/>
+      <option id="other_cpu_label" superClass="cpu.label" value="not-a-real-mcu"/>
+    </toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+    let proj = parse_vendor_project(&src, VendorIde::Ads, None).expect("parse should succeed");
+    assert_eq!(proj.detected_mcu.as_deref(), Some("TC377TP"));
+}

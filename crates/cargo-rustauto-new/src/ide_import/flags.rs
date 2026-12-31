@@ -1,0 +1,399 @@
+//! Vendor compiler & linker flag translation (TASKING, HighTec GCC, Renesas CC-RH)
+//! to RustAuto Clang and LLD equivalents.
+
+use crate::ide_import::VendorIde;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlagTranslation {
+    pub vendor_flag: String,
+    pub rustauto_flags: Vec<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmappedFlag {
+    pub vendor_flag: String,
+    pub remediation: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlagTranslationResult {
+    pub compile_flags: Vec<String>,
+    pub link_flags: Vec<String>,
+    pub translations: Vec<FlagTranslation>,
+    pub unmapped: Vec<UnmappedFlag>,
+}
+
+/// Translates a list of raw vendor compiler/linker flags into RustAuto Clang/LLD
+/// flags while recording unmapped options with actionable remediation guidance.
+pub fn translate_vendor_flags(ide: VendorIde, raw_flags: &[String]) -> FlagTranslationResult {
+    let mut result = FlagTranslationResult::default();
+    let mut seen_compile = Vec::<String>::new();
+    let mut seen_link = Vec::<String>::new();
+
+    for raw in raw_flags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Split whitespace-delimited flag groups while respecting basic quotes.
+        for token in split_flag_tokens(trimmed) {
+            if token.is_empty() {
+                continue;
+            }
+            match translate_single_flag(ide, &token) {
+                SingleFlagOutcome::Compile { flags, note } => {
+                    for f in &flags {
+                        if !seen_compile.contains(f) {
+                            seen_compile.push(f.clone());
+                        }
+                    }
+                    result.translations.push(FlagTranslation {
+                        vendor_flag: token,
+                        rustauto_flags: flags,
+                        note,
+                    });
+                }
+                SingleFlagOutcome::Link { flags, note } => {
+                    for f in &flags {
+                        if !seen_link.contains(f) {
+                            seen_link.push(f.clone());
+                        }
+                    }
+                    result.translations.push(FlagTranslation {
+                        vendor_flag: token,
+                        rustauto_flags: flags,
+                        note,
+                    });
+                }
+                SingleFlagOutcome::HandledByToolchain(note) => {
+                    result.translations.push(FlagTranslation {
+                        vendor_flag: token,
+                        rustauto_flags: Vec::new(),
+                        note: Some(note),
+                    });
+                }
+                SingleFlagOutcome::Unmapped(remediation) => {
+                    if !result.unmapped.iter().any(|u| u.vendor_flag == token) {
+                        result.unmapped.push(UnmappedFlag {
+                            vendor_flag: token,
+                            remediation,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    result.compile_flags = seen_compile;
+    result.link_flags = seen_link;
+    result
+}
+
+enum SingleFlagOutcome {
+    Compile {
+        flags: Vec<String>,
+        note: Option<String>,
+    },
+    Link {
+        flags: Vec<String>,
+        note: Option<String>,
+    },
+    HandledByToolchain(String),
+    Unmapped(String),
+}
+
+fn translate_single_flag(ide: VendorIde, flag: &str) -> SingleFlagOutcome {
+    // Common GCC/Clang flags shared across HighTec, ADS, and e2 studio
+    match flag {
+        "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" | "-Og" => {
+            return SingleFlagOutcome::Compile {
+                flags: vec![flag.to_string()],
+                note: None,
+            };
+        }
+        "-Ofast" => {
+            return SingleFlagOutcome::Unmapped(
+                "Replace '-Ofast' with '-O2' or '-O3'; -Ofast violates IEEE-754 and is rejected by rustauto-safety-check.".to_string(),
+            );
+        }
+        "-g" | "-g1" | "-g2" | "-g3" | "-gdwarf-2" | "-gdwarf-3" | "-gdwarf-4" | "-gdwarf-5" => {
+            return SingleFlagOutcome::Compile {
+                flags: vec!["-g".to_string()],
+                note: if flag != "-g" {
+                    Some("Normalized debug info flag to Clang '-g'".to_string())
+                } else {
+                    None
+                },
+            };
+        }
+        "-Wall"
+        | "-Wextra"
+        | "-Werror"
+        | "-Wpedantic"
+        | "-ffunction-sections"
+        | "-fdata-sections"
+        | "-fno-common"
+        | "-fshort-enums"
+        | "-funsigned-char"
+        | "-fsigned-char"
+        | "-fno-exceptions"
+        | "-fno-rtti"
+        | "-ffreestanding"
+        | "-fno-builtin"
+        | "-fno-strict-aliasing"
+        | "-fstrict-aliasing"
+        | "-fsingle-precision-constant" => {
+            return SingleFlagOutcome::Compile {
+                flags: vec![flag.to_string()],
+                note: None,
+            };
+        }
+        "-nostdlib" | "-nostartfiles" => {
+            return SingleFlagOutcome::Link {
+                flags: vec![flag.to_string()],
+                note: None,
+            };
+        }
+        "--gc-sections" | "-Wl,--gc-sections" => {
+            return SingleFlagOutcome::Link {
+                flags: vec!["-Wl,--gc-sections".to_string()],
+                note: None,
+            };
+        }
+        _ => {}
+    }
+
+    if flag.starts_with("-std=") || flag.starts_with("-Wno-") {
+        return SingleFlagOutcome::Compile {
+            flags: vec![flag.to_string()],
+            note: None,
+        };
+    }
+    if flag.starts_with("-Wl,-Map=") || flag.starts_with("-Wl,--Map=") {
+        return SingleFlagOutcome::Link {
+            flags: vec![flag.to_string()],
+            note: None,
+        };
+    }
+    if let Some(map_file) = flag.strip_prefix("-Map=") {
+        return SingleFlagOutcome::Link {
+            flags: vec![format!("-Wl,-Map={map_file}")],
+            note: Some("Forwarded map output flag to LLD".to_string()),
+        };
+    }
+
+    // Target/CPU flags already handled by the RustAuto CMake toolchain file
+    if flag.starts_with("-mcpu=")
+        || flag.starts_with("--cpu=")
+        || flag.starts_with("-Xcpu=")
+        || flag.starts_with("-Xcommon=")
+        || flag.starts_with("--core=")
+    {
+        return SingleFlagOutcome::HandledByToolchain(
+            "CPU architecture selection is managed by RUSTAUTO_CPU in CMakePresets.json"
+                .to_string(),
+        );
+    }
+
+    // IDE-specific translations
+    match ide {
+        VendorIde::Ads => translate_tasking_flag(flag),
+        VendorIde::HighTec => translate_hightec_flag(flag),
+        VendorIde::CsPlus | VendorIde::E2Studio => translate_ccrh_flag(flag),
+        VendorIde::Auto => {
+            // Try TASKING then CC-RH then HighTec heuristics
+            let t = translate_tasking_flag(flag);
+            if !matches!(t, SingleFlagOutcome::Unmapped(_)) {
+                return t;
+            }
+            let c = translate_ccrh_flag(flag);
+            if !matches!(c, SingleFlagOutcome::Unmapped(_)) {
+                return c;
+            }
+            translate_hightec_flag(flag)
+        }
+    }
+}
+
+fn translate_tasking_flag(flag: &str) -> SingleFlagOutcome {
+    match flag {
+        "-Ot" | "--optimize=2" | "-O2" => SingleFlagOutcome::Compile {
+            flags: vec!["-O2".to_string()],
+            note: Some("Mapped TASKING speed optimization to Clang '-O2'".to_string()),
+        },
+        "--optimize=0" => SingleFlagOutcome::Compile {
+            flags: vec!["-O0".to_string()],
+            note: Some("Mapped TASKING --optimize=0 to '-O0'".to_string()),
+        },
+        "--optimize=1" => SingleFlagOutcome::Compile {
+            flags: vec!["-O1".to_string()],
+            note: Some("Mapped TASKING --optimize=1 to '-O1'".to_string()),
+        },
+        "--optimize=3" => SingleFlagOutcome::Compile {
+            flags: vec!["-O3".to_string()],
+            note: Some("Mapped TASKING --optimize=3 to '-O3'".to_string()),
+        },
+        "-Osize" => SingleFlagOutcome::Compile {
+            flags: vec!["-Os".to_string()],
+            note: Some("Mapped TASKING size optimization to Clang '-Os'".to_string()),
+        },
+        "--debug-info" | "-g" => SingleFlagOutcome::Compile {
+            flags: vec!["-g".to_string()],
+            note: Some("Mapped TASKING debug info to '-g'".to_string()),
+        },
+        "--iso=99" | "--c99" => SingleFlagOutcome::Compile {
+            flags: vec!["-std=c99".to_string()],
+            note: Some("Mapped TASKING C99 mode to '-std=c99'".to_string()),
+        },
+        "--iso=11" | "--c11" => SingleFlagOutcome::Compile {
+            flags: vec!["-std=c11".to_string()],
+            note: Some("Mapped TASKING C11 mode to '-std=c11'".to_string()),
+        },
+        "--iso=90" | "--c90" => SingleFlagOutcome::Compile {
+            flags: vec!["-std=c90".to_string()],
+            note: Some("Mapped TASKING C90 mode to '-std=c90'".to_string()),
+        },
+        "--uchar" => SingleFlagOutcome::Compile {
+            flags: vec!["-funsigned-char".to_string()],
+            note: Some("Mapped TASKING --uchar to '-funsigned-char'".to_string()),
+        },
+        "--no-double" | "--fp-model=3" => SingleFlagOutcome::Compile {
+            flags: vec!["-fsingle-precision-constant".to_string()],
+            note: Some("Mapped TASKING single-precision float option to Clang".to_string()),
+        },
+        "--warnings-as-errors" => SingleFlagOutcome::Compile {
+            flags: vec!["-Werror".to_string()],
+            note: Some("Mapped TASKING --warnings-as-errors to '-Werror'".to_string()),
+        },
+        _ if flag.starts_with("--tradeoff=") => SingleFlagOutcome::Unmapped(
+            "TASKING --tradeoff has no direct Clang equivalent; select -O2 (speed) or -Os/-Oz (size) in CMakeLists.txt.".to_string(),
+        ),
+        _ if flag.starts_with("--silicon-bug") => SingleFlagOutcome::Unmapped(
+            "Review AURIX silicon errata workarounds manually against LLVM TriCore target features.".to_string(),
+        ),
+        _ if flag.starts_with("--misrac") => SingleFlagOutcome::Unmapped(
+            "Enable RustAuto clang-tidy preset ('cmake --preset analyze') for static analysis instead of TASKING --misrac.".to_string(),
+        ),
+        _ => SingleFlagOutcome::Unmapped(format!(
+            "Unmapped TASKING option '{flag}': review TASKING ctc/ltc manual and add equivalent Clang/LLD flag to CMakeLists.txt if required."
+        )),
+    }
+}
+
+fn translate_hightec_flag(flag: &str) -> SingleFlagOutcome {
+    match flag {
+        "-mversion-info" => SingleFlagOutcome::HandledByToolchain(
+            "HighTec -mversion-info metadata is omitted under Clang".to_string(),
+        ),
+        "-maligned-data-sections" => SingleFlagOutcome::Unmapped(
+            "HighTec -maligned-data-sections is vendor-specific; verify section alignment in linker script or use __attribute__((aligned(...))).".to_string(),
+        ),
+        _ if flag.starts_with("-mtc") => SingleFlagOutcome::HandledByToolchain(
+            "TriCore derivative selection is managed by RUSTAUTO_CPU in CMakePresets.json"
+                .to_string(),
+        ),
+        _ => SingleFlagOutcome::Unmapped(format!(
+            "Unmapped HighTec GCC option '{flag}': verify whether a Clang or LLD equivalent is needed in CMakeLists.txt."
+        )),
+    }
+}
+
+fn translate_ccrh_flag(flag: &str) -> SingleFlagOutcome {
+    match flag {
+        "-Onothing" => SingleFlagOutcome::Compile {
+            flags: vec!["-O0".to_string()],
+            note: Some("Mapped CC-RH -Onothing to Clang '-O0'".to_string()),
+        },
+        "-Odefault" => SingleFlagOutcome::Compile {
+            flags: vec!["-O1".to_string()],
+            note: Some("Mapped CC-RH -Odefault to Clang '-O1'".to_string()),
+        },
+        "-Ospeed" => SingleFlagOutcome::Compile {
+            flags: vec!["-O2".to_string()],
+            note: Some("Mapped CC-RH -Ospeed to Clang '-O2'".to_string()),
+        },
+        "-Osize" => SingleFlagOutcome::Compile {
+            flags: vec!["-Os".to_string()],
+            note: Some("Mapped CC-RH -Osize to Clang '-Os'".to_string()),
+        },
+        "-Omax" => SingleFlagOutcome::Compile {
+            flags: vec!["-O3".to_string()],
+            note: Some("Mapped CC-RH -Omax to Clang '-O3'".to_string()),
+        },
+        "-goptimize" | "-Xdebug" => SingleFlagOutcome::Compile {
+            flags: vec!["-g".to_string()],
+            note: Some("Mapped CC-RH debug flag to Clang '-g'".to_string()),
+        },
+        "-Xansi" | "-Xc99" | "-lang=c99" => SingleFlagOutcome::Compile {
+            flags: vec!["-std=c99".to_string()],
+            note: Some("Mapped CC-RH C99 mode to '-std=c99'".to_string()),
+        },
+        "-Xc11" | "-lang=c" => SingleFlagOutcome::Compile {
+            flags: vec!["-std=c11".to_string()],
+            note: Some("Mapped CC-RH C11 mode to '-std=c11'".to_string()),
+        },
+        "-Xchar=unsigned" => SingleFlagOutcome::Compile {
+            flags: vec!["-funsigned-char".to_string()],
+            note: Some("Mapped CC-RH -Xchar=unsigned to '-funsigned-char'".to_string()),
+        },
+        "-Xchar=signed" => SingleFlagOutcome::Compile {
+            flags: vec!["-fsigned-char".to_string()],
+            note: Some("Mapped CC-RH -Xchar=signed to '-fsigned-char'".to_string()),
+        },
+        "-Xenum_type=auto" => SingleFlagOutcome::Compile {
+            flags: vec!["-fshort-enums".to_string()],
+            note: Some("Mapped CC-RH -Xenum_type=auto to '-fshort-enums'".to_string()),
+        },
+        "-Xdbl_size=4" => SingleFlagOutcome::Compile {
+            flags: vec!["-fsingle-precision-constant".to_string()],
+            note: Some("Mapped CC-RH -Xdbl_size=4 to '-fsingle-precision-constant'".to_string()),
+        },
+        "-Xwarning_error" => SingleFlagOutcome::Compile {
+            flags: vec!["-Werror".to_string()],
+            note: Some("Mapped CC-RH -Xwarning_error to '-Werror'".to_string()),
+        },
+        _ if flag.starts_with("-Xpack=") => SingleFlagOutcome::Unmapped(
+            "CC-RH -Xpack affects struct packing globally; use explicit __attribute__((packed)) or #pragma pack in affected headers.".to_string(),
+        ),
+        _ if flag.starts_with("-Xmisra") => SingleFlagOutcome::Unmapped(
+            "Enable RustAuto clang-tidy preset ('cmake --preset analyze') instead of CC-RH -Xmisra.".to_string(),
+        ),
+        _ if flag.starts_with("-Xreg_mode=") => SingleFlagOutcome::Unmapped(
+            "CC-RH -Xreg_mode controls RH850 register reservation; verify ABI compatibility and consider --target rh850-*-unknown-none-ccrh.".to_string(),
+        ),
+        _ => SingleFlagOutcome::Unmapped(format!(
+            "Unmapped Renesas CC-RH option '{flag}': review CC-RH compiler manual and add equivalent Clang/LLD flag to CMakeLists.txt if required."
+        )),
+    }
+}
+
+fn split_flag_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quote: Option<char> = None;
+
+    for ch in raw.chars() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            c if c.is_ascii_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
