@@ -2660,3 +2660,65 @@ fn asm_files_route_to_clang_omit_c_flags_and_skip_depfiles_for_raw_dot_s() {
     let asm_args = no_debug.compile_args_for_asm();
     assert!(!asm_args.contains(&"-g".to_string()));
 }
+
+#[cfg(unix)]
+#[test]
+fn compile_commands_export_ignores_preexisting_predictable_temp_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("compile-db-symlink-guard");
+    let tc_root = tmp.path().join("tc");
+    let log_file = tmp.path().join("calls.log");
+    make_mock_toolchain(&tc_root, &log_file);
+
+    let tc = Toolchain::from_root(&tc_root, "tricore-tc162-unknown-none-eabi").expect("tc");
+    let manifest_dir = tmp.path().join("manifest");
+    let out_dir = tmp.path().join("out");
+    let db_dir = tmp.path().join("shared_db");
+    fs::create_dir_all(&manifest_dir).expect("create manifest dir");
+    fs::create_dir_all(&db_dir).expect("create db dir");
+
+    let db_path = db_dir.join("compile_commands.json");
+    let victim = tmp.path().join("victim.txt");
+    fs::write(&victim, b"CANARY-UNTOUCHED\n").expect("write victim");
+
+    let pid = std::process::id();
+    for seq in 0..=16 {
+        let predictable = db_dir.join(format!(".compile_commands.json.tmp.{pid}.{seq}"));
+        symlink(&victim, &predictable).expect("create predictable symlink");
+    }
+
+    let mut build = tc.build();
+    build
+        .file("csrc/sensor_c.c")
+        .out_dir(&out_dir)
+        .compile_commands_path(&db_path)
+        .emit_cargo_directives(false);
+
+    let env_fn = |k: &str| match k {
+        "CARGO_MANIFEST_DIR" => Some(manifest_dir.display().to_string()),
+        "OPT_LEVEL" => Some("2".to_string()),
+        "NUM_JOBS" => Some("1".to_string()),
+        _ => None,
+    };
+
+    let mut stderr_buf = Vec::new();
+    build
+        .compile_with_env_and_stderr("symlink_guard", env_fn, &mut stderr_buf)
+        .expect("compile with compile_commands");
+
+    let db_meta = fs::symlink_metadata(&db_path).expect("stat compile_commands.json");
+    assert!(
+        db_meta.file_type().is_file() && !db_meta.file_type().is_symlink(),
+        "expected regular compile_commands.json file"
+    );
+    let raw_json = fs::read_to_string(&db_path).expect("read compile_commands.json");
+    let entries = parse_compile_db_entries(&raw_json);
+    assert_eq!(entries.len(), 1, "expected 1 compile_commands entry");
+
+    assert_eq!(
+        fs::read(&victim).expect("read victim"),
+        b"CANARY-UNTOUCHED\n",
+        "victim canary file must remain untouched"
+    );
+}

@@ -1,5 +1,5 @@
 use std::collections::hash_map::RandomState;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
 #[cfg(unix)]
@@ -148,9 +148,10 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     file.write_all(contents)
 }
 
-/// Write `contents` atomically to `dest` via a unique private sibling temp file and rename.
-/// Creates missing parent directories if needed and removes the temp file on failure.
-pub fn write_atomic_file(dest: &Path, contents: &[u8]) -> Result<(), String> {
+/// Create an exclusively opened (`O_CREAT | O_EXCL`) private sibling temporary file for `dest`.
+/// Creates missing parent directories if needed and uses a 128-bit random suffix with mode `0o600`
+/// on Unix to prevent symlink-following overwrites.
+pub fn create_atomic_temp_file(dest: &Path) -> Result<(File, PathBuf), String> {
     let parent = match dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -163,7 +164,6 @@ pub fn write_atomic_file(dest: &Path, contents: &[u8]) -> Result<(), String> {
         .unwrap_or("tmpfile");
     let pid = std::process::id();
 
-    let mut tmp_path = None;
     for _ in 0..MAX_TEMP_DIR_ATTEMPTS {
         let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let rand_hex = random_hex_128(pid, seq);
@@ -173,18 +173,7 @@ pub fn write_atomic_file(dest: &Path, contents: &[u8]) -> Result<(), String> {
         #[cfg(unix)]
         opts.mode(0o600);
         match opts.open(&candidate) {
-            Ok(mut file) => {
-                if let Err(err) = file.write_all(contents).and_then(|()| file.flush()) {
-                    drop(file);
-                    let _ = fs::remove_file(&candidate);
-                    return Err(format!(
-                        "failed to write temporary file '{}': {err}",
-                        candidate.display()
-                    ));
-                }
-                tmp_path = Some(candidate);
-                break;
-            }
+            Ok(file) => return Ok((file, candidate)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
                 return Err(format!(
@@ -195,12 +184,25 @@ pub fn write_atomic_file(dest: &Path, contents: &[u8]) -> Result<(), String> {
         }
     }
 
-    let tmp_path = tmp_path.ok_or_else(|| {
-        format!(
-            "failed to create unique temporary file under '{}' after {MAX_TEMP_DIR_ATTEMPTS} attempts",
-            parent.display()
-        )
-    })?;
+    Err(format!(
+        "failed to create unique temporary file under '{}' after {MAX_TEMP_DIR_ATTEMPTS} attempts",
+        parent.display()
+    ))
+}
+
+/// Write `contents` atomically to `dest` via a unique private sibling temp file and rename.
+/// Creates missing parent directories if needed and removes the temp file on failure.
+pub fn write_atomic_file(dest: &Path, contents: &[u8]) -> Result<(), String> {
+    let (mut file, tmp_path) = create_atomic_temp_file(dest)?;
+    if let Err(err) = file.write_all(contents).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write temporary file '{}': {err}",
+            tmp_path.display()
+        ));
+    }
+    drop(file);
 
     if let Err(err) = fs::rename(&tmp_path, dest) {
         let _ = fs::remove_file(&tmp_path);
@@ -210,6 +212,107 @@ pub fn write_atomic_file(dest: &Path, contents: &[u8]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Copy `src` atomically to `dst` via an exclusively created sibling temp file, descriptor-based
+/// permission update (`File::set_permissions`), and atomic rename.
+pub fn copy_atomic_file(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut src_file =
+        File::open(src).map_err(|err| format!("failed to open '{}': {err}", src.display()))?;
+    let meta = src_file
+        .metadata()
+        .map_err(|err| format!("failed to stat '{}': {err}", src.display()))?;
+
+    let (mut tmp_file, tmp_path) = create_atomic_temp_file(dst)?;
+    if let Err(err) = io::copy(&mut src_file, &mut tmp_file).and_then(|_| tmp_file.flush()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to copy '{}' to '{}': {err}",
+            src.display(),
+            tmp_path.display()
+        ));
+    }
+    if let Err(err) = tmp_file.set_permissions(meta.permissions()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to set permissions on '{}': {err}",
+            tmp_path.display()
+        ));
+    }
+    drop(tmp_file);
+
+    if let Err(err) = fs::rename(&tmp_path, dst) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to move '{}' to '{}': {err}",
+            tmp_path.display(),
+            dst.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Atomically create or replace a symlink at `link_path` pointing to `target` using a unique
+/// random sibling temp symlink and atomic rename without unlinking any predictable path first.
+#[cfg(unix)]
+pub fn symlink_atomic(target: &Path, link_path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::symlink;
+
+    let parent = match link_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("failed to create directory '{}': {err}", parent.display()))?;
+    let link_base = link_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("current");
+    let pid = std::process::id();
+
+    let mut tmp_link = None;
+    for _ in 0..MAX_TEMP_DIR_ATTEMPTS {
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let rand_hex = random_hex_128(pid, seq);
+        let candidate = parent.join(format!(".{link_base}.tmp.{pid}.{seq}.{rand_hex}"));
+        match symlink(target, &candidate) {
+            Ok(()) => {
+                tmp_link = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to create symlink '{}' -> '{}': {err}",
+                    candidate.display(),
+                    target.display()
+                ));
+            }
+        }
+    }
+
+    let tmp_link = tmp_link.ok_or_else(|| {
+        format!(
+            "failed to create unique temporary symlink under '{}' after {MAX_TEMP_DIR_ATTEMPTS} attempts",
+            parent.display()
+        )
+    })?;
+
+    if let Err(err) = fs::rename(&tmp_link, link_path) {
+        let _ = fs::remove_file(&tmp_link);
+        return Err(format!(
+            "failed to atomically swap symlink '{}': {err}",
+            link_path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn symlink_atomic(_target: &Path, _link_path: &Path) -> Result<(), String> {
+    Err("atomic symlink swaps are only supported on Unix platforms".to_string())
 }
 
 #[cfg(test)]
@@ -423,5 +526,114 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(siblings, vec!["output.json".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_atomic_temp_file_enforces_0600_and_avoids_predictable_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = PrivateTempDir::new("rustauto_create_atomic_tmp_test").expect("create temp dir");
+        let dest = dir.path().join("bundle.tar.gz");
+        let canary = dir.path().join("canary.txt");
+        fs::write(&canary, b"CANARY-UNTOUCHED\n").expect("write canary");
+
+        let pid = std::process::id();
+        for seq in 0..=4 {
+            let predictable = dir.path().join(format!(".bundle.tar.gz.tmp.{pid}.{seq}"));
+            symlink(&canary, &predictable).expect("create predictable symlink");
+        }
+
+        let (mut file, tmp_path) =
+            create_atomic_temp_file(&dest).expect("create_atomic_temp_file should succeed");
+        file.write_all(b"archive-bytes").expect("write temp file");
+        drop(file);
+
+        let mode = fs::symlink_metadata(&tmp_path)
+            .expect("stat temp file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected mode 0o600, got {mode:o}");
+        assert!(
+            !fs::symlink_metadata(&tmp_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&canary).unwrap(), b"CANARY-UNTOUCHED\n");
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_atomic_file_preserves_permissions_and_ignores_predictable_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = PrivateTempDir::new("rustauto_copy_atomic_test").expect("create temp dir");
+        let src = dir.path().join("tool.sh");
+        fs::write(&src, b"#!/bin/sh\necho ok\n").expect("write src");
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).expect("chmod src");
+
+        let canary = dir.path().join("canary.txt");
+        fs::write(&canary, b"CANARY-UNTOUCHED\n").expect("write canary");
+        fs::set_permissions(&canary, fs::Permissions::from_mode(0o600)).expect("chmod canary");
+
+        let dst = dir.path().join("rustauto-up");
+        let pid = std::process::id();
+        for seq in 0..=4 {
+            let predictable = dir.path().join(format!(".rustauto-up.tmp.{pid}.{seq}"));
+            symlink(&canary, &predictable).expect("create predictable symlink");
+        }
+
+        copy_atomic_file(&src, &dst).expect("copy_atomic_file should succeed");
+
+        assert_eq!(fs::read(&dst).unwrap(), b"#!/bin/sh\necho ok\n");
+        let dst_mode = fs::symlink_metadata(&dst).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            dst_mode, 0o755,
+            "expected copied mode 0o755, got {dst_mode:o}"
+        );
+        assert_eq!(fs::read(&canary).unwrap(), b"CANARY-UNTOUCHED\n");
+        let canary_mode = fs::metadata(&canary).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            canary_mode, 0o600,
+            "canary permissions must remain untouched, got {canary_mode:o}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_atomic_swaps_target_and_leaves_predictable_symlinks_untouched() {
+        use std::os::unix::fs::symlink;
+
+        let dir = PrivateTempDir::new("rustauto_symlink_atomic_test").expect("create temp dir");
+        let canary = dir.path().join("canary.txt");
+        fs::write(&canary, b"CANARY-UNTOUCHED\n").expect("write canary");
+
+        let link_path = dir.path().join("current");
+        let pid = std::process::id();
+        let predictable = dir.path().join(format!(".current.tmp.{pid}.1"));
+        symlink(&canary, &predictable).expect("create predictable symlink");
+
+        symlink_atomic(Path::new("toolchains/0.4.0"), &link_path)
+            .expect("initial symlink_atomic should succeed");
+        assert_eq!(
+            fs::read_link(&link_path).unwrap(),
+            PathBuf::from("toolchains/0.4.0")
+        );
+
+        symlink_atomic(Path::new("toolchains/0.5.0"), &link_path)
+            .expect("swap symlink_atomic should succeed");
+        assert_eq!(
+            fs::read_link(&link_path).unwrap(),
+            PathBuf::from("toolchains/0.5.0")
+        );
+        assert_eq!(
+            fs::read_link(&predictable).unwrap(),
+            canary,
+            "pre-existing predictable symlink must not be unlinked or modified"
+        );
+        assert_eq!(fs::read(&canary).unwrap(), b"CANARY-UNTOUCHED\n");
     }
 }
