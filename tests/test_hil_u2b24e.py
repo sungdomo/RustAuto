@@ -37,6 +37,10 @@ def build_u2b24e_elf32(
     symbols: dict[str, int] | None = None,
 ) -> bytes:
     """Build a minimal valid EM_V800 ELF32 image with a RAM PT_LOAD segment."""
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    import elf32_util
+
     if symbols is None:
         symbols = {
             "_start": 0xFE000000,
@@ -46,79 +50,33 @@ def build_u2b24e_elf32(
         }
 
     code = b"\x00" * 16
-    shstr = b"\x00.text\x00.symtab\x00.strtab\x00.shstrtab\x00"
-    strtab = bytearray(b"\x00")
-    symtab = bytearray(16)  # STN_UNDEF
-    for name, val in symbols.items():
-        off = len(strtab)
-        strtab.extend(name.encode("ascii") + b"\x00")
-        symtab.extend(struct.pack("<IIIBBH", off, val, 4, (1 << 4) | 2, 0, 1))
-
-    buf = bytearray(0x100)
-    text_off = len(buf)
-    buf.extend(code)
-    sym_off = len(buf)
-    buf.extend(symtab)
-    str_off = len(buf)
-    buf.extend(strtab)
-    shstr_off = len(buf)
-    buf.extend(shstr)
-    shoff = len(buf)
-
-    def add_sh(
-        name: int,
-        ty: int,
-        flags: int,
-        addr: int,
-        off: int,
-        sz: int,
-        link: int,
-        info: int,
-        entsz: int,
-    ) -> None:
-        buf.extend(
-            struct.pack("<IIIIIIIIII", name, ty, flags, addr, off, sz, link, info, 4, entsz)
-        )
-
-    add_sh(0, 0, 0, 0, 0, 0, 0, 0, 0)
-    add_sh(1, 1, 6, load_paddr, text_off, len(code), 0, 0, 0)
-    add_sh(7, 2, 0, 0, sym_off, len(symtab), 3, 1, 16)
-    add_sh(15, 3, 0, 0, str_off, len(strtab), 0, 0, 0)
-    add_sh(23, 3, 0, 0, shstr_off, len(shstr), 0, 0, 0)
-
-    buf[0:16] = b"\x7fELF\x01\x01\x01" + b"\x00" * 9
-    struct.pack_into(
-        "<HHIIIIIHHHHHH",
-        buf,
-        16,
-        2,  # ET_EXEC
-        36,  # EM_V800
-        1,  # EV_CURRENT
-        e_entry,
-        52,  # e_phoff
-        shoff,
-        0x301501,
-        52,
-        32,
-        1,
-        40,
-        5,
-        4,
+    return elf32_util.build_elf32(
+        e_type=elf32_util.ET_EXEC,
+        e_machine=elf32_util.EM_V800,
+        e_entry=e_entry,
+        e_flags=0x301501,
+        segments=(
+            elf32_util.Elf32SegmentSpec(
+                p_vaddr=load_paddr,
+                p_paddr=load_paddr,
+                data=code,
+                p_align=0x100,
+            ),
+        ),
+        sections=(
+            elf32_util.Elf32SectionSpec(
+                name=".text",
+                sh_flags=elf32_util.SHF_ALLOC | elf32_util.SHF_EXECINSTR,
+                sh_addr=load_paddr,
+                sh_addralign=4,
+                segment_index=0,
+            ),
+        ),
+        symbols=[
+            elf32_util.Elf32SymbolSpec(name=name, st_value=val, st_size=4)
+            for name, val in symbols.items()
+        ],
     )
-    struct.pack_into(
-        "<IIIIIIII",
-        buf,
-        52,
-        1,  # PT_LOAD
-        text_off,
-        load_paddr,
-        load_paddr,
-        len(code),
-        len(code),
-        5,
-        0x100,
-    )
-    return bytes(buf)
 
 
 def _make_fake_isystem(mailbox_bytes: bytes):

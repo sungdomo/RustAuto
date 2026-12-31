@@ -21,7 +21,7 @@ import elf32_util  # noqa: E402
 
 def build_synthetic_elf32(
     *,
-    e_type: int = 2,
+    e_type: int = elf32_util.ET_EXEC,
     e_machine: int = elf32_util.EM_TRICORE,
     e_entry: int = 0x70100000,
     e_flags: int = 0x00080000,
@@ -38,169 +38,65 @@ def build_synthetic_elf32(
     | None = None,
     relocations: list[tuple[str, int, bytes, int]] | None = None,
 ) -> bytes:
-    """Build a minimal valid (or intentionally malformed) ELF32 binary.
-
-    ``segments`` entries are ``(p_type, p_paddr, payload_bytes, p_memsz)``.
-    ``sections`` entries are ``(name, sh_type, content_bytes)``.
-    ``symbols`` entries are ``(name, st_value, st_size)`` or
-    ``(name, st_value, st_size, st_info)``.
-    ``relocations`` entries are ``(name, sh_type, content_bytes, sh_entsize)``.
-    """
-    segments = list(segments or [])
-    sections = list(sections or [])
-    symbols = list(symbols or [])
-    relocations = list(relocations or [])
-
-    ehdr_size = 52
-    phdr_size = 32
-    shdr_size = 40
-
-    e_phoff = ehdr_size if segments else 0
-    cursor = ehdr_size + len(segments) * phdr_size
-
-    # Place segment payloads
-    seg_records: list[tuple[int, int, int, int, int, int]] = []
-    seg_blobs = bytearray()
-    for p_type, p_paddr, payload, p_memsz in segments:
-        p_offset = cursor
-        seg_blobs.extend(payload)
-        cursor += len(payload)
-        seg_records.append((p_type, p_offset, p_paddr, len(payload), p_memsz, 5))
-
-    # Build section list: [NULL, ...user sections, optional .strtab + .symtab, .shstrtab]
-    shstrtab = bytearray(b"\x00")
-    sh_entries: list[tuple[int, int, int, int, int, int, int, int, int, int]] = []
-    sec_blobs = bytearray()
-
-    def add_shstr(name: str) -> int:
-        if not name:
-            return 0
-        off = len(shstrtab)
-        shstrtab.extend(name.encode("utf-8") + b"\x00")
-        return off
-
-    # Index 0: SHT_NULL
-    sh_entries.append((0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-
-    for name, sh_type, content in sections:
-        sh_name = add_shstr(name)
-        sh_offset = cursor
-        sec_blobs.extend(content)
-        cursor += len(content)
-        sh_entries.append((sh_name, sh_type, 0, 0, sh_offset, len(content), 0, 0, 1, 0))
-
-    symtab_idx = 0
-    if symbols:
-        strtab = bytearray(b"\x00")
-        symtab = bytearray(b"\x00" * 16)  # STN_UNDEF
-        for sym_entry in symbols:
-            if len(sym_entry) == 5:
-                sym_name, st_value, st_size, st_info, st_shndx = sym_entry
-            elif len(sym_entry) == 4:
-                sym_name, st_value, st_size, st_info = sym_entry
-                st_shndx = 1
-            else:
-                sym_name, st_value, st_size = sym_entry
-                st_info = 0x12
-                st_shndx = 1
-            if sym_name:
-                st_name = len(strtab)
-                strtab.extend(sym_name.encode("utf-8") + b"\x00")
-            else:
-                st_name = 0
-            symtab.extend(struct.pack("<IIIBBH", st_name, st_value, st_size, st_info, 0, st_shndx))
-
-        strtab_idx = len(sh_entries)
-        strtab_off = cursor
-        sec_blobs.extend(strtab)
-        cursor += len(strtab)
-        sh_entries.append(
-            (add_shstr(".strtab"), 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
+    """Build a minimal valid (or intentionally malformed) ELF32 binary via elf32_util.build_elf32."""
+    seg_specs = [
+        elf32_util.Elf32SegmentSpec(
+            p_type=p_type,
+            p_vaddr=p_paddr,
+            p_paddr=p_paddr,
+            data=payload,
+            p_memsz=p_memsz,
+            p_flags=elf32_util.PF_R | elf32_util.PF_X,
+            p_align=4,
         )
-
-        symtab_idx = len(sh_entries)
-        symtab_off = cursor
-        sec_blobs.extend(symtab)
-        cursor += len(symtab)
-        sh_entries.append(
-            (
-                add_shstr(".symtab"),
-                elf32_util.SHT_SYMTAB,
-                0,
-                0,
-                symtab_off,
-                len(symtab),
-                strtab_idx,
-                1,
-                4,
-                16,
+        for p_type, p_paddr, payload, p_memsz in (segments or [])
+    ]
+    sec_specs = [
+        elf32_util.Elf32SectionSpec(name=name, sh_type=sh_type, data=content)
+        for name, sh_type, content in (sections or [])
+    ]
+    sym_specs: list[elf32_util.Elf32SymbolSpec] = []
+    for sym_entry in symbols or []:
+        if len(sym_entry) == 5:
+            sym_name, st_value, st_size, st_info, st_shndx = sym_entry
+        elif len(sym_entry) == 4:
+            sym_name, st_value, st_size, st_info = sym_entry
+            st_shndx = 1
+        else:
+            sym_name, st_value, st_size = sym_entry
+            st_info = 0x12
+            st_shndx = 1
+        sym_specs.append(
+            elf32_util.Elf32SymbolSpec(
+                name=sym_name,
+                st_value=st_value,
+                st_size=st_size,
+                st_info=st_info,
+                st_shndx=st_shndx,
             )
         )
-
-    for rel_name, rel_type, rel_content, rel_entsize in relocations:
-        rel_off = cursor
-        sec_blobs.extend(rel_content)
-        cursor += len(rel_content)
-        sh_entries.append(
-            (
-                add_shstr(rel_name),
-                rel_type,
-                0,
-                0,
-                rel_off,
-                len(rel_content),
-                symtab_idx,
-                0,
-                4,
-                rel_entsize,
-            )
+    rel_specs = [
+        elf32_util.Elf32RelocationSectionSpec(
+            name=rel_name,
+            sh_type=rel_type,
+            data=rel_content,
+            sh_entsize=rel_entsize,
         )
-
-    if len(sh_entries) > 1:
-        e_shstrndx = len(sh_entries)
-        shstr_name = add_shstr(".shstrtab")
-        shstr_off = cursor
-        sec_blobs.extend(shstrtab)
-        cursor += len(shstrtab)
-        sh_entries.append(
-            (shstr_name, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
-        )
-        e_shoff = cursor
-        e_shnum = len(sh_entries)
-    else:
-        e_shstrndx = 0
-        e_shoff = 0
-        e_shnum = 0
-
-    e_ident = magic + bytes([ei_class, ei_data, 1]) + b"\x00" * 9
-    ehdr = e_ident + struct.pack(
-        "<HHIIIIIHHHHHH",
-        e_type,
-        e_machine,
-        1,  # EV_CURRENT
-        e_entry,
-        e_phoff,
-        e_shoff,
-        e_flags,
-        ehdr_size,
-        phdr_size if segments else 0,
-        len(segments),
-        shdr_size if e_shnum else 0,
-        e_shnum,
-        e_shstrndx,
+        for rel_name, rel_type, rel_content, rel_entsize in (relocations or [])
+    ]
+    return elf32_util.build_elf32(
+        e_type=e_type,
+        e_machine=e_machine,
+        e_entry=e_entry,
+        e_flags=e_flags,
+        ei_class=ei_class,
+        ei_data=ei_data,
+        magic=magic,
+        segments=seg_specs,
+        sections=sec_specs,
+        symbols=sym_specs,
+        relocations=rel_specs,
     )
-
-    phdr_bytes = b"".join(
-        struct.pack("<IIIIIIII", p_type, p_off, p_paddr, p_paddr, filesz, memsz, flags, 4)
-        for p_type, p_off, p_paddr, filesz, memsz, flags in seg_records
-    )
-    shdr_bytes = (
-        b"".join(struct.pack("<IIIIIIIIII", *entry) for entry in sh_entries)
-        if e_shnum
-        else b""
-    )
-
-    return ehdr + phdr_bytes + bytes(seg_blobs) + bytes(sec_blobs) + shdr_bytes
 
 
 class TestElf32Util(unittest.TestCase):
@@ -2084,6 +1980,166 @@ class TestCheckSymbol(unittest.TestCase):
                 ]
             )
             self.assertNotEqual(rc, 0)
+
+
+class TestBuildElf32(unittest.TestCase):
+    def test_exec_distinct_vma_lma_segment_backed_and_nobits(self) -> None:
+        raw = elf32_util.build_elf32(
+            e_type=elf32_util.ET_EXEC,
+            e_machine=elf32_util.EM_TRICORE,
+            e_entry=0x80000000,
+            e_flags=0x00080000,
+            segments=(
+                elf32_util.Elf32SegmentSpec(
+                    p_vaddr=0x70000000,
+                    p_paddr=0x80002000,
+                    data=b"\x11\x22\x33\x44\x55\x66\x77\x88",
+                    p_memsz=16,
+                    p_flags=elf32_util.PF_R | elf32_util.PF_W,
+                    p_align=8,
+                ),
+            ),
+            sections=(
+                elf32_util.Elf32SectionSpec(
+                    name=".sdata",
+                    sh_flags=elf32_util.SHF_ALLOC | elf32_util.SHF_WRITE,
+                    sh_addr=0x70000000,
+                    sh_size=4,
+                    sh_addralign=4,
+                    segment_index=0,
+                    segment_offset=0,
+                ),
+                elf32_util.Elf32SectionSpec(
+                    name=".data",
+                    sh_flags=elf32_util.SHF_ALLOC | elf32_util.SHF_WRITE,
+                    sh_addr=0x70000004,
+                    sh_size=4,
+                    sh_addralign=4,
+                    segment_index=0,
+                    segment_offset=4,
+                ),
+                elf32_util.Elf32SectionSpec(
+                    name=".bss",
+                    sh_type=elf32_util.SHT_NOBITS,
+                    sh_flags=elf32_util.SHF_ALLOC | elf32_util.SHF_WRITE,
+                    sh_addr=0x70000008,
+                    sh_size=64,
+                    sh_addralign=16,
+                ),
+            ),
+        )
+        elf = elf32_util.parse_elf32_bytes(raw, expected_machine=elf32_util.EM_TRICORE)
+        self.assertEqual(elf.e_type, elf32_util.ET_EXEC)
+        self.assertEqual(elf.e_entry, 0x80000000)
+        self.assertEqual(elf.e_flags, 0x00080000)
+
+        phdrs = elf.program_headers()
+        self.assertEqual(len(phdrs), 1)
+        ph = phdrs[0]
+        self.assertEqual(ph.p_vaddr, 0x70000000)
+        self.assertEqual(ph.p_paddr, 0x80002000)
+        self.assertEqual(ph.p_filesz, 8)
+        self.assertEqual(ph.p_memsz, 16)
+        self.assertEqual(ph.p_flags, elf32_util.PF_R | elf32_util.PF_W)
+        self.assertEqual(ph.p_align, 8)
+
+        secs = {s.name: s for s in elf.section_headers() if s.name}
+        self.assertEqual(secs[".sdata"].sh_offset, ph.p_offset)
+        self.assertEqual(secs[".data"].sh_offset, ph.p_offset + 4)
+        self.assertEqual(elf.section_bytes(".sdata"), b"\x11\x22\x33\x44")
+        self.assertEqual(elf.section_bytes(".data"), b"\x55\x66\x77\x88")
+        self.assertEqual(secs[".bss"].sh_type, elf32_util.SHT_NOBITS)
+        self.assertEqual(secs[".bss"].sh_offset, 0)
+        self.assertEqual(secs[".bss"].sh_size, 64)
+        self.assertEqual(secs[".bss"].sh_addralign, 16)
+
+    def test_relocatable_symbols_and_relocations(self) -> None:
+        rel_entry = struct.pack("<II", 0x4, (2 << 8) | 1)
+        rela_entry = struct.pack("<IIi", 0x8, (2 << 8) | 2, -4)
+        raw = elf32_util.build_elf32(
+            e_type=elf32_util.ET_REL,
+            e_machine=elf32_util.EM_V800,
+            sections=(
+                elf32_util.Elf32SectionSpec(
+                    name=".text",
+                    data=b"\x00" * 16,
+                    sh_flags=elf32_util.SHF_ALLOC | elf32_util.SHF_EXECINSTR,
+                    sh_addralign=4,
+                ),
+            ),
+            symbols=(
+                elf32_util.Elf32SymbolSpec(
+                    name="local_helper",
+                    st_value=0,
+                    st_size=4,
+                    st_info=(elf32_util.STB_LOCAL << 4) | 2,
+                    st_shndx=1,
+                ),
+                elf32_util.Elf32SymbolSpec(
+                    name="global_entry",
+                    st_value=4,
+                    st_size=12,
+                    st_info=(elf32_util.STB_GLOBAL << 4) | 2,
+                    st_shndx=1,
+                ),
+            ),
+            relocations=(
+                elf32_util.Elf32RelocationSectionSpec(
+                    name=".rel.text",
+                    sh_type=elf32_util.SHT_REL,
+                    data=rel_entry,
+                    sh_entsize=elf32_util.ELF32_REL_SIZE,
+                    sh_info=1,
+                ),
+                elf32_util.Elf32RelocationSectionSpec(
+                    name=".rela.text",
+                    sh_type=elf32_util.SHT_RELA,
+                    data=rela_entry,
+                    sh_entsize=12,
+                    sh_info=1,
+                ),
+            ),
+        )
+        elf = elf32_util.parse_elf32_bytes(raw, expected_machine=elf32_util.EM_V800)
+        self.assertEqual(elf.e_type, elf32_util.ET_REL)
+        self.assertEqual(elf.program_headers(), [])
+        self.assertEqual(elf.symbols(), {"local_helper": 0, "global_entry": 4})
+
+        shdrs = elf.section_headers()
+        by_name = {s.name: idx for idx, s in enumerate(shdrs) if s.name}
+        symtab = shdrs[by_name[".symtab"]]
+        self.assertEqual(symtab.sh_link, by_name[".strtab"])
+        self.assertEqual(symtab.sh_info, 2)  # STN_UNDEF (0) + local_helper (1)
+        self.assertEqual(shdrs[by_name[".rel.text"]].sh_link, by_name[".symtab"])
+        self.assertEqual(shdrs[by_name[".rela.text"]].sh_link, by_name[".symtab"])
+        self.assertEqual(elf.section_bytes(".rel.text"), rel_entry)
+        self.assertEqual(elf.section_bytes(".rela.text"), rela_entry)
+
+    def test_malformed_header_and_invalid_segment_index(self) -> None:
+        bad_magic = elf32_util.build_elf32(magic=b"NOPE")
+        with self.assertRaises(ValueError):
+            elf32_util.parse_elf32_bytes(bad_magic)
+
+        bad_class = elf32_util.build_elf32(ei_class=2)
+        with self.assertRaises(ValueError):
+            elf32_util.parse_elf32_bytes(bad_class)
+
+        bad_data = elf32_util.build_elf32(ei_data=2)
+        with self.assertRaises(ValueError):
+            elf32_util.parse_elf32_bytes(bad_data)
+
+        with self.assertRaises(ValueError):
+            elf32_util.build_elf32(
+                sections=(elf32_util.Elf32SectionSpec(name=".text", segment_index=0),)
+            )
+
+        with self.assertRaises(ValueError):
+            elf32_util.build_elf32(
+                segments=(elf32_util.Elf32SegmentSpec(p_vaddr=0x1000, data=b"\x00" * 4),),
+                sections=(
+                    elf32_util.Elf32SectionSpec(name=".text", segment_index=0, segment_offset=-1),
+                ),
+            )
 
 
 if __name__ == "__main__":

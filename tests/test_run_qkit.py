@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -36,57 +35,14 @@ run_qkit_mod = _load_run_qkit()
 
 def _make_elf32_with_stack_sizes(payload: bytes = b"") -> bytes:
     """Build a minimal valid little-endian ELF32 object containing .stack_sizes."""
-    shstrtab = b"\x00.shstrtab\x00.stack_sizes\x00"
-    shstrtab_off = 52
-    stack_off = shstrtab_off + len(shstrtab)
+    import elf32_util
+
     stack_data = payload or b"\x00\x00\x00\x00\x10"
-    shoff = stack_off + len(stack_data)
-    # 52-byte ELF32 header: e_shoff, e_ehsize=52, e_shentsize=40, e_shnum=3, e_shstrndx=1
-    ehdr = struct.pack(
-        "<16sHHIIIIIHHHHHH",
-        b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
-        1,  # ET_REL
-        44,  # EM_TRICORE
-        1,  # EV_CURRENT
-        0,
-        0,
-        shoff,
-        0,
-        52,
-        0,
-        0,
-        40,
-        3,
-        1,
+    return elf32_util.build_elf32(
+        e_type=elf32_util.ET_REL,
+        e_machine=elf32_util.EM_TRICORE,
+        sections=(elf32_util.Elf32SectionSpec(name=".stack_sizes", data=stack_data),),
     )
-    sh_null = struct.pack("<10I", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-    sh_strtab = struct.pack(
-        "<10I",
-        1,  # ".shstrtab"
-        3,  # SHT_STRTAB
-        0,
-        0,
-        shstrtab_off,
-        len(shstrtab),
-        0,
-        0,
-        1,
-        0,
-    )
-    sh_stack = struct.pack(
-        "<10I",
-        11,  # ".stack_sizes"
-        1,  # SHT_PROGBITS
-        0,
-        0,
-        stack_off,
-        len(stack_data),
-        0,
-        0,
-        1,
-        0,
-    )
-    return ehdr + shstrtab + stack_data + sh_null + sh_strtab + sh_stack
 
 
 def _write_exec(path: Path, content: str) -> None:
@@ -180,41 +136,17 @@ def _write_exec(path: Path, content: str) -> None:
 
 def _build_elf32_with_symbols(symbols: list[tuple[str, int]]) -> bytes:
     """Build a minimal little-endian ELF32 file with SHT_SYMTAB entries."""
-    strtab = bytearray(b"\x00")
-    symtab = bytearray(b"\x00" * 16)
-    for name, value in symbols:
-        name_off = len(strtab)
-        strtab.extend(name.encode("ascii") + b"\x00")
-        symtab.extend(struct.pack("<IIIBBH", name_off, value, 0, 0x12, 0, 1))
+    import elf32_util
 
-    shstrtab = b"\x00.strtab\x00.symtab\x00.shstrtab\x00"
-    strtab_off = 52
-    symtab_off = strtab_off + len(strtab)
-    shstrtab_off = symtab_off + len(symtab)
-    shoff = shstrtab_off + len(shstrtab)
-
-    ehdr = struct.pack(
-        "<16sHHIIIIIHHHHHH",
-        b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
-        2,  # ET_EXEC
-        44,  # EM_TRICORE
-        1,  # EV_CURRENT
-        0x80000000,
-        0,
-        shoff,
-        0,
-        52,
-        0,
-        0,
-        40,
-        4,
-        3,
+    return elf32_util.build_elf32(
+        e_type=elf32_util.ET_EXEC,
+        e_machine=elf32_util.EM_TRICORE,
+        e_entry=0x80000000,
+        symbols=[
+            elf32_util.Elf32SymbolSpec(name=name, st_value=value, st_size=0, st_info=0x12)
+            for name, value in symbols
+        ],
     )
-    sh_null = struct.pack("<10I", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-    sh_strtab = struct.pack("<10I", 1, 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
-    sh_symtab = struct.pack("<10I", 9, 2, 0, 0, symtab_off, len(symtab), 1, 1, 4, 16)
-    sh_shstr = struct.pack("<10I", 17, 3, 0, 0, shstrtab_off, len(shstrtab), 0, 0, 1, 0)
-    return ehdr + bytes(strtab) + bytes(symtab) + shstrtab + sh_null + sh_strtab + sh_symtab + sh_shstr
 
 
 class TestRunQkit(unittest.TestCase):
