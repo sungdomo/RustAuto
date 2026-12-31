@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "TriCoreISelLowering.h"
+#include "RustAutoISelLowering.h"
 #include "MCTargetDesc/TriCoreMCTargetDesc.h"
 #include "TriCoreInstrInfo.h"
 #include "TriCoreMachineFunctionInfo.h"
@@ -865,25 +866,6 @@ static SDValue makeTriCoreHiLoAddress(SDValue TargetSym, const SDLoc &dl,
   return DAG.getNode(ISD::ADD, dl, MVT::i32, Hi, Lo);
 }
 
-static StringRef getEffectiveTriCoreGlobalSection(const GlobalValue *GV,
-                                                  const TargetMachine &TM) {
-  if (GV->hasSection())
-    return GV->getSection();
-  const auto *GVA = dyn_cast<GlobalVariable>(GV);
-  if (!GVA || GVA->isDeclaration())
-    return StringRef();
-  SectionKind Kind = TargetLoweringObjectFile::getKindForGlobal(GVA, TM);
-  if (Kind.isBSS() && GVA->hasAttribute("bss-section"))
-    return GVA->getAttribute("bss-section").getValueAsString();
-  if (Kind.isData() && GVA->hasAttribute("data-section"))
-    return GVA->getAttribute("data-section").getValueAsString();
-  if (Kind.isReadOnly() && GVA->hasAttribute("rodata-section"))
-    return GVA->getAttribute("rodata-section").getValueAsString();
-  if (Kind.isReadOnlyWithRel() && GVA->hasAttribute("relro-section"))
-    return GVA->getAttribute("relro-section").getValueAsString();
-  return StringRef();
-}
-
 SDValue TriCoreTargetLowering::LowerGlobalAddress(SDValue Op,
                                                   SelectionDAG &DAG) const {
   auto *N = cast<GlobalAddressSDNode>(Op);
@@ -905,7 +887,7 @@ SDValue TriCoreTargetLowering::LowerGlobalAddress(SDValue Op,
       }
     }
   }
-  StringRef Sec = getEffectiveTriCoreGlobalSection(GV, getTargetMachine());
+  StringRef Sec = rustauto::getEffectiveGlobalSection(GV, getTargetMachine());
   if (!Sec.empty()) {
     if (Sec == ".zdata" || Sec == ".zbss" || Sec.starts_with(".zdata.") ||
         Sec.starts_with(".zbss."))
@@ -942,34 +924,12 @@ SDValue TriCoreTargetLowering::LowerGlobalAddress(SDValue Op,
 
 SDValue TriCoreTargetLowering::LowerConstantPool(SDValue Op,
                                                  SelectionDAG &DAG) const {
-  auto *CP = cast<ConstantPoolSDNode>(Op);
-  SDLoc dl(Op);
-  SDValue TargetSym =
-      CP->isMachineConstantPoolEntry()
-          ? DAG.getTargetConstantPool(CP->getMachineCPVal(), MVT::i32,
-                                      CP->getAlign(), CP->getOffset())
-          : DAG.getTargetConstantPool(CP->getConstVal(), MVT::i32,
-                                      CP->getAlign(), CP->getOffset());
-  return makeTriCoreHiLoAddress(TargetSym, dl, DAG);
+  return rustauto::lowerConstantPoolCommon(Op, DAG, makeTriCoreHiLoAddress);
 }
 
 bool TriCoreTargetLowering::isFPImmLegal(const APFloat &Imm, EVT VT,
                                          bool ForCodeSize) const {
-  if (VT == MVT::f32) {
-    uint32_t Bits = static_cast<uint32_t>(Imm.bitcastToAPInt().getZExtValue());
-    int32_t SBits = static_cast<int32_t>(Bits);
-    if (isInt<16>(SBits) || (Bits & 0xFFFFu) == 0)
-      return true;
-    return !ForCodeSize;
-  }
-  if (VT == MVT::f64) {
-    uint64_t Bits = Imm.bitcastToAPInt().getZExtValue();
-    uint32_t Lo = static_cast<uint32_t>(Bits & 0xFFFFFFFFu);
-    uint32_t Hi = static_cast<uint32_t>(Bits >> 32);
-    int32_t SHi = static_cast<int32_t>(Hi);
-    return Lo == 0 && (isInt<16>(SHi) || (Hi & 0xFFFFu) == 0);
-  }
-  return false;
+  return rustauto::isFPImmLegalCommon(Imm, VT, ForCodeSize);
 }
 
 bool TriCoreTargetLowering::isFMAFasterThanFMulAndFAdd(
@@ -1014,42 +974,12 @@ SDValue TriCoreTargetLowering::LowerJumpTable(SDValue Op,
 
 SDValue TriCoreTargetLowering::LowerVASTART(SDValue Op,
                                             SelectionDAG &DAG) const {
-  MachineFunction &MF = DAG.getMachineFunction();
-  auto *FuncInfo = MF.getInfo<TriCoreMachineFunctionInfo>();
-  SDLoc dl(Op);
-  SDValue FI = DAG.getFrameIndex(FuncInfo->getVarArgsFrameIndex(), MVT::i32);
-  const Value *SV = cast<SrcValueSDNode>(Op.getOperand(2))->getValue();
-  return DAG.getStore(Op.getOperand(0), dl, FI, Op.getOperand(1),
-                      MachinePointerInfo(SV));
+  return rustauto::lowerVAStartCommon<TriCoreMachineFunctionInfo>(Op, DAG);
 }
 
 SDValue TriCoreTargetLowering::LowerDYNAMIC_STACKALLOC(
     SDValue Op, SelectionDAG &DAG) const {
-  SDLoc dl(Op);
-  SDValue Chain = Op.getOperand(0);
-  SDValue Size = Op.getOperand(1);
-  SDValue AlignVal = Op.getOperand(2);
-
-  // Maintain 8-byte TriCore ABI stack alignment.
-  SDValue AlignedSize =
-      DAG.getNode(ISD::ADD, dl, MVT::i32, Size, DAG.getConstant(7, dl, MVT::i32));
-  AlignedSize = DAG.getNode(ISD::AND, dl, MVT::i32, AlignedSize,
-                            DAG.getConstant(~7u, dl, MVT::i32));
-
-  SDValue SP = DAG.getCopyFromReg(Chain, dl, TriCore::A10, MVT::i32);
-  Chain = SP.getValue(1);
-  SDValue NewSP = DAG.getNode(ISD::SUB, dl, MVT::i32, SP, AlignedSize);
-
-  if (auto *AlignC = dyn_cast<ConstantSDNode>(AlignVal)) {
-    uint64_t A = AlignC->getZExtValue();
-    if (A > 8)
-      NewSP = DAG.getNode(ISD::AND, dl, MVT::i32, NewSP,
-                          DAG.getConstant(~static_cast<uint32_t>(A - 1), dl,
-                                          MVT::i32));
-  }
-
-  Chain = DAG.getCopyToReg(Chain, dl, TriCore::A10, NewSP);
-  return DAG.getMergeValues({NewSP, Chain}, dl);
+  return rustauto::lowerDynamicStackAllocCommon(Op, DAG, TriCore::A10);
 }
 
 SDValue TriCoreTargetLowering::LowerFPCmpMask(TriCoreISD::NodeType CmpOpc,
@@ -1133,56 +1063,6 @@ SDValue TriCoreTargetLowering::LowerFPSETCC(TriCoreISD::NodeType CmpOpc,
                      DAG.getConstant(0, dl, MVT::i32));
 }
 
-template <unsigned ImmBits>
-static ISD::CondCode normalizeTriCoreCC(ISD::CondCode CC, SDValue &LHS,
-                                        SDValue &RHS, const SDLoc &dl,
-                                        SelectionDAG &DAG) {
-  switch (CC) {
-  case ISD::SETGT:
-    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
-      int64_t Next = CN->getSExtValue() + 1;
-      if (isInt<ImmBits>(Next)) {
-        RHS = DAG.getConstant(static_cast<uint32_t>(Next), dl, MVT::i32);
-        return ISD::SETGE;
-      }
-    }
-    std::swap(LHS, RHS);
-    return ISD::SETLT;
-  case ISD::SETLE:
-    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
-      int64_t Next = CN->getSExtValue() + 1;
-      if (isInt<ImmBits>(Next)) {
-        RHS = DAG.getConstant(static_cast<uint32_t>(Next), dl, MVT::i32);
-        return ISD::SETLT;
-      }
-    }
-    std::swap(LHS, RHS);
-    return ISD::SETGE;
-  case ISD::SETUGT:
-    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
-      uint64_t Next = CN->getZExtValue() + 1;
-      if (isUInt<ImmBits>(Next)) {
-        RHS = DAG.getConstant(Next, dl, MVT::i32);
-        return ISD::SETUGE;
-      }
-    }
-    std::swap(LHS, RHS);
-    return ISD::SETULT;
-  case ISD::SETULE:
-    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
-      uint64_t Next = CN->getZExtValue() + 1;
-      if (isUInt<ImmBits>(Next)) {
-        RHS = DAG.getConstant(Next, dl, MVT::i32);
-        return ISD::SETULT;
-      }
-    }
-    std::swap(LHS, RHS);
-    return ISD::SETUGE;
-  default:
-    return CC;
-  }
-}
-
 SDValue TriCoreTargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue Chain = Op.getOperand(0);
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(1))->get();
@@ -1206,7 +1086,7 @@ SDValue TriCoreTargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
                        DAG.getConstant(0, dl, MVT::i32), Dest);
   }
 
-  CC = normalizeTriCoreCC<4>(CC, LHS, RHS, dl, DAG);
+  CC = rustauto::normalizeIntCC<4, 4>(CC, LHS, RHS, dl, DAG);
 
   return DAG.getNode(TriCoreISD::BR_CC, dl, MVT::Other, Chain,
                      DAG.getConstant(CC, dl, MVT::i32), LHS, RHS, Dest);
@@ -1224,7 +1104,7 @@ SDValue TriCoreTargetLowering::LowerSETCC(SDValue Op, SelectionDAG &DAG) const {
   if (LHS.getValueType() == MVT::f64)
     return LowerFPSETCC(TriCoreISD::DFCMP, LHS, RHS, CC, VT, dl, DAG);
 
-  CC = normalizeTriCoreCC<9>(CC, LHS, RHS, dl, DAG);
+  CC = rustauto::normalizeIntCC<9, 9>(CC, LHS, RHS, dl, DAG);
 
   switch (CC) {
   case ISD::SETEQ:
@@ -1294,256 +1174,47 @@ SDValue TriCoreTargetLowering::LowerFormalArguments(
   return Chain;
 }
 
+static rustauto::ABILoweringPolicy getTriCoreABILoweringPolicy() {
+  rustauto::ABILoweringPolicy Policy;
+  Policy.CallCC = CC_TriCore;
+  Policy.VarArgCallCC = CC_TriCore_VarArg;
+  Policy.RetCC = RetCC_TriCore;
+  Policy.StackPtrReg = TriCore::A10;
+  Policy.SRetReturnReg = TriCore::A2;
+  Policy.OutgoingStackAlign = 8;
+  Policy.CallOpc = TriCoreISD::CALL;
+  Policy.CallIndOpc = TriCoreISD::CALL_IND;
+  Policy.TailCallOpc = TriCoreISD::TAIL_CALL;
+  Policy.TailCallIndOpc = TriCoreISD::TAIL_CALL_IND;
+  Policy.RetGlueOpc = TriCoreISD::RET_GLUE;
+  Policy.SetPointerReturnFlags = true;
+  Policy.RequireEmptyRVLocsForSRet = true;
+  Policy.AssertValidSRetReg = false;
+  Policy.ChainSRetCopyFromReg = true;
+  return Policy;
+}
+
 bool TriCoreTargetLowering::isEligibleForTailCallOptimization(
     TargetLowering::CallLoweringInfo &CLI, CCState &CCInfo,
     const SmallVectorImpl<CCValAssign> &ArgLocs) const {
-  if (!CLI.IsTailCall || CLI.IsPatchPoint)
-    return false;
-
-  SelectionDAG &DAG = CLI.DAG;
-  MachineFunction &MF = DAG.getMachineFunction();
-  const Function &CallerF = MF.getFunction();
-
-  // Interrupt/trap/hypervisor handlers emit svlcx/rslcx and rfe/rfh and
-  // cannot bypass hardware exception returns via sibling tail calls.
-  if (CallerF.hasFnAttribute("interrupt"))
-    return false;
-
-  // Do not bypass stack-protector epilogue canary checks via sibling tail calls.
-  if (MF.getFrameInfo().hasStackProtectorIndex())
-    return false;
-
-  // Exclude variadic callers, variadic callees, and calling conv mismatches.
-  if (CLI.IsVarArg || CallerF.isVarArg())
-    return false;
-  if (CLI.CallConv != CallerF.getCallingConv())
-    return false;
-
-  // Exclude outgoing stack arguments and byval arguments.
-  if (CCInfo.getStackSize() != 0)
-    return false;
-  for (const CCValAssign &VA : ArgLocs) {
-    if (!VA.isRegLoc())
-      return false;
-  }
-
-  bool CalleeHasSRet = false;
-  SDValue CalleeSRetVal;
-  for (unsigned i = 0, e = CLI.Outs.size(); i != e; ++i) {
-    const ISD::OutputArg &Out = CLI.Outs[i];
-    if (Out.Flags.isByVal())
-      return false;
-    if (Out.Flags.isSRet()) {
-      CalleeHasSRet = true;
-      CalleeSRetVal = CLI.OutVals[i];
-    }
-  }
-
-  // Exclude sret mismatches (and sret calls that do not forward the caller's
-  // incoming sret pointer).
-  bool CallerHasSRet = CallerF.hasStructRetAttr();
-  if (CallerHasSRet != CalleeHasSRet)
-    return false;
-  if (CallerHasSRet) {
-    Register CallerSRetReg =
-        MF.getInfo<TriCoreMachineFunctionInfo>()->getSRetReturnReg();
-    auto *CFR = dyn_cast_or_null<RegisterSDNode>(
-        CalleeSRetVal.getNode() && CalleeSRetVal.getOpcode() == ISD::CopyFromReg
-            ? CalleeSRetVal.getOperand(1).getNode()
-            : nullptr);
-    if (!CallerSRetReg.isValid() || !CFR || CFR->getReg() != CallerSRetReg)
-      return false;
-  }
-
-  // Verify return locations match between caller and callee.
-  if (!CallerF.getReturnType()->isVoidTy()) {
-    SmallVector<ISD::OutputArg, 4> CallerOuts;
-    GetReturnInfo(CallerF.getCallingConv(), CallerF.getReturnType(),
-                  CallerF.getAttributes(), CallerOuts, *this,
-                  MF.getDataLayout());
-    if (CallerF.getReturnType()->isPointerTy()) {
-      for (ISD::OutputArg &Out : CallerOuts)
-        Out.Flags.setPointer();
-    }
-
-    SmallVector<CCValAssign, 16> CallerRVLocs;
-    CCState CallerRVInfo(CallerF.getCallingConv(), CallerF.isVarArg(), MF,
-                         CallerRVLocs, *DAG.getContext());
-    CallerRVInfo.AnalyzeReturn(CallerOuts, RetCC_TriCore);
-
-    SmallVector<CCValAssign, 16> CalleeRVLocs;
-    CCState CalleeRVInfo(CLI.CallConv, CLI.IsVarArg, MF, CalleeRVLocs,
-                         *DAG.getContext());
-    CalleeRVInfo.AnalyzeCallResult(CLI.Ins, RetCC_TriCore);
-
-    if (CallerRVLocs.size() != CalleeRVLocs.size())
-      return false;
-    for (unsigned i = 0, e = CallerRVLocs.size(); i != e; ++i) {
-      if (!CallerRVLocs[i].isRegLoc() || !CalleeRVLocs[i].isRegLoc())
-        return false;
-      if (CallerRVLocs[i].getLocReg() != CalleeRVLocs[i].getLocReg() ||
-          CallerRVLocs[i].getLocVT() != CalleeRVLocs[i].getLocVT())
-        return false;
-    }
-  }
-
-  return true;
+  return rustauto::isEligibleForTailCallOptimizationCommon<
+      TriCoreMachineFunctionInfo>(*this, CLI, CCInfo, ArgLocs,
+                                  getTriCoreABILoweringPolicy());
 }
 
 SDValue TriCoreTargetLowering::LowerCall(
     TargetLowering::CallLoweringInfo &CLI,
     SmallVectorImpl<SDValue> &InVals) const {
-  SelectionDAG &DAG = CLI.DAG;
-  SDLoc &dl = CLI.DL;
-  SmallVectorImpl<ISD::OutputArg> &Outs = CLI.Outs;
-  SmallVectorImpl<SDValue> &OutVals = CLI.OutVals;
-  SmallVectorImpl<ISD::InputArg> &Ins = CLI.Ins;
-  SDValue Chain = CLI.Chain;
-  SDValue Callee = CLI.Callee;
-  CallingConv::ID CallConv = CLI.CallConv;
-  bool IsVarArg = CLI.IsVarArg;
-
-  MachineFunction &MF = DAG.getMachineFunction();
-  SmallVector<CCValAssign, 16> ArgLocs;
-  CCState CCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
-  for (unsigned i = 0, e = Outs.size(); i != e; ++i) {
-    const ISD::OutputArg &Out = Outs[i];
-    bool Res = (IsVarArg && Out.OrigArgIndex >= CLI.NumFixedArgs)
-                   ? CC_TriCore_VarArg(i, Out.VT, Out.VT, CCValAssign::Full,
-                                       Out.Flags, Out.OrigTy, CCInfo)
-                   : CC_TriCore(i, Out.VT, Out.VT, CCValAssign::Full,
-                                Out.Flags, Out.OrigTy, CCInfo);
-    if (Res)
-      llvm_unreachable("Unhandled TriCore call argument");
-  }
-
-  bool IsTailCall = isEligibleForTailCallOptimization(CLI, CCInfo, ArgLocs);
-  CLI.IsTailCall = IsTailCall;
-
-  unsigned NumBytes = alignTo(CCInfo.getStackSize(), 8);
-  if (!IsTailCall)
-    Chain = DAG.getCALLSEQ_START(Chain, NumBytes, 0, dl);
-
-  SmallVector<std::pair<Register, SDValue>, 8> RegsToPass;
-  SmallVector<SDValue, 4> MemOpChains;
-  SDValue StackPtr;
-
-  for (unsigned i = 0, e = ArgLocs.size(); i != e; ++i) {
-    const CCValAssign &VA = ArgLocs[i];
-    const ISD::OutputArg &Out = Outs[i];
-    SDValue Arg = OutVals[i];
-    switch (VA.getLocInfo()) {
-    case CCValAssign::Full:
-      break;
-    case CCValAssign::SExt:
-      Arg = DAG.getNode(ISD::SIGN_EXTEND, dl, VA.getLocVT(), Arg);
-      break;
-    case CCValAssign::ZExt:
-      Arg = DAG.getNode(ISD::ZERO_EXTEND, dl, VA.getLocVT(), Arg);
-      break;
-    case CCValAssign::AExt:
-      Arg = DAG.getNode(ISD::ANY_EXTEND, dl, VA.getLocVT(), Arg);
-      break;
-    default:
-      llvm_unreachable("Unknown CCValAssign LocInfo");
-    }
-    if (VA.isRegLoc()) {
-      RegsToPass.emplace_back(VA.getLocReg(), Arg);
-    } else if (Out.Flags.isByVal()) {
-      if (!StackPtr.getNode())
-        StackPtr = DAG.getCopyFromReg(Chain, dl, TriCore::A10, MVT::i32);
-      SDValue PtrOff = DAG.getNode(
-          ISD::ADD, dl, MVT::i32, StackPtr,
-          DAG.getConstant(VA.getLocMemOffset(), dl, MVT::i32));
-      uint64_t Size = Out.Flags.getByValSize();
-      Align Alignment =
-          Align(std::max<uint64_t>(4, Out.Flags.getNonZeroByValAlign().value()));
-      MemOpChains.push_back(DAG.getMemcpy(
-          Chain, dl, PtrOff, Arg, DAG.getConstant(Size, dl, MVT::i32),
-          Alignment, /*isVol=*/false, /*AlwaysInline=*/false, /*CI=*/nullptr,
-          /*OverrideTailCall=*/std::nullopt, MachinePointerInfo(),
-          MachinePointerInfo()));
-    } else {
-      if (!StackPtr.getNode())
-        StackPtr = DAG.getCopyFromReg(Chain, dl, TriCore::A10, MVT::i32);
-      SDValue PtrOff = DAG.getNode(
-          ISD::ADD, dl, MVT::i32, StackPtr,
-          DAG.getConstant(VA.getLocMemOffset(), dl, MVT::i32));
-      MemOpChains.push_back(
-          DAG.getStore(Chain, dl, Arg, PtrOff, MachinePointerInfo()));
-    }
-  }
-
-  if (!MemOpChains.empty())
-    Chain = DAG.getNode(ISD::TokenFactor, dl, MVT::Other, MemOpChains);
-
-  SDValue Glue;
-  for (const auto &[Reg, Val] : RegsToPass) {
-    Chain = DAG.getCopyToReg(Chain, dl, Reg, Val, Glue);
-    Glue = Chain.getValue(1);
-  }
-
-  bool IsDirectCall = false;
-  if (auto *G = dyn_cast<GlobalAddressSDNode>(Callee)) {
-    Callee = DAG.getTargetGlobalAddress(G->getGlobal(), dl, MVT::i32);
-    IsDirectCall = true;
-  } else if (auto *E = dyn_cast<ExternalSymbolSDNode>(Callee)) {
-    Callee = DAG.getTargetExternalSymbol(E->getSymbol(), MVT::i32);
-    IsDirectCall = true;
-  }
-
-  SmallVector<SDValue, 8> Ops;
-  Ops.push_back(Chain);
-  Ops.push_back(Callee);
-  for (const auto &[Reg, Val] : RegsToPass)
-    Ops.push_back(DAG.getRegister(Reg, Val.getValueType()));
-
-  if (IsTailCall) {
-    MF.getFrameInfo().setHasTailCall();
-    if (Glue.getNode())
-      Ops.push_back(Glue);
-    return DAG.getNode(
-        IsDirectCall ? TriCoreISD::TAIL_CALL : TriCoreISD::TAIL_CALL_IND, dl,
-        MVT::Other, Ops);
-  }
-
-  const TargetRegisterInfo *TRI = Subtarget.getRegisterInfo();
-  const uint32_t *Mask = TRI->getCallPreservedMask(MF, CallConv);
-  Ops.push_back(DAG.getRegisterMask(Mask));
-  if (Glue.getNode())
-    Ops.push_back(Glue);
-
-  SDVTList NodeTys = DAG.getVTList(MVT::Other, MVT::Glue);
-  Chain = DAG.getNode(IsDirectCall ? TriCoreISD::CALL : TriCoreISD::CALL_IND,
-                      dl, NodeTys, Ops);
-  Glue = Chain.getValue(1);
-
-  Chain = DAG.getCALLSEQ_END(Chain, NumBytes, 0, Glue, dl);
-  Glue = Chain.getValue(1);
-
-  SmallVector<CCValAssign, 16> RVLocs;
-  CCState RVInfo(CallConv, IsVarArg, MF, RVLocs, *DAG.getContext());
-  RVInfo.AnalyzeCallResult(Ins, RetCC_TriCore);
-
-  for (const CCValAssign &VA : RVLocs) {
-    assert(VA.isRegLoc() && "Only register call return values supported");
-    SDValue RetVal =
-        DAG.getCopyFromReg(Chain, dl, VA.getLocReg(), VA.getValVT(), Glue);
-    Chain = RetVal.getValue(1);
-    Glue = RetVal.getValue(2);
-    InVals.push_back(RetVal);
-  }
-
-  return Chain;
+  return rustauto::lowerCallCommon<TriCoreMachineFunctionInfo>(
+      *this, CLI, InVals, getTriCoreABILoweringPolicy());
 }
 
 bool TriCoreTargetLowering::CanLowerReturn(
     CallingConv::ID CallConv, MachineFunction &MF, bool IsVarArg,
     const SmallVectorImpl<ISD::OutputArg> &Outs, LLVMContext &Context,
     const Type *RetTy) const {
-  SmallVector<CCValAssign, 16> RVLocs;
-  CCState CCInfo(CallConv, IsVarArg, MF, RVLocs, Context);
-  return CCInfo.CheckReturn(Outs, RetCC_TriCore);
+  return rustauto::canLowerReturnCommon(CallConv, MF, IsVarArg, Outs, Context,
+                                        getTriCoreABILoweringPolicy());
 }
 
 SDValue TriCoreTargetLowering::LowerReturn(
@@ -1551,40 +1222,9 @@ SDValue TriCoreTargetLowering::LowerReturn(
     const SmallVectorImpl<ISD::OutputArg> &Outs,
     const SmallVectorImpl<SDValue> &OutVals, const SDLoc &dl,
     SelectionDAG &DAG) const {
-  SmallVector<CCValAssign, 16> RVLocs;
-  CCState CCInfo(CallConv, IsVarArg, DAG.getMachineFunction(), RVLocs,
-                 *DAG.getContext());
-  CCInfo.AnalyzeReturn(Outs, RetCC_TriCore);
-
-  SDValue Glue;
-  SmallVector<SDValue, 4> RetOps(1, Chain);
-
-  for (unsigned i = 0, e = RVLocs.size(); i != e; ++i) {
-    const CCValAssign &VA = RVLocs[i];
-    assert(VA.isRegLoc() && "Only register return values supported");
-    Chain = DAG.getCopyToReg(Chain, dl, VA.getLocReg(), OutVals[i], Glue);
-    Glue = Chain.getValue(1);
-    RetOps.push_back(DAG.getRegister(VA.getLocReg(), VA.getLocVT()));
-  }
-
-  // TriCore EABI: functions with an sret parameter return the pointer in A2.
-  MachineFunction &MF = DAG.getMachineFunction();
-  if (RVLocs.empty() && MF.getFunction().hasStructRetAttr()) {
-    Register SRetReg =
-        MF.getInfo<TriCoreMachineFunctionInfo>()->getSRetReturnReg();
-    if (SRetReg.isValid()) {
-      SDValue Val = DAG.getCopyFromReg(Chain, dl, SRetReg, MVT::i32);
-      Chain = DAG.getCopyToReg(Val.getValue(1), dl, TriCore::A2, Val, Glue);
-      Glue = Chain.getValue(1);
-      RetOps.push_back(DAG.getRegister(TriCore::A2, MVT::i32));
-    }
-  }
-
-  RetOps[0] = Chain;
-  if (Glue.getNode())
-    RetOps.push_back(Glue);
-
-  return DAG.getNode(TriCoreISD::RET_GLUE, dl, MVT::Other, RetOps);
+  return rustauto::lowerReturnCommon<TriCoreMachineFunctionInfo>(
+      Chain, CallConv, IsVarArg, Outs, OutVals, dl, DAG,
+      getTriCoreABILoweringPolicy());
 }
 
 Register TriCoreTargetLowering::getExceptionPointerRegister(
