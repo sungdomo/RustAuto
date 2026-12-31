@@ -218,6 +218,8 @@ fn scaffolds_rh850_c_ffi_with_prefix_and_vendor_crates() {
 
     let build_rs = fs::read_to_string(dest_prefix.join("build.rs")).unwrap();
     assert!(build_rs.contains(".export_compile_commands(true)"));
+    assert!(!build_rs.contains("FALLBACK_BINDINGS"));
+    assert!(!build_rs.contains("BindgenNotFound"));
 
     // 2. Vendored rustauto-cc
     let dest_vendor = root.join("motor-ctrl-vendored");
@@ -4510,22 +4512,13 @@ if(RUSTAUTO_ENABLE_RUST_STATICLIB AND COMMAND rustauto_add_rust_staticlib)
     list(APPEND _rust_swc_extra_args THIN_LTO)
     target_compile_options(bsw_stub PRIVATE -flto=thin)
   endif()
-  find_program(_rustauto_cbindgen cbindgen)
-  if(_rustauto_cbindgen)
-    rustauto_add_rust_staticlib(rust_swc
-      CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc"
-      HEADER "rust_swc.h"
-      CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc/cbindgen.toml"
-      OFFLINE
-      ${{_rust_swc_extra_args}}
-    )
-  else()
-    rustauto_add_rust_staticlib(rust_swc
-      CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc"
-      OFFLINE
-      ${{_rust_swc_extra_args}}
-    )
-  endif()
+  rustauto_add_rust_staticlib(rust_swc
+    CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc"
+    HEADER "rust_swc.h"
+    CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/rust_swc/cbindgen.toml"
+    OFFLINE
+    ${{_rust_swc_extra_args}}
+  )
   target_link_libraries(ecu-demo.elf PRIVATE rust_swc)
   target_compile_definitions(ecu-demo.elf PRIVATE RUSTAUTO_WITH_RUST_SWC=1)
 endif()

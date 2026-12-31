@@ -75,7 +75,7 @@ CMAKE_ARGS+=(
 
 cmake "${CMAKE_ARGS[@]}"
 cmake --build "${BUILD_DIR}" \
-  --target llvm-libraries llvm-headers llvm-config opt llc llvm-mc llvm-objdump lld clang clangd clang-tidy llvm-ar llvm-nm llvm-objcopy llvm-size llvm-profdata llvm-cov \
+  --target llvm-libraries llvm-headers llvm-config opt llc llvm-mc llvm-objdump lld clang clangd clang-tidy libclang llvm-ar llvm-nm llvm-objcopy llvm-size llvm-profdata llvm-cov \
   -j"${JOBS}"
 
 if [[ "${LAUNCHER}" == "sccache" ]]; then

@@ -57,6 +57,8 @@ REQUIRED_ARCHIVE_TOOLS = [
     "cargo-clippy",
     "rustfmt",
     "cargo-fmt",
+    "bindgen",
+    "cbindgen",
     "rust-analyzer-proc-macro-srv",
     "rust-gdb",
 ]
@@ -86,6 +88,7 @@ def _create_synthetic_archive(archive_dir: Path) -> None:
 
     for tool in REQUIRED_ARCHIVE_TOOLS:
         _make_executable(tc_dir / "bin" / tool, f"#!/usr/bin/env bash\n# {tool}\nexit 0\n")
+    (tc_dir / "lib" / "libclang.so").write_bytes(b"\x7fELFmock-libclang")
 
     for i in range(12):
         (tc_dir / "lib" / f"libdummy_{i:02d}.rlib").write_bytes(f"payload-{i:02d}-".encode() * 128)
@@ -977,8 +980,8 @@ class TestReleasePackaging(unittest.TestCase):
                 'done\n'
                 'prefix="$(dirname "$(dirname "$(dirname "$(dirname "${tc_file}")")")")"\n'
                 'mkdir -p "${build_dir}"\n'
-                'printf "RUSTAUTO_TOOLCHAIN_DIR:PATH=%s\\nRUSTAUTO_STACK_ANALYZER:FILEPATH=%s/bin/rustauto-stack-analyzer\\n" '
-                '"${prefix}" "${prefix}" > "${build_dir}/CMakeCache.txt"\n',
+                'printf "RUSTAUTO_TOOLCHAIN_DIR:PATH=%s\\nRUSTAUTO_STACK_ANALYZER:FILEPATH=%s/bin/rustauto-stack-analyzer\\nRUSTAUTO_CBINDGEN:FILEPATH=%s/bin/cbindgen\\n" '
+                '"${prefix}" "${prefix}" "${prefix}" > "${build_dir}/CMakeCache.txt"\n',
             )
 
             env = os.environ.copy()
@@ -1270,6 +1273,8 @@ class TestReleasePackaging(unittest.TestCase):
             staged_tc = fake_repo / "build/toolchain"
             for tool in (*REQUIRED_ARCHIVE_TOOLS, "clang", "clang++", "lld"):
                 _make_executable(staged_tc / "bin" / tool)
+            (staged_tc / "lib").mkdir(parents=True, exist_ok=True)
+            (staged_tc / "lib" / "libclang.so").write_bytes(b"\x7fELFmock-libclang")
             _make_executable(staged_tc / "libexec/rust-analyzer-proc-macro-srv")
             for req_src in ("core/src/lib.rs", "alloc/src/lib.rs", "std/src/lib.rs", "proc_macro/src/lib.rs"):
                 p = staged_tc / "lib/rustlib/src/rust/library" / req_src

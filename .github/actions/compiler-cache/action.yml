@@ -46,6 +46,7 @@ runs:
             'build/llvm-rustc/bin/llvm-profdata' \
             'build/llvm-rustc/bin/llvm-cov' \
             'build/llvm-rustc/lib/clang' \
+            'build/llvm-rustc/lib/libclang.so*' \
             'upstream/llvm-project/compiler-rt/lib/builtins' \
             'upstream/llvm-project/llvm/utils/lit' \
             'upstream/rust/library' \

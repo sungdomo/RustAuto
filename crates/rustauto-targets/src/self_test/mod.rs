@@ -49,11 +49,15 @@ pub const REQUIRED_BINARIES: &[&str] = &[
     "cargo-clippy",
     "rustfmt",
     "cargo-fmt",
+    "bindgen",
+    "cbindgen",
     "rust-analyzer-proc-macro-srv",
     "rust-gdb",
 ];
 
 pub const REQUIRED_LIBEXEC_BINARIES: &[&str] = &["rust-analyzer-proc-macro-srv"];
+
+pub const REQUIRED_LIBS: &[&str] = &["libclang.so"];
 
 pub const REQUIRED_RUST_SRC_FILES: &[&str] = &[
     "core/src/lib.rs",
@@ -385,6 +389,7 @@ pub fn is_executable_file(path: &Path) -> bool {
 
 fn check_binaries(prefix: &Path) -> CheckCategoryReport {
     let bin_dir = prefix.join("bin");
+    let lib_dir = prefix.join("lib");
     let libexec_dir = prefix.join("libexec");
     let mut errors = Vec::new();
     let mut checked = 0usize;
@@ -396,6 +401,22 @@ fn check_binaries(prefix: &Path) -> CheckCategoryReport {
             errors.push(format!("missing required binary '{}'", path.display()));
         } else if !is_executable_file(&path) {
             errors.push(format!("binary '{}' is not executable", path.display()));
+        }
+    }
+
+    for lib in REQUIRED_LIBS {
+        checked += 1;
+        let path = lib_dir.join(lib);
+        if !path.exists() {
+            errors.push(format!(
+                "missing required shared library '{}'",
+                path.display()
+            ));
+        } else if !path.is_file() {
+            errors.push(format!(
+                "shared library '{}' is not a regular file",
+                path.display()
+            ));
         }
     }
 
@@ -1564,9 +1585,19 @@ struct SmokeStep {
     expected_machine: u16,
 }
 
+struct TextSmokeStep {
+    label: String,
+    tool_path: PathBuf,
+    args: Vec<String>,
+    extra_env: Vec<(String, OsString)>,
+    out_file: PathBuf,
+    expected_substrings: Vec<&'static str>,
+}
+
 enum SmokeJob {
     Single(SmokeStep),
     CompileAndLink { compile: SmokeStep, link: SmokeStep },
+    TextOutput(TextSmokeStep),
 }
 
 fn run_smoke_step(step: &SmokeStep, work_dir: &Path, path_env: &OsStr) -> Result<(), String> {
@@ -1581,6 +1612,89 @@ fn run_smoke_step(step: &SmokeStep, work_dir: &Path, path_env: &OsStr) -> Result
     )
 }
 
+fn run_text_smoke_step(
+    step: &TextSmokeStep,
+    work_dir: &Path,
+    path_env: &OsStr,
+) -> Result<(), String> {
+    let mut attempts = 0u8;
+    let output = loop {
+        let mut cmd = Command::new(&step.tool_path);
+        cmd.args(&step.args)
+            .current_dir(work_dir)
+            .env("PATH", path_env)
+            .env_remove("RUSTC")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("LIBCLANG_PATH");
+        for (k, v) in &step.extra_env {
+            cmd.env(k, v);
+        }
+        match cmd.output() {
+            Ok(out) => break out,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "{}: failed to execute '{}': {err}",
+                    step.label,
+                    step.tool_path.display()
+                ));
+            }
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first_line = stderr.lines().next().unwrap_or("").trim();
+        let status_desc = output
+            .status
+            .code()
+            .map(|c| format!("exit code {c}"))
+            .unwrap_or_else(|| "terminated by signal".to_string());
+        return if first_line.is_empty() {
+            Err(format!(
+                "{}: '{}' failed ({status_desc})",
+                step.label,
+                step.tool_path.display()
+            ))
+        } else {
+            Err(format!(
+                "{}: '{}' failed ({status_desc}): {first_line}",
+                step.label,
+                step.tool_path.display()
+            ))
+        };
+    }
+
+    let content = fs::read_to_string(&step.out_file).map_err(|err| {
+        format!(
+            "{}: failed to read generated output '{}': {err}",
+            step.label,
+            step.out_file.display()
+        )
+    })?;
+    if content.trim().is_empty() {
+        return Err(format!(
+            "{}: generated output '{}' is empty",
+            step.label,
+            step.out_file.display()
+        ));
+    }
+    for expected in &step.expected_substrings {
+        if !content.contains(expected) {
+            return Err(format!(
+                "{}: generated output '{}' missing expected symbol '{expected}'",
+                step.label,
+                step.out_file.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run_smoke_job(job: &SmokeJob, work_dir: &Path, path_env: &OsStr) -> Option<String> {
     match job {
         SmokeJob::Single(step) => run_smoke_step(step, work_dir, path_env).err(),
@@ -1590,6 +1704,7 @@ fn run_smoke_job(job: &SmokeJob, work_dir: &Path, path_env: &OsStr) -> Option<St
             }
             run_smoke_step(link, work_dir, path_env).err()
         }
+        SmokeJob::TextOutput(step) => run_text_smoke_step(step, work_dir, path_env).err(),
     }
 }
 
@@ -1642,29 +1757,40 @@ fn run_compile_link_jobs(
     indexed_errors.into_iter().map(|(_, err)| err).collect()
 }
 
+struct SmokeSources<'a> {
+    nostd: &'a Path,
+    std: &'a Path,
+    c11: &'a Path,
+    cpp17: &'a Path,
+    lld: &'a Path,
+    ffi_h: &'a Path,
+    ffi_rs: &'a Path,
+}
+
 fn build_compile_link_jobs(
     prefix: &Path,
     work_dir: &Path,
-    nostd_src: &Path,
-    std_src: &Path,
-    c11_src: &Path,
-    cpp17_src: &Path,
-    lld_src: &Path,
+    sources: &SmokeSources<'_>,
 ) -> Vec<SmokeJob> {
     let bin_dir = prefix.join("bin");
+    let lib_dir = prefix.join("lib");
     let rustc_bin = bin_dir.join("rustc");
     let clang_bin = bin_dir.join("clang");
     let clangxx_bin = bin_dir.join("clang++");
     let lld_bin = bin_dir.join("lld");
+    let bindgen_bin = bin_dir.join("bindgen");
+    let cbindgen_bin = bin_dir.join("cbindgen");
 
     let prefix_str = prefix.to_string_lossy().into_owned();
-    let nostd_src_str = nostd_src.to_string_lossy().into_owned();
-    let std_src_str = std_src.to_string_lossy().into_owned();
-    let c11_src_str = c11_src.to_string_lossy().into_owned();
-    let cpp17_src_str = cpp17_src.to_string_lossy().into_owned();
-    let lld_src_str = lld_src.to_string_lossy().into_owned();
+    let nostd_src_str = sources.nostd.to_string_lossy().into_owned();
+    let std_src_str = sources.std.to_string_lossy().into_owned();
+    let c11_src_str = sources.c11.to_string_lossy().into_owned();
+    let cpp17_src_str = sources.cpp17.to_string_lossy().into_owned();
+    let lld_src_str = sources.lld.to_string_lossy().into_owned();
+    let ffi_h_src_str = sources.ffi_h.to_string_lossy().into_owned();
+    let ffi_rs_src_str = sources.ffi_rs.to_string_lossy().into_owned();
 
-    let mut jobs = Vec::with_capacity(18);
+    let mut jobs = Vec::with_capacity(21);
 
     let nostd_targets: &[(&str, &str, u16)] = &[
         ("tc162", "tricore-tc162-unknown-none-eabi", EM_TRICORE),
@@ -1852,6 +1978,57 @@ fn build_compile_link_jobs(
         });
     }
 
+    let bindgen_targets: &[(&str, &str, &str)] = &[
+        ("tc162", "--target=tricore-unknown-none-eabi", "-mcpu=tc37x"),
+        (
+            "g4mh",
+            "--target=rh850-unknown-none-eabi",
+            "-mcpu=rh850g4mh",
+        ),
+    ];
+    for (tag, target_flag, cpu_flag) in bindgen_targets {
+        let out_file = work_dir.join(format!("bindgen_{tag}.rs"));
+        let out_str = out_file.to_string_lossy().into_owned();
+        jobs.push(SmokeJob::TextOutput(TextSmokeStep {
+            label: format!("bindgen ({tag})"),
+            tool_path: bindgen_bin.clone(),
+            args: vec![
+                ffi_h_src_str.clone(),
+                "--use-core".to_string(),
+                "--no-layout-tests".to_string(),
+                "--output".to_string(),
+                out_str,
+                "--".to_string(),
+                (*target_flag).to_string(),
+                (*cpu_flag).to_string(),
+                "-ffreestanding".to_string(),
+            ],
+            extra_env: vec![(
+                "LIBCLANG_PATH".to_string(),
+                lib_dir.as_os_str().to_os_string(),
+            )],
+            out_file,
+            expected_substrings: vec!["FfiSmoke", "ffi_smoke_add"],
+        }));
+    }
+
+    let cbindgen_out = work_dir.join("cbindgen_smoke.h");
+    let cbindgen_out_str = cbindgen_out.to_string_lossy().into_owned();
+    jobs.push(SmokeJob::TextOutput(TextSmokeStep {
+        label: "cbindgen (c)".to_string(),
+        tool_path: cbindgen_bin,
+        args: vec![
+            "--lang".to_string(),
+            "c".to_string(),
+            "--output".to_string(),
+            cbindgen_out_str,
+            ffi_rs_src_str,
+        ],
+        extra_env: Vec::new(),
+        out_file: cbindgen_out,
+        expected_substrings: vec!["SwcSample", "swc_eval"],
+    }));
+
     jobs
 }
 
@@ -1902,6 +2079,8 @@ fn check_compile_link_with_workers(
     let c11_src = work_dir.join("c11_smoke.c");
     let cpp17_src = work_dir.join("cpp17_smoke.cpp");
     let lld_src = work_dir.join("lld_smoke.c");
+    let ffi_h_src = work_dir.join("ffi_smoke.h");
+    let ffi_rs_src = work_dir.join("ffi_smoke.rs");
 
     let sources: &[(&Path, &str)] = &[
         (
@@ -1921,6 +2100,14 @@ fn check_compile_link_with_workers(
             "#include <cstdint>\nstruct Adder { uint32_t base; constexpr uint32_t add(uint32_t v) const { return base + v; } };\nint main() {\n    constexpr Adder a{40};\n    volatile uint32_t x = a.add(2);\n    return static_cast<int>(x);\n}\n",
         ),
         (&lld_src, "void _start(void) { for (;;) {} }\n"),
+        (
+            &ffi_h_src,
+            "#include <stdint.h>\ntypedef struct FfiSmoke {\n    uint32_t value;\n} FfiSmoke;\nuint32_t ffi_smoke_add(const FfiSmoke *s, uint32_t delta);\n",
+        ),
+        (
+            &ffi_rs_src,
+            "#[repr(C)]\npub struct SwcSample {\n    pub value: u32,\n}\n#[unsafe(no_mangle)]\npub extern \"C\" fn swc_eval(sample: *const SwcSample) -> u32 {\n    let _ = sample;\n    0\n}\n",
+        ),
     ];
 
     for (path, content) in sources {
@@ -1943,9 +2130,16 @@ fn check_compile_link_with_workers(
     }
 
     let path_env = build_tool_path_env(prefix);
-    let jobs = build_compile_link_jobs(
-        prefix, work_dir, &nostd_src, &std_src, &c11_src, &cpp17_src, &lld_src,
-    );
+    let smoke_sources = SmokeSources {
+        nostd: &nostd_src,
+        std: &std_src,
+        c11: &c11_src,
+        cpp17: &cpp17_src,
+        lld: &lld_src,
+        ffi_h: &ffi_h_src,
+        ffi_rs: &ffi_rs_src,
+    };
+    let jobs = build_compile_link_jobs(prefix, work_dir, &smoke_sources);
     let checked = jobs.len();
     let errors = run_compile_link_jobs(&jobs, work_dir, &path_env, max_workers);
 
@@ -1958,7 +2152,7 @@ fn check_compile_link_with_workers(
         None
     } else {
         Some(
-            "Verify host shared libraries (ldd <prefix>/bin/rustc <prefix>/bin/clang <prefix>/bin/lld), ensure the installed toolchain prefix matches this host architecture, or re-install from a verified release archive.".to_string(),
+            "Verify host shared libraries (ldd <prefix>/bin/rustc <prefix>/bin/clang <prefix>/bin/lld <prefix>/bin/bindgen <prefix>/bin/cbindgen <prefix>/lib/libclang.so), ensure the installed toolchain prefix matches this host architecture, or re-install from a verified release archive.".to_string(),
         )
     };
 
@@ -1968,7 +2162,7 @@ fn check_compile_link_with_workers(
         status,
         checked_count: checked,
         details: vec![
-            "verified rustc (no_std + std), clang (C11), clang++ (C++17), and lld across TriCore (tc162, tc18) and RH850 (g3m, g4mh)".to_string(),
+            "verified rustc (no_std + std), clang (C11), clang++ (C++17), lld, bindgen (with bundled libclang), and cbindgen across TriCore (tc162, tc18) and RH850 (g3m, g4mh)".to_string(),
         ],
         errors,
         remediation,

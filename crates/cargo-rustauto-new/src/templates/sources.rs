@@ -548,7 +548,6 @@ struct CmakeListsConfig {
     rust_define: &'static str,
     enable_flash_images: bool,
     enable_memory_report: bool,
-    gate_cbindgen: bool,
     clang_tidy_description: &'static str,
     exe_clang_tidy_preset: &'static str,
 }
@@ -613,38 +612,16 @@ endif()
     } else {
         String::new()
     };
-    let rust_staticlib_call = if config.gate_cbindgen {
-        format!(
-            r#"  find_program(_rustauto_cbindgen cbindgen)
-  if(_rustauto_cbindgen)
-    rustauto_add_rust_staticlib({rust_crate}
-      CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/{rust_crate}"
-      HEADER "{rust_crate}.h"
-      CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/{rust_crate}/cbindgen.toml"
-      OFFLINE
-      ${{_{rust_crate}_extra_args}}
-    )
-  else()
-    rustauto_add_rust_staticlib({rust_crate}
-      CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/{rust_crate}"
-      OFFLINE
-      ${{_{rust_crate}_extra_args}}
-    )
-  endif()"#,
-            rust_crate = config.rust_crate,
-        )
-    } else {
-        format!(
-            r#"  rustauto_add_rust_staticlib({rust_crate}
+    let rust_staticlib_call = format!(
+        r#"  rustauto_add_rust_staticlib({rust_crate}
     CRATE_DIR "${{CMAKE_CURRENT_SOURCE_DIR}}/{rust_crate}"
     HEADER "{rust_crate}.h"
     CBINDGEN_CONFIG "${{CMAKE_CURRENT_SOURCE_DIR}}/{rust_crate}/cbindgen.toml"
     OFFLINE
     ${{_{rust_crate}_extra_args}}
   )"#,
-            rust_crate = config.rust_crate,
-        )
-    };
+        rust_crate = config.rust_crate,
+    );
 
     format!(
         r#"cmake_minimum_required(VERSION 3.20)
@@ -874,7 +851,6 @@ pub fn render_cmake_lists(
             rust_define: "RUSTAUTO_WITH_RUST_STATICLIB=1",
             enable_flash_images: true,
             enable_memory_report: true,
-            gate_cbindgen: false,
             clang_tidy_description: "Run clang-tidy automotive safety checks on C/C++ sources",
             exe_clang_tidy_preset: "cpp17",
         },
@@ -1284,7 +1260,6 @@ pub fn render_autosar_cmake_lists(
             rust_define: "RUSTAUTO_WITH_RUST_SWC=1",
             enable_flash_images: true,
             enable_memory_report: false,
-            gate_cbindgen: true,
             clang_tidy_description: "Run clang-tidy automotive safety checks on C BSW sources",
             exe_clang_tidy_preset: "c11",
         },

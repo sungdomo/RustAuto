@@ -15,6 +15,9 @@ STAGE_DIR=""
 TOP_MANIFEST_TMP=""
 TC_MANIFEST_TMP=""
 
+BINDGEN_CLI_VERSION="0.72.1"
+CBINDGEN_VERSION="0.29.2"
+
 RUSTAUTO_CLI_BINS=(
   rustauto-self-test
   rustauto-up
@@ -37,12 +40,18 @@ REQUIRED_TOOLCHAIN_BINS=(
   "${RUSTAUTO_CLI_BINS[@]}"
   clangd
   clang-tidy
+  bindgen
+  cbindgen
   clippy-driver
   cargo-clippy
   rustfmt
   cargo-fmt
   rust-analyzer-proc-macro-srv
   rust-gdb
+)
+
+REQUIRED_TOOLCHAIN_LIBS=(
+  libclang.so
 )
 
 HELPER_SCRIPTS=(
@@ -769,7 +778,9 @@ validate_toolchain_layout() {
   local bin_dir="$1"
   local scripts_dir="$2"
   local mode="$3"
-  local tool helper helper_mod
+  local lib_dir
+  lib_dir="$(dirname "${bin_dir}")/lib"
+  local tool lib helper helper_mod
 
   for tool in "${REQUIRED_TOOLCHAIN_BINS[@]}"; do
     if [[ ! -x "${bin_dir}/${tool}" ]]; then
@@ -784,6 +795,18 @@ validate_toolchain_layout() {
         fi
       else
         echo "ERROR: staged binary ${bin_dir}/${tool} is missing or not executable; target prefix '${PREFIX}' was not modified." >&2
+      fi
+      exit 1
+    fi
+  done
+
+  for lib in "${REQUIRED_TOOLCHAIN_LIBS[@]}"; do
+    if [[ ! -f "${lib_dir}/${lib}" ]]; then
+      if [[ "${mode}" == "prebuilt" ]]; then
+        echo "ERROR: prebuilt target-aware shared library ${lib_dir}/${lib} not found." >&2
+        echo "Target prefix '${PREFIX}' was not modified." >&2
+      else
+        echo "ERROR: staged shared library ${lib_dir}/${lib} is missing; target prefix '${PREFIX}' was not modified." >&2
       fi
       exit 1
     fi
@@ -974,6 +997,109 @@ install_from_archive() {
   if [[ -f "${tc162_ld}" ]] && grep -qiE 'tricore_testboard|0xd0000000' "${tc162_ld}"; then
     echo "[install-toolchain] WARNING: tricore-tc162-unknown-none-eabi stages QEMU-only defaults (start_qemu.s / qemu-testboard.x, DSPR0=0xD0000000); for physical AURIX TC3xx silicon link with bsp/tricore-tc3xx/start.s and memory.x (see bsp/tricore-tc3xx/README.md)." >&2
   fi
+}
+
+set_relocatable_rpath() {
+  local target_path="$1"
+  local rpath="$2"
+  if ! command -v patchelf >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ ! -f "${target_path}" ]]; then
+    return 0
+  fi
+  local magic=""
+  magic="$(od -An -tx1 -N4 "${target_path}" 2>/dev/null | tr -d ' \n' || true)"
+  if [[ "${magic}" == "7f454c46" ]]; then
+    patchelf --set-rpath "${rpath}" "${target_path}"
+  fi
+}
+
+stage_libclang() {
+  local dst_prefix="$1"
+  local src_lib=""
+
+  if [[ -n "${RUSTAUTO_LIBCLANG_SO:-}" ]]; then
+    if [[ ! -f "${RUSTAUTO_LIBCLANG_SO}" ]]; then
+      echo "ERROR: RUSTAUTO_LIBCLANG_SO='${RUSTAUTO_LIBCLANG_SO}' does not exist." >&2
+      exit 1
+    fi
+    src_lib="${RUSTAUTO_LIBCLANG_SO}"
+  elif [[ -f "${ROOT_DIR}/build/llvm-rustc/lib/libclang.so" ]]; then
+    src_lib="${ROOT_DIR}/build/llvm-rustc/lib/libclang.so"
+  else
+    local cand
+    for cand in "${ROOT_DIR}"/build/llvm-rustc/lib/libclang.so.*; do
+      if [[ -f "${cand}" ]]; then
+        src_lib="${cand}"
+        break
+      fi
+    done
+  fi
+
+  if [[ -z "${src_lib}" ]]; then
+    echo "ERROR: target-aware libclang.so not found in ${ROOT_DIR}/build/llvm-rustc/lib; run 'make build-llvm' first (or set RUSTAUTO_LIBCLANG_SO)." >&2
+    exit 1
+  fi
+
+  copy_deref_if_newer "${src_lib}" "${dst_prefix}/lib/libclang.so"
+  set_relocatable_rpath "${dst_prefix}/lib/libclang.so" '$ORIGIN'
+
+  if command -v readelf >/dev/null 2>&1; then
+    local soname=""
+    soname="$(readelf -d "${dst_prefix}/lib/libclang.so" 2>/dev/null | sed -n 's/.*(SONAME).*Library soname: \[\([^]]*\)\].*/\1/p' | head -n 1 || true)"
+    if [[ -n "${soname}" && "${soname}" != "libclang.so" ]]; then
+      ensure_symlink "libclang.so" "${dst_prefix}/lib/${soname}"
+    fi
+  fi
+}
+
+stage_ffi_tool() {
+  local tool="$1"
+  local crate_name="$2"
+  local pinned_version="$3"
+  local override_var="$4"
+  local cargo_src="$5"
+  local dst_prefix="$6"
+  local override_val="${!override_var:-}"
+  local src_bin=""
+  local ffi_cache_root="${ROOT_DIR}/build/ffi-tools"
+
+  if [[ -n "${override_val}" ]]; then
+    if [[ ! -x "${override_val}" ]]; then
+      echo "ERROR: ${override_var}='${override_val}' does not exist or is not executable." >&2
+      exit 1
+    fi
+    src_bin="${override_val}"
+  elif [[ -x "${ffi_cache_root}/bin/${tool}" ]]; then
+    src_bin="${ffi_cache_root}/bin/${tool}"
+  elif [[ -f "${ROOT_DIR}/upstream/${crate_name}/Cargo.toml" || -f "${ROOT_DIR}/upstream/${tool}/Cargo.toml" ]]; then
+    local src_dir="${ROOT_DIR}/upstream/${crate_name}"
+    if [[ ! -f "${src_dir}/Cargo.toml" ]]; then
+      src_dir="${ROOT_DIR}/upstream/${tool}"
+    fi
+    mkdir -p "${ffi_cache_root}"
+    env -u RUSTC RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/../lib" \
+      "${cargo_src}" install --offline --locked --path "${src_dir}" --root "${ffi_cache_root}" --force
+    src_bin="${ffi_cache_root}/bin/${tool}"
+  else
+    local cargo_home_bin="${CARGO_HOME:-${HOME}/.cargo}/bin/${tool}"
+    local path_bin=""
+    path_bin="$(command -v "${tool}" 2>/dev/null || true)"
+    if [[ -x "${cargo_home_bin}" ]]; then
+      src_bin="${cargo_home_bin}"
+    elif [[ -n "${path_bin}" && -x "${path_bin}" ]]; then
+      src_bin="${path_bin}"
+    else
+      echo "ERROR: pinned offline FFI tool '${tool}' (${crate_name} ${pinned_version}) not found." >&2
+      echo "Stage a prebuilt binary at ${ffi_cache_root}/bin/${tool}, provide offline sources at ${ROOT_DIR}/upstream/${crate_name}, or set ${override_var}=/path/to/${tool}." >&2
+      exit 1
+    fi
+  fi
+
+  copy_deref_if_newer "${src_bin}" "${dst_prefix}/bin/${tool}"
+  chmod +x "${dst_prefix}/bin/${tool}"
+  set_relocatable_rpath "${dst_prefix}/bin/${tool}" '$ORIGIN/../lib'
 }
 
 install_from_source_tree() {
@@ -1215,6 +1341,9 @@ EOF
     fi
     copy_deref_if_newer "${ROOT_DIR}/build/llvm-rustc/bin/${clang_tool}" "${PREFIX}/bin/${clang_tool}"
   done
+  stage_libclang "${PREFIX}"
+  stage_ffi_tool "bindgen" "bindgen-cli" "${BINDGEN_CLI_VERSION}" "RUSTAUTO_BINDGEN_BIN" "${cargo_src}" "${PREFIX}"
+  stage_ffi_tool "cbindgen" "cbindgen" "${CBINDGEN_VERSION}" "RUSTAUTO_CBINDGEN_BIN" "${cargo_src}" "${PREFIX}"
   if [[ -d "${ROOT_DIR}/cmake/clang-tidy" ]]; then
     sync_dir_incremental "${ROOT_DIR}/cmake/clang-tidy" "${PREFIX}/share/rustauto/clang-tidy"
   fi

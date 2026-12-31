@@ -149,6 +149,9 @@ for manifest_entry in \
   "./toolchain/bin/llvm-cov" \
   "./toolchain/bin/clangd" \
   "./toolchain/bin/clang-tidy" \
+  "./toolchain/bin/bindgen" \
+  "./toolchain/bin/cbindgen" \
+  "./toolchain/lib/libclang.so" \
   "./toolchain/bin/clippy-driver" \
   "./toolchain/bin/cargo-clippy" \
   "./toolchain/bin/rustfmt" \
@@ -590,15 +593,16 @@ if (( SKIP_TARGET_BUILDS == 0 )); then
     exit 1
   fi
 
-  echo "[test-release-tarball] Configuring examples/cmake-cpp-demo from installed prefix with -DRUSTAUTO_ENABLE_STACK_CHECK=ON..."
+  echo "[test-release-tarball] Configuring examples/cmake-cpp-demo from installed prefix with -DRUSTAUTO_ENABLE_STACK_CHECK=ON -DRUSTAUTO_ENABLE_RUST_STATICLIB=ON..."
   CMAKE_DEMO_BUILD="${CLEAN_ROOT}/cmake-cpp-demo-build"
   (
     cd "${CLEAN_ROOT}"
-    env -u RUSTAUTO_TOOLCHAIN_DIR -u RUSTAUTO_STACK_ANALYZER \
+    env -u RUSTAUTO_TOOLCHAIN_DIR -u RUSTAUTO_STACK_ANALYZER -u RUSTAUTO_CBINDGEN \
       cmake -S "${PKG_DIR}/examples/cmake-cpp-demo" -B "${CMAKE_DEMO_BUILD}" \
         -DCMAKE_TOOLCHAIN_FILE="${INSTALL_PREFIX}/share/rustauto/cmake/tricore-rustauto.cmake" \
         -DRUSTAUTO_CPU=tc37x \
         -DRUSTAUTO_ENABLE_STACK_CHECK=ON \
+        -DRUSTAUTO_ENABLE_RUST_STATICLIB=ON \
         -DCMAKE_BUILD_TYPE=Release >/dev/null
   )
   if ! grep -qx "RUSTAUTO_TOOLCHAIN_DIR:PATH=${INSTALL_PREFIX}" "${CMAKE_DEMO_BUILD}/CMakeCache.txt"; then
@@ -607,6 +611,10 @@ if (( SKIP_TARGET_BUILDS == 0 )); then
   fi
   if ! grep -qx "RUSTAUTO_STACK_ANALYZER:FILEPATH=${INSTALL_PREFIX}/bin/rustauto-stack-analyzer" "${CMAKE_DEMO_BUILD}/CMakeCache.txt"; then
     echo "ERROR: CMake did not resolve RUSTAUTO_STACK_ANALYZER from installed prefix ${INSTALL_PREFIX}/bin/rustauto-stack-analyzer." >&2
+    exit 1
+  fi
+  if ! grep -qx "RUSTAUTO_CBINDGEN:FILEPATH=${INSTALL_PREFIX}/bin/cbindgen" "${CMAKE_DEMO_BUILD}/CMakeCache.txt"; then
+    echo "ERROR: CMake did not resolve RUSTAUTO_CBINDGEN from installed prefix ${INSTALL_PREFIX}/bin/cbindgen." >&2
     exit 1
   fi
 

@@ -227,10 +227,12 @@ impl<'a> Bindgen<'a> {
             );
             let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=RUSTAUTO_HOME");
             let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=RUSTAUTO_BINDGEN");
+            let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed=LIBCLANG_PATH");
             let _ = writeln!(stdout_out, "cargo:rerun-if-changed={header_display}");
         }
 
         let bindgen_exe = self.resolve_bindgen_bin()?;
+        let libclang_path = self.resolve_libclang_path()?;
         let cli_args = self.cli_args(out_path)?;
         let depfile_path = depfile_path_for(out_path);
 
@@ -248,11 +250,7 @@ impl<'a> Bindgen<'a> {
 
         let mut cmd = Command::new(&bindgen_exe);
         cmd.args(&cli_args);
-        if env::var_os("LIBCLANG_PATH").is_none()
-            && let Some(lib_dir) = self.toolchain.lib_dir()
-        {
-            cmd.env("LIBCLANG_PATH", lib_dir);
-        }
+        cmd.env("LIBCLANG_PATH", &libclang_path);
 
         let status = cmd.status().map_err(|source| Error::CommandSpawn {
             program: bindgen_exe.clone(),
@@ -277,6 +275,46 @@ impl<'a> Bindgen<'a> {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn resolve_libclang_path(&self) -> Result<PathBuf, Error> {
+        self.resolve_libclang_path_with_env(|key| env::var(key).ok())
+    }
+
+    pub(crate) fn resolve_libclang_path_with_env<F>(&self, get_env: F) -> Result<PathBuf, Error>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(env_val) = get_env("LIBCLANG_PATH") {
+            let trimmed = env_val.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed);
+                if candidate.exists() {
+                    return Ok(candidate);
+                }
+                return Err(Error::BindgenNotFound {
+                    details: format!(
+                        "LIBCLANG_PATH='{}' does not exist; set LIBCLANG_PATH to a directory containing target-aware libclang.so or unset it to use the bundled RustAuto libclang.so.",
+                        candidate.display()
+                    ),
+                });
+            }
+        }
+
+        if let Some(lib_dir) = self.toolchain.lib_dir()
+            && has_bundled_libclang(&lib_dir)
+        {
+            return Ok(lib_dir);
+        }
+
+        let expected = self.toolchain.root_dir().join("lib").join("libclang.so");
+        Err(Error::BindgenNotFound {
+            details: format!(
+                "bundled target-aware libclang.so not found at '{}'; refusing to fall back silently to host system libclang.so (which lacks TriCore/RH850 backends). \
+                 Re-install a complete RustAuto toolchain bundle or set LIBCLANG_PATH to a target-aware libclang directory.",
+                expected.display()
+            ),
+        })
     }
 
     pub(crate) fn resolve_bindgen_bin(&self) -> Result<PathBuf, Error> {
@@ -330,11 +368,27 @@ impl<'a> Bindgen<'a> {
         }
 
         Err(Error::BindgenNotFound {
-            details: "bindgen CLI not found in RUSTAUTO_BINDGEN, RustAuto toolchain bin/, or PATH. \
-                      Install it with 'cargo install bindgen-cli' or set RUSTAUTO_BINDGEN=/path/to/bindgen."
-                .to_string(),
+            details: format!(
+                "bindgen CLI not found in RUSTAUTO_BINDGEN, RustAuto toolchain bin/ ('{}'), or PATH. \
+                 Re-install a complete RustAuto toolchain bundle containing bundled bin/bindgen and lib/libclang.so, or set RUSTAUTO_BINDGEN=/path/to/bindgen.",
+                tc_bindgen.display()
+            ),
         })
     }
+}
+
+fn has_bundled_libclang(lib_dir: &Path) -> bool {
+    if lib_dir.join("libclang.so").is_file() {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(lib_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        s.starts_with("libclang.so.") && entry.path().is_file()
+    })
 }
 
 fn depfile_path_for(out_path: &Path) -> PathBuf {

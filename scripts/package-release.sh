@@ -322,6 +322,7 @@ LLVM_Baseline: llvmorg-22.1.8
 Rust_Baseline: 1.101.0
 Clang_C_CXX: Standalone C11 / C++17 (multilib.yaml: tc162, tc18, g3m, g4mh, g4mh-fxu, g3m-ccrh, g4mh-ccrh, g4mh-fxu-ccrh)
 IDE_Tools: rust-src, clippy-driver, cargo-clippy, rustfmt, cargo-fmt, rust-analyzer-proc-macro-srv, rust-gdb, gdb-pretty-printers, clangd, clang-tidy
+FFI_Tools: libclang (llvmorg-22.1.8, Apache-2.0 WITH LLVM-exception), bindgen (0.72.1, BSD-3-Clause), cbindgen (0.29.2, MPL-2.0)
 Source_Date_Epoch: ${SOURCE_DATE_EPOCH}
 Targets: ${NOSTD_TARGETS[*]}
 Std_Targets: ${STD_TARGETS[*]}

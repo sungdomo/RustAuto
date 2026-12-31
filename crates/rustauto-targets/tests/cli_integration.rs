@@ -361,12 +361,56 @@ const MOCK_SBOM_SPDX_JSON: &str = r#"{
 "#;
 
 #[cfg(unix)]
+const MOCK_BINDGEN_SH: &str = r#"#!/bin/sh
+if [ -z "${LIBCLANG_PATH:-}" ]; then
+  echo "bindgen: missing LIBCLANG_PATH" >&2
+  exit 1
+fi
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--output" ]; then
+    out="$arg"
+    prev=""
+    continue
+  fi
+  if [ "$arg" = "--output" ]; then
+    prev="--output"
+  fi
+done
+if [ -n "$out" ]; then
+  printf 'pub struct FfiSmoke { pub value: u32 }\nunsafe extern "C" { pub fn ffi_smoke_add(); }\n' > "$out"
+fi
+exit 0
+"#;
+
+#[cfg(unix)]
+const MOCK_CBINDGEN_SH: &str = r#"#!/bin/sh
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--output" ]; then
+    out="$arg"
+    prev=""
+    continue
+  fi
+  if [ "$arg" = "--output" ]; then
+    prev="--output"
+  fi
+done
+if [ -n "$out" ]; then
+  printf 'typedef struct SwcSample { uint32_t value; } SwcSample;\nuint32_t swc_eval(const SwcSample *sample);\n' > "$out"
+fi
+exit 0
+"#;
+
+#[cfg(unix)]
 fn create_mock_toolchain_prefix(root: &Path) {
     use rustauto_targets::ValidationProfile;
     use rustauto_targets::catalog::TARGET_CATALOG;
     use rustauto_targets::self_test::{
         REQUIRED_BINARIES, REQUIRED_CLANG_MULTILIB_FILES, REQUIRED_CLANG_MULTILIBS,
-        REQUIRED_LIBEXEC_BINARIES, REQUIRED_NOSTD_RLIBS, REQUIRED_RUST_SRC_FILES,
+        REQUIRED_LIBEXEC_BINARIES, REQUIRED_LIBS, REQUIRED_NOSTD_RLIBS, REQUIRED_RUST_SRC_FILES,
     };
     use rustauto_targets::sha256::sha256_file;
 
@@ -377,9 +421,19 @@ fn create_mock_toolchain_prefix(root: &Path) {
         let p = root.join(&rel);
         let script = match *bin {
             "rustc" | "clang" | "clang++" | "lld" => MOCK_ELF_COMPILER_SH,
+            "bindgen" => MOCK_BINDGEN_SH,
+            "cbindgen" => MOCK_CBINDGEN_SH,
             _ => "#!/bin/sh\nexit 0\n",
         };
         write_executable(&p, script);
+        manifest_files.push(rel);
+    }
+
+    for lib in REQUIRED_LIBS {
+        let rel = format!("lib/{lib}");
+        let p = root.join(&rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"ELF-libclang-stub").unwrap();
         manifest_files.push(rel);
     }
 

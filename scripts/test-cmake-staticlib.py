@@ -1401,8 +1401,114 @@ def test_workspace_package_and_cbindgen(tmp: pathlib.Path, triple: str) -> None:
     )
 
 
+def test_cbindgen_bundled_precedence_and_overrides(tmp: pathlib.Path) -> None:
+    """Verify rustauto_add_rust_staticlib prefers <RUSTAUTO_TOOLCHAIN_DIR>/bin/cbindgen
+    over PATH, and honors -DRUSTAUTO_CBINDGEN and ENV{RUSTAUTO_CBINDGEN} overrides."""
+    tc_root = tmp / "cbindgen-tc"
+    setup_mock_toolchain(tc_root)
+
+    decoy_bin = tmp / "decoy-path-bin"
+    write_exec(
+        decoy_bin / "cbindgen",
+        "#!/bin/sh\necho 'decoy PATH cbindgen must not be used' >&2\nexit 99\n",
+    )
+
+    alt_dir = tmp / "alt-cbindgen-dir"
+    alt_dir.mkdir(parents=True, exist_ok=True)
+    alt_cbindgen = alt_dir / "cbindgen"
+    shutil.copy2(tc_root / "bin" / "cbindgen", alt_cbindgen)
+
+    proj = tmp / "cbindgen-probe"
+    (proj / "crate" / "src").mkdir(parents=True)
+    (proj / "crate" / "Cargo.toml").write_text(
+        '[package]\nname = "rust_dsp"\nversion = "0.1.0"\nedition = "2024"\n'
+        '[lib]\ncrate-type = ["staticlib"]\n',
+        encoding="utf-8",
+    )
+    (proj / "crate" / "src" / "lib.rs").write_text("#![no_std]\n", encoding="utf-8")
+    (proj / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.20)\n"
+        "project(cbindgen_probe LANGUAGES NONE)\n"
+        "rustauto_add_rust_staticlib(rust_dsp\n"
+        '  CRATE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/crate"\n'
+        '  HEADER "rust_dsp.h"\n'
+        ")\n",
+        encoding="utf-8",
+    )
+
+    bundled_cbindgen = (tc_root / "bin" / "cbindgen").resolve()
+    path_with_decoy = f"{decoy_bin}:{os.environ.get('PATH', '')}"
+
+    # 1. Bundled <prefix>/bin/cbindgen beats decoy cbindgen on PATH.
+    bdir_bundled = tmp / "cb-bundled"
+    run(
+        [
+            "cmake",
+            "-S",
+            str(proj),
+            "-B",
+            str(bdir_bundled),
+            f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
+            f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+        ],
+        env={"PATH": path_with_decoy},
+    )
+    cache_bundled = (bdir_bundled / "CMakeCache.txt").read_text(encoding="utf-8")
+    assert f"RUSTAUTO_CBINDGEN:FILEPATH={bundled_cbindgen}" in cache_bundled, cache_bundled
+    run(["cmake", "--build", str(bdir_bundled), "--target", "rust_dsp_rustauto_build"], env={"PATH": path_with_decoy})
+
+    # 2. ENV{RUSTAUTO_CBINDGEN} file & directory overrides work.
+    bdir_env_file = tmp / "cb-env-file"
+    run(
+        [
+            "cmake",
+            "-S",
+            str(proj),
+            "-B",
+            str(bdir_env_file),
+            f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
+            f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+        ],
+        env={"PATH": path_with_decoy, "RUSTAUTO_CBINDGEN": str(alt_cbindgen)},
+    )
+    cache_env_file = (bdir_env_file / "CMakeCache.txt").read_text(encoding="utf-8")
+    assert f"RUSTAUTO_CBINDGEN:FILEPATH={alt_cbindgen.resolve()}" in cache_env_file
+
+    bdir_env_dir = tmp / "cb-env-dir"
+    run(
+        [
+            "cmake",
+            "-S",
+            str(proj),
+            "-B",
+            str(bdir_env_dir),
+            f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
+            f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+        ],
+        env={"PATH": path_with_decoy, "RUSTAUTO_CBINDGEN": str(alt_dir)},
+    )
+    cache_env_dir = (bdir_env_dir / "CMakeCache.txt").read_text(encoding="utf-8")
+    assert f"RUSTAUTO_CBINDGEN:FILEPATH={alt_cbindgen.resolve()}" in cache_env_dir
+
+    # 3. Invalid ENV{RUSTAUTO_CBINDGEN} fails closed at configure time.
+    bad_env = run(
+        [
+            "cmake",
+            "-S",
+            str(proj),
+            "-B",
+            str(tmp / "cb-env-bad"),
+            f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
+            f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+        ],
+        env={"PATH": path_with_decoy, "RUSTAUTO_CBINDGEN": "/nonexistent/cbindgen"},
+        check=False,
+    )
+    assert bad_env.returncode != 0 and "ENV{RUSTAUTO_CBINDGEN}" in bad_env.stderr
+
+
 def main(argv: list[str] | None = None) -> int:
-    num_tasks = 6
+    num_tasks = 7
     default_jobs = _default_jobs(num_tasks)
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -1461,6 +1567,11 @@ def main(argv: list[str] | None = None) -> int:
                 "test_workspace_package_and_cbindgen",
                 "workspace-package-cbindgen",
                 lambda sub: test_workspace_package_and_cbindgen(sub, triple),
+            ),
+            (
+                "test_cbindgen_bundled_precedence_and_overrides",
+                "cbindgen-bundled-precedence",
+                test_cbindgen_bundled_precedence_and_overrides,
             ),
         ]
 
