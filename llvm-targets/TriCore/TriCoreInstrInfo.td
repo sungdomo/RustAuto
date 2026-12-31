@@ -681,6 +681,30 @@ def JNZ16_d15 : InstTC16<(outs), (ins brtarget8:$disp),
   let isTerminator = 1;
   let hasSideEffects = 0;
 }
+
+def JZT16_d15 : InstTC16<(outs), (ins uimm4:$pos, brtarget4u:$disp),
+                         "jz.t d15, $pos, $disp", []> {
+  bits<4> pos;
+  bits<4> disp;
+  let Inst{7-0}   = 0x2E;
+  let Inst{11-8}  = disp;
+  let Inst{15-12} = pos;
+  let isBranch = 1;
+  let isTerminator = 1;
+  let hasSideEffects = 0;
+}
+
+def JNZT16_d15 : InstTC16<(outs), (ins uimm4:$pos, brtarget4u:$disp),
+                          "jnz.t d15, $pos, $disp", []> {
+  bits<4> pos;
+  bits<4> disp;
+  let Inst{7-0}   = 0xAE;
+  let Inst{11-8}  = disp;
+  let Inst{15-12} = pos;
+  let isBranch = 1;
+  let isTerminator = 1;
+  let hasSideEffects = 0;
+}
 } // Uses = [D15]
 
 let Defs = [D15], isAsCheapAsAMove = 1, isReMaterializable = 1,
@@ -1919,6 +1943,26 @@ def JLT32_ri  : InstTC_BRC<0xBF, 0, simm4, "jlt">;
 def JLTU32_ri : InstTC_BRC<0xBF, 1, uimm4, "jlt.u">;
 def JGE32_ri  : InstTC_BRC<0xFF, 0, simm4, "jge">;
 def JGEU32_ri : InstTC_BRC<0xFF, 1, uimm4, "jge.u">;
+
+class InstTC_BRN<bit op2, string mnemonic>
+    : InstTC32<(outs), (ins DataRegs:$rs1, uimm5:$pos, brtarget15:$disp),
+               !strconcat(mnemonic, " $rs1, $pos, $disp"), []> {
+  bits<4>  rs1;
+  bits<5>  pos;
+  bits<15> disp;
+  let Inst{6-0}   = 0x6F;
+  let Inst{7}     = pos{4};
+  let Inst{11-8}  = rs1;
+  let Inst{15-12} = pos{3-0};
+  let Inst{30-16} = disp;
+  let Inst{31}    = op2;
+  let isBranch = 1;
+  let isTerminator = 1;
+  let hasSideEffects = 0;
+}
+
+def JZT32  : InstTC_BRN<0, "jz.t">;
+def JNZT32 : InstTC_BRN<1, "jnz.t">;
 
 def LOOP32 : InstTC32<(outs), (ins AddrRegs:$ra, brtarget15:$disp),
                       "loop $ra, $disp", []> {
