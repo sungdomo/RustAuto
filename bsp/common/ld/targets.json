@@ -2,7 +2,7 @@
   "targets": [
     {
       "output": "bsp/tricore-tc3xx/aurix-tc3xx-illd.ld",
-      "template": "bsp/common/ld/tricore-illd.ld.in",
+      "template": "bsp/common/ld/tricore-flash.x.in",
       "header_comments": [
         "/* Infineon AURIX TC3xx (TC1.6.2) iLLD / TASKING-Compatible GNU Linker Script */",
         "/* Exports standard iLLD/TASKING multi-core symbols alongside RustAuto SDA & coverage. */"
@@ -40,17 +40,27 @@
       ],
       "vars": {
         "FLASH_REGION": "PFLASH0",
-        "BMHD_COMMENT": "/* Dedicated UCB Boot Mode Header regions (outside PFLASH0) */"
+        "CSA_SIZE": "8K",
+        "BMHD_COMMENT": "/* Dedicated UCB Boot Mode Header regions (outside PFLASH0) */",
+        "TRAPTAB_ADDR": " (0x80000100)",
+        "INTTAB_ADDR": " (0x80002000)",
+        "CSA0_SIZE_SYM": "__CSA0_SIZE",
+        "STACK0_SECTION": ".ustack",
+        "STACK0_SIZE_SYM": "__USTACK0_SIZE"
       },
       "flags": {
+        "is_illd": true,
+        "is_standard_flash": false,
         "has_hvtab": false,
         "has_traptab_comment": false
       },
-      "blocks": {}
+      "blocks": {
+        "middle_section_order": ["pspr", "prf_names", "zdata", "prf_data", "prf_rw", "sdata"]
+      }
     },
     {
       "output": "bsp/tricore-tc4xx/aurix-tc4dx-illd.ld",
-      "template": "bsp/common/ld/tricore-illd.ld.in",
+      "template": "bsp/common/ld/tricore-flash.x.in",
       "header_comments": [
         "/* Infineon AURIX TC4Dx (TC1.8) iLLD / TASKING-Compatible GNU Linker Script */",
         "/* Exports standard iLLD/TASKING multi-core symbols alongside RustAuto SDA & coverage. */"
@@ -88,13 +98,23 @@
       ],
       "vars": {
         "FLASH_REGION": "PFLASH0",
-        "BMHD_COMMENT": "/* Dedicated DMU UCB Boot Mode Header regions (outside PFLASH0) */"
+        "CSA_SIZE": "8K",
+        "BMHD_COMMENT": "/* Dedicated DMU UCB Boot Mode Header regions (outside PFLASH0) */",
+        "TRAPTAB_ADDR": " (0x80000100)",
+        "INTTAB_ADDR": " (0x80002000)",
+        "CSA0_SIZE_SYM": "__CSA0_SIZE",
+        "STACK0_SECTION": ".ustack",
+        "STACK0_SIZE_SYM": "__USTACK0_SIZE"
       },
       "flags": {
+        "is_illd": true,
+        "is_standard_flash": false,
         "has_hvtab": true,
         "has_traptab_comment": true
       },
-      "blocks": {}
+      "blocks": {
+        "middle_section_order": ["pspr", "prf_names", "zdata", "prf_data", "prf_rw", "sdata"]
+      }
     },
     {
       "output": "bsp/tricore-tc3xx/memory.x",
@@ -137,13 +157,21 @@
       "vars": {
         "FLASH_REGION": "PFLASH0",
         "CSA_SIZE": "8K",
-        "BMHD_COMMENT": "/* Dedicated UCB Boot Mode Header regions (outside PFLASH0) */"
+        "BMHD_COMMENT": "/* Dedicated UCB Boot Mode Header regions (outside PFLASH0) */",
+        "TRAPTAB_ADDR": "",
+        "INTTAB_ADDR": "",
+        "CSA0_SIZE_SYM": "__CSA_SIZE",
+        "STACK0_SECTION": ".stack",
+        "STACK0_SIZE_SYM": "__STACK_SIZE"
       },
       "flags": {
-        "has_hvtab": false
+        "is_illd": false,
+        "is_standard_flash": true,
+        "has_hvtab": false,
+        "has_traptab_comment": false
       },
       "blocks": {
-        "middle_section_order": ["pspr", "zdata", "sdata", "prf_ro", "prf_rw"]
+        "middle_section_order": ["pspr", "zdata", "sdata", "prf_names", "prf_data", "prf_rw"]
       }
     },
     {
@@ -192,13 +220,21 @@
       "vars": {
         "FLASH_REGION": "PFLASH00",
         "CSA_SIZE": "16K",
-        "BMHD_COMMENT": "/* Dedicated DMU UCB Boot Mode Header regions (outside PFLASH00) */"
+        "BMHD_COMMENT": "/* Dedicated DMU UCB Boot Mode Header regions (outside PFLASH00) */",
+        "TRAPTAB_ADDR": "",
+        "INTTAB_ADDR": "",
+        "CSA0_SIZE_SYM": "__CSA_SIZE",
+        "STACK0_SECTION": ".stack",
+        "STACK0_SIZE_SYM": "__STACK_SIZE"
       },
       "flags": {
-        "has_hvtab": true
+        "is_illd": false,
+        "is_standard_flash": true,
+        "has_hvtab": true,
+        "has_traptab_comment": false
       },
       "blocks": {
-        "middle_section_order": ["prf_ro", "zdata", "prf_rw", "pspr", "sdata"]
+        "middle_section_order": ["prf_names", "prf_data", "zdata", "prf_rw", "pspr", "sdata"]
       }
     },
     {

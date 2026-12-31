@@ -1,16 +1,30 @@
 {{HEADER_COMMENTS}}
 
+{{@if is_standard_flash}}
 MEMORY
 {
 {{MEMORY_REGIONS}}
 }
 
+{{@endif}}
+{{@if is_illd}}
+OUTPUT_FORMAT("elf32-tricore")
+OUTPUT_ARCH(tricore)
+{{@endif}}
 ENTRY(_start)
 
+{{@if is_standard_flash}}
 PROVIDE(__CSA_SIZE   = {{CSA_SIZE}});  /* Must be a multiple of 64 bytes */
 PROVIDE(__STACK_SIZE = 16K);
 PROVIDE(__ISTACK0_SIZE = 4K);
 PROVIDE(__HEAP_SIZE  = 16K);
+{{@endif}}
+{{@if is_illd}}
+PROVIDE(__CSA0_SIZE    = {{CSA_SIZE}});  /* Must be a multiple of 64 bytes */
+PROVIDE(__USTACK0_SIZE = 16K);
+PROVIDE(__ISTACK0_SIZE = 4K);
+PROVIDE(__HEAP_SIZE    = 16K);
+{{@endif}}
 
 PROVIDE(__CSA1_SIZE    = 8K);
 PROVIDE(__CSA2_SIZE    = 8K);
@@ -30,6 +44,13 @@ PROVIDE(__ISTACK3_SIZE = 4K);
 PROVIDE(__ISTACK4_SIZE = 4K);
 PROVIDE(__ISTACK5_SIZE = 4K);
 
+{{@if is_illd}}
+MEMORY
+{
+{{MEMORY_REGIONS}}
+}
+
+{{@endif}}
 SECTIONS
 {
   {{BMHD_COMMENT}}
@@ -43,6 +64,7 @@ SECTIONS
     KEEP(*(.bmhd_0_copy))
   } > UCB_BMHD0_COPY
 
+{{@if is_standard_flash}}
   /* Reset entry at PFLASH origin (0x8000_0000) to match default BMHD STAD. */
   .text._start ORIGIN({{FLASH_REGION}}) : ALIGN(4)
   {
@@ -50,7 +72,11 @@ SECTIONS
     . = ALIGN(4);
   } > {{FLASH_REGION}}
 
-  .traptab_tc0 : ALIGN(256)
+{{@endif}}
+{{@if has_traptab_comment}}
+  /* Strictly monotonic {{FLASH_REGION}} placement: .traptab_tc0..5 before .inttab_tc0..5 */
+{{@endif}}
+  .traptab_tc0{{TRAPTAB_ADDR}} : ALIGN(256)
   {
     __TRAPTAB_CPU0 = .;
     KEEP(*(.traptab_tc0 .traptab_tc0.* .traptab))
@@ -87,7 +113,7 @@ SECTIONS
   PROVIDE(__TRAPTAB_CPU4 = (SIZEOF(.traptab_tc4) > 0) ? ADDR(.traptab_tc4) : __TRAPTAB_CPU0);
   PROVIDE(__TRAPTAB_CPU5 = (SIZEOF(.traptab_tc5) > 0) ? ADDR(.traptab_tc5) : __TRAPTAB_CPU0);
 
-  .inttab_tc0 : ALIGN(8192)
+  .inttab_tc0{{INTTAB_ADDR}} : ALIGN(8192)
   {
     __INTTAB_CPU0 = .;
     KEEP(*(.inttab_tc0 .inttab_tc0.* .inttab))
@@ -165,6 +191,9 @@ SECTIONS
 
   .text : ALIGN(4)
   {
+{{@if is_illd}}
+    KEEP(*(.text._start))
+{{@endif}}
     *(.text .text.*)
     . = ALIGN(4);
   } > {{FLASH_REGION}}
@@ -178,6 +207,10 @@ SECTIONS
   .sdata2 : ALIGN(4)
   {
     _SMALL_DATA2_ = .;
+{{@if is_illd}}
+    __A1_MEM = .;
+    _A1_DATA_ = .;
+{{@endif}}
     *(.sdata2 .sdata2.* .srodata .srodata.* .zrodata .zrodata.*)
     . = ALIGN(4);
   } > {{FLASH_REGION}}
@@ -185,16 +218,28 @@ SECTIONS
   .init_array : ALIGN(4)
   {
     PROVIDE_HIDDEN(__init_array_start = .);
+{{@if is_standard_flash}}
     KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))
     KEEP(*(.init_array .ctors))
+{{@endif}}
+{{@if is_illd}}
+    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+    KEEP(*(.init_array))
+{{@endif}}
     PROVIDE_HIDDEN(__init_array_end = .);
   } > {{FLASH_REGION}}
 
   .fini_array : ALIGN(4)
   {
     PROVIDE_HIDDEN(__fini_array_start = .);
+{{@if is_standard_flash}}
     KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))
     KEEP(*(.fini_array .dtors))
+{{@endif}}
+{{@if is_illd}}
+    KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
+    KEEP(*(.fini_array))
+{{@endif}}
     PROVIDE_HIDDEN(__fini_array_end = .);
   } > {{FLASH_REGION}}
 
@@ -218,13 +263,25 @@ SECTIONS
     PROVIDE_HIDDEN(__eh_frame_end = .);
   } > {{FLASH_REGION}}
 
+{{@if is_standard_flash}}
   /* Linker-generated startup clear & copy tables (iLLD/TASKING tuple layout) */
+{{@endif}}
+{{@if is_illd}}
+  /* TASKING/iLLD startup clear & copy tables */
+{{@endif}}
   .clear_sec : ALIGN(4)
   {
     __clear_table = .;
+{{@if is_standard_flash}}
     LONG(0 + ADDR(.bss));   LONG(SIZEOF(.bss));
     LONG(0 + ADDR(.sbss));  LONG(SIZEOF(.sbss));
     LONG(0 + ADDR(.sbss3)); LONG(SIZEOF(.sbss3));
+{{@endif}}
+{{@if is_illd}}
+    LONG(0 + ADDR(.bss));             LONG(SIZEOF(.bss));
+    LONG(0 + ADDR(.sbss));            LONG(SIZEOF(.sbss));
+    LONG(0 + ADDR(.sbss3));           LONG(SIZEOF(.sbss3));
+{{@endif}}
     LONG(0 + ADDR(.sbss4));           LONG(SIZEOF(.sbss4));
     LONG(0 + ADDR(.zbss));            LONG(SIZEOF(.zbss));
     LONG(0 + ADDR(__llvm_prf_cnts));  LONG(SIZEOF(__llvm_prf_cnts));
@@ -235,12 +292,23 @@ SECTIONS
   .copy_sec : ALIGN(4)
   {
     __copy_table = .;
+{{@if is_standard_flash}}
     LONG(LOADADDR(.pspr_code)); LONG(0 + ADDR(.pspr_code)); LONG(SIZEOF(.pspr_code));
     LONG(LOADADDR(.data));      LONG(0 + ADDR(.data));      LONG(SIZEOF(.data));
     LONG(LOADADDR(.sdata));     LONG(0 + ADDR(.sdata));     LONG(SIZEOF(.sdata));
     LONG(LOADADDR(.sdata3));    LONG(0 + ADDR(.sdata3));    LONG(SIZEOF(.sdata3));
     LONG(LOADADDR(.sdata4));    LONG(0 + ADDR(.sdata4));    LONG(SIZEOF(.sdata4));
     LONG(LOADADDR(.zdata));     LONG(0 + ADDR(.zdata));     LONG(SIZEOF(.zdata));
+{{@endif}}
+{{@if is_illd}}
+    LONG(LOADADDR(.pspr_code));       LONG(0 + ADDR(.pspr_code));       LONG(SIZEOF(.pspr_code));
+    LONG(LOADADDR(.data));            LONG(0 + ADDR(.data));            LONG(SIZEOF(.data));
+    LONG(LOADADDR(.sdata));           LONG(0 + ADDR(.sdata));           LONG(SIZEOF(.sdata));
+    LONG(LOADADDR(.sdata3));          LONG(0 + ADDR(.sdata3));          LONG(SIZEOF(.sdata3));
+    LONG(LOADADDR(.sdata4));          LONG(0 + ADDR(.sdata4));          LONG(SIZEOF(.sdata4));
+    LONG(LOADADDR(.zdata));           LONG(0 + ADDR(.zdata));           LONG(SIZEOF(.zdata));
+    LONG(LOADADDR(__llvm_prf_data));  LONG(0 + ADDR(__llvm_prf_data));  LONG(SIZEOF(__llvm_prf_data));
+{{@endif}}
     LONG(-1); LONG(-1); LONG(-1);
   } > {{FLASH_REGION}}
 
@@ -269,11 +337,17 @@ SECTIONS
   } > DSPR0
 {{@endblock}}
 {{@block sdata}}
+{{@if is_standard_flash}}
   /* Paired Small Data Area sections in DSPR0 (contiguous per base register) */
+{{@endif}}
   .sdata : ALIGN(4)
   {
     __SDATA_BEGIN = .;
     _SMALL_DATA_ = .;
+{{@if is_illd}}
+    __A0_MEM = .;
+    _A0_DATA_ = .;
+{{@endif}}
     *(.sdata .sdata.*)
     . = ALIGN(4);
     __SDATA_END = .;
@@ -291,6 +365,10 @@ SECTIONS
   {
     __SDATA3_BEGIN = .;
     _SMALL_DATA3_ = .;
+{{@if is_illd}}
+    __A8_MEM = .;
+    _A8_DATA_ = .;
+{{@endif}}
     *(.sdata3 .sdata3.* .a8data .a8data.*)
     . = ALIGN(4);
     __SDATA3_END = .;
@@ -308,6 +386,10 @@ SECTIONS
   {
     __SDATA4_BEGIN = .;
     _SMALL_DATA4_ = .;
+{{@if is_illd}}
+    __A9_MEM = .;
+    _A9_DATA_ = .;
+{{@endif}}
     *(.sdata4 .sdata4.* .a9data .a9data.*)
     . = ALIGN(4);
     __SDATA4_END = .;
@@ -321,26 +403,38 @@ SECTIONS
     __SBSS4_END = .;
   } > DSPR0
 {{@endblock}}
-{{@block prf_ro}}
+{{@block prf_names}}
   __llvm_prf_names : ALIGN(8)
   {
     PROVIDE(__start___llvm_prf_names = .);
     KEEP(*(__llvm_prf_names))
     PROVIDE(__stop___llvm_prf_names = .);
   } > {{FLASH_REGION}}
-
+{{@endblock}}
+{{@block prf_data}}
   __llvm_prf_data : ALIGN(8)
   {
     PROVIDE(__start___llvm_prf_data = .);
     KEEP(*(__llvm_prf_data))
+{{@if is_illd}}
+    . = ALIGN(4);
+{{@endif}}
     PROVIDE(__stop___llvm_prf_data = .);
+{{@if is_standard_flash}}
   } > {{FLASH_REGION}}
+{{@endif}}
+{{@if is_illd}}
+  } > DSPR0 AT > {{FLASH_REGION}}
+{{@endif}}
 {{@endblock}}
 {{@block prf_rw}}
   __llvm_prf_cnts (NOLOAD) : ALIGN(8)
   {
     PROVIDE(__start___llvm_prf_cnts = .);
     KEEP(*(__llvm_prf_cnts))
+{{@if is_illd}}
+    . = ALIGN(4);
+{{@endif}}
     PROVIDE(__stop___llvm_prf_cnts = .);
   } > DSPR0
 
@@ -348,6 +442,9 @@ SECTIONS
   {
     PROVIDE(__start___llvm_prf_bits = .);
     KEEP(*(__llvm_prf_bits))
+{{@if is_illd}}
+    . = ALIGN(4);
+{{@endif}}
     PROVIDE(__stop___llvm_prf_bits = .);
   } > DSPR0
 {{@endblock}}
@@ -379,12 +476,17 @@ SECTIONS
     __NOINIT_END = .;
   } > DSPR0
 
+{{@if is_standard_flash}}
   /* Core 0 Hardware Context Save Area (CSA), Heap, Interrupt Stack, and User Stack */
+{{@endif}}
   .csa (NOLOAD) : ALIGN(64)
   {
+{{@if is_illd}}
+    __CSA0 = .;
+{{@endif}}
     __CSA0_BEGIN = .;
     __CSA_BEGIN = .;
-    . += __CSA_SIZE;
+    . += {{CSA0_SIZE_SYM}};
     . = ALIGN(64);
     __CSA0_END = .;
     __CSA_END = .;
@@ -406,11 +508,11 @@ SECTIONS
     __ISTACK0 = .;
   } > DSPR0
 
-  .stack (NOLOAD) : ALIGN(8)
+  {{STACK0_SECTION}} (NOLOAD) : ALIGN(8)
   {
     __USTACK0_END = .;
     __STACK_END = .;
-    . += __STACK_SIZE;
+    . += {{STACK0_SIZE_SYM}};
     . = ALIGN(8);
     __USTACK0 = .;
     __STACK_BEGIN = .;
@@ -419,6 +521,9 @@ SECTIONS
   /* Secondary Cores (CPU1..CPU5) per-core CSA, Interrupt Stack, and User Stack */
   .csa_tc1 (NOLOAD) : ALIGN(64)
   {
+{{@if is_illd}}
+    __CSA1 = .;
+{{@endif}}
     __CSA1_BEGIN = .;
     . += __CSA1_SIZE;
     . = ALIGN(64);
@@ -443,6 +548,9 @@ SECTIONS
 
   .csa_tc2 (NOLOAD) : ALIGN(64)
   {
+{{@if is_illd}}
+    __CSA2 = .;
+{{@endif}}
     __CSA2_BEGIN = .;
     . += __CSA2_SIZE;
     . = ALIGN(64);
@@ -467,6 +575,9 @@ SECTIONS
 
   .csa_tc3 (NOLOAD) : ALIGN(64)
   {
+{{@if is_illd}}
+    __CSA3 = .;
+{{@endif}}
     __CSA3_BEGIN = .;
     . += __CSA3_SIZE;
     . = ALIGN(64);
@@ -491,6 +602,9 @@ SECTIONS
 
   .csa_tc4 (NOLOAD) : ALIGN(64)
   {
+{{@if is_illd}}
+    __CSA4 = .;
+{{@endif}}
     __CSA4_BEGIN = .;
     . += __CSA4_SIZE;
     . = ALIGN(64);
@@ -515,6 +629,9 @@ SECTIONS
 
   .csa_tc5 (NOLOAD) : ALIGN(64)
   {
+{{@if is_illd}}
+    __CSA5 = .;
+{{@endif}}
     __CSA5_BEGIN = .;
     . += __CSA5_SIZE;
     . = ALIGN(64);
