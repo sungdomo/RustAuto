@@ -120,6 +120,11 @@ def verify_traceability(
                     errors.append(
                         f"{rid}: qkit_gate '{qg}' has non-PASS status '{tqr_gate_map[qg]}'"
                     )
+            for oqg in req.get("optional_qkit_gates", []):
+                if oqg in tqr_gate_map and tqr_gate_map[oqg] != "PASS":
+                    errors.append(
+                        f"{rid}: optional_qkit_gate '{oqg}' has non-PASS status '{tqr_gate_map[oqg]}'"
+                    )
 
     missing_in_json = sorted(md_set - seen_reqs)
     extra_in_json = sorted(seen_reqs - md_set)

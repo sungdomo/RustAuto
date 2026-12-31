@@ -35,7 +35,7 @@ from elf32_util import (  # noqa: E402
     find_symbol,
     read_elf32_section_headers,
 )
-from qemu_util import run_qemu_tricore  # noqa: E402
+from qemu_util import find_qemu_rh850, run_qemu_rh850, run_qemu_tricore  # noqa: E402
 
 _default_jobs = cli_util.default_jobs
 _positive_int = cli_util.positive_int
@@ -80,6 +80,246 @@ pub extern "C" fn check_bounds(x: i32, lo: i32, hi: i32) -> bool {
     x >= lo && x <= hi
 }
 """
+
+CANONICAL_C11_SRC = """unsigned int safety_compute_c(unsigned int a, unsigned int b, _Bool mode) {
+    unsigned int base = a + b;
+    if (mode) {
+        return base ^ 0xA5A55A5Au;
+    }
+    return base * 3u;
+}
+
+_Bool check_bounds_c(int x, int lo, int hi) {
+    return (x >= lo) && (x <= hi);
+}
+"""
+
+CANONICAL_CXX17_SRC = """namespace qkit {
+
+constexpr unsigned int kMask = 0xA5A55A5Au;
+
+inline unsigned int mix(unsigned int a, unsigned int b, bool mode) noexcept {
+    const unsigned int base = a + b;
+    return mode ? (base ^ kMask) : (base * 3u);
+}
+
+}  // namespace qkit
+
+extern "C" unsigned int safety_compute_cxx(unsigned int a, unsigned int b, bool mode) {
+    return qkit::mix(a, b, mode);
+}
+
+extern "C" bool check_bounds_cxx(int x, int lo, int hi) {
+    return (x >= lo) && (x <= hi);
+}
+"""
+
+# Mapping from RustAuto target triples (and Clang target triples) to the
+# active standalone C11/C++17 multilib profile (see qualification/QUALIFICATION_REPORT.md).
+_CLANG_MULTILIB_PROFILES: dict[str, tuple[str, str, str, str | None]] = {
+    "tricore-tc162-unknown-none-eabi": (
+        "tricore/tc162",
+        "tricore-unknown-none-eabi",
+        "tc37x",
+        None,
+    ),
+    "tricore-tc18-unknown-none-eabi": (
+        "tricore/tc18",
+        "tricore-unknown-none-eabi",
+        "tc49x",
+        None,
+    ),
+    "tricore-unknown-none-eabi": (
+        "tricore/tc162",
+        "tricore-unknown-none-eabi",
+        "tc37x",
+        None,
+    ),
+    "tricore": (
+        "tricore/tc162",
+        "tricore-unknown-none-eabi",
+        "tc37x",
+        None,
+    ),
+    "rh850-g3m-unknown-none-eabi": (
+        "rh850/g3m",
+        "rh850-unknown-none-eabi",
+        "rh850g3m",
+        None,
+    ),
+    "rh850-g4mh-unknown-none-eabi": (
+        "rh850/g4mh",
+        "rh850-unknown-none-eabi",
+        "rh850g4mh",
+        None,
+    ),
+    "rh850-g3m-unknown-none-ccrh": (
+        "rh850/g3m-ccrh",
+        "rh850-unknown-none-ccrh",
+        "rh850g3m",
+        "ccrh",
+    ),
+    "rh850-g4mh-unknown-none-ccrh": (
+        "rh850/g4mh-ccrh",
+        "rh850-unknown-none-ccrh",
+        "rh850g4mh",
+        "ccrh",
+    ),
+    "rh850-unknown-none-eabi": (
+        "rh850/g4mh",
+        "rh850-unknown-none-eabi",
+        "rh850g4mh",
+        None,
+    ),
+    "rh850-unknown-none-ccrh": (
+        "rh850/g4mh-ccrh",
+        "rh850-unknown-none-ccrh",
+        "rh850g4mh",
+        "ccrh",
+    ),
+    "rh850": (
+        "rh850/g4mh",
+        "rh850-unknown-none-eabi",
+        "rh850g4mh",
+        None,
+    ),
+}
+
+_QUALIFIED_RUSTC_TARGETS = frozenset(
+    {
+        "tricore-tc162-unknown-none-eabi",
+        "tricore-tc18-unknown-none-eabi",
+        "rh850-g3m-unknown-none-eabi",
+        "rh850-g4mh-unknown-none-eabi",
+        "rh850-g3m-unknown-none-ccrh",
+        "rh850-g4mh-unknown-none-ccrh",
+    }
+)
+_QUALIFIED_CLANG_TARGETS = frozenset(_CLANG_MULTILIB_PROFILES.keys())
+_ALLOWED_OPT_LEVELS = frozenset({"0", "2", "z"})
+_ALLOWED_CLANG_OPT_FLAGS = frozenset({"-O0", "-O2", "-Oz"})
+
+
+def _is_rh850_target(target: str) -> bool:
+    return target == "rh850" or target.startswith("rh850-")
+
+
+def _resolve_clang_multilib(target: str) -> tuple[str, str, str, str | None] | None:
+    if target in _CLANG_MULTILIB_PROFILES:
+        return _CLANG_MULTILIB_PROFILES[target]
+    if target.startswith("tricore-tc162-"):
+        return _CLANG_MULTILIB_PROFILES["tricore-tc162-unknown-none-eabi"]
+    if target.startswith("tricore-tc18-"):
+        return _CLANG_MULTILIB_PROFILES["tricore-tc18-unknown-none-eabi"]
+    if target.startswith("rh850-g3m-"):
+        return (
+            _CLANG_MULTILIB_PROFILES["rh850-g3m-unknown-none-ccrh"]
+            if target.endswith("-ccrh")
+            else _CLANG_MULTILIB_PROFILES["rh850-g3m-unknown-none-eabi"]
+        )
+    if target.startswith("rh850-g4mh-"):
+        return (
+            _CLANG_MULTILIB_PROFILES["rh850-g4mh-unknown-none-ccrh"]
+            if target.endswith("-ccrh")
+            else _CLANG_MULTILIB_PROFILES["rh850-g4mh-unknown-none-eabi"]
+        )
+    return None
+
+
+def _is_qualified_manifest_target(compiler_kind: str, target: str) -> bool:
+    if "-rustauto-" in target:
+        return False
+    if compiler_kind == "rustc":
+        return target in _QUALIFIED_RUSTC_TARGETS
+    return target in _QUALIFIED_CLANG_TARGETS
+
+
+def _validate_manifest_opt_outs(target: str, active_opt_outs: list[str]) -> str | None:
+    allowed = {"RUSTAUTO_ACK_HOST_ONLY_TARGET=1"} if _is_rh850_target(target) else set()
+    disallowed = sorted(o for o in active_opt_outs if o not in allowed)
+    if disallowed:
+        return f"unapproved active_opt_outs outside qualified envelope: {', '.join(disallowed)}"
+    return None
+
+
+_ALLOWED_RUSTC_FLAGS = frozenset(
+    {
+        "-C panic=abort",
+        "-C opt-level=0",
+        "-C opt-level=2",
+        "-C opt-level=z",
+        "-C overflow-checks=yes",
+        "-C debuginfo=enabled",
+        "-Z emit-stack-sizes",
+        "-Z stack-protector=basic",
+        "-Z stack-protector=strong",
+        "-Z stack-protector=all",
+    }
+)
+_ALLOWED_CLANG_FLAGS = frozenset(
+    {
+        "-O0",
+        "-O2",
+        "-Oz",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fstack-size-section",
+        "-fstack-protector",
+        "-fstack-protector-strong",
+        "-fstack-protector-all",
+        "-g",
+    }
+)
+
+
+def _is_valid_prefix_map(flag: str, prefix: str) -> bool:
+    if not flag.startswith(prefix):
+        return False
+    mapping = flag[len(prefix) :]
+    if "=" not in mapping:
+        return False
+    src, dst = mapping.split("=", 1)
+    return bool(src) and bool(dst)
+
+
+def _validate_manifest_flags(compiler_kind: str, validated_flags: list[str]) -> str | None:
+    if compiler_kind == "rustc":
+        for flag in validated_flags:
+            if flag.startswith("@"):
+                return f"disallowed response-file flag in manifest: {flag}"
+            if flag in _ALLOWED_RUSTC_FLAGS:
+                continue
+            if _is_valid_prefix_map(flag, "--remap-path-prefix="):
+                continue
+            if any(c.isspace() for c in flag) and flag.startswith("-C opt-level="):
+                return f"disallowed optimization level in manifest: {flag}"
+            return f"disallowed or forbidden flag in manifest: {flag}"
+    else:
+        for flag in validated_flags:
+            if flag.startswith("@"):
+                return f"disallowed response-file flag in manifest: {flag}"
+            if flag in _ALLOWED_CLANG_FLAGS:
+                continue
+            if _is_valid_prefix_map(flag, "-ffile-prefix-map="):
+                continue
+            if flag == "-O" or flag.startswith("-O"):
+                return f"disallowed optimization level in manifest: {flag}"
+            return f"disallowed or forbidden flag in manifest: {flag}"
+    return None
+
+
+def _expand_validated_flag(flag: str, *, for_compile: bool = False, work_dir: Path | None = None) -> list[str]:
+    if flag == "-C debuginfo=enabled":
+        return ["-C", "debuginfo=2"]
+    if flag.startswith("-C ") or flag.startswith("-Z "):
+        parts = flag.split(" ", 1)
+        return [parts[0], parts[1].strip()]
+    if for_compile and work_dir is not None:
+        if flag.startswith("--remap-path-prefix="):
+            return [f"--remap-path-prefix={work_dir}=/src"]
+        if flag.startswith("-ffile-prefix-map="):
+            return [f"-ffile-prefix-map={work_dir}=/src"]
+    return [flag]
 
 
 @contextlib.contextmanager
@@ -603,6 +843,879 @@ def _gate_repro_compile(
     }
 
 
+def _gate_safety_check_clang(
+    prefix: Path,
+    target: str,
+    *,
+    jobs: int = 1,
+    sem: threading.Semaphore | None = None,
+) -> dict:
+    gate_id = "QKIT-SAFETY-CHECK-CLANG"
+    gate_name = "rustauto-safety-check Clang/Clang++ enforcement and audit manifest"
+    sc_bin = prefix / "bin" / "rustauto-safety-check"
+    if not sc_bin.is_file() or not os.access(sc_bin, os.X_OK):
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"missing executable: {sc_bin}",
+        }
+    clang_bin = prefix / "bin" / "clang"
+    if not clang_bin.is_file() or not os.access(clang_bin, os.X_OK):
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"missing executable: {clang_bin}",
+        }
+    profile = _resolve_clang_multilib(target)
+    if profile is None:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"unsupported Clang target profile for --target={target}",
+        }
+    _multilib_dir, clang_triple, _cpu, _abi = profile
+
+    with tempfile.TemporaryDirectory(prefix="rustauto-qkit-sc-clang-") as td:
+        tmp = Path(td)
+        probe_c = tmp / "probe.c"
+        probe_cxx = tmp / "probe.cpp"
+        probe_c.write_text(CANONICAL_C11_SRC, encoding="utf-8")
+        probe_cxx.write_text(CANONICAL_CXX17_SRC, encoding="utf-8")
+        c_manifest = tmp / "clang-c-audit.json"
+        cxx_manifest = tmp / "clang-cxx-audit.json"
+
+        mock_clang = tmp / "clang"
+        mock_clangxx = tmp / "clang++"
+        wrapper_src = f"#!{sys.executable}\nimport sys\nsys.exit(0)\n"
+        _write_exec(mock_clang, wrapper_src)
+        _write_exec(mock_clangxx, wrapper_src)
+
+        base_env: dict[str, str] = {
+            "RUSTAUTO_SAFETY_PROFILE": "release",
+            "RUSTAUTO_AUDIT_CACHE": "0",
+        }
+        if _is_rh850_target(target) or _is_rh850_target(clang_triple):
+            base_env["RUSTAUTO_ACK_HOST_ONLY_TARGET"] = "1"
+
+        pos_c_env = _clean_safety_env({**base_env, "RUSTAUTO_AUDIT_MANIFEST": str(c_manifest)})
+        pos_cxx_env = _clean_safety_env(
+            {**base_env, "RUSTAUTO_AUDIT_MANIFEST": str(cxx_manifest)}
+        )
+        neg_env = _clean_safety_env(base_env)
+
+        pos_c_cmd = [
+            str(sc_bin),
+            str(mock_clang),
+            f"--target={clang_triple}",
+            "-std=c11",
+            "-O2",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/src=/src",
+            "-c",
+            str(probe_c),
+        ]
+        pos_cxx_cmd = [
+            str(sc_bin),
+            str(mock_clangxx),
+            f"--target={clang_triple}",
+            "-std=c++17",
+            "-O2",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/src=/src",
+            "-c",
+            str(probe_cxx),
+        ]
+        neg_exc_cmd = [
+            str(sc_bin),
+            str(mock_clangxx),
+            f"--target={clang_triple}",
+            "-std=c++17",
+            "-O2",
+            "-fexceptions",
+            "-fno-rtti",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/src=/src",
+            "-c",
+            str(probe_cxx),
+        ]
+        neg_rtti_cmd = [
+            str(sc_bin),
+            str(mock_clangxx),
+            f"--target={clang_triple}",
+            "-std=c++17",
+            "-O2",
+            "-fno-exceptions",
+            "-frtti",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/src=/src",
+            "-c",
+            str(probe_cxx),
+        ]
+        neg_opt_cmd = [
+            str(sc_bin),
+            str(mock_clang),
+            f"--target={clang_triple}",
+            "-std=c11",
+            "-O3",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/src=/src",
+            "-c",
+            str(probe_c),
+        ]
+        neg_stack_cmd = [
+            str(sc_bin),
+            str(mock_clang),
+            f"--target={clang_triple}",
+            "-std=c11",
+            "-O2",
+            "-ffile-prefix-map=/src=/src",
+            "-c",
+            str(probe_c),
+        ]
+
+        def _fail(detail: str) -> dict:
+            return {
+                "id": gate_id,
+                "name": gate_name,
+                "status": "FAIL",
+                "detail": detail,
+            }
+
+        def _check_positive(
+            label: str, proc: subprocess.CompletedProcess[str], manifest_file: Path
+        ) -> dict | None:
+            if proc.returncode != 0 or not manifest_file.is_file():
+                return _fail(
+                    f"positive {label} check failed (exit={proc.returncode}, "
+                    f"manifest_exists={manifest_file.is_file()}): {proc.stderr.strip()[:160]}"
+                )
+            try:
+                json.loads(manifest_file.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                return _fail(f"invalid {label} audit manifest JSON: {exc}")
+            return None
+
+        def _check_negative(
+            label: str, proc: subprocess.CompletedProcess[str], tokens: tuple[str, ...]
+        ) -> dict | None:
+            if proc.returncode == 0:
+                return _fail(f"negative check failed: {label} was accepted")
+            stderr_lower = proc.stderr.lower()
+            if not any(tok.lower() in stderr_lower for tok in tokens):
+                return _fail(
+                    f"negative check failed: {label} rejection diagnostic did not mention "
+                    f"{tokens[0]!r}: {proc.stderr.strip()[:160]}"
+                )
+            return None
+
+        checks = [
+            ("pos_c", pos_c_cmd, pos_c_env),
+            ("pos_cxx", pos_cxx_cmd, pos_cxx_env),
+            ("neg_exc", neg_exc_cmd, neg_env),
+            ("neg_rtti", neg_rtti_cmd, neg_env),
+            ("neg_opt", neg_opt_cmd, neg_env),
+            ("neg_stack", neg_stack_cmd, neg_env),
+        ]
+        results: dict[str, subprocess.CompletedProcess[str]] = {}
+        if jobs == 1:
+            for key, cmd, env in checks:
+                results[key] = _run(cmd, env=env, sem=sem)
+        else:
+            with ThreadPoolExecutor(max_workers=min(jobs, len(checks))) as pool:
+                futs = {
+                    key: pool.submit(_run, cmd, env=env, sem=sem)
+                    for key, cmd, env in checks
+                }
+                for key, fut in futs.items():
+                    results[key] = fut.result()
+
+        for err in (
+            _check_positive("clang", results["pos_c"], c_manifest),
+            _check_positive("clang++", results["pos_cxx"], cxx_manifest),
+            _check_negative("-fexceptions", results["neg_exc"], ("-fno-exceptions", "exceptions")),
+            _check_negative("-frtti", results["neg_rtti"], ("-fno-rtti", "rtti")),
+            _check_negative("-O3", results["neg_opt"], ("-O3", "optimization")),
+            _check_negative(
+                "missing -fstack-size-section",
+                results["neg_stack"],
+                ("stack-size-section",),
+            ),
+        ):
+            if err is not None:
+                return err
+
+    return {
+        "id": gate_id,
+        "name": gate_name,
+        "status": "PASS",
+        "detail": (
+            "clang/clang++ manifests verified; -fexceptions, -frtti, -O3, and "
+            "missing -fstack-size-section rejected"
+        ),
+    }
+
+
+def _gate_repro_compile_clang(
+    prefix: Path,
+    target: str,
+    opt_levels: list[str],
+    *,
+    jobs: int = 1,
+    sem: threading.Semaphore | None = None,
+) -> dict:
+    gate_id = "QKIT-REPRO-COMPILE-CLANG"
+    gate_name = "Reproducible Clang C11/C++17 multi-opt compile, .stack_sizes, and syntax reject"
+    clang_bin = prefix / "bin" / "clang"
+    clangxx_bin = prefix / "bin" / "clang++"
+    if not clang_bin.is_file() or not os.access(clang_bin, os.X_OK):
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"missing executable: {clang_bin}",
+        }
+    if not clangxx_bin.is_file() or not os.access(clangxx_bin, os.X_OK):
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"missing executable: {clangxx_bin}",
+        }
+    profile = _resolve_clang_multilib(target)
+    if profile is None:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"unsupported Clang multilib profile for --target={target}",
+        }
+    multilib_dir, clang_triple, cpu, abi = profile
+
+    def _fail(detail: str) -> dict:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": detail,
+            "multilib_profile": multilib_dir,
+        }
+
+    digests: dict[str, str] = {}
+    with tempfile.TemporaryDirectory(prefix="rustauto-qkit-clang-") as td:
+        base = Path(td)
+
+        def _compile_probe(lang: str, opt: str, run_idx: str) -> tuple[str | None, dict | None]:
+            work = base / f"{lang}_O{opt}_{run_idx}"
+            work.mkdir(parents=True)
+            is_cxx = lang == "cxx17"
+            ext = ".cpp" if is_cxx else ".c"
+            src = work / f"qkit_sample{ext}"
+            out = work / "qkit_sample.o"
+            src.write_text(
+                CANONICAL_CXX17_SRC if is_cxx else CANONICAL_C11_SRC,
+                encoding="utf-8",
+            )
+            cmd = [
+                str(clangxx_bin if is_cxx else clang_bin),
+                f"--target={clang_triple}",
+                f"-mcpu={cpu}",
+            ]
+            if abi is not None:
+                cmd.append(f"-mabi={abi}")
+            cmd.extend(
+                [
+                    "-std=c++17" if is_cxx else "-std=c11",
+                    f"-O{opt}",
+                    "-ffreestanding",
+                ]
+            )
+            if is_cxx:
+                cmd.extend(["-fno-exceptions", "-fno-rtti"])
+            cmd.extend(
+                [
+                    "-fstack-size-section",
+                    f"-ffile-prefix-map={work}=/src",
+                    "-c",
+                    str(src),
+                    "-o",
+                    str(out),
+                ]
+            )
+            proc = _run(cmd, cwd=work, sem=sem)
+            if proc.returncode != 0 or not out.is_file():
+                return None, _fail(
+                    f"{lang} -O{opt} ({run_idx}) failed (exit={proc.returncode}): "
+                    f"{proc.stderr.strip()[:160]}"
+                )
+            sections = read_elf32_section_headers(out)
+            if not any(s.name == ".stack_sizes" for s in sections):
+                return None, _fail(
+                    f"{lang} -O{opt} ({run_idx}) output missing .stack_sizes section"
+                )
+            return _sha256_file(out, sem=sem), None
+
+        def _compile_bad(lang: str) -> dict | None:
+            is_cxx = lang == "cxx17"
+            bad_src = base / ("bad.cpp" if is_cxx else "bad.c")
+            bad_out = base / ("bad_cxx.o" if is_cxx else "bad_c.o")
+            bad_src.write_text(
+                "namespace broken { int f( { }\n"
+                if is_cxx
+                else "unsigned int broken( {\n",
+                encoding="utf-8",
+            )
+            cmd = [
+                str(clangxx_bin if is_cxx else clang_bin),
+                f"--target={clang_triple}",
+                f"-mcpu={cpu}",
+            ]
+            if abi is not None:
+                cmd.append(f"-mabi={abi}")
+            cmd.extend(
+                [
+                    "-std=c++17" if is_cxx else "-std=c11",
+                    "-O2",
+                    "-ffreestanding",
+                    "-c",
+                    str(bad_src),
+                    "-o",
+                    str(bad_out),
+                ]
+            )
+            proc = _run(cmd, sem=sem)
+            if proc.returncode == 0 or bad_out.exists():
+                return _fail(f"malformed {lang} source was not rejected cleanly")
+            return None
+
+        pairs = [(lang, opt) for opt in opt_levels for lang in ("c11", "cxx17")]
+        if jobs == 1:
+            for lang, opt in pairs:
+                hash_a, err_a = _compile_probe(lang, opt, "run_a")
+                if err_a is not None:
+                    return err_a
+                hash_b, err_b = _compile_probe(lang, opt, "run_b")
+                if err_b is not None:
+                    return err_b
+                assert hash_a is not None and hash_b is not None
+                if hash_a != hash_b:
+                    return _fail(
+                        f"{lang} -O{opt} non-reproducible output ({hash_a} != {hash_b})"
+                    )
+                digests[f"{lang}_O{opt}"] = hash_a
+            for lang in ("c11", "cxx17"):
+                bad_err = _compile_bad(lang)
+                if bad_err is not None:
+                    return bad_err
+        else:
+            total_tasks = 2 * len(pairs) + 2
+            with ThreadPoolExecutor(max_workers=min(jobs, total_tasks)) as pool:
+                pair_futs = [
+                    (
+                        lang,
+                        opt,
+                        pool.submit(_compile_probe, lang, opt, "run_a"),
+                        pool.submit(_compile_probe, lang, opt, "run_b"),
+                    )
+                    for lang, opt in pairs
+                ]
+                bad_c_fut = pool.submit(_compile_bad, "c11")
+                bad_cxx_fut = pool.submit(_compile_bad, "cxx17")
+                pair_results = [
+                    (lang, opt, fa.result(), fb.result())
+                    for lang, opt, fa, fb in pair_futs
+                ]
+                bad_c_err = bad_c_fut.result()
+                bad_cxx_err = bad_cxx_fut.result()
+
+            for lang, opt, (hash_a, err_a), (hash_b, err_b) in pair_results:
+                if err_a is not None:
+                    return err_a
+                if err_b is not None:
+                    return err_b
+                assert hash_a is not None and hash_b is not None
+                if hash_a != hash_b:
+                    return _fail(
+                        f"{lang} -O{opt} non-reproducible output ({hash_a} != {hash_b})"
+                    )
+                digests[f"{lang}_O{opt}"] = hash_a
+            if bad_c_err is not None:
+                return bad_c_err
+            if bad_cxx_err is not None:
+                return bad_cxx_err
+
+    return {
+        "id": gate_id,
+        "name": gate_name,
+        "status": "PASS",
+        "detail": (
+            f"profile={multilib_dir}; "
+            + ", ".join(f"{k}={v[:12]}" for k, v in digests.items())
+        ),
+        "multilib_profile": multilib_dir,
+        "artifact_sha256": digests,
+    }
+
+
+def _collect_manifest_paths(
+    manifest_files: list[Path],
+    manifest_dirs: list[Path],
+) -> tuple[list[Path], list[str]]:
+    errors: list[str] = []
+    collected: dict[Path, Path] = {}
+    for p in manifest_files:
+        if not p.is_file():
+            errors.append(f"missing audit manifest file: {p}")
+            continue
+        collected[p.resolve()] = p
+    for d in manifest_dirs:
+        if not d.is_dir():
+            errors.append(f"missing audit manifest directory: {d}")
+            continue
+        found = sorted(
+            (
+                item
+                for item in d.rglob("*.json")
+                if item.is_file()
+                and not item.name.startswith(".")
+                and not item.name.endswith(".cache.json")
+            ),
+            key=lambda p: p.as_posix(),
+        )
+        if not found:
+            errors.append(f"no audit manifest JSON files found in directory: {d}")
+            continue
+        for item in found:
+            collected[item.resolve()] = item
+    ordered = [collected[k] for k in sorted(collected.keys(), key=lambda p: p.as_posix())]
+    return ordered, errors
+
+
+def _inspect_manifest_hints(manifest_files: list[Path], manifest_dirs: list[Path]) -> tuple[bool, bool]:
+    """Best-effort pre-scan to detect Clang or RH850 manifests for auto-enabling gates."""
+    has_clang = False
+    has_rh850 = False
+    paths, _ = _collect_manifest_paths(manifest_files, manifest_dirs)
+    for p in paths:
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        ck = doc.get("compiler_kind")
+        if ck in ("clang", "clang++"):
+            has_clang = True
+        tgt = doc.get("target")
+        if isinstance(tgt, str) and _is_rh850_target(tgt):
+            has_rh850 = True
+    return has_clang, has_rh850
+
+
+def _gate_project_manifest(
+    prefix: Path,
+    binaries: list[dict[str, str]],
+    manifest_files: list[Path],
+    manifest_dirs: list[Path],
+    *,
+    skip_compile: bool,
+    jobs: int = 1,
+    sem: threading.Semaphore | None = None,
+) -> tuple[dict, dict]:
+    gate_id = "QKIT-PROJECT-MANIFEST"
+    gate_name = "Customer audit manifest validation and project flag replay"
+    sc_bin = prefix / "bin" / "rustauto-safety-check"
+    binaries_by_name = {b["name"]: b["sha256"] for b in binaries}
+
+    paths, path_errors = _collect_manifest_paths(manifest_files, manifest_dirs)
+    manifest_records: list[dict] = []
+    flag_matrix: list[dict] = []
+    all_opt_outs: set[str] = set()
+    failures: list[str] = list(path_errors)
+
+    unique_tuples: set[tuple[str, str, str, tuple[str, ...]]] = set()
+    for p in paths:
+        try:
+            digest = _sha256_file(p, sem=sem)
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            failures.append(f"{p.name}: malformed audit manifest ({exc})")
+            continue
+        if not isinstance(doc, dict):
+            failures.append(f"{p.name}: audit manifest root must be a JSON object")
+            continue
+
+        schema_ver = doc.get("schema_version")
+        tool_name = doc.get("tool")
+        compiler_kind = doc.get("compiler_kind")
+        compiler_sha = doc.get("compiler_sha256")
+        tool_sha = doc.get("tool_sha256")
+        m_target = doc.get("target")
+        eff_profile = doc.get("effective_profile")
+        val_flags = doc.get("validated_flags")
+        opt_outs = doc.get("active_opt_outs")
+        m_verdict = doc.get("verdict")
+        m_errors = doc.get("errors", [])
+
+        schema_errs: list[str] = []
+        if schema_ver != "1":
+            schema_errs.append(f"unexpected schema_version={schema_ver!r}")
+        if tool_name != "rustauto-safety-check":
+            schema_errs.append(f"unexpected tool={tool_name!r}")
+        if compiler_kind not in ("rustc", "clang", "clang++"):
+            schema_errs.append(f"unexpected compiler_kind={compiler_kind!r}")
+        if not isinstance(compiler_sha, str) or not compiler_sha:
+            schema_errs.append("missing compiler_sha256")
+        if not isinstance(tool_sha, str) or not tool_sha:
+            schema_errs.append("missing tool_sha256")
+        if not isinstance(m_target, str) or not m_target:
+            schema_errs.append("missing target")
+        if not isinstance(eff_profile, str) or not eff_profile:
+            schema_errs.append("missing effective_profile")
+        elif eff_profile != "release":
+            schema_errs.append(
+                f"disallowed effective_profile={eff_profile!r} (expected 'release')"
+            )
+        if not isinstance(val_flags, list) or not all(isinstance(f, str) for f in val_flags):
+            schema_errs.append("validated_flags must be a list of strings")
+        if not isinstance(opt_outs, list) or not all(isinstance(o, str) for o in opt_outs):
+            schema_errs.append("active_opt_outs must be a list of strings")
+        if not isinstance(m_verdict, str):
+            schema_errs.append("missing verdict")
+        if not isinstance(m_errors, list):
+            schema_errs.append("errors must be a list")
+
+        rec = {
+            "path": str(p),
+            "sha256": digest,
+            "compiler_kind": compiler_kind if isinstance(compiler_kind, str) else "unknown",
+            "target": m_target if isinstance(m_target, str) else "unknown",
+            "effective_profile": eff_profile if isinstance(eff_profile, str) else "unknown",
+            "verdict": m_verdict if isinstance(m_verdict, str) else "unknown",
+            "active_opt_outs": sorted(opt_outs) if isinstance(opt_outs, list) else [],
+            "validated_flags": list(val_flags) if isinstance(val_flags, list) else [],
+        }
+        manifest_records.append(rec)
+        if isinstance(opt_outs, list):
+            all_opt_outs.update(o for o in opt_outs if isinstance(o, str))
+
+        if schema_errs:
+            failures.append(f"{p.name}: schema error ({'; '.join(schema_errs)})")
+            continue
+
+        if m_verdict != "pass" or len(m_errors) > 0:
+            failures.append(f"{p.name}: manifest verdict is {m_verdict!r} (expected 'pass')")
+            continue
+
+        expected_tool_sha = binaries_by_name.get("rustauto-safety-check")
+        if expected_tool_sha is None or tool_sha != expected_tool_sha:
+            failures.append(
+                f"{p.name}: tool_sha256 mismatch ({tool_sha[:12]} != "
+                f"{(expected_tool_sha or 'missing')[:12]})"
+            )
+            continue
+
+        expected_comp_sha = binaries_by_name.get(compiler_kind)
+        if expected_comp_sha is None or compiler_sha != expected_comp_sha:
+            failures.append(
+                f"{p.name}: compiler_sha256 mismatch for {compiler_kind} "
+                f"({compiler_sha[:12]} != {(expected_comp_sha or 'missing')[:12]})"
+            )
+            continue
+
+        if not _is_qualified_manifest_target(compiler_kind, m_target):
+            failures.append(
+                f"{p.name}: target {m_target!r} is outside the qualified envelope for {compiler_kind}"
+            )
+            continue
+
+        opt_out_err = _validate_manifest_opt_outs(m_target, opt_outs)
+        if opt_out_err is not None:
+            failures.append(f"{p.name}: {opt_out_err}")
+            continue
+
+        flag_err = _validate_manifest_flags(compiler_kind, val_flags)
+        if flag_err is not None:
+            failures.append(f"{p.name}: {flag_err}")
+            continue
+
+        key = (compiler_kind, m_target, eff_profile, tuple(val_flags))
+        unique_tuples.add(key)
+
+    if not sc_bin.is_file() or not os.access(sc_bin, os.X_OK):
+        failures.append(f"missing executable: {sc_bin}")
+
+    sorted_keys = sorted(unique_tuples)
+
+    def _replay_tuple(
+        idx: int,
+        compiler_kind: str,
+        m_target: str,
+        flags_tuple: tuple[str, ...],
+        eff_profile: str,
+    ) -> tuple[dict, str | None]:
+        flags_list = list(flags_tuple)
+        entry: dict = {
+            "compiler_kind": compiler_kind,
+            "target": m_target,
+            "effective_profile": eff_profile,
+            "validated_flags": flags_list,
+            "safety_check": "FAIL",
+            "repro_sha256": None,
+            "status": "FAIL",
+        }
+        if not sc_bin.is_file() or not os.access(sc_bin, os.X_OK):
+            return entry, f"missing executable: {sc_bin}"
+
+        with tempfile.TemporaryDirectory(prefix=f"rustauto-qkit-replay-{idx}-") as td:
+            tmp = Path(td)
+            mock_wrapper = tmp / compiler_kind
+            _write_exec(mock_wrapper, f"#!{sys.executable}\nimport sys\nsys.exit(0)\n")
+            replay_manifest = tmp / "replay-audit.json"
+            replay_env = _clean_safety_env(
+                {
+                    "RUSTAUTO_SAFETY_PROFILE": eff_profile,
+                    "RUSTAUTO_AUDIT_MANIFEST": str(replay_manifest),
+                    "RUSTAUTO_AUDIT_CACHE": "0",
+                }
+            )
+            if _is_rh850_target(m_target):
+                replay_env["RUSTAUTO_ACK_HOST_ONLY_TARGET"] = "1"
+
+            if compiler_kind == "rustc":
+                probe = tmp / "probe.rs"
+                probe.write_text(CANONICAL_NOSTD_SRC, encoding="utf-8")
+                sc_cmd = [
+                    str(sc_bin),
+                    str(mock_wrapper),
+                    "--target",
+                    m_target,
+                    "--crate-type=lib",
+                ]
+                for fl in flags_list:
+                    sc_cmd.extend(_expand_validated_flag(fl))
+                sc_cmd.append(str(probe))
+            else:
+                is_cxx = compiler_kind == "clang++"
+                probe = tmp / ("probe.cpp" if is_cxx else "probe.c")
+                probe.write_text(
+                    CANONICAL_CXX17_SRC if is_cxx else CANONICAL_C11_SRC,
+                    encoding="utf-8",
+                )
+                sc_cmd = [
+                    str(sc_bin),
+                    str(mock_wrapper),
+                    f"--target={m_target}",
+                    "-std=c++17" if is_cxx else "-std=c11",
+                ]
+                for fl in flags_list:
+                    sc_cmd.extend(_expand_validated_flag(fl))
+                sc_cmd.extend(["-c", str(probe)])
+
+            sc_proc = _run(sc_cmd, env=replay_env, sem=sem)
+            if sc_proc.returncode != 0 or not replay_manifest.is_file():
+                return (
+                    entry,
+                    f"safety-check replay failed for ({compiler_kind}, {m_target}): "
+                    f"{sc_proc.stderr.strip()[:160]}",
+                )
+            try:
+                json.loads(replay_manifest.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                return entry, f"invalid replay audit manifest JSON: {exc}"
+            entry["safety_check"] = "PASS"
+
+            if skip_compile:
+                entry["status"] = "SKIPPED"
+                return entry, None
+
+            # Dual-run reproducible probe compile
+            hashes: list[str] = []
+            if compiler_kind == "rustc":
+                rustc = prefix / "bin" / "rustc"
+                sysroot = prefix / "lib" / "rustlib" / m_target / "lib"
+                if not rustc.is_file() or not os.access(rustc, os.X_OK):
+                    return entry, f"missing executable: {rustc}"
+                if not (sysroot / "libcore.rlib").is_file():
+                    return entry, f"missing sysroot libcore.rlib under {sysroot}"
+                need_stack_sizes = any("emit-stack-sizes" in fl for fl in flags_list)
+                for run_idx in ("run_a", "run_b"):
+                    work = tmp / run_idx
+                    work.mkdir(parents=True)
+                    src = work / "qkit_replay.rs"
+                    out = work / "qkit_replay.o"
+                    src.write_text(CANONICAL_NOSTD_SRC, encoding="utf-8")
+                    cmd = [
+                        str(rustc),
+                        "--target",
+                        m_target,
+                        "--edition=2024",
+                        "--crate-type=lib",
+                    ]
+                    has_remap = False
+                    for fl in flags_list:
+                        if fl.startswith("--remap-path-prefix="):
+                            has_remap = True
+                        cmd.extend(_expand_validated_flag(fl, for_compile=True, work_dir=work))
+                    if not has_remap:
+                        cmd.append(f"--remap-path-prefix={work}=/src")
+                    cmd.extend(
+                        [
+                            "--emit=obj",
+                            "--extern",
+                            f"core={sysroot / 'libcore.rlib'}",
+                            "--extern",
+                            f"compiler_builtins={sysroot / 'libcompiler_builtins.rlib'}",
+                            str(src),
+                            "-o",
+                            str(out),
+                        ]
+                    )
+                    proc = _run(cmd, cwd=work, sem=sem)
+                    if proc.returncode != 0 or not out.is_file():
+                        return (
+                            entry,
+                            f"rustc replay compile failed ({m_target}, {run_idx}): "
+                            f"{proc.stderr.strip()[:160]}",
+                        )
+                    if need_stack_sizes:
+                        sections = read_elf32_section_headers(out)
+                        if not any(s.name == ".stack_sizes" for s in sections):
+                            return (
+                                entry,
+                                f"rustc replay output missing .stack_sizes ({m_target}, {run_idx})",
+                            )
+                    hashes.append(_sha256_file(out, sem=sem))
+            else:
+                comp_bin = prefix / "bin" / compiler_kind
+                if not comp_bin.is_file() or not os.access(comp_bin, os.X_OK):
+                    return entry, f"missing executable: {comp_bin}"
+                profile = _resolve_clang_multilib(m_target)
+                if profile is None:
+                    return entry, f"unsupported Clang multilib profile for target {m_target}"
+                _ml_dir, clang_triple, cpu, abi = profile
+                is_cxx = compiler_kind == "clang++"
+                need_stack_sizes = any(fl == "-fstack-size-section" for fl in flags_list)
+                has_mcpu = any(fl.startswith("-mcpu=") for fl in flags_list)
+                has_mabi = any(fl.startswith("-mabi=") for fl in flags_list)
+                for run_idx in ("run_a", "run_b"):
+                    work = tmp / run_idx
+                    work.mkdir(parents=True)
+                    src = work / ("qkit_replay.cpp" if is_cxx else "qkit_replay.c")
+                    out = work / "qkit_replay.o"
+                    src.write_text(
+                        CANONICAL_CXX17_SRC if is_cxx else CANONICAL_C11_SRC,
+                        encoding="utf-8",
+                    )
+                    cmd = [str(comp_bin), f"--target={clang_triple}"]
+                    if not has_mcpu:
+                        cmd.append(f"-mcpu={cpu}")
+                    if abi is not None and not has_mabi:
+                        cmd.append(f"-mabi={abi}")
+                    cmd.extend(["-std=c++17" if is_cxx else "-std=c11", "-ffreestanding"])
+                    has_fpm = False
+                    for fl in flags_list:
+                        if fl.startswith("-ffile-prefix-map="):
+                            has_fpm = True
+                        cmd.extend(_expand_validated_flag(fl, for_compile=True, work_dir=work))
+                    if not has_fpm:
+                        cmd.append(f"-ffile-prefix-map={work}=/src")
+                    cmd.extend(["-c", str(src), "-o", str(out)])
+                    proc = _run(cmd, cwd=work, sem=sem)
+                    if proc.returncode != 0 or not out.is_file():
+                        return (
+                            entry,
+                            f"{compiler_kind} replay compile failed ({m_target}, {run_idx}): "
+                            f"{proc.stderr.strip()[:160]}",
+                        )
+                    if need_stack_sizes:
+                        sections = read_elf32_section_headers(out)
+                        if not any(s.name == ".stack_sizes" for s in sections):
+                            return (
+                                entry,
+                                f"{compiler_kind} replay output missing .stack_sizes ({m_target}, {run_idx})",
+                            )
+                    hashes.append(_sha256_file(out, sem=sem))
+
+            if hashes[0] != hashes[1]:
+                return (
+                    entry,
+                    f"non-reproducible replay output for ({compiler_kind}, {m_target}): "
+                    f"{hashes[0]} != {hashes[1]}",
+                )
+            entry["repro_sha256"] = hashes[0]
+            entry["status"] = "PASS"
+            return entry, None
+
+    if sorted_keys:
+        if jobs == 1 or len(sorted_keys) <= 1:
+            replay_results = [
+                _replay_tuple(i, ck, tgt, fls, prof)
+                for i, (ck, tgt, prof, fls) in enumerate(sorted_keys)
+            ]
+        else:
+            with ThreadPoolExecutor(max_workers=min(jobs, len(sorted_keys))) as pool:
+                futs = [
+                    pool.submit(_replay_tuple, i, ck, tgt, fls, prof)
+                    for i, (ck, tgt, prof, fls) in enumerate(sorted_keys)
+                ]
+                replay_results = [fut.result() for fut in futs]
+
+        for entry, err in replay_results:
+            flag_matrix.append(entry)
+            if err is not None:
+                failures.append(err)
+
+    project_qual = {
+        "manifests": manifest_records,
+        "flag_matrix": flag_matrix,
+        "active_opt_outs": sorted(all_opt_outs),
+    }
+
+    if failures:
+        status = "FAIL"
+        detail = failures[0] if len(failures) == 1 else f"{failures[0]} (+{len(failures) - 1} more)"
+    elif skip_compile:
+        status = "SKIPPED"
+        detail = (
+            f"{len(manifest_records)} manifest(s), {len(flag_matrix)} unique flag tuple(s) "
+            "validated; replay compile skipped via --skip-compile"
+        )
+    else:
+        status = "PASS"
+        detail = (
+            f"{len(manifest_records)} manifest(s) verified, "
+            f"{len(flag_matrix)} unique flag tuple(s) replayed"
+        )
+
+    gate = {
+        "id": gate_id,
+        "name": gate_name,
+        "status": status,
+        "detail": detail,
+        "manifests_verified": len(manifest_records),
+        "flag_tuples_replayed": len(flag_matrix),
+    }
+    return gate, project_qual
+
+
+def _has_rh850_scope(tqr: dict) -> bool:
+    if _is_rh850_target(tqr.get("target", "")):
+        return True
+    if any(g.get("id") == "QKIT-QEMU-RH850" for g in tqr.get("gates", [])):
+        return True
+    pq = tqr.get("project_qualification")
+    if isinstance(pq, dict):
+        for m in pq.get("manifests", []):
+            if isinstance(m, dict) and _is_rh850_target(str(m.get("target", ""))):
+                return True
+    return False
+
+
 def _render_markdown(tqr: dict) -> str:
     env = tqr["environment"]
     lines = [
@@ -622,15 +1735,67 @@ def _render_markdown(tqr: dict) -> str:
         f"- **Python**: `{env['python']}`",
         f"- **Toolchain Prefix**: `{env['prefix']}`",
         "",
-        "## Qualification Gates",
-        "",
-        "| Gate ID | Description | Status | Detail |",
-        "| :--- | :--- | :---: | :--- |",
     ]
+    if _has_rh850_scope(tqr):
+        lines.extend(
+            [
+                "## Qualification Scope Notice",
+                "",
+                "- **RH850 Silicon Status**: Host/QEMU emulation only (`rh850-u2b` / `g4mh2`). "
+                "**No physical RH850 silicon qualification is claimed** pending hardware sign-off "
+                "(`KB-001` / `KL-01`; see `qualification/KNOWN_BUGS.md`).",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "## Qualification Gates",
+            "",
+            "| Gate ID | Description | Status | Detail |",
+            "| :--- | :--- | :---: | :--- |",
+        ]
+    )
     for g in tqr["gates"]:
         lines.append(
             f"| `{g['id']}` | {g['name']} | **{g['status']}** | `{g['detail']}` |"
         )
+    pq = tqr.get("project_qualification")
+    if isinstance(pq, dict):
+        lines.extend(
+            [
+                "",
+                "## Project Audit Manifests & Flag Matrix",
+                "",
+                f"- **Active Opt-Outs**: `{', '.join(pq['active_opt_outs']) if pq['active_opt_outs'] else 'none'}`",
+                "",
+                "### Ingested Audit Manifests",
+                "",
+                "| Manifest | Compiler | Target | Profile | Opt-Outs | SHA-256 |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for m in pq["manifests"]:
+            opt_out_str = ", ".join(m["active_opt_outs"]) if m["active_opt_outs"] else "none"
+            lines.append(
+                f"| `{m['path']}` | `{m['compiler_kind']}` | `{m['target']}` | "
+                f"`{m['effective_profile']}` | `{opt_out_str}` | `{m['sha256']}` |"
+            )
+        lines.extend(
+            [
+                "",
+                "### Verified Project Flag Matrix",
+                "",
+                "| Compiler | Target | Validated Flags | Safety Check | Repro SHA-256 | Status |",
+                "| :--- | :--- | :--- | :---: | :--- | :---: |",
+            ]
+        )
+        for row in pq["flag_matrix"]:
+            flags_str = " ".join(row["validated_flags"]) if row["validated_flags"] else "(none)"
+            repro_str = row["repro_sha256"] or "n/a"
+            lines.append(
+                f"| `{row['compiler_kind']}` | `{row['target']}` | `{flags_str}` | "
+                f"**{row['safety_check']}** | `{repro_str}` | **{row['status']}** |"
+            )
     lines.extend(
         [
             "",
@@ -793,6 +1958,167 @@ def _gate_qemu_tricore(
     return _result("PASS", f"d2={QEMU_NOSTD_EXPECTED} == expected={QEMU_NOSTD_EXPECTED}")
 
 
+def _gate_qemu_rh850(
+    prefix: Path,
+    *,
+    requested_target: str | None = None,
+    sem: threading.Semaphore | None = None,
+) -> dict:
+    gate_name = "RH850 QEMU rh850-u2b #![no_std] execution check (host emulation; non-silicon)"
+    target = "rh850-g4mh-unknown-none-eabi"
+    target_note = (
+        f" (qemu_target={target}; requested --target={requested_target})"
+        if requested_target is not None and requested_target != target
+        else ""
+    )
+
+    def _result(status: str, detail: str) -> dict:
+        return {
+            "id": "QKIT-QEMU-RH850",
+            "name": gate_name,
+            "status": status,
+            "detail": f"{detail}{target_note}",
+            "qemu_target": target,
+            "machine": "rh850-u2b",
+            "cpu": "g4mh2",
+            "silicon_qualified": False,
+        }
+
+    qemu_bin = find_qemu_rh850()
+    if qemu_bin is None:
+        return _result(
+            "FAIL",
+            "qemu-system-rh850 not found (set QEMU_RH850 or install on PATH / ~/bin)",
+        )
+    rustc = prefix / "bin" / "rustc"
+    sysroot = prefix / "lib" / "rustlib" / target / "lib"
+    if not rustc.is_file() or not (sysroot / "libcore.rlib").is_file():
+        return _result("FAIL", f"missing rustc or {target} sysroot under {prefix}")
+
+    repo_root = SCRIPT_DIR.parent
+    ld_candidates = [
+        sysroot / "default.ld",
+        sysroot / "self-contained" / "default.ld",
+        prefix / "share" / "rustauto" / "bsp" / "rh850-u2x" / "memory.x",
+        repo_root / "bsp" / "rh850-u2x" / "memory.x",
+    ]
+    ld_script = next((p for p in ld_candidates if p.is_file()), None)
+    if ld_script is None:
+        return _result(
+            "FAIL",
+            f"missing {target} sysroot default.ld or bsp/rh850-u2x/memory.x linker script",
+        )
+
+    with tempfile.TemporaryDirectory(prefix="rustauto-qkit-qemu-rh850-") as td:
+        work = Path(td)
+        start_obj_candidates = [
+            sysroot / "start.o",
+            sysroot / "self-contained" / "start.o",
+            repo_root / "build" / "bsp" / "rh850_start.o",
+        ]
+        start_obj = next((p for p in start_obj_candidates if p.is_file()), None)
+        if start_obj is None:
+            start_s_candidates = [
+                prefix / "share" / "rustauto" / "bsp" / "rh850-u2x" / "start.s",
+                repo_root / "bsp" / "rh850-u2x" / "start.s",
+            ]
+            start_s = next((p for p in start_s_candidates if p.is_file()), None)
+            inc_root = (
+                prefix / "share" / "rustauto"
+                if (prefix / "share" / "rustauto" / "bsp" / "common").is_dir()
+                else repo_root
+            )
+            mc_candidates = [
+                prefix / "bin" / "llvm-mc",
+                repo_root / "build" / "llvm-rustc" / "bin" / "llvm-mc",
+            ]
+            llvm_mc = next((str(p) for p in mc_candidates if p.is_file()), shutil.which("llvm-mc"))
+            if start_s is None or llvm_mc is None:
+                return _result(
+                    "FAIL",
+                    f"missing {target} sysroot start.o, rh850_start.o, or llvm-mc to assemble start.s",
+                )
+            start_obj = work / "rh850_start.o"
+            asm_proc = _run(
+                [
+                    llvm_mc,
+                    "-triple=rh850-unknown-none-eabi",
+                    "-mcpu=rh850g4mh",
+                    "-I",
+                    str(inc_root),
+                    "-I",
+                    str(inc_root / "bsp" / "common"),
+                    "-filetype=obj",
+                    str(start_s),
+                    "-o",
+                    str(start_obj),
+                ],
+                sem=sem,
+            )
+            if asm_proc.returncode != 0:
+                return _result(
+                    "FAIL",
+                    f"failed to assemble start.s: {asm_proc.stderr.strip()[:160]}",
+                )
+
+        src = work / "qkit_qemu_rh850.rs"
+        elf = work / "qkit_qemu_rh850.elf"
+        src.write_text(QEMU_NOSTD_SRC, encoding="utf-8")
+        comp = _run(
+            [
+                str(rustc),
+                "--target",
+                target,
+                "--edition=2024",
+                "-C",
+                "panic=abort",
+                "-C",
+                "opt-level=2",
+                "--extern",
+                f"core={sysroot / 'libcore.rlib'}",
+                "--extern",
+                f"compiler_builtins={sysroot / 'libcompiler_builtins.rlib'}",
+                "-C",
+                f"link-arg=-T{ld_script}",
+                "-C",
+                f"link-arg={start_obj}",
+                str(src),
+                "-o",
+                str(elf),
+            ],
+            cwd=work,
+            sem=sem,
+        )
+        if comp.returncode != 0 or not elf.is_file():
+            return _result("FAIL", f"compile failed: {comp.stderr.strip()[:160]}")
+        try:
+            halt_pc = find_symbol(str(elf), "_halt")
+        except (RuntimeError, ValueError, OSError) as exc:
+            return _result("FAIL", f"failed to resolve _halt symbol in {elf.name}: {exc}")
+        if halt_pc is None:
+            return _result("FAIL", f"missing required _halt symbol in {elf.name}")
+        try:
+            with _acquire_slot(sem):
+                r10_val = run_qemu_rh850(
+                    str(elf),
+                    halt_pc,
+                    timeout_s=10.0,
+                    machine="rh850-u2b",
+                    cpu="g4mh2",
+                    qemu_bin=qemu_bin,
+                )
+        except (OSError, RuntimeError) as exc:
+            return _result("FAIL", str(exc))
+
+        if r10_val != QEMU_NOSTD_EXPECTED:
+            return _result("FAIL", f"r10={r10_val} != expected={QEMU_NOSTD_EXPECTED}")
+
+    return _result(
+        "PASS",
+        f"r10={QEMU_NOSTD_EXPECTED} == expected={QEMU_NOSTD_EXPECTED} (rh850-u2b/g4mh2, non-silicon)",
+    )
+
+
 def run_qkit(
     *,
     prefix: Path,
@@ -801,6 +2127,10 @@ def run_qkit(
     opt_levels: list[str],
     skip_compile: bool,
     qemu_tricore: bool = False,
+    qemu_rh850: bool = False,
+    with_clang: bool = False,
+    audit_manifests: list[Path] | None = None,
+    audit_manifest_dirs: list[Path] | None = None,
     source_date_epoch: int | None,
     jobs: int | None = None,
 ) -> tuple[int, dict]:
@@ -808,12 +2138,34 @@ def run_qkit(
     if workers < 1:
         raise ValueError(f"jobs must be >= 1, got {workers}")
 
+    manifest_files = list(audit_manifests or [])
+    manifest_dirs = list(audit_manifest_dirs or [])
+    has_manifests = bool(manifest_files or manifest_dirs)
+    manifest_has_clang = False
+    if has_manifests:
+        manifest_has_clang, _manifest_has_rh850 = _inspect_manifest_hints(
+            manifest_files, manifest_dirs
+        )
+    effective_with_clang = with_clang or manifest_has_clang
+
     repro_skipped = {
         "id": "QKIT-REPRO-COMPILE",
         "name": "Reproducible multi-opt compile, .stack_sizes, and syntax reject",
         "status": "SKIPPED",
         "detail": "skipped via --skip-compile",
     }
+    clang_repro_skipped = {
+        "id": "QKIT-REPRO-COMPILE-CLANG",
+        "name": "Reproducible Clang C11/C++17 multi-opt compile, .stack_sizes, and syntax reject",
+        "status": "SKIPPED",
+        "detail": "skipped via --skip-compile",
+    }
+
+    gate_safety_clang: dict | None = None
+    gate_repro_clang: dict | None = None
+    gate_project_manifest: dict | None = None
+    project_qual: dict | None = None
+    gate_qemu_rh850: dict | None = None
 
     if workers == 1:
         binaries = _collect_binaries(prefix, jobs=1)
@@ -824,14 +2176,49 @@ def run_qkit(
             if skip_compile
             else _gate_repro_compile(prefix, target, opt_levels, jobs=1)
         )
+        if effective_with_clang:
+            gate_safety_clang = _gate_safety_check_clang(prefix, target, jobs=1)
+            gate_repro_clang = (
+                clang_repro_skipped
+                if skip_compile
+                else _gate_repro_compile_clang(prefix, target, opt_levels, jobs=1)
+            )
+        if has_manifests:
+            gate_project_manifest, project_qual = _gate_project_manifest(
+                prefix,
+                binaries,
+                manifest_files,
+                manifest_dirs,
+                skip_compile=skip_compile,
+                jobs=1,
+            )
         gate_qemu = (
             _gate_qemu_tricore(prefix, requested_target=target) if qemu_tricore else None
         )
+        gate_qemu_rh850 = (
+            _gate_qemu_rh850(prefix, requested_target=target) if qemu_rh850 else None
+        )
     else:
         sem = threading.Semaphore(workers)
-        top_task_count = 3 + (0 if skip_compile else 1) + (1 if qemu_tricore else 0)
+        if has_manifests:
+            binaries = _collect_binaries(prefix, jobs=workers, sem=sem)
+            bin_fut = None
+        else:
+            binaries = []
+            bin_fut = None
+
+        top_task_count = (
+            (2 if has_manifests else 3)
+            + (0 if skip_compile else 1)
+            + (1 if effective_with_clang else 0)
+            + (1 if (effective_with_clang and not skip_compile) else 0)
+            + (1 if has_manifests else 0)
+            + (1 if qemu_tricore else 0)
+            + (1 if qemu_rh850 else 0)
+        )
         with ThreadPoolExecutor(max_workers=min(workers, top_task_count)) as pool:
-            bin_fut = pool.submit(_collect_binaries, prefix, jobs=workers, sem=sem)
+            if not has_manifests:
+                bin_fut = pool.submit(_collect_binaries, prefix, jobs=workers, sem=sem)
             self_test_fut = pool.submit(_gate_self_test, prefix, skip_compile, sem=sem)
             safety_fut = pool.submit(
                 _gate_safety_check, prefix, target, jobs=workers, sem=sem
@@ -848,17 +2235,69 @@ def run_qkit(
                     sem=sem,
                 )
             )
+            safety_clang_fut = (
+                pool.submit(
+                    _gate_safety_check_clang, prefix, target, jobs=workers, sem=sem
+                )
+                if effective_with_clang
+                else None
+            )
+            repro_clang_fut = (
+                pool.submit(
+                    _gate_repro_compile_clang,
+                    prefix,
+                    target,
+                    opt_levels,
+                    jobs=workers,
+                    sem=sem,
+                )
+                if (effective_with_clang and not skip_compile)
+                else None
+            )
+            manifest_fut = (
+                pool.submit(
+                    _gate_project_manifest,
+                    prefix,
+                    binaries,
+                    manifest_files,
+                    manifest_dirs,
+                    skip_compile=skip_compile,
+                    jobs=workers,
+                    sem=sem,
+                )
+                if has_manifests
+                else None
+            )
             qemu_fut = (
                 pool.submit(_gate_qemu_tricore, prefix, requested_target=target, sem=sem)
                 if qemu_tricore
                 else None
             )
+            qemu_rh850_fut = (
+                pool.submit(_gate_qemu_rh850, prefix, requested_target=target, sem=sem)
+                if qemu_rh850
+                else None
+            )
 
-            binaries = bin_fut.result()
+            if bin_fut is not None:
+                binaries = bin_fut.result()
             gate_self_test = self_test_fut.result()
             gate_safety = safety_fut.result()
             gate_repro = repro_skipped if repro_fut is None else repro_fut.result()
+            if effective_with_clang:
+                assert safety_clang_fut is not None
+                gate_safety_clang = safety_clang_fut.result()
+                gate_repro_clang = (
+                    clang_repro_skipped
+                    if repro_clang_fut is None
+                    else repro_clang_fut.result()
+                )
+            if manifest_fut is not None:
+                gate_project_manifest, project_qual = manifest_fut.result()
             gate_qemu = None if qemu_fut is None else qemu_fut.result()
+            gate_qemu_rh850 = (
+                None if qemu_rh850_fut is None else qemu_rh850_fut.result()
+            )
 
     gates: list[dict] = [
         {
@@ -875,8 +2314,16 @@ def run_qkit(
         gate_safety,
         gate_repro,
     ]
+    if gate_safety_clang is not None:
+        gates.append(gate_safety_clang)
+    if gate_repro_clang is not None:
+        gates.append(gate_repro_clang)
+    if gate_project_manifest is not None:
+        gates.append(gate_project_manifest)
     if gate_qemu is not None:
         gates.append(gate_qemu)
+    if gate_qemu_rh850 is not None:
+        gates.append(gate_qemu_rh850)
 
     if any(g["status"] not in ("PASS", "SKIPPED") for g in gates):
         verdict = "FAIL"
@@ -884,7 +2331,7 @@ def run_qkit(
         verdict = "INCOMPLETE"
     else:
         verdict = "PASS"
-    tqr = {
+    tqr: dict = {
         "schema_version": SCHEMA_VERSION,
         "standard": STANDARD_REF,
         "timestamp_utc": _timestamp_utc(source_date_epoch),
@@ -901,6 +2348,10 @@ def run_qkit(
         "binaries": binaries,
         "gates": gates,
     }
+    if project_qual is not None:
+        tqr["project_qualification"] = project_qual
+    if _has_rh850_scope(tqr):
+        tqr["rh850_silicon_qualified"] = False
 
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "TQR.json").write_text(
@@ -949,6 +2400,20 @@ def run_self_test() -> int:
             f"pathlib.Path(out).write_bytes(bytes.fromhex({mock_elf_hex!r}))\n"
             "sys.exit(0)\n",
         )
+        mock_clang_script = (
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "src = next((a for a in args if a.endswith(('.c', '.cpp'))), '')\n"
+            "if pathlib.Path(src).name in ('bad.c', 'bad.cpp'):\n"
+            "    sys.stderr.write('error: expected identifier\\n')\n"
+            "    sys.exit(1)\n"
+            "out = args[args.index('-o') + 1]\n"
+            f"pathlib.Path(out).write_bytes(bytes.fromhex({mock_elf_hex!r}))\n"
+            "sys.exit(0)\n"
+        )
+        _write_exec(prefix / "bin" / "clang", mock_clang_script)
+        _write_exec(prefix / "bin" / "clang++", mock_clang_script)
         _write_exec(
             prefix / "bin" / "rustauto-self-test",
             f"#!{sys.executable}\n"
@@ -969,12 +2434,27 @@ def run_self_test() -> int:
             f"#!{sys.executable}\n"
             "import json, os, pathlib, sys\n"
             "args = sys.argv[1:]\n"
-            "if 'panic=unwind' in args:\n"
-            "    sys.stderr.write(\"error: target requires '-C panic=abort', got '-C panic=unwind'\\n\")\n"
-            "    sys.exit(1)\n"
-            "if '-C' in args and 'overflow-checks=yes' not in args:\n"
-            "    sys.stderr.write(\"error: release build requires '-C overflow-checks=yes'\\n\")\n"
-            "    sys.exit(1)\n"
+            "comp = pathlib.Path(args[0]).name if args else ''\n"
+            "if 'clang' in comp:\n"
+            "    if '-fexceptions' in args:\n"
+            "        sys.stderr.write(\"error: C++ safety build requires '-fno-exceptions'\\n\")\n"
+            "        sys.exit(1)\n"
+            "    if '-frtti' in args:\n"
+            "        sys.stderr.write(\"error: C++ safety build requires '-fno-rtti'\\n\")\n"
+            "        sys.exit(1)\n"
+            "    if '-O3' in args:\n"
+            "        sys.stderr.write(\"error: unqualified optimization level '-O3'\\n\")\n"
+            "        sys.exit(1)\n"
+            "    if '-fstack-size-section' not in args:\n"
+            "        sys.stderr.write(\"error: release build requires '-fstack-size-section'\\n\")\n"
+            "        sys.exit(1)\n"
+            "else:\n"
+            "    if 'panic=unwind' in args:\n"
+            "        sys.stderr.write(\"error: target requires '-C panic=abort', got '-C panic=unwind'\\n\")\n"
+            "        sys.exit(1)\n"
+            "    if '-C' in args and 'overflow-checks=yes' not in args:\n"
+            "        sys.stderr.write(\"error: release build requires '-C overflow-checks=yes'\\n\")\n"
+            "        sys.exit(1)\n"
             "mp = os.environ.get('RUSTAUTO_AUDIT_MANIFEST')\n"
             "if mp:\n"
             "    pathlib.Path(mp).write_text(json.dumps({'ok': True}), encoding='utf-8')\n"
@@ -1001,25 +2481,112 @@ def run_self_test() -> int:
             print(f"[qkit-selftest] FAIL: unexpected QKIT-SELF-TEST gate: {st_gate}", file=sys.stderr)
             return 1
 
-        # 2. Full mock run must yield PASS and exit 0
+        # 2. Full mock run (with Rust + Clang audit manifests) must yield PASS and exit 0
+        tool_sha = _sha256_file(prefix / "bin" / "rustauto-safety-check")
+        rustc_sha = _sha256_file(prefix / "bin" / "rustc")
+        clang_sha = _sha256_file(prefix / "bin" / "clang")
+        rust_manifest = root / "rust-audit.json"
+        clang_manifest = root / "clang-audit.json"
+        rust_manifest.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1",
+                    "tool": "rustauto-safety-check",
+                    "tool_sha256": tool_sha,
+                    "compiler": str(prefix / "bin" / "rustc"),
+                    "compiler_kind": "rustc",
+                    "compiler_sha256": rustc_sha,
+                    "target": target,
+                    "effective_profile": "release",
+                    "validated_flags": [
+                        "-C panic=abort",
+                        "-C opt-level=2",
+                        "-C overflow-checks=yes",
+                        "--remap-path-prefix=/src=/src",
+                        "-Z emit-stack-sizes",
+                    ],
+                    "active_opt_outs": [],
+                    "warnings": [],
+                    "errors": [],
+                    "verdict": "pass",
+                }
+            ),
+            encoding="utf-8",
+        )
+        clang_manifest.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1",
+                    "tool": "rustauto-safety-check",
+                    "tool_sha256": tool_sha,
+                    "compiler": str(prefix / "bin" / "clang"),
+                    "compiler_kind": "clang",
+                    "compiler_sha256": clang_sha,
+                    "target": "tricore-unknown-none-eabi",
+                    "effective_profile": "release",
+                    "validated_flags": [
+                        "-O2",
+                        "-fstack-size-section",
+                        "-ffile-prefix-map=/src=/src",
+                    ],
+                    "active_opt_outs": [],
+                    "warnings": [],
+                    "errors": [],
+                    "verdict": "pass",
+                }
+            ),
+            encoding="utf-8",
+        )
+
         rc_ok, tqr_ok = run_qkit(
             prefix=prefix,
             out_dir=root / "out_ok",
             target=target,
             opt_levels=["0", "2", "z"],
             skip_compile=False,
+            audit_manifests=[rust_manifest, clang_manifest],
             source_date_epoch=1735689600,
         )
         if rc_ok != 0 or tqr_ok["verdict"] != "PASS":
             print(
-                f"[qkit-selftest] FAIL: expected PASS, got rc={rc_ok}, verdict={tqr_ok['verdict']}",
+                f"[qkit-selftest] FAIL: expected PASS, got rc={rc_ok}, verdict={tqr_ok['verdict']}, gates={tqr_ok['gates']}",
                 file=sys.stderr,
             )
             return 1
+        gate_ids = {g["id"] for g in tqr_ok["gates"]}
+        for req_id in (
+            "QKIT-PROJECT-MANIFEST",
+            "QKIT-SAFETY-CHECK-CLANG",
+            "QKIT-REPRO-COMPILE-CLANG",
+        ):
+            if req_id not in gate_ids:
+                print(f"[qkit-selftest] FAIL: missing gate {req_id}", file=sys.stderr)
+                return 1
         if not (root / "out_ok" / "TQR.json").is_file() or not (
             root / "out_ok" / "TQR.md"
         ).is_file():
             print("[qkit-selftest] FAIL: missing TQR output files", file=sys.stderr)
+            return 1
+
+        # 2b. Tampered audit manifest digest must fail closed
+        tampered_manifest = root / "tampered-audit.json"
+        tampered_doc = json.loads(rust_manifest.read_text(encoding="utf-8"))
+        tampered_doc["compiler_sha256"] = "0" * 64
+        tampered_manifest.write_text(json.dumps(tampered_doc), encoding="utf-8")
+        rc_tampered, tqr_tampered = run_qkit(
+            prefix=prefix,
+            out_dir=root / "out_tampered",
+            target=target,
+            opt_levels=["0", "2", "z"],
+            skip_compile=True,
+            audit_manifests=[tampered_manifest],
+            source_date_epoch=1735689600,
+        )
+        if rc_tampered == 0 or tqr_tampered["verdict"] != "FAIL":
+            print(
+                "[qkit-selftest] FAIL: tampered audit manifest did not fail",
+                file=sys.stderr,
+            )
             return 1
 
         # 3. Tampered / failing self-test must yield FAIL (even if exit code is 0)
@@ -1087,7 +2654,10 @@ def run_self_test() -> int:
             )
             return 1
 
-    print("[qkit-selftest] PASS (incomplete skip, mock pass, tampered self-test fail, bad safety-check fail)")
+    print(
+        "[qkit-selftest] PASS (incomplete skip, mock+clang+manifest pass, "
+        "tampered manifest fail, tampered self-test fail, bad safety-check fail)"
+    )
     return 0
 
 
@@ -1124,9 +2694,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip multi-opt compilation and syntax-rejection checks.",
     )
     parser.add_argument(
+        "--audit-manifest",
+        action="append",
+        type=Path,
+        default=[],
+        help="Path to a RUSTAUTO_AUDIT_MANIFEST JSON file to validate and replay (repeatable).",
+    )
+    parser.add_argument(
+        "--audit-manifest-dir",
+        action="append",
+        type=Path,
+        default=[],
+        help="Directory containing RUSTAUTO_AUDIT_MANIFEST JSON files to validate and replay (repeatable).",
+    )
+    parser.add_argument(
+        "--with-clang",
+        action="store_true",
+        help="Run Clang/Clang++ safety-check and reproducible C11/C++17 compile gates.",
+    )
+    parser.add_argument(
         "--qemu-tricore",
         action="store_true",
         help="Run optional TriCore tc37x QEMU #![no_std] execution gate.",
+    )
+    parser.add_argument(
+        "--qemu-rh850",
+        action="store_true",
+        help="Run optional RH850 rh850-u2b QEMU #![no_std] execution gate (host emulation; non-silicon).",
     )
     parser.add_argument(
         "--source-date-epoch",
@@ -1166,6 +2760,10 @@ def main(argv: list[str] | None = None) -> int:
         opt_levels=opt_levels,
         skip_compile=args.skip_compile,
         qemu_tricore=args.qemu_tricore,
+        qemu_rh850=args.qemu_rh850,
+        with_clang=args.with_clang,
+        audit_manifests=args.audit_manifest,
+        audit_manifest_dirs=args.audit_manifest_dir,
         source_date_epoch=args.source_date_epoch,
         jobs=args.jobs,
     )

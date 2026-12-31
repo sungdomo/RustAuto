@@ -1012,6 +1012,595 @@ class TestRunQkit(unittest.TestCase):
                 self.assertEqual(res_fail["status"], "FAIL")
                 self.assertIn("QEMU timeout", res_fail["detail"])
 
+    def _create_mock_clang_prefix(
+        self,
+        prefix: Path,
+        *,
+        target: str = "tricore-tc18-unknown-none-eabi",
+        permissive_clang_flag: str | None = None,
+    ) -> None:
+        _create_mock_prefix(prefix, target=target)
+        bin_dir = prefix / "bin"
+        elf_hex_by_opt = {
+            f"{lang}_{opt}": _make_elf32_with_stack_sizes(
+                f"{lang}_opt={opt}".encode("ascii")
+            ).hex()
+            for lang in ("c", "cpp")
+            for opt in ("0", "2", "z")
+        }
+        clang_script = (
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            f"ELFS = {elf_hex_by_opt!r}\n"
+            "args = sys.argv[1:]\n"
+            "src_path = next(a for a in args if a.endswith(('.c', '.cpp')))\n"
+            "src_name = pathlib.Path(src_path).name\n"
+            "if src_name in ('bad.c', 'bad.cpp'):\n"
+            "    sys.stderr.write('syntax error\\n')\n"
+            "    sys.exit(1)\n"
+            "out_path = pathlib.Path(args[args.index('-o') + 1])\n"
+            "lang = 'cpp' if src_name.endswith('.cpp') else 'c'\n"
+            "opt = '2'\n"
+            "for a in args:\n"
+            "    if a.startswith('-O') and len(a) == 3:\n"
+            "        opt = a[2:]\n"
+            "out_path.write_bytes(bytes.fromhex(ELFS.get(f'{lang}_{opt}', ELFS['c_2'])))\n"
+            "sys.exit(0)\n"
+        )
+        _write_exec(bin_dir / "clang", clang_script)
+        _write_exec(bin_dir / "clang++", clang_script)
+
+        # Override rustauto-safety-check to enforce both rustc and clang/clang++ rules.
+        _write_exec(
+            bin_dir / "rustauto-safety-check",
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            f"PERMISSIVE = {permissive_clang_flag!r}\n"
+            "comp = pathlib.Path(args[0]).name if args else ''\n"
+            "if 'clang' in comp:\n"
+            "    if '-fexceptions' in args and PERMISSIVE != '-fexceptions':\n"
+            "        sys.stderr.write(\"error: C++ safety build requires '-fno-exceptions'\\n\")\n"
+            "        sys.exit(1)\n"
+            "    if '-frtti' in args and PERMISSIVE != '-frtti':\n"
+            "        sys.stderr.write(\"error: C++ safety build requires '-fno-rtti'\\n\")\n"
+            "        sys.exit(1)\n"
+            "    if '-O3' in args and PERMISSIVE != '-O3':\n"
+            "        sys.stderr.write(\"error: unqualified optimization level '-O3'\\n\")\n"
+            "        sys.exit(1)\n"
+            "    if '-fstack-size-section' not in args and PERMISSIVE != 'missing-stack-size':\n"
+            "        sys.stderr.write(\"error: release build requires '-fstack-size-section'\\n\")\n"
+            "        sys.exit(1)\n"
+            "else:\n"
+            "    if 'panic=unwind' in args:\n"
+            "        sys.stderr.write('rejected: panic=unwind not allowed\\n')\n"
+            "        sys.exit(1)\n"
+            "    if '-C' in args and 'overflow-checks=yes' not in args:\n"
+            "        sys.stderr.write('rejected: overflow-checks required\\n')\n"
+            "        sys.exit(1)\n"
+            "mp = os.environ.get('RUSTAUTO_AUDIT_MANIFEST')\n"
+            "if mp:\n"
+            "    pathlib.Path(mp).write_text(json.dumps({'ok': True}), encoding='utf-8')\n"
+            "sys.exit(0)\n",
+        )
+
+    def _make_manifest(
+        self,
+        prefix: Path,
+        *,
+        compiler_kind: str,
+        target: str,
+        validated_flags: list[str],
+        verdict: str = "pass",
+        active_opt_outs: list[str] | None = None,
+        compiler_sha256: str | None = None,
+        tool_sha256: str | None = None,
+    ) -> dict:
+        tool_sha = tool_sha256 or run_qkit_mod._sha256_file(prefix / "bin" / "rustauto-safety-check")
+        comp_sha = compiler_sha256 or run_qkit_mod._sha256_file(prefix / "bin" / compiler_kind)
+        return {
+            "schema_version": "1",
+            "tool": "rustauto-safety-check",
+            "tool_version": "0.4.0",
+            "tool_sha256": tool_sha,
+            "compiler": str(prefix / "bin" / compiler_kind),
+            "compiler_kind": compiler_kind,
+            "compiler_version": "mock 1.0",
+            "compiler_sha256": comp_sha,
+            "target": target,
+            "safety_profile": "release",
+            "effective_profile": "release",
+            "validated_flags": validated_flags,
+            "active_opt_outs": list(active_opt_outs or []),
+            "warnings": [],
+            "errors": [] if verdict == "pass" else ["policy violation"],
+            "verdict": verdict,
+        }
+
+    def test_audit_manifest_and_dir_pass_and_auto_enable_clang(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = root / "toolchain"
+            self._create_mock_clang_prefix(prefix)
+
+            rust_manifest = root / "rust_manifest.json"
+            rust_manifest.write_text(
+                json.dumps(
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="rustc",
+                        target="tricore-tc18-unknown-none-eabi",
+                        validated_flags=[
+                            "-C panic=abort",
+                            "-C opt-level=2",
+                            "-C overflow-checks=yes",
+                            "--remap-path-prefix=/customer/src=/src",
+                            "-Z emit-stack-sizes",
+                        ],
+                    )
+                ),
+                encoding="utf-8",
+            )
+
+            manifest_dir = root / "manifests"
+            manifest_dir.mkdir()
+            (manifest_dir / "c_manifest.json").write_text(
+                json.dumps(
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="clang",
+                        target="tricore-unknown-none-eabi",
+                        validated_flags=[
+                            "-O2",
+                            "-fstack-size-section",
+                            "-ffile-prefix-map=/customer/src=/src",
+                        ],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            (manifest_dir / "cxx_manifest.json").write_text(
+                json.dumps(
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="clang++",
+                        target="tricore-unknown-none-eabi",
+                        validated_flags=[
+                            "-Oz",
+                            "-fno-exceptions",
+                            "-fno-rtti",
+                            "-fstack-size-section",
+                            "-ffile-prefix-map=/customer/src=/src",
+                        ],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            # Sidecar audit cache file written by rustauto-safety-check must be ignored
+            (manifest_dir / ".c_manifest.json.cache.json").write_text(
+                json.dumps({"cache": True}), encoding="utf-8"
+            )
+
+            out_dir = root / "qkit_out"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--prefix",
+                    str(prefix),
+                    "--out-dir",
+                    str(out_dir),
+                    "--audit-manifest",
+                    str(rust_manifest),
+                    "--audit-manifest-dir",
+                    str(manifest_dir),
+                    "--source-date-epoch",
+                    "1735689600",
+                ],
+                cwd=ROOT_DIR,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            doc = json.loads((out_dir / "TQR.json").read_text(encoding="utf-8"))
+            self.assertEqual(doc["verdict"], "PASS")
+            gates = {g["id"]: g for g in doc["gates"]}
+            self.assertEqual(gates["QKIT-PROJECT-MANIFEST"]["status"], "PASS")
+            self.assertEqual(gates["QKIT-SAFETY-CHECK-CLANG"]["status"], "PASS")
+            self.assertEqual(gates["QKIT-REPRO-COMPILE-CLANG"]["status"], "PASS")
+            pq = doc["project_qualification"]
+            self.assertEqual(len(pq["manifests"]), 3)
+            self.assertEqual(len(pq["flag_matrix"]), 3)
+            self.assertEqual(pq["active_opt_outs"], [])
+            for row in pq["flag_matrix"]:
+                self.assertEqual(row["status"], "PASS")
+                self.assertEqual(row["safety_check"], "PASS")
+                self.assertIsNotNone(row["repro_sha256"])
+
+            md_text = (out_dir / "TQR.md").read_text(encoding="utf-8")
+            self.assertIn("Project Audit Manifests & Flag Matrix", md_text)
+            self.assertIn("QKIT-PROJECT-MANIFEST", md_text)
+            self.assertIn("QKIT-SAFETY-CHECK-CLANG", md_text)
+            self.assertIn("QKIT-REPRO-COMPILE-CLANG", md_text)
+
+    def test_audit_manifest_fails_closed_on_tampered_or_disallowed_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = root / "toolchain"
+            self._create_mock_clang_prefix(prefix)
+
+            cases = [
+                (
+                    "verdict_fail",
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="rustc",
+                        target="tricore-tc18-unknown-none-eabi",
+                        validated_flags=["-C panic=abort", "-C opt-level=2"],
+                        verdict="fail",
+                    ),
+                    "verdict",
+                ),
+                (
+                    "tampered_compiler_sha256",
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="rustc",
+                        target="tricore-tc18-unknown-none-eabi",
+                        validated_flags=["-C panic=abort", "-C opt-level=2"],
+                        compiler_sha256="a" * 64,
+                    ),
+                    "compiler_sha256",
+                ),
+                (
+                    "tampered_tool_sha256",
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="rustc",
+                        target="tricore-tc18-unknown-none-eabi",
+                        validated_flags=["-C panic=abort", "-C opt-level=2"],
+                        tool_sha256="b" * 64,
+                    ),
+                    "tool_sha256",
+                ),
+                (
+                    "forbidden_rustc_flag",
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="rustc",
+                        target="tricore-tc18-unknown-none-eabi",
+                        validated_flags=["-C panic=unwind", "-C opt-level=2"],
+                    ),
+                    "panic=unwind",
+                ),
+                (
+                    "forbidden_clang_flag",
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="clang++",
+                        target="tricore-unknown-none-eabi",
+                        validated_flags=["-O2", "-fexceptions", "-fno-rtti"],
+                    ),
+                    "-fexceptions",
+                ),
+                (
+                    "unapproved_opt_out",
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="rustc",
+                        target="tricore-tc18-unknown-none-eabi",
+                        validated_flags=["-C panic=abort", "-C opt-level=2"],
+                        active_opt_outs=["RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS=1"],
+                    ),
+                    "active_opt_outs",
+                ),
+                (
+                    "excluded_std_target",
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="rustc",
+                        target="tricore-tc18-unknown-rustauto-eabi",
+                        validated_flags=["-C panic=abort", "-C opt-level=2"],
+                    ),
+                    "qualified envelope",
+                ),
+            ]
+
+            for label, payload, expected_substr in cases:
+                with self.subTest(case=label):
+                    mf = root / f"{label}.json"
+                    mf.write_text(json.dumps(payload), encoding="utf-8")
+                    out_dir = root / f"out_{label}"
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(SCRIPT),
+                            "--prefix",
+                            str(prefix),
+                            "--out-dir",
+                            str(out_dir),
+                            "--skip-compile",
+                            "--audit-manifest",
+                            str(mf),
+                            "--source-date-epoch",
+                            "1735689600",
+                        ],
+                        cwd=ROOT_DIR,
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 1)
+                    doc = json.loads((out_dir / "TQR.json").read_text(encoding="utf-8"))
+                    self.assertEqual(doc["verdict"], "FAIL")
+                    gate = next(
+                        g for g in doc["gates"] if g["id"] == "QKIT-PROJECT-MANIFEST"
+                    )
+                    self.assertEqual(gate["status"], "FAIL")
+                    self.assertIn(expected_substr, gate["detail"])
+
+    def test_with_clang_gates_and_fail_closed_behavior(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix_ok = root / "tc_ok"
+            self._create_mock_clang_prefix(prefix_ok)
+            rc, tqr = run_qkit_mod.run_qkit(
+                prefix=prefix_ok,
+                out_dir=root / "out_ok",
+                target="tricore-tc18-unknown-none-eabi",
+                opt_levels=["0", "2", "z"],
+                skip_compile=False,
+                with_clang=True,
+                source_date_epoch=1735689600,
+                jobs=2,
+            )
+            self.assertEqual(rc, 0, msg=tqr)
+            gates = {g["id"]: g for g in tqr["gates"]}
+            self.assertEqual(gates["QKIT-SAFETY-CHECK-CLANG"]["status"], "PASS")
+            self.assertEqual(gates["QKIT-REPRO-COMPILE-CLANG"]["status"], "PASS")
+            self.assertEqual(
+                gates["QKIT-REPRO-COMPILE-CLANG"]["multilib_profile"], "tricore/tc18"
+            )
+            self.assertEqual(
+                list(gates["QKIT-REPRO-COMPILE-CLANG"]["artifact_sha256"].keys()),
+                ["c11_O0", "cxx17_O0", "c11_O2", "cxx17_O2", "c11_Oz", "cxx17_Oz"],
+            )
+
+            # Missing clang binary must fail closed
+            prefix_no_clang = root / "tc_no_clang"
+            _create_mock_prefix(prefix_no_clang)
+            rc_missing, tqr_missing = run_qkit_mod.run_qkit(
+                prefix=prefix_no_clang,
+                out_dir=root / "out_missing",
+                target="tricore-tc18-unknown-none-eabi",
+                opt_levels=["2"],
+                skip_compile=False,
+                with_clang=True,
+                source_date_epoch=1735689600,
+                jobs=1,
+            )
+            self.assertEqual(rc_missing, 1)
+            self.assertEqual(tqr_missing["verdict"], "FAIL")
+            g_missing = {g["id"]: g for g in tqr_missing["gates"]}
+            self.assertEqual(g_missing["QKIT-SAFETY-CHECK-CLANG"]["status"], "FAIL")
+            self.assertEqual(g_missing["QKIT-REPRO-COMPILE-CLANG"]["status"], "FAIL")
+
+            # Permissive safety-check accepting any forbidden Clang flag must fail closed
+            for bad_flag in ("-fexceptions", "-frtti", "-O3", "missing-stack-size"):
+                with self.subTest(permissive=bad_flag):
+                    p_bad = root / f"tc_bad_{bad_flag.strip('-')}"
+                    self._create_mock_clang_prefix(p_bad, permissive_clang_flag=bad_flag)
+                    res = run_qkit_mod._gate_safety_check_clang(
+                        p_bad, "tricore-tc18-unknown-none-eabi", jobs=2
+                    )
+                    self.assertEqual(res["status"], "FAIL", msg=res)
+
+    def test_qemu_rh850_gate_pass_fail_and_non_silicon_notice(self) -> None:
+        mod = _load_run_qkit_module()
+        halt_addr = 0x00000200
+        elf_hex = _build_elf32_with_symbols([("_halt", halt_addr)]).hex()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = root / "installed"
+            target = "rh850-g4mh-unknown-none-eabi"
+            sysroot = prefix / "lib" / "rustlib" / target / "lib"
+            sysroot.mkdir(parents=True)
+            (sysroot / "libcore.rlib").write_bytes(b"mock-core")
+            (sysroot / "libcompiler_builtins.rlib").write_bytes(b"mock-builtins")
+            (sysroot / "start.o").write_bytes(b"mock-start-o")
+            (sysroot / "default.ld").write_text("/* mock default.ld */\n", encoding="utf-8")
+
+            _write_exec(
+                prefix / "bin" / "rustc",
+                f"#!{sys.executable}\n"
+                "import pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "out = args[args.index('-o') + 1]\n"
+                f"pathlib.Path(out).write_bytes(bytes.fromhex({elf_hex!r}))\n"
+                "sys.exit(0)\n",
+            )
+
+            # 1. Missing qemu-system-rh850 fails closed
+            with mock.patch.object(mod, "find_qemu_rh850", return_value=None):
+                res_missing = mod._gate_qemu_rh850(prefix, requested_target=target)
+                self.assertEqual(res_missing["id"], "QKIT-QEMU-RH850")
+                self.assertEqual(res_missing["status"], "FAIL")
+                self.assertIs(res_missing["silicon_qualified"], False)
+
+            # 2. Successful execution with r10 == 42 passes and marks silicon_qualified=False
+            with (
+                mock.patch.object(mod, "find_qemu_rh850", return_value="/usr/bin/qemu-system-rh850"),
+                mock.patch.object(mod, "run_qemu_rh850", return_value=42) as mock_rh,
+            ):
+                res_ok = mod._gate_qemu_rh850(prefix, requested_target=target)
+                self.assertEqual(res_ok["id"], "QKIT-QEMU-RH850")
+                self.assertEqual(res_ok["status"], "PASS", msg=res_ok)
+                self.assertEqual(res_ok["machine"], "rh850-u2b")
+                self.assertEqual(res_ok["cpu"], "g4mh2")
+                self.assertIs(res_ok["silicon_qualified"], False)
+                mock_rh.assert_called_once()
+                self.assertEqual(mock_rh.call_args.kwargs.get("qemu_bin"), "/usr/bin/qemu-system-rh850")
+
+            # 3. Wrong r10 register value fails closed
+            with (
+                mock.patch.object(mod, "find_qemu_rh850", return_value="/usr/bin/qemu-system-rh850"),
+                mock.patch.object(mod, "run_qemu_rh850", return_value=7),
+            ):
+                res_wrong = mod._gate_qemu_rh850(prefix, requested_target=target)
+                self.assertEqual(res_wrong["status"], "FAIL")
+                self.assertIn("r10=7", res_wrong["detail"])
+
+            # 4. TQR.md never claims RH850 silicon qualification
+            tqr_sample = {
+                "schema_version": "1.0",
+                "standard": "ISO 26262-8:2018 Clause 11",
+                "timestamp_utc": "2025-01-01T00:00:00Z",
+                "target": target,
+                "opt_levels": ["2"],
+                "verdict": "PASS",
+                "environment": {
+                    "os": "Linux",
+                    "kernel": "6.0",
+                    "arch": "x86_64",
+                    "python": "3.12",
+                    "prefix": str(prefix),
+                },
+                "binaries": [],
+                "gates": [res_ok],
+            }
+            md = mod._render_markdown(tqr_sample)
+            self.assertIn("No physical RH850 silicon qualification is claimed", md)
+            self.assertIn("QKIT-QEMU-RH850", md)
+
+    def test_consecutive_runs_with_manifests_and_clang_are_bit_identical(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = root / "toolchain"
+            self._create_mock_clang_prefix(prefix)
+
+            rust_mf = root / "rust.json"
+            rust_mf.write_text(
+                json.dumps(
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="rustc",
+                        target="tricore-tc18-unknown-none-eabi",
+                        validated_flags=[
+                            "-C panic=abort",
+                            "-C opt-level=2",
+                            "-C overflow-checks=yes",
+                            "--remap-path-prefix=/src=/src",
+                            "-Z emit-stack-sizes",
+                        ],
+                    )
+                ),
+                encoding="utf-8",
+            )
+            clang_mf = root / "clang.json"
+            clang_mf.write_text(
+                json.dumps(
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="clang",
+                        target="tricore-unknown-none-eabi",
+                        validated_flags=[
+                            "-O2",
+                            "-fstack-size-section",
+                            "-ffile-prefix-map=/src=/src",
+                        ],
+                    )
+                ),
+                encoding="utf-8",
+            )
+
+            out_a = root / "run_a"
+            out_b = root / "run_b"
+            for jobs, out_dir in ((1, out_a), (4, out_b)):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPT),
+                        "--prefix",
+                        str(prefix),
+                        "--out-dir",
+                        str(out_dir),
+                        "--audit-manifest",
+                        str(rust_mf),
+                        "--audit-manifest",
+                        str(clang_mf),
+                        "--with-clang",
+                        "--source-date-epoch",
+                        "1735689600",
+                        "--jobs",
+                        str(jobs),
+                    ],
+                    cwd=ROOT_DIR,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    msg=f"jobs={jobs}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+                )
+
+            self.assertEqual(
+                (out_a / "TQR.json").read_bytes(),
+                (out_b / "TQR.json").read_bytes(),
+            )
+            self.assertEqual(
+                (out_a / "TQR.md").read_bytes(),
+                (out_b / "TQR.md").read_bytes(),
+            )
+
+    def test_project_manifest_rejects_disallowed_profiles_and_injected_flags(self) -> None:
+        mod = _load_run_qkit_module()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = root / "toolchain"
+            self._create_mock_clang_prefix(prefix)
+            binaries = mod._collect_binaries(prefix, jobs=1)
+
+            cases = [
+                ("debug_profile", "rustc", "tricore-tc18-unknown-none-eabi", "debug",
+                 ["-C panic=abort", "-C opt-level=2"], "disallowed effective_profile"),
+                ("bypassed_profile", "rustc", "tricore-tc18-unknown-none-eabi", "bypassed",
+                 ["-C panic=abort", "-C opt-level=2"], "disallowed effective_profile"),
+                ("rustc_linker_inject", "rustc", "tricore-tc18-unknown-none-eabi", "release",
+                 ["-C panic=abort", "-C linker=/tmp/evil"], "disallowed or forbidden flag"),
+                ("rustc_rsp_inject", "rustc", "tricore-tc18-unknown-none-eabi", "release",
+                 ["@evil.rsp"], "response-file"),
+                ("clang_plugin_inject", "clang", "tricore-unknown-none-eabi", "release",
+                 ["-O2", "-fplugin=/tmp/evil.so"], "disallowed or forbidden flag"),
+                ("clang_rsp_inject", "clang", "tricore-unknown-none-eabi", "release",
+                 ["-O2", "@/tmp/evil.rsp"], "response-file"),
+            ]
+            for name, kind, tgt, eff_prof, flags, needle in cases:
+                with self.subTest(case=name):
+                    mf = self._make_manifest(
+                        prefix, compiler_kind=kind, target=tgt, validated_flags=flags
+                    )
+                    mf["effective_profile"] = eff_prof
+                    mf_path = root / f"{name}.json"
+                    mf_path.write_text(json.dumps(mf), encoding="utf-8")
+                    res, _meta = mod._gate_project_manifest(
+                        prefix,
+                        binaries,
+                        [mf_path],
+                        [],
+                        skip_compile=True,
+                        jobs=1,
+                    )
+                    self.assertEqual(res["status"], "FAIL", msg=res)
+                    self.assertIn(needle, res["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()
