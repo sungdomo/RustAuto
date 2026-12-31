@@ -25,7 +25,7 @@ export PATH="${HOME}/.local/rustauto/bin:${HOME}/.local/rustauto/current/bin:${P
 
 ## Shipped Helper Scripts (`<prefix>/scripts/`)
 
-Every release tarball and installed toolchain prefix also ships six offline helper scripts in `<prefix>/scripts/` (alongside `elf32_util.py`):
+Every release tarball and installed toolchain prefix also ships seven offline helper scripts in `<prefix>/scripts/` (alongside `elf32_util.py` and `rustauto_tools/compliance.py`):
 
 | Script | Purpose |
 | :--- | :--- |
@@ -34,6 +34,7 @@ Every release tarball and installed toolchain prefix also ships six offline help
 | `scripts/cargo-stack-check.sh` | Reusable post-link strict worst-case stack and CSA verification runner wrapping `rustauto-stack-analyzer` for Cargo and CI |
 | `scripts/verify-tricore-flash-elf.py` | Verify TriCore TC3xx/TC4xx multi-core Flash ELF32 layout, UCB BMHD CRC-32, copy/clear tables, and `_start` disassembly |
 | `scripts/clang-tidy-report.py` | Parallel `clang-tidy` runner exporting plain-text, SARIF 2.1.0, ISO 26262-6 compliance matrices, and deviation registers (see [Section 8](#8-scriptsclang-tidy-reportpy)) |
+| `scripts/clippy-report.py` | Cargo Clippy compliance runner exporting plain-text, SARIF 2.1.0, ISO 26262-6 / FLS compliance matrices, and strict inline `#[allow]`/`#[expect]` deviation registers (see [Section 8b](#8b-scriptsclippy-reportpy)) |
 | `scripts/run-qkit.py` | Customer Qualification Kit (QKit) runner for ISO 26262-8 Clause 11 emitting deterministic `TQR.json` and `TQR.md` reports (see [Section 10](#10-scriptsrun-qkitpy)) |
 
 ---
@@ -678,6 +679,67 @@ python3 scripts/clang-tidy-report.py \
 
 # Run the built-in offline self-test
 python3 scripts/clang-tidy-report.py --self-test
+```
+
+---
+
+## 8b. `scripts/clippy-report.py`
+
+Zero-dependency Python 3 wrapper around `cargo clippy --message-format=json` sharing the `scripts/rustauto_tools/compliance.py` report builders with `scripts/clang-tidy-report.py`. Exports deterministic plain-text diagnostics, SARIF 2.1.0 (`runs[].taxonomies`, rule `relationships`, and `inSource` suppressions), ISO 26262-6 / Safety-Critical Rust / FLS compliance matrices (JSON, Markdown, CSV), and combined preset + inline `#[allow]`/`#[expect]` deviation registers.
+
+### Usage
+
+```bash
+python3 scripts/clippy-report.py [OPTIONS]
+python3 scripts/clippy-report.py --self-test
+```
+
+### Flags
+
+| Flag | Description |
+| :--- | :--- |
+| `--cargo <path>` | Path to `cargo` executable (default: `cargo`) |
+| `--target <triple>` | Target triple forwarded to `cargo clippy --target <triple>` (e.g. `tricore-tc18-unknown-none-eabi`, `rh850-g4mh-unknown-none-eabi`) |
+| `--manifest-path <path>` | Path to `Cargo.toml` manifest |
+| `--offline` | Pass `--offline` to `cargo clippy` |
+| `--text <path>` | Write rendered plain-text diagnostic report to `<path>` |
+| `--sarif <path>` | Write SARIF 2.1.0 JSON report to `<path>` |
+| `--taxonomy <path>` | Path to Rust `rule-taxonomies.json` catalog (auto-discovered from `qualification/clippy/` or `share/rustauto/clippy/` by default) |
+| `--suppressions <path>` | Path to preset suppressions JSON manifest (`nostd-automotive.suppressions.json`, auto-discovered by default) |
+| `--compliance-matrix <path>` | Write ISO 26262-6 compliance matrix JSON report to `<path>` |
+| `--compliance-matrix-md <path>` | Write ISO 26262-6 compliance matrix Markdown report to `<path>` |
+| `--compliance-matrix-csv <path>` | Write ISO 26262-6 compliance matrix CSV report to `<path>` |
+| `--deviation-register <path>` | Write combined preset + inline `#[allow]`/`#[expect]` deviation register JSON to `<path>` |
+| `--strict-deviations` | Fail with exit code `1` if any inline `#[allow(...)]`, `#![allow(...)]`, `#[expect(...)]`, or `#![expect(...)]` lacks a `reason = "..."` attribute or trailing rationale comment |
+| `--extra-arg <arg>` | Additional argument forwarded directly to `cargo clippy` (repeatable) |
+| `--clippy-arg <arg>` | Additional `rustc`/`clippy-driver` flag forwarded after `--` (repeatable) |
+| `--self-test` | Run the built-in offline unit self-test and exit |
+
+### Exit Codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | `cargo clippy` and `--strict-deviations` checks passed |
+| `1` | `cargo clippy` execution error or `--strict-deviations` violation (or non-zero `cargo clippy` exit code, e.g. `101` on denied lints or compile errors) |
+| `2` | Invalid command-line arguments, missing `--manifest-path`, or missing/invalid explicit `--taxonomy`/`--suppressions` file |
+
+### Offline Examples
+
+```bash
+# Run Clippy compliance reporting on a #![no_std] TriCore crate with strict suppression auditing
+python3 scripts/clippy-report.py \
+  --manifest-path examples/cargo-nostd-demo/Cargo.toml \
+  --target tricore-tc18-unknown-none-eabi \
+  --offline \
+  --sarif build/clippy-report.sarif \
+  --compliance-matrix build/rust-compliance-matrix.json \
+  --compliance-matrix-md build/rust-compliance-matrix.md \
+  --compliance-matrix-csv build/rust-compliance-matrix.csv \
+  --deviation-register build/rust-deviation-register.json \
+  --strict-deviations
+
+# Run the built-in offline self-test
+python3 scripts/clippy-report.py --self-test
 ```
 
 ---

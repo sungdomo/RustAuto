@@ -31,6 +31,7 @@ When you install RustAuto via `./scripts/install-toolchain.sh --link`, the insta
 | `run-qkit.py` | `scripts/run-qkit.py` | ISO 26262-8 Clause 11 Customer Qualification Kit (QKit) runner emitting deterministic `TQR.json` and `TQR.md` |
 | `rlink-to-ld.py` & `lsl-to-ld.py` | `scripts/rlink-to-ld.py`, `scripts/lsl-to-ld.py` | Linker script translators converting Renesas CC-RH `rlink` `.sub` files and TASKING `.lsl` files to LLD GNU `.ld` scripts |
 | `clang-tidy-report.py` | `scripts/clang-tidy-report.py` | Parallel `clang-tidy` wrapper emitting SARIF 2.1.0, ISO 26262-6 compliance matrices, and deviation registers |
+| `clippy-report.py` | `scripts/clippy-report.py` | Offline `cargo clippy` compliance runner emitting SARIF 2.1.0, ISO 26262-6 / Safety-Critical Rust / FLS compliance matrices, and `#[allow]`/`#[expect]` deviation registers |
 | `cargo-stack-check.sh` & `verify-tricore-flash-elf.py` | `scripts/cargo-stack-check.sh`, `scripts/verify-tricore-flash-elf.py` | Post-link strict stack-budget Cargo runner and TriCore TC3xx/TC4xx multi-core Flash ELF32 / UCB BMHD verifier |
 
 For full CLI flags, environment variables, and `rustauto-cc` build-script usage, see [docs/CLI_REFERENCE.md](CLI_REFERENCE.md).

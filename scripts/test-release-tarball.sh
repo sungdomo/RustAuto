@@ -159,6 +159,7 @@ for manifest_entry in \
   "./scripts/cargo-stack-check.sh" \
   "./scripts/verify-tricore-flash-elf.py" \
   "./scripts/clang-tidy-report.py" \
+  "./scripts/clippy-report.py" \
   "./scripts/run-qkit.py"; do
   if ! grep -Fq "  ${manifest_entry}" "${PKG_DIR}/MANIFEST.sha256"; then
     echo "ERROR: MANIFEST.sha256 missing expected entry '${manifest_entry}'." >&2
@@ -425,6 +426,8 @@ echo "[test-release-tarball] Running clean-room CLI and helper script smoke chec
   "${INSTALL_PREFIX}/scripts/cargo-stack-check.sh" --help >/dev/null
   "${PKG_DIR}/scripts/clang-tidy-report.py" --self-test >/dev/null
   "${INSTALL_PREFIX}/scripts/clang-tidy-report.py" --self-test >/dev/null
+  "${PKG_DIR}/scripts/clippy-report.py" --self-test >/dev/null
+  "${INSTALL_PREFIX}/scripts/clippy-report.py" --self-test >/dev/null
   "${PKG_DIR}/scripts/run-qkit.py" --self-test >/dev/null
   "${INSTALL_PREFIX}/scripts/run-qkit.py" --self-test >/dev/null
 )

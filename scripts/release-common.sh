@@ -53,6 +53,7 @@ HELPER_SCRIPTS=(
   cargo-stack-check.sh
   verify-tricore-flash-elf.py
   clang-tidy-report.py
+  clippy-report.py
   run-qkit.py
 )
 
@@ -60,6 +61,8 @@ HELPER_MODULES=(
   cli_util.py
   qemu_util.py
   elf32_util.py
+  rustauto_tools/__init__.py
+  rustauto_tools/compliance.py
 )
 
 verify_toolchain_binaries() {

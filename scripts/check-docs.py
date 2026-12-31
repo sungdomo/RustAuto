@@ -88,6 +88,7 @@ STACK_ANALYZER_MAIN_RS = ROOT / "crates" / "rustauto-stack-analyzer" / "src" / "
 CARGO_RUSTAUTO_NEW_CLI_RS = ROOT / "crates" / "cargo-rustauto-new" / "src" / "cli.rs"
 RUSTAUTO_IMAGE_MAIN_RS = ROOT / "crates" / "rustauto-image" / "src" / "main.rs"
 CLANG_TIDY_REPORT_PY = ROOT / "scripts" / "clang-tidy-report.py"
+CLIPPY_REPORT_PY = ROOT / "scripts" / "clippy-report.py"
 RUN_QKIT_PY = ROOT / "scripts" / "run-qkit.py"
 RLINK_TO_LD_PY = ROOT / "scripts" / "rlink-to-ld.py"
 RH850_FRAME_LOWERING = ROOT / "llvm-targets" / "RH850" / "RH850FrameLowering.cpp"
@@ -2536,6 +2537,11 @@ def check_cli_parity(
     if CLANG_TIDY_REPORT_PY.is_file() and "scripts/clang-tidy-report.py" not in text:
         errors.append(
             f"{rel}: missing documentation for 'scripts/clang-tidy-report.py'"
+        )
+
+    if CLIPPY_REPORT_PY.is_file() and "scripts/clippy-report.py" not in text:
+        errors.append(
+            f"{rel}: missing documentation for 'scripts/clippy-report.py'"
         )
 
     image_section = extract_tool_section(text, "rustauto-image")

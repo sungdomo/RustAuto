@@ -84,9 +84,9 @@ Static worst-case stack budgeting (`-Z emit-stack-sizes` / `-fstack-size-section
 - **Boot-time canary initialization guidance**:
   - Early startup code (`runtime/c/crt/`, reset handlers, and any BSP routine that initializes `__stack_chk_guard` from a boot-time entropy source or reset seed) **MUST** be compiled with `-fno-stack-protector` (or `#![no_std]` unprotected assembly/C) and **MUST** write `__stack_chk_guard` before calling any stack-protected function; mutating `__stack_chk_guard` while a protected stack frame is active will trigger `__stack_chk_fail` on return.
 
-### Automotive Safety Clippy Lint Preset & Formatting
+### Automotive Safety Clippy Lint Preset & Compliance Reporting (`clippy-report.py`)
 
-Safety-related `#![no_std]` firmware crates SHOULD enable the following `[lints.clippy]` preset in `Cargo.toml` (also bundled in `examples/cargo-nostd-demo/Cargo.toml` and `examples/cargo-c-ffi-demo/Cargo.toml`) to prohibit implicit panics, unchecked indexing, and undocumented `unsafe` blocks before code review:
+Safety-related `#![no_std]` firmware crates SHOULD enable the following curated `[lints.clippy]` preset in `Cargo.toml` (bundled in `cargo-rustauto-new` templates and `examples/cargo-nostd-demo/Cargo.toml`) to enforce panic avoidance, arithmetic truncation protection, unsafe/FFI hygiene, and `no_std` determinism before code review:
 
 ```toml
 [lints.clippy]
@@ -94,16 +94,59 @@ panic = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 indexing_slicing = "deny"
+unreachable = "deny"
+unimplemented = "deny"
+todo = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+cast_lossless = "deny"
+float_cmp = "deny"
 undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+fn_to_numeric_cast_any = "deny"
+ptr_as_ptr = "deny"
+transmute_ptr_to_ptr = "deny"
+mem_forget = "deny"
+large_stack_arrays = "deny"
+empty_loop = "deny"
 ```
 
-Run target-aware static linting and formatting directly with the staged RustAuto toolchain (`clippy-driver`, `cargo-clippy`, `rustfmt`, `cargo-fmt`, `rust-src`, `rust-analyzer-proc-macro-srv`, `clangd`, and `clang-tidy` are bundled in the release archive; see `docs/IDE_SETUP.md` for VS Code, `clangd`, and `clang-tidy` templates):
+- **Guideline Traceability (`qualification/clippy/rule-taxonomies.json`, staged to `share/rustauto/clippy/`)**:
+
+| Lint Category | Curated Clippy / `rustc` Lints | Primary Standard / Guideline Traceability |
+| :--- | :--- | :--- |
+| Panic avoidance & bounds | `clippy::panic`, `clippy::unwrap_used`, `clippy::expect_used`, `clippy::indexing_slicing`, `clippy::unreachable`, `clippy::unimplemented`, `clippy::todo` | ISO 26262-6:2018 Table 1 (`1b`), `SAFETY-CRITICAL-RUST` (`SCR-PANIC-01`, `SCR-BOUNDS-01`), `FLS` (`FLS-Ch8`) |
+| Arithmetic & numeric safety | `clippy::cast_possible_truncation`, `clippy::cast_sign_loss`, `clippy::cast_possible_wrap`, `clippy::cast_lossless`, `clippy::float_cmp` | ISO 26262-6:2018 Table 1 (`1c`, `1d`), `SAFETY-CRITICAL-RUST` (`SCR-ARITH-01`, `SCR-FLOAT-01`), `FLS` (`FLS-Ch6`) |
+| Unsafe & FFI hygiene | `clippy::undocumented_unsafe_blocks`, `clippy::multiple_unsafe_ops_per_block`, `clippy::fn_to_numeric_cast_any`, `clippy::ptr_as_ptr`, `clippy::transmute_ptr_to_ptr`, `unsafe_op_in_unsafe_fn` | ISO 26262-6:2018 Table 1 (`1c`, `1d`, `1e`), `SAFETY-CRITICAL-RUST` (`SCR-UNSAFE-01`, `SCR-FFI-01`), `FLS` (`FLS-Ch19`, `FLS-Ch21`) |
+| `no_std` determinism & hygiene | `clippy::mem_forget`, `clippy::large_stack_arrays`, `clippy::empty_loop`, `unused_must_use`, `dead_code`, `unreachable_code` | ISO 26262-6:2018 Table 1 (`1d`, `1e`), `SAFETY-CRITICAL-RUST` (`SCR-NOSTD-01`, `SCR-ERR-01`, `SCR-DEAD-01`), `FLS` (`FLS-Ch15`) |
+
+- **Freestanding `#![no_std]` Preset Suppression Manifest (`qualification/clippy/nostd-automotive.suppressions.json`)**: Documents globally excluded stylistic or host-only Clippy lints (`clippy::std_instead_of_core`, `clippy::blanket_clippy_restriction_lints`, `clippy::implicit_return`, `clippy::missing_inline_in_public_items`, `clippy::arbitrary_source_item_ordering`, `clippy::module_name_repetitions`) with target scope, ISO 26262-6 reference, and rationale.
+- **ISO 26262-6 Compliance Artifacts & Inline Suppression Auditing (`scripts/clippy-report.py`)**:
+  - Invokes `cargo clippy --message-format=json` and shares the exact SARIF 2.1.0, JSON/Markdown/CSV compliance matrix, and deviation register builders in `scripts/rustauto_tools/compliance.py` with `scripts/clang-tidy-report.py`.
+  - Scans crate `.rs` source files for `#[allow(...)]`, `#![allow(...)]`, `#[expect(...)]`, and `#![expect(...)]` attributes; with `--strict-deviations`, any inline suppression lacking a `reason = "..."` attribute or trailing rationale comment (`// ...` or `/* ... */`) fails CI with exit code `1`.
+  - **Opt-In Enforcement**: `rustauto-safety-check` remains focused on fast compiler flag validation so incremental builds pay zero Clippy overhead unless the user invokes `scripts/clippy-report.py` or `cargo clippy` directly.
+
+Run target-aware formatting and full Rust ISO 26262-6 compliance reporting with the staged RustAuto toolchain (`clippy-driver`, `cargo-clippy`, `rustfmt`, `cargo-fmt`, `rust-src`, `rust-analyzer-proc-macro-srv`, `clangd`, and `clang-tidy` are bundled in the release archive; see `docs/IDE_SETUP.md` for VS Code, `clangd`, and `clang-tidy` templates):
 
 ```bash
-# Using a project rust-toolchain.toml or explicit RUSTC/CARGO from the staged toolchain:
+# Formatting check
 cargo fmt --check
-cargo clippy --offline --target tricore-tc18-unknown-none-eabi -- -D warnings
+
+# Full ISO 26262-6 Rust compliance pack export (SARIF + compliance matrix + deviation register + strict suppression audit)
+python3 scripts/clippy-report.py \
+  --manifest-path examples/cargo-nostd-demo/Cargo.toml \
+  --target tricore-tc18-unknown-none-eabi \
+  --offline \
+  --sarif build/audit/rust-firmware.sarif \
+  --compliance-matrix build/audit/rust-compliance-matrix.json \
+  --compliance-matrix-md build/audit/rust-compliance-matrix.md \
+  --compliance-matrix-csv build/audit/rust-compliance-matrix.csv \
+  --deviation-register build/audit/rust-deviation-register.json \
+  --strict-deviations
 ```
+
+- **ISO 26262-6 / FLS Coverage Boundary**: Clippy and `rustc` enforce an automated safety-critical Rust subset, **but do NOT provide full ISO 26262-6 or FLS verification on their own**. Rules not provable by Clippy are explicitly marked `external_analyzer_required` (worst-case stack/CSA budgeting via `rustauto-stack-analyzer --strict`, WCET, and multi-core concurrency/memory-ordering proofs) or `manual_review_required` (semantic soundness of `unsafe` blocks, MMIO volatility, and inline assembly clobbers) and NEVER report `pass`.
 
 ### Automotive Safety C11 / C++17 Static Analysis (`clang-tidy`)
 

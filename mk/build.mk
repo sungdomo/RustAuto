@@ -118,10 +118,13 @@ INSTALL_TOOLCHAIN_ASSETS := \
 	scripts/cargo-stack-check.sh \
 	scripts/verify-tricore-flash-elf.py \
 	scripts/clang-tidy-report.py \
+	scripts/clippy-report.py \
 	scripts/run-qkit.py \
 	scripts/elf32_util.py \
 	scripts/cli_util.py \
 	scripts/qemu_util.py \
+	scripts/rustauto_tools/__init__.py \
+	scripts/rustauto_tools/compliance.py \
 	$(shell find bsp cmake qualification crates/rustauto-cc crates/rustauto-bmhd crates/rustauto-profile crates/rustauto-tricore crates/rustauto-rh850 -type f 2>/dev/null | LC_ALL=C sort)
 
 $(STAMP_DIR)/install-toolchain.stamp: $(STAMP_DIR)/safety-tools.stamp $(ALL_SYSROOT_RLIBS) $(STAMP_DIR)/c-runtime.stamp $(RUSTC_STAGE1) $(STD_SYSROOT_RLIBS) $(INSTALL_TOOLCHAIN_ASSETS) $(FORCE_PREREQ)

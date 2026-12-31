@@ -273,6 +273,7 @@ class TestCheckDocs(unittest.TestCase):
             [
                 "cargo-stack-check.sh",
                 "clang-tidy-report.py",
+                "clippy-report.py",
                 "lsl-to-ld.py",
                 "rlink-to-ld.py",
                 "run-qkit.py",

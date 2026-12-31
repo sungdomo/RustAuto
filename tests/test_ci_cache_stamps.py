@@ -304,12 +304,17 @@ def _prepare_mock_workspace(workspace: Path) -> None:
         "cargo-stack-check.sh",
         "verify-tricore-flash-elf.py",
         "clang-tidy-report.py",
+        "clippy-report.py",
         "run-qkit.py",
         "cli_util.py",
         "qemu_util.py",
         "elf32_util.py",
+        "rustauto_tools/__init__.py",
+        "rustauto_tools/compliance.py",
     ):
-        shutil.copy2(ROOT_DIR / "scripts" / script_name, workspace / "scripts" / script_name)
+        dst = workspace / "scripts" / script_name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT_DIR / "scripts" / script_name, dst)
 
     for rel_dir in (
         "crates/rustauto-profiler-builtins/src",
