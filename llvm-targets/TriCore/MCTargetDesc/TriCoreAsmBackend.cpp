@@ -133,7 +133,8 @@ public:
                          const MCSubtargetInfo &STI) const override {
     return Opcode == TriCore::J16 || Opcode == TriCore::LOOP16 ||
            Opcode == TriCore::JZ16_d || Opcode == TriCore::JNZ16_d ||
-           Opcode == TriCore::JZ16_d15 || Opcode == TriCore::JNZ16_d15;
+           Opcode == TriCore::JZ16_d15 || Opcode == TriCore::JNZ16_d15 ||
+           Opcode == TriCore::JZT16_d15 || Opcode == TriCore::JNZT16_d15;
   }
 
   bool fixupNeedsRelaxationAdvanced(const MCFragment &, const MCFixup &Fixup,
@@ -202,6 +203,17 @@ public:
       Out.addOperand(MCOperand::createReg(TriCore::D15));
       Out.addOperand(MCOperand::createImm(0));
       Out.addOperand(Inst.getOperand(0));
+      Inst = std::move(Out);
+      break;
+    }
+    case TriCore::JZT16_d15:
+    case TriCore::JNZT16_d15: {
+      bool IsNZ = (Inst.getOpcode() == TriCore::JNZT16_d15);
+      MCInst Out;
+      Out.setOpcode(IsNZ ? TriCore::JNZT32 : TriCore::JZT32);
+      Out.addOperand(MCOperand::createReg(TriCore::D15));
+      Out.addOperand(Inst.getOperand(0));
+      Out.addOperand(Inst.getOperand(1));
       Inst = std::move(Out);
       break;
     }

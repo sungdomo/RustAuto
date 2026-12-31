@@ -190,6 +190,81 @@ private:
     return CurDAG->getMachineNode(RegOpc, dl, ResVT, Ops);
   }
 
+  SDNode *trySelectBitTestBranch(const SDLoc &dl, ISD::CondCode CC, SDValue LHS,
+                                 SDValue RHS, SDValue Dest, SDValue Chain) {
+    if (CC != ISD::SETEQ && CC != ISD::SETNE)
+      return nullptr;
+    if (LHS.getValueType() != MVT::i32 || RHS.getValueType() != MVT::i32)
+      return nullptr;
+
+    auto *CmpCN = dyn_cast<ConstantSDNode>(RHS);
+    if (!CmpCN) {
+      CmpCN = dyn_cast<ConstantSDNode>(LHS);
+      if (!CmpCN)
+        return nullptr;
+      std::swap(LHS, RHS);
+    }
+
+    // Preserve multi-use masked/extracted bit expressions (e.g. EXTRU32_ri).
+    if (!LHS.hasOneUse())
+      return nullptr;
+
+    uint32_t CmpVal = static_cast<uint32_t>(CmpCN->getZExtValue());
+    SDValue SrcVal;
+    unsigned BitPos = 0;
+    bool BranchOnOne = false;
+
+    if (LHS.getOpcode() == ISD::AND) {
+      SDValue AndOp0 = LHS.getOperand(0);
+      SDValue AndOp1 = LHS.getOperand(1);
+      auto *MaskCN = dyn_cast<ConstantSDNode>(AndOp1);
+      if (!MaskCN) {
+        MaskCN = dyn_cast<ConstantSDNode>(AndOp0);
+        if (!MaskCN)
+          return nullptr;
+        std::swap(AndOp0, AndOp1);
+      }
+      uint32_t Mask = static_cast<uint32_t>(MaskCN->getZExtValue());
+      if (!llvm::isPowerOf2_32(Mask))
+        return nullptr;
+      if (CmpVal != 0 && CmpVal != Mask)
+        return nullptr;
+
+      unsigned MaskBit = llvm::countr_zero(Mask);
+      BranchOnOne = (CmpVal == 0) ? (CC == ISD::SETNE) : (CC == ISD::SETEQ);
+
+      if (AndOp0.getOpcode() == ISD::SRL || AndOp0.getOpcode() == ISD::SRA) {
+        if (auto *ShiftCN = dyn_cast<ConstantSDNode>(AndOp0.getOperand(1))) {
+          uint64_t ShiftAmt = ShiftCN->getZExtValue();
+          if (ShiftAmt + MaskBit <= 31) {
+            SrcVal = AndOp0.getOperand(0);
+            BitPos = static_cast<unsigned>(ShiftAmt + MaskBit);
+          }
+        }
+      }
+      if (!SrcVal) {
+        SrcVal = AndOp0;
+        BitPos = MaskBit;
+      }
+    } else if (LHS.getOpcode() == ISD::SRL) {
+      auto *ShiftCN = dyn_cast<ConstantSDNode>(LHS.getOperand(1));
+      if (!ShiftCN || ShiftCN->getZExtValue() != 31)
+        return nullptr;
+      if (CmpVal != 0 && CmpVal != 1)
+        return nullptr;
+      SrcVal = LHS.getOperand(0);
+      BitPos = 31;
+      BranchOnOne = (CmpVal == 0) ? (CC == ISD::SETNE) : (CC == ISD::SETEQ);
+    } else {
+      return nullptr;
+    }
+
+    unsigned Opc = BranchOnOne ? TriCore::JNZT32 : TriCore::JZT32;
+    return CurDAG->getMachineNode(
+        Opc, dl, MVT::Other,
+        {SrcVal, CurDAG->getTargetConstant(BitPos, dl, MVT::i32), Dest, Chain});
+  }
+
   bool matchStaticAddr(SDValue Addr, StaticAddrKind &Kind,
                        SDValue &TargetSym) const {
     switch (Addr.getOpcode()) {
@@ -912,6 +987,10 @@ public:
       SDValue LHS = N->getOperand(2);
       SDValue RHS = N->getOperand(3);
       SDValue Dest = N->getOperand(4);
+      if (SDNode *BitBr = trySelectBitTestBranch(dl, CC, LHS, RHS, Dest, Chain)) {
+        ReplaceNode(N, BitBr);
+        return;
+      }
       ReplaceNode(N, selectIntCmp(dl, CC, LHS, RHS, BrCCOpcodes, MVT::Other,
                                   {Dest, Chain}));
       return;

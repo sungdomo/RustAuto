@@ -868,6 +868,17 @@ MatchResult TriCoreAsmParser::match4Op(SMLoc IDLoc, StringRef Mnemonic,
                        .Default(0);
     return emitInst(Inst, Opc, regOp(Op1), regOp(Op2), immOp(Imm));
   }
+  if ((Mnemonic == "jz.t" || Mnemonic == "jnz.t") && Op1.isDataReg() &&
+      Op2.evalConstImm(Imm) && Op3.isImm()) {
+    if (!isUInt<5>(Imm))
+      return error(Op2.getStartLoc(), "expected 5-bit unsigned bit position");
+    bool IsNZ = (Mnemonic == "jnz.t");
+    if (Op1.getReg() == TriCore::D15 && isUInt<4>(Imm))
+      return emitInst(Inst, IsNZ ? TriCore::JNZT16_d15 : TriCore::JZT16_d15,
+                      immOp(Imm), exprOp(Op3));
+    return emitInst(Inst, IsNZ ? TriCore::JNZT32 : TriCore::JZT32, regOp(Op1),
+                    immOp(Imm), exprOp(Op3));
+  }
   if (Op1.isDataReg() && Op2.isDataReg() && Op3.isImm() &&
       (Mnemonic == "jeq" || Mnemonic == "jne" || Mnemonic == "jlt" ||
        Mnemonic == "jlt.u" || Mnemonic == "jge" || Mnemonic == "jge.u")) {

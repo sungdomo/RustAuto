@@ -243,6 +243,23 @@ private:
       }
       return false;
 
+    case TriCore::JZT32:
+    case TriCore::JNZT32:
+      if (MI.getOperand(0).getReg() == TriCore::D15 &&
+          MI.getOperand(1).isImm()) {
+        int64_t Pos = MI.getOperand(1).getImm();
+        if (Pos >= 0 && Pos <= 15) {
+          bool IsNZ = (Opc == TriCore::JNZT32);
+          BuildMI(MBB, MI, DL,
+                  TII->get(IsNZ ? TriCore::JNZT16_d15 : TriCore::JZT16_d15))
+              .addImm(Pos)
+              .add(MI.getOperand(2));
+          MI.eraseFromParent();
+          return true;
+        }
+      }
+      return false;
+
     case TriCore::ADD32_rr:
       return replaceCommutativeRR16(TriCore::ADD16_rr);
     case TriCore::MUL32_rr:

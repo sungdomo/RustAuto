@@ -44,6 +44,10 @@ static bool isCondBranchOpcode(unsigned Opc) {
   case TriCore::JGE32_ri:
   case TriCore::JLTU32_ri:
   case TriCore::JGEU32_ri:
+  case TriCore::JZT32:
+  case TriCore::JNZT32:
+  case TriCore::JZT16_d15:
+  case TriCore::JNZT16_d15:
     return true;
   default:
     return false;
@@ -196,10 +200,16 @@ bool TriCoreInstrInfo::analyzeBranch(MachineBasicBlock &MBB,
       if (!Cond.empty())
         return true;
       FBB = TBB;
-      TBB = I->getOperand(2).getMBB();
-      Cond.push_back(MachineOperand::CreateImm(Opc));
-      Cond.push_back(I->getOperand(0));
-      Cond.push_back(I->getOperand(1));
+      if (Opc == TriCore::JZT16_d15 || Opc == TriCore::JNZT16_d15) {
+        TBB = I->getOperand(1).getMBB();
+        Cond.push_back(MachineOperand::CreateImm(Opc));
+        Cond.push_back(I->getOperand(0));
+      } else {
+        TBB = I->getOperand(2).getMBB();
+        Cond.push_back(MachineOperand::CreateImm(Opc));
+        Cond.push_back(I->getOperand(0));
+        Cond.push_back(I->getOperand(1));
+      }
       continue;
     }
     return true;
@@ -223,19 +233,25 @@ unsigned TriCoreInstrInfo::insertBranch(MachineBasicBlock &MBB,
     Bytes = 4;
   } else {
     unsigned Opc = static_cast<unsigned>(Cond[0].getImm());
-    MachineInstrBuilder MIB =
-        BuildMI(&MBB, DL, get(Opc)).addReg(Cond[1].getReg());
-    if (Cond[2].isReg())
-      MIB.addReg(Cond[2].getReg());
-    else
-      MIB.addImm(Cond[2].getImm());
-    MIB.addMBB(TBB);
-    Count = 1;
-    Bytes = 4;
+    if (Opc == TriCore::JZT16_d15 || Opc == TriCore::JNZT16_d15) {
+      BuildMI(&MBB, DL, get(Opc)).addImm(Cond[1].getImm()).addMBB(TBB);
+      Count = 1;
+      Bytes = 2;
+    } else {
+      MachineInstrBuilder MIB =
+          BuildMI(&MBB, DL, get(Opc)).addReg(Cond[1].getReg());
+      if (Cond[2].isReg())
+        MIB.addReg(Cond[2].getReg());
+      else
+        MIB.addImm(Cond[2].getImm());
+      MIB.addMBB(TBB);
+      Count = 1;
+      Bytes = 4;
+    }
     if (FBB) {
       BuildMI(&MBB, DL, get(TriCore::J32)).addMBB(FBB);
       Count = 2;
-      Bytes = 8;
+      Bytes += 4;
     }
   }
   if (BytesAdded)
@@ -266,6 +282,18 @@ unsigned TriCoreInstrInfo::removeBranch(MachineBasicBlock &MBB,
 
 bool TriCoreInstrInfo::reverseBranchCondition(
     SmallVectorImpl<MachineOperand> &Cond) const {
+  if (Cond.size() == 2) {
+    unsigned Opc = static_cast<unsigned>(Cond[0].getImm());
+    if (Opc == TriCore::JZT16_d15) {
+      Cond[0].setImm(TriCore::JNZT16_d15);
+      return false;
+    }
+    if (Opc == TriCore::JNZT16_d15) {
+      Cond[0].setImm(TriCore::JZT16_d15);
+      return false;
+    }
+    return true;
+  }
   if (Cond.size() != 3)
     return true;
   unsigned Opc = static_cast<unsigned>(Cond[0].getImm());
@@ -307,6 +335,12 @@ bool TriCoreInstrInfo::reverseBranchCondition(
   case TriCore::JGEU32_ri:
     InvOpc = TriCore::JLTU32_ri;
     break;
+  case TriCore::JZT32:
+    InvOpc = TriCore::JNZT32;
+    break;
+  case TriCore::JNZT32:
+    InvOpc = TriCore::JZT32;
+    break;
   default:
     return true;
   }
@@ -338,6 +372,8 @@ TriCoreInstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
     return MI.getOperand(0).getMBB();
   case TriCore::JZ16_d:
   case TriCore::JNZ16_d:
+  case TriCore::JZT16_d15:
+  case TriCore::JNZT16_d15:
     return MI.getOperand(1).getMBB();
   case TriCore::JZ16_d15:
   case TriCore::JNZ16_d15:
@@ -357,6 +393,8 @@ TriCoreInstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
   case TriCore::JGE32_ri:
   case TriCore::JLTU32_ri:
   case TriCore::JGEU32_ri:
+  case TriCore::JZT32:
+  case TriCore::JNZT32:
     return MI.getOperand(2).getMBB();
   default:
     llvm_unreachable("Unexpected branch instruction in getBranchDestBlock");
@@ -382,6 +420,10 @@ bool TriCoreInstrInfo::isBranchOffsetInRange(unsigned BranchOpc,
   case TriCore::JNZ16_d:
   case TriCore::JZ16_d15:
   case TriCore::JNZ16_d15:
+  case TriCore::JZT32:
+  case TriCore::JNZT32:
+  case TriCore::JZT16_d15:
+  case TriCore::JNZT16_d15:
   case TriCore::LOOP16:
   case TriCore::LOOP32:
   case TriCore::LOOPU32:
