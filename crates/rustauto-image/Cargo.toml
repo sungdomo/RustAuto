@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rustauto-a2l = { path = "../rustauto-a2l" }
 rustauto-bmhd = { path = "../rustauto-bmhd" }
 rustauto-elf = { path = "../rustauto-elf" }
 rustauto-targets = { path = "../rustauto-targets" }

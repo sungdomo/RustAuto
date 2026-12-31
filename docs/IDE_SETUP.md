@@ -15,6 +15,7 @@ When you install RustAuto via `./scripts/install-toolchain.sh --link`, the insta
 | `rustauto-image` | `bin/rustauto-image` | Deterministic ECU flash image generator (Intel HEX, Motorola S-Record, raw `.bin`) with Flash gap fill and post-link CRC-32 patching |
 | `rustauto-size` | `bin/rustauto-size` | Per-region Flash and RAM utilization reporter and CI budget gate (table, JSON, CSV, `--sections`) |
 | `rustauto-prof` | `bin/rustauto-prof` | Offline WCET profiler, Chrome Trace Event JSON exporter, folded flamegraph generator, and CI `--budget` gate |
+| `rustauto-a2l` | `bin/rustauto-a2l` | Zero-dependency ASAP2 (`.a2l`) calibration synchronizer and CI drift checker against TriCore/RH850 ELF32 DWARF v4/v5 debug info |
 | `cargo-rustauto-cov` | `bin/cargo-rustauto-cov` | ISO 26262-6 MC/DC instrumentation, `.profraw` capture/merging, threshold gating, and audit export CLI |
 | `rustauto-safety-check` | `bin/rustauto-safety-check` | ISO 26262-8 compiler flag validator (`RUSTC_WRAPPER`, CMake compiler launcher, and automatic `rustauto-cc` wrapper) |
 | `rustauto-stack-analyzer` | `bin/rustauto-stack-analyzer` | Static worst-case stack, TriCore CSA frame, and call-graph analyzer for ELF32 binaries |

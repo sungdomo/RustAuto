@@ -26,6 +26,7 @@ RUSTAUTO_CLI_BINS=(
   rustauto-image
   rustauto-size
   rustauto-prof
+  rustauto-a2l
 )
 
 REQUIRED_TOOLCHAIN_BINS=(
@@ -1095,6 +1096,9 @@ install_from_source_tree() {
   fi
   if [[ ! -x "${ROOT_DIR}/target/release/rustauto-prof" && ! -x "${ROOT_DIR}/target/debug/rustauto-prof" ]]; then
     env -u RUSTC "${cargo_src}" build --offline --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-prof --bin rustauto-prof
+  fi
+  if [[ ! -x "${ROOT_DIR}/target/release/rustauto-a2l" && ! -x "${ROOT_DIR}/target/debug/rustauto-a2l" ]]; then
+    env -u RUSTC "${cargo_src}" build --offline --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-a2l --bin rustauto-a2l
   fi
   for tool in "${RUSTAUTO_CLI_BINS[@]}"; do
     if [[ -x "${ROOT_DIR}/target/release/${tool}" ]]; then

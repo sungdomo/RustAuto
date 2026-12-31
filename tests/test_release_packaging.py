@@ -50,6 +50,7 @@ REQUIRED_ARCHIVE_TOOLS = [
     "rustauto-image",
     "rustauto-size",
     "rustauto-prof",
+    "rustauto-a2l",
     "clangd",
     "clang-tidy",
     "clippy-driver",

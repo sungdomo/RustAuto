@@ -105,7 +105,7 @@ SAFETY_TOOLS_RUSTC_WRAPPER ?= $(shell command -v sccache 2>/dev/null)
 $(STAMP_DIR)/safety-tools.stamp: $(SAFETY_TOOLS_SRCS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(if $(strip $(SAFETY_TOOLS_RUSTC_WRAPPER)),RUSTC_WRAPPER="$(strip $(SAFETY_TOOLS_RUSTC_WRAPPER))" )PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release \
-		-p rustauto-targets -p rustauto-stack-analyzer -p cargo-rustauto-cov -p cargo-rustauto-new -p rustauto-qemu-runner -p rustauto-image -p rustauto-size -p rustauto-prof
+		-p rustauto-targets -p rustauto-stack-analyzer -p cargo-rustauto-cov -p cargo-rustauto-new -p rustauto-qemu-runner -p rustauto-image -p rustauto-size -p rustauto-prof -p rustauto-a2l
 	@touch $@
 
 build-safety-tools: $(STAMP_DIR)/safety-tools.stamp ## Build release host safety, self-test, stack-analysis, runner, and MC/DC coverage CLIs

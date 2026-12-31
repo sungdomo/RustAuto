@@ -1,0 +1,2632 @@
+//! Zero-dependency DWARF v4 and v5 debug information parser for little-endian ELF32 binaries.
+//!
+//! Parses `.debug_info`, `.debug_abbrev`, `.debug_str`, and `.debug_line_str` sections
+//! emitted for TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) targets to resolve global/static
+//! variable addresses, scalar types, pointers, struct/union member byte offsets, array
+//! dimensions, and bitfield masks while ignoring `0xffffffff` dead-relocation tombstones.
+
+use crate::{
+    Elf32Header, Elf32Shdr, parse_elf32, parse_elf32_sections, read_cstr, read_u16_le, read_u32_le,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+/// Dead-relocation tombstone emitted by `-z dead-reloc-in-nonalloc=.debug_info=0xffffffff`.
+pub const DWARF_TOMBSTONE_ADDR: u32 = 0xffff_ffff;
+
+// DWARF v5 unit types
+const DW_UT_COMPILE: u8 = 0x01;
+const DW_UT_TYPE: u8 = 0x02;
+const DW_UT_PARTIAL: u8 = 0x03;
+const DW_UT_SKELETON: u8 = 0x04;
+const DW_UT_SPLIT_COMPILE: u8 = 0x05;
+const DW_UT_SPLIT_TYPE: u8 = 0x06;
+
+// DWARF tags
+const DW_TAG_ARRAY_TYPE: u64 = 0x01;
+const DW_TAG_CLASS_TYPE: u64 = 0x02;
+const DW_TAG_ENUMERATION_TYPE: u64 = 0x04;
+const DW_TAG_MEMBER: u64 = 0x0d;
+const DW_TAG_POINTER_TYPE: u64 = 0x0f;
+const DW_TAG_STRUCTURE_TYPE: u64 = 0x13;
+const DW_TAG_TYPEDEF: u64 = 0x16;
+const DW_TAG_UNION_TYPE: u64 = 0x17;
+const DW_TAG_SUBRANGE_TYPE: u64 = 0x21;
+const DW_TAG_BASE_TYPE: u64 = 0x24;
+const DW_TAG_CONST_TYPE: u64 = 0x26;
+const DW_TAG_VARIABLE: u64 = 0x34;
+const DW_TAG_VOLATILE_TYPE: u64 = 0x35;
+const DW_TAG_RESTRICT_TYPE: u64 = 0x37;
+const DW_TAG_NAMESPACE: u64 = 0x39;
+const DW_TAG_MODULE: u64 = 0x1e;
+const DW_TAG_ATOMIC_TYPE: u64 = 0x47;
+
+// DWARF attributes
+const DW_AT_LOCATION: u64 = 0x02;
+const DW_AT_NAME: u64 = 0x03;
+const DW_AT_BYTE_SIZE: u64 = 0x0b;
+const DW_AT_BIT_OFFSET: u64 = 0x0c;
+const DW_AT_BIT_SIZE: u64 = 0x0d;
+const DW_AT_LOWER_BOUND: u64 = 0x22;
+const DW_AT_UPPER_BOUND: u64 = 0x2f;
+const DW_AT_ABSTRACT_ORIGIN: u64 = 0x31;
+const DW_AT_COUNT: u64 = 0x37;
+const DW_AT_DATA_MEMBER_LOCATION: u64 = 0x38;
+const DW_AT_DECLARATION: u64 = 0x3c;
+const DW_AT_ENCODING: u64 = 0x3e;
+const DW_AT_SPECIFICATION: u64 = 0x47;
+const DW_AT_TYPE: u64 = 0x49;
+const DW_AT_DATA_BIT_OFFSET: u64 = 0x6b;
+const DW_AT_LINKAGE_NAME: u64 = 0x6e;
+const DW_AT_MIPS_LINKAGE_NAME: u64 = 0x2007;
+
+// DWARF forms
+const DW_FORM_ADDR: u64 = 0x01;
+const DW_FORM_BLOCK2: u64 = 0x03;
+const DW_FORM_BLOCK4: u64 = 0x04;
+const DW_FORM_DATA2: u64 = 0x05;
+const DW_FORM_DATA4: u64 = 0x06;
+const DW_FORM_DATA8: u64 = 0x07;
+const DW_FORM_STRING: u64 = 0x08;
+const DW_FORM_BLOCK: u64 = 0x09;
+const DW_FORM_BLOCK1: u64 = 0x0a;
+const DW_FORM_DATA1: u64 = 0x0b;
+const DW_FORM_FLAG: u64 = 0x0c;
+const DW_FORM_SDATA: u64 = 0x0d;
+const DW_FORM_STRP: u64 = 0x0e;
+const DW_FORM_UDATA: u64 = 0x0f;
+const DW_FORM_REF_ADDR: u64 = 0x10;
+const DW_FORM_REF1: u64 = 0x11;
+const DW_FORM_REF2: u64 = 0x12;
+const DW_FORM_REF4: u64 = 0x13;
+const DW_FORM_REF8: u64 = 0x14;
+const DW_FORM_REF_UDATA: u64 = 0x15;
+const DW_FORM_INDIRECT: u64 = 0x16;
+const DW_FORM_SEC_OFFSET: u64 = 0x17;
+const DW_FORM_EXPRLOC: u64 = 0x18;
+const DW_FORM_FLAG_PRESENT: u64 = 0x19;
+const DW_FORM_STRX: u64 = 0x1a;
+const DW_FORM_ADDRX: u64 = 0x1b;
+const DW_FORM_REF_SUP4: u64 = 0x1c;
+const DW_FORM_STRP_SUP: u64 = 0x1d;
+const DW_FORM_DATA16: u64 = 0x1e;
+const DW_FORM_LINE_STRP: u64 = 0x1f;
+const DW_FORM_REF_SIG8: u64 = 0x20;
+const DW_FORM_IMPLICIT_CONST: u64 = 0x21;
+const DW_FORM_LOCLISTX: u64 = 0x22;
+const DW_FORM_RNGLISTX: u64 = 0x23;
+const DW_FORM_REF_SUP8: u64 = 0x24;
+const DW_FORM_STRX1: u64 = 0x25;
+const DW_FORM_STRX2: u64 = 0x26;
+const DW_FORM_STRX3: u64 = 0x27;
+const DW_FORM_STRX4: u64 = 0x28;
+const DW_FORM_ADDRX1: u64 = 0x29;
+const DW_FORM_ADDRX2: u64 = 0x2a;
+const DW_FORM_ADDRX3: u64 = 0x2b;
+const DW_FORM_ADDRX4: u64 = 0x2c;
+
+// DWARF base type encodings
+const DW_ATE_ADDRESS: u64 = 0x01;
+const DW_ATE_BOOLEAN: u64 = 0x02;
+const DW_ATE_FLOAT: u64 = 0x04;
+const DW_ATE_SIGNED: u64 = 0x05;
+const DW_ATE_SIGNED_CHAR: u64 = 0x06;
+const DW_ATE_UNSIGNED: u64 = 0x07;
+const DW_ATE_UNSIGNED_CHAR: u64 = 0x08;
+const DW_ATE_UTF: u64 = 0x10;
+
+// DWARF location expression opcodes
+const DW_OP_ADDR: u8 = 0x03;
+const DW_OP_PLUS_UCONST: u8 = 0x23;
+
+const MAX_TYPE_DEPTH: usize = 64;
+
+/// Base scalar encoding decoded from `DW_AT_encoding`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarEncoding {
+    Boolean,
+    Signed,
+    Unsigned,
+    Float,
+    Address,
+    Unknown(u64),
+}
+
+/// Bitfield placement metadata for a struct/union member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitfieldInfo {
+    /// Width of the bitfield in bits (`DW_AT_bit_size`).
+    pub bit_size: u32,
+    /// Bit shift from the least-significant bit of the storage unit (little-endian).
+    pub bit_shift: u32,
+    /// Bit mask in the storage unit (`((1 << bit_size) - 1) << bit_shift`).
+    pub bit_mask: u64,
+}
+
+/// Member of a `DW_TAG_structure_type`, `DW_TAG_union_type`, or `DW_TAG_class_type`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DwarfMember {
+    pub name: String,
+    pub byte_offset: u32,
+    pub type_offset: Option<usize>,
+    pub bitfield: Option<BitfieldInfo>,
+}
+
+/// Resolved DWARF type representation for a variable, member, or array element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedType {
+    Scalar {
+        name: String,
+        byte_size: u32,
+        encoding: ScalarEncoding,
+    },
+    Pointer {
+        byte_size: u32,
+    },
+    Array {
+        element: Box<ResolvedType>,
+        dimensions: Vec<u32>,
+        element_byte_size: u32,
+    },
+    Struct {
+        name: String,
+        byte_size: u32,
+        is_union: bool,
+    },
+    Unknown,
+}
+
+impl ResolvedType {
+    /// Byte size of this type, if known.
+    #[must_use]
+    pub fn byte_size(&self) -> Option<u32> {
+        match self {
+            Self::Scalar { byte_size, .. }
+            | Self::Pointer { byte_size }
+            | Self::Struct { byte_size, .. } => Some(*byte_size),
+            Self::Array {
+                dimensions,
+                element_byte_size,
+                ..
+            } => {
+                let mut total = u64::from(*element_byte_size);
+                for &dim in dimensions {
+                    total = total.checked_mul(u64::from(dim))?;
+                }
+                u32::try_from(total).ok()
+            }
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Resolved variable or member expression with final ECU address and DWARF type info.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSymbol {
+    pub address: u32,
+    pub resolved_type: ResolvedType,
+    pub bitfield: Option<BitfieldInfo>,
+}
+
+/// Global/static variable entry parsed from DWARF `.debug_info`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DwarfVariable {
+    pub name: String,
+    pub qualified_name: String,
+    pub linkage_name: Option<String>,
+    pub address: u32,
+    pub type_offset: Option<usize>,
+}
+
+/// Errors produced when resolving a symbol expression against DWARF debug info.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DwarfResolveError {
+    NotFound(String),
+    Tombstone {
+        symbol: String,
+    },
+    InvalidExpression {
+        expr: String,
+        reason: String,
+    },
+    MemberNotFound {
+        expr: String,
+        parent_type: String,
+        member: String,
+    },
+    IndexOutOfBounds {
+        expr: String,
+        index: u32,
+        len: u32,
+    },
+    AddressOverflow {
+        expr: String,
+    },
+}
+
+impl fmt::Display for DwarfResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(sym) => write!(f, "symbol '{sym}' not found in DWARF debug info"),
+            Self::Tombstone { symbol } => write!(
+                f,
+                "symbol '{symbol}' was dead-stripped (DWARF tombstone 0x{DWARF_TOMBSTONE_ADDR:08x})"
+            ),
+            Self::InvalidExpression { expr, reason } => {
+                write!(f, "invalid symbol expression '{expr}': {reason}")
+            }
+            Self::MemberNotFound {
+                expr,
+                parent_type,
+                member,
+            } => write!(
+                f,
+                "member '{member}' not found on type '{parent_type}' while resolving '{expr}'"
+            ),
+            Self::IndexOutOfBounds { expr, index, len } => write!(
+                f,
+                "array index {index} out of bounds (length {len}) while resolving '{expr}'"
+            ),
+            Self::AddressOverflow { expr } => {
+                write!(f, "32-bit address overflow while resolving '{expr}'")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AbbrevAttr {
+    name: u64,
+    form: u64,
+    implicit_const: i64,
+}
+
+#[derive(Debug, Clone)]
+struct AbbrevDecl {
+    tag: u64,
+    has_children: bool,
+    attrs: Vec<AbbrevAttr>,
+}
+
+#[derive(Debug, Clone)]
+enum AttrValue {
+    Unsigned(u64),
+    Signed(i64),
+    String(String),
+    Block(Vec<u8>),
+    DieRef(usize),
+    Flag(bool),
+    Skip,
+}
+
+#[derive(Debug, Clone)]
+struct RawDie {
+    offset: usize,
+    tag: u64,
+    address_size: u8,
+    attrs: Vec<(u64, AttrValue)>,
+    children: Vec<usize>,
+}
+
+impl RawDie {
+    fn get_attr(&self, attr_name: u64) -> Option<&AttrValue> {
+        self.attrs
+            .iter()
+            .find(|(k, _)| *k == attr_name)
+            .map(|(_, v)| v)
+    }
+
+    fn attr_str(&self, attr_name: u64) -> Option<&str> {
+        match self.get_attr(attr_name) {
+            Some(AttrValue::String(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn attr_u64(&self, attr_name: u64) -> Option<u64> {
+        match self.get_attr(attr_name) {
+            Some(AttrValue::Unsigned(v)) => Some(*v),
+            Some(AttrValue::Signed(v)) if *v >= 0 => Some(*v as u64),
+            _ => None,
+        }
+    }
+
+    fn attr_i64(&self, attr_name: u64) -> Option<i64> {
+        match self.get_attr(attr_name) {
+            Some(AttrValue::Signed(v)) => Some(*v),
+            Some(AttrValue::Unsigned(v)) => i64::try_from(*v).ok(),
+            _ => None,
+        }
+    }
+
+    fn attr_ref(&self, attr_name: u64) -> Option<usize> {
+        match self.get_attr(attr_name) {
+            Some(AttrValue::DieRef(off)) => Some(*off),
+            _ => None,
+        }
+    }
+
+    fn attr_flag(&self, attr_name: u64) -> bool {
+        matches!(self.get_attr(attr_name), Some(AttrValue::Flag(true)))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TypeNode {
+    Base {
+        name: String,
+        byte_size: u32,
+        encoding: ScalarEncoding,
+    },
+    Pointer {
+        byte_size: u32,
+    },
+    Qualifier {
+        target: Option<usize>,
+    },
+    Enum {
+        name: String,
+        byte_size: u32,
+        underlying: Option<usize>,
+    },
+    Composite {
+        name: String,
+        byte_size: u32,
+        is_union: bool,
+        members: Vec<DwarfMember>,
+    },
+    Array {
+        element: Option<usize>,
+        dimensions: Vec<u32>,
+    },
+}
+
+/// Parsed DWARF v4/v5 debug database for an ELF32 binary.
+#[derive(Debug, Clone, Default)]
+pub struct DwarfDebugInfo {
+    has_debug_info: bool,
+    e_machine: u16,
+    units_parsed: usize,
+    types: BTreeMap<usize, TypeNode>,
+    variables: Vec<DwarfVariable>,
+    by_linkage: BTreeMap<String, usize>,
+    by_qualified: BTreeMap<String, usize>,
+    by_name: BTreeMap<String, usize>,
+    tombstones: BTreeSet<String>,
+}
+
+impl DwarfDebugInfo {
+    /// Parse DWARF v4/v5 sections from a raw little-endian ELF32 buffer.
+    ///
+    /// If the ELF32 binary contains no `.debug_info` section, returns an empty
+    /// `DwarfDebugInfo` with `has_debug_info() == false` so callers can fall back
+    /// cleanly to `.symtab`.
+    pub fn parse_elf32(bytes: &[u8]) -> Result<Self, String> {
+        let (hdr, _) = parse_elf32(bytes)?;
+        let sections = parse_elf32_sections(bytes, &hdr)?;
+        Self::parse_from_sections(bytes, &hdr, &sections)
+    }
+
+    /// Parse DWARF v4/v5 sections from already-parsed ELF32 header and section headers.
+    pub fn parse_from_sections(
+        bytes: &[u8],
+        hdr: &Elf32Header,
+        sections: &[Elf32Shdr],
+    ) -> Result<Self, String> {
+        let Some(debug_info) = find_section_data(bytes, sections, ".debug_info")? else {
+            return Ok(Self {
+                has_debug_info: false,
+                e_machine: hdr.e_machine,
+                ..Self::default()
+            });
+        };
+        let debug_abbrev = find_section_data(bytes, sections, ".debug_abbrev")?
+            .ok_or_else(|| "ELF32 contains .debug_info but is missing .debug_abbrev".to_string())?;
+        let debug_str = find_section_data(bytes, sections, ".debug_str")?.unwrap_or(&[]);
+        let debug_line_str = find_section_data(bytes, sections, ".debug_line_str")?.unwrap_or(&[]);
+
+        let mut db = Self {
+            has_debug_info: true,
+            e_machine: hdr.e_machine,
+            ..Self::default()
+        };
+        db.parse_debug_info(debug_info, debug_abbrev, debug_str, debug_line_str)?;
+        Ok(db)
+    }
+
+    /// Returns `true` if the ELF32 binary had a `.debug_info` section.
+    #[must_use]
+    pub fn has_debug_info(&self) -> bool {
+        self.has_debug_info
+    }
+
+    /// ELF32 `e_machine` value (`EM_TRICORE` = 44, `EM_V800` = 36).
+    #[must_use]
+    pub fn e_machine(&self) -> u16 {
+        self.e_machine
+    }
+
+    /// Number of DWARF compilation/type units parsed.
+    #[must_use]
+    pub fn units_parsed(&self) -> usize {
+        self.units_parsed
+    }
+
+    /// All live global/static variables parsed from DWARF (in deterministic order).
+    #[must_use]
+    pub fn variables(&self) -> &[DwarfVariable] {
+        &self.variables
+    }
+
+    /// Returns `true` if `symbol` was seen only with a `0xffffffff` dead-relocation tombstone.
+    #[must_use]
+    pub fn is_tombstone(&self, symbol: &str) -> bool {
+        self.tombstones.contains(symbol) && self.lookup_variable(symbol).is_none()
+    }
+
+    /// Resolve a symbol or member/array path expression (e.g. `g_rpm`, `g_ecu.motor.rpm`,
+    /// `g_lut[3]`, `g_map[1][2]`, `g_ecu.sensors[1].flags.overtemp`, `ns::var`, or mangled linkage name).
+    pub fn resolve_symbol(&self, expr: &str) -> Result<ResolvedSymbol, DwarfResolveError> {
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
+            return Err(DwarfResolveError::InvalidExpression {
+                expr: expr.to_string(),
+                reason: "empty symbol expression".to_string(),
+            });
+        }
+
+        let (base_name, steps) = parse_symbol_path(trimmed)?;
+
+        let Some(var) = self.lookup_variable(&base_name) else {
+            if self.tombstones.contains(&base_name) {
+                return Err(DwarfResolveError::Tombstone { symbol: base_name });
+            }
+            return Err(DwarfResolveError::NotFound(base_name));
+        };
+
+        let mut addr: u64 = u64::from(var.address);
+        let mut cur_type = var.type_offset;
+        let mut pending_array_dims: Option<(Option<usize>, Vec<u32>)> = None;
+        let mut active_bitfield: Option<BitfieldInfo> = None;
+
+        for step in steps {
+            if active_bitfield.is_some() {
+                return Err(DwarfResolveError::InvalidExpression {
+                    expr: trimmed.to_string(),
+                    reason: "cannot traverse inside a bitfield member".to_string(),
+                });
+            }
+
+            match step {
+                PathStep::Member(member_name) => {
+                    if pending_array_dims.is_some() {
+                        return Err(DwarfResolveError::InvalidExpression {
+                            expr: trimmed.to_string(),
+                            reason: format!(
+                                "cannot access member '.{member_name}' on an array without indexing all dimensions"
+                            ),
+                        });
+                    }
+                    let Some(type_off) = self.peel_qualifiers(cur_type, 0) else {
+                        return Err(DwarfResolveError::InvalidExpression {
+                            expr: trimmed.to_string(),
+                            reason: format!(
+                                "symbol '{base_name}' has no DWARF type info for member '.{member_name}'"
+                            ),
+                        });
+                    };
+                    let Some(TypeNode::Composite {
+                        name: struct_name,
+                        members,
+                        ..
+                    }) = self.types.get(&type_off)
+                    else {
+                        return Err(DwarfResolveError::InvalidExpression {
+                            expr: trimmed.to_string(),
+                            reason: format!(
+                                "cannot access member '.{member_name}' on non-struct/union type"
+                            ),
+                        });
+                    };
+
+                    let Some((extra_offset, member)) =
+                        self.find_member_recursive(members, &member_name, 0)
+                    else {
+                        let parent_label = if struct_name.is_empty() {
+                            "<anonymous struct/union>".to_string()
+                        } else {
+                            struct_name.clone()
+                        };
+                        return Err(DwarfResolveError::MemberNotFound {
+                            expr: trimmed.to_string(),
+                            parent_type: parent_label,
+                            member: member_name,
+                        });
+                    };
+
+                    addr = addr.checked_add(u64::from(extra_offset)).ok_or_else(|| {
+                        DwarfResolveError::AddressOverflow {
+                            expr: trimmed.to_string(),
+                        }
+                    })?;
+                    cur_type = member.type_offset;
+                    active_bitfield = member.bitfield;
+                }
+                PathStep::Index(index) => {
+                    let (elem_ref, dims) = if let Some((er, ds)) = pending_array_dims.take() {
+                        (er, ds)
+                    } else {
+                        let Some(type_off) = self.peel_qualifiers(cur_type, 0) else {
+                            return Err(DwarfResolveError::InvalidExpression {
+                                expr: trimmed.to_string(),
+                                reason: format!(
+                                    "symbol '{base_name}' has no DWARF type info for index '[{index}]'"
+                                ),
+                            });
+                        };
+                        let Some(TypeNode::Array {
+                            element,
+                            dimensions,
+                        }) = self.types.get(&type_off)
+                        else {
+                            return Err(DwarfResolveError::InvalidExpression {
+                                expr: trimmed.to_string(),
+                                reason: format!("cannot index '[{index}]' into non-array type"),
+                            });
+                        };
+                        (*element, dimensions.clone())
+                    };
+
+                    let Some(&first_dim) = dims.first() else {
+                        return Err(DwarfResolveError::InvalidExpression {
+                            expr: trimmed.to_string(),
+                            reason: "array has no known DWARF dimensions".to_string(),
+                        });
+                    };
+                    if index >= first_dim {
+                        return Err(DwarfResolveError::IndexOutOfBounds {
+                            expr: trimmed.to_string(),
+                            index,
+                            len: first_dim,
+                        });
+                    }
+
+                    let elem_size = self.type_byte_size(elem_ref, 0).ok_or_else(|| {
+                        DwarfResolveError::InvalidExpression {
+                            expr: trimmed.to_string(),
+                            reason: "array element has unknown byte size".to_string(),
+                        }
+                    })?;
+
+                    let mut stride = u64::from(elem_size);
+                    for &d in &dims[1..] {
+                        stride = stride.checked_mul(u64::from(d)).ok_or_else(|| {
+                            DwarfResolveError::AddressOverflow {
+                                expr: trimmed.to_string(),
+                            }
+                        })?;
+                    }
+                    let byte_delta = stride.checked_mul(u64::from(index)).ok_or_else(|| {
+                        DwarfResolveError::AddressOverflow {
+                            expr: trimmed.to_string(),
+                        }
+                    })?;
+                    addr = addr.checked_add(byte_delta).ok_or_else(|| {
+                        DwarfResolveError::AddressOverflow {
+                            expr: trimmed.to_string(),
+                        }
+                    })?;
+
+                    if dims.len() == 1 {
+                        cur_type = elem_ref;
+                    } else {
+                        pending_array_dims = Some((elem_ref, dims[1..].to_vec()));
+                    }
+                }
+            }
+        }
+
+        let final_addr = u32::try_from(addr).map_err(|_| DwarfResolveError::AddressOverflow {
+            expr: trimmed.to_string(),
+        })?;
+        let resolved_type = if let Some((elem_ref, remaining_dims)) = pending_array_dims {
+            let elem_ty = self.resolve_type(elem_ref, 0);
+            let element_byte_size = elem_ty.byte_size().unwrap_or(0);
+            ResolvedType::Array {
+                element: Box::new(elem_ty),
+                dimensions: remaining_dims,
+                element_byte_size,
+            }
+        } else {
+            self.resolve_type(cur_type, 0)
+        };
+
+        Ok(ResolvedSymbol {
+            address: final_addr,
+            resolved_type,
+            bitfield: active_bitfield,
+        })
+    }
+
+    fn lookup_variable(&self, name: &str) -> Option<&DwarfVariable> {
+        if let Some(&idx) = self.by_linkage.get(name) {
+            return self.variables.get(idx);
+        }
+        if let Some(&idx) = self.by_qualified.get(name) {
+            return self.variables.get(idx);
+        }
+        if let Some(&idx) = self.by_name.get(name) {
+            return self.variables.get(idx);
+        }
+        None
+    }
+
+    fn find_member_recursive(
+        &self,
+        members: &[DwarfMember],
+        target: &str,
+        depth: usize,
+    ) -> Option<(u32, DwarfMember)> {
+        if depth > MAX_TYPE_DEPTH {
+            return None;
+        }
+        for member in members {
+            if member.name == target {
+                return Some((member.byte_offset, member.clone()));
+            }
+        }
+        // Check anonymous nested struct/union members (C11 / C++17).
+        for member in members {
+            if member.name.is_empty()
+                && let Some(sub_off) = self.peel_qualifiers(member.type_offset, 0)
+                && let Some(TypeNode::Composite {
+                    members: sub_members,
+                    ..
+                }) = self.types.get(&sub_off)
+                && let Some((inner_off, found)) =
+                    self.find_member_recursive(sub_members, target, depth + 1)
+                && let Some(total_off) = member.byte_offset.checked_add(inner_off)
+            {
+                return Some((total_off, found));
+            }
+        }
+        None
+    }
+
+    fn peel_qualifiers(&self, mut type_off: Option<usize>, mut depth: usize) -> Option<usize> {
+        while let Some(off) = type_off {
+            if depth > MAX_TYPE_DEPTH {
+                return None;
+            }
+            match self.types.get(&off) {
+                Some(TypeNode::Qualifier { target }) => {
+                    type_off = *target;
+                    depth += 1;
+                }
+                Some(_) => return Some(off),
+                None => return None,
+            }
+        }
+        None
+    }
+
+    fn type_byte_size(&self, type_off: Option<usize>, depth: usize) -> Option<u32> {
+        if depth > MAX_TYPE_DEPTH {
+            return None;
+        }
+        let off = self.peel_qualifiers(type_off, depth)?;
+        match self.types.get(&off)? {
+            TypeNode::Base { byte_size, .. }
+            | TypeNode::Pointer { byte_size }
+            | TypeNode::Composite { byte_size, .. } => Some(*byte_size),
+            TypeNode::Enum {
+                byte_size,
+                underlying,
+                ..
+            } => {
+                if *byte_size > 0 {
+                    Some(*byte_size)
+                } else {
+                    self.type_byte_size(*underlying, depth + 1)
+                }
+            }
+            TypeNode::Array {
+                element,
+                dimensions,
+            } => {
+                let elem_sz = self.type_byte_size(*element, depth + 1)?;
+                let mut total = u64::from(elem_sz);
+                for &d in dimensions {
+                    total = total.checked_mul(u64::from(d))?;
+                }
+                u32::try_from(total).ok()
+            }
+            TypeNode::Qualifier { target } => self.type_byte_size(*target, depth + 1),
+        }
+    }
+
+    fn resolve_type(&self, type_off: Option<usize>, depth: usize) -> ResolvedType {
+        if depth > MAX_TYPE_DEPTH {
+            return ResolvedType::Unknown;
+        }
+        let Some(off) = self.peel_qualifiers(type_off, depth) else {
+            return ResolvedType::Unknown;
+        };
+        let Some(node) = self.types.get(&off) else {
+            return ResolvedType::Unknown;
+        };
+        match node {
+            TypeNode::Base {
+                name,
+                byte_size,
+                encoding,
+            } => ResolvedType::Scalar {
+                name: name.clone(),
+                byte_size: *byte_size,
+                encoding: *encoding,
+            },
+            TypeNode::Pointer { byte_size } => ResolvedType::Pointer {
+                byte_size: *byte_size,
+            },
+            TypeNode::Enum {
+                name,
+                byte_size,
+                underlying,
+            } => {
+                if let ResolvedType::Scalar {
+                    byte_size: u_sz,
+                    encoding,
+                    ..
+                } = self.resolve_type(*underlying, depth + 1)
+                {
+                    ResolvedType::Scalar {
+                        name: name.clone(),
+                        byte_size: if *byte_size > 0 { *byte_size } else { u_sz },
+                        encoding,
+                    }
+                } else {
+                    ResolvedType::Scalar {
+                        name: name.clone(),
+                        byte_size: if *byte_size > 0 { *byte_size } else { 4 },
+                        encoding: ScalarEncoding::Unsigned,
+                    }
+                }
+            }
+            TypeNode::Composite {
+                name,
+                byte_size,
+                is_union,
+                ..
+            } => ResolvedType::Struct {
+                name: name.clone(),
+                byte_size: *byte_size,
+                is_union: *is_union,
+            },
+            TypeNode::Array {
+                element,
+                dimensions,
+            } => {
+                let elem_ty = self.resolve_type(*element, depth + 1);
+                let elem_size = elem_ty.byte_size().unwrap_or(0);
+                ResolvedType::Array {
+                    element: Box::new(elem_ty),
+                    dimensions: dimensions.clone(),
+                    element_byte_size: elem_size,
+                }
+            }
+            TypeNode::Qualifier { target } => self.resolve_type(*target, depth + 1),
+        }
+    }
+
+    fn parse_debug_info(
+        &mut self,
+        debug_info: &[u8],
+        debug_abbrev: &[u8],
+        debug_str: &[u8],
+        debug_line_str: &[u8],
+    ) -> Result<(), String> {
+        let mut abbrev_cache: BTreeMap<usize, BTreeMap<u64, AbbrevDecl>> = BTreeMap::new();
+        let mut raw_dies: BTreeMap<usize, RawDie> = BTreeMap::new();
+        let mut root_dies: Vec<usize> = Vec::new();
+
+        let mut cursor = 0usize;
+        while cursor < debug_info.len() {
+            let cu_start = cursor;
+            let unit_length = read_u32_le(debug_info, cursor)
+                .map_err(|e| format!("DWARF .debug_info CU header at 0x{cu_start:x}: {e}"))?;
+            cursor += 4;
+            if unit_length == 0xffff_ffff {
+                return Err(format!(
+                    "unsupported 64-bit DWARF unit at .debug_info offset 0x{cu_start:x}"
+                ));
+            }
+            let cu_end = cursor
+                .checked_add(unit_length as usize)
+                .ok_or_else(|| "DWARF unit length overflow".to_string())?;
+            if cu_end > debug_info.len() {
+                return Err(format!(
+                    "truncated DWARF unit at 0x{cu_start:x}: extends to 0x{cu_end:x}, section size is 0x{:x}",
+                    debug_info.len()
+                ));
+            }
+
+            if cursor + 2 > cu_end {
+                return Err(format!(
+                    "truncated DWARF CU header version at .debug_info offset 0x{cu_start:x}"
+                ));
+            }
+            let version = read_u16_le(debug_info, cursor)?;
+            cursor += 2;
+
+            let (address_size, abbrev_offset) = match version {
+                2..=4 => {
+                    if cursor + 5 > cu_end {
+                        return Err(format!("truncated DWARF v{version} CU header"));
+                    }
+                    let abbrev_off = read_u32_le(debug_info, cursor)? as usize;
+                    cursor += 4;
+                    let addr_sz = debug_info[cursor];
+                    cursor += 1;
+                    (addr_sz, abbrev_off)
+                }
+                5 => {
+                    if cursor + 6 > cu_end {
+                        return Err("truncated DWARF v5 CU header".to_string());
+                    }
+                    let unit_type = debug_info[cursor];
+                    cursor += 1;
+                    let addr_sz = debug_info[cursor];
+                    cursor += 1;
+                    let abbrev_off = read_u32_le(debug_info, cursor)? as usize;
+                    cursor += 4;
+                    match unit_type {
+                        DW_UT_COMPILE | DW_UT_PARTIAL => {}
+                        DW_UT_SKELETON | DW_UT_SPLIT_COMPILE => {
+                            cursor = cursor
+                                .checked_add(8)
+                                .filter(|&c| c <= cu_end)
+                                .ok_or_else(|| "truncated DWARF v5 skeleton header".to_string())?;
+                        }
+                        DW_UT_TYPE | DW_UT_SPLIT_TYPE => {
+                            cursor = cursor
+                                .checked_add(12)
+                                .filter(|&c| c <= cu_end)
+                                .ok_or_else(|| "truncated DWARF v5 type unit header".to_string())?;
+                        }
+                        other => {
+                            return Err(format!(
+                                "unsupported DWARF v5 unit_type 0x{other:02x} at 0x{cu_start:x}"
+                            ));
+                        }
+                    }
+                    (addr_sz, abbrev_off)
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported DWARF version {other} at .debug_info offset 0x{cu_start:x}"
+                    ));
+                }
+            };
+
+            if address_size != 4 && address_size != 8 {
+                return Err(format!(
+                    "invalid DWARF address_size {address_size} at .debug_info offset 0x{cu_start:x}"
+                ));
+            }
+
+            if let std::collections::btree_map::Entry::Vacant(e) = abbrev_cache.entry(abbrev_offset)
+            {
+                let table = parse_abbrev_table(debug_abbrev, abbrev_offset)?;
+                e.insert(table);
+            }
+            let abbrev_table = &abbrev_cache[&abbrev_offset];
+
+            let attr_ctx = AttrReadCtx {
+                data: debug_info,
+                cu_start,
+                cu_end,
+                address_size,
+                debug_str,
+                debug_line_str,
+            };
+            let mut parent_stack: Vec<usize> = Vec::new();
+            while cursor < cu_end {
+                let die_offset = cursor;
+                let code = read_uleb128(debug_info, &mut cursor, cu_end)?;
+                if code == 0 {
+                    parent_stack.pop();
+                    continue;
+                }
+                let decl = abbrev_table.get(&code).ok_or_else(|| {
+                    format!(
+                        "unknown DWARF abbrev code {code} at .debug_info offset 0x{die_offset:x}"
+                    )
+                })?;
+
+                let mut attrs = Vec::with_capacity(decl.attrs.len());
+                for attr in &decl.attrs {
+                    let val = read_attr_value(&attr_ctx, &mut cursor, attr)?;
+                    attrs.push((attr.name, val));
+                }
+
+                if let Some(&parent_off) = parent_stack.last() {
+                    if let Some(parent_die) = raw_dies.get_mut(&parent_off) {
+                        parent_die.children.push(die_offset);
+                    }
+                } else {
+                    root_dies.push(die_offset);
+                }
+
+                raw_dies.insert(
+                    die_offset,
+                    RawDie {
+                        offset: die_offset,
+                        tag: decl.tag,
+                        address_size,
+                        attrs,
+                        children: Vec::new(),
+                    },
+                );
+
+                if decl.has_children {
+                    const MAX_DIE_DEPTH: usize = 256;
+                    if parent_stack.len() >= MAX_DIE_DEPTH {
+                        return Err(format!(
+                            "DWARF DIE nesting depth exceeds limit ({MAX_DIE_DEPTH}) at .debug_info offset 0x{die_offset:x}"
+                        ));
+                    }
+                    parent_stack.push(die_offset);
+                }
+            }
+
+            self.units_parsed += 1;
+            cursor = cu_end;
+        }
+
+        // First pass: materialize all type DIEs.
+        for die in raw_dies.values() {
+            self.extract_type_node(die, &raw_dies);
+        }
+
+        // Second pass: walk DIE trees to collect global/static variables with enclosing scope names.
+        let mut scope_prefix: Vec<String> = Vec::new();
+        for root_off in root_dies {
+            self.collect_variables(root_off, &raw_dies, &mut scope_prefix);
+        }
+
+        Ok(())
+    }
+
+    fn extract_type_node(&mut self, die: &RawDie, raw_dies: &BTreeMap<usize, RawDie>) {
+        match die.tag {
+            DW_TAG_BASE_TYPE => {
+                let name = die.attr_str(DW_AT_NAME).unwrap_or("").to_string();
+                let byte_size = die.attr_u64(DW_AT_BYTE_SIZE).unwrap_or(0) as u32;
+                let encoding = match die.attr_u64(DW_AT_ENCODING).unwrap_or(0) {
+                    DW_ATE_BOOLEAN => ScalarEncoding::Boolean,
+                    DW_ATE_SIGNED | DW_ATE_SIGNED_CHAR => ScalarEncoding::Signed,
+                    DW_ATE_UNSIGNED | DW_ATE_UNSIGNED_CHAR | DW_ATE_UTF => ScalarEncoding::Unsigned,
+                    DW_ATE_FLOAT => ScalarEncoding::Float,
+                    DW_ATE_ADDRESS => ScalarEncoding::Address,
+                    other => ScalarEncoding::Unknown(other),
+                };
+                self.types.insert(
+                    die.offset,
+                    TypeNode::Base {
+                        name,
+                        byte_size,
+                        encoding,
+                    },
+                );
+            }
+            DW_TAG_POINTER_TYPE => {
+                let byte_size = die
+                    .attr_u64(DW_AT_BYTE_SIZE)
+                    .unwrap_or(u64::from(die.address_size)) as u32;
+                self.types
+                    .insert(die.offset, TypeNode::Pointer { byte_size });
+            }
+            DW_TAG_TYPEDEF | DW_TAG_CONST_TYPE | DW_TAG_VOLATILE_TYPE | DW_TAG_RESTRICT_TYPE
+            | DW_TAG_ATOMIC_TYPE => {
+                let target = die.attr_ref(DW_AT_TYPE);
+                self.types
+                    .insert(die.offset, TypeNode::Qualifier { target });
+            }
+            DW_TAG_ENUMERATION_TYPE => {
+                let name = die.attr_str(DW_AT_NAME).unwrap_or("").to_string();
+                let byte_size = die.attr_u64(DW_AT_BYTE_SIZE).unwrap_or(0) as u32;
+                let underlying = die.attr_ref(DW_AT_TYPE);
+                self.types.insert(
+                    die.offset,
+                    TypeNode::Enum {
+                        name,
+                        byte_size,
+                        underlying,
+                    },
+                );
+            }
+            DW_TAG_STRUCTURE_TYPE | DW_TAG_UNION_TYPE | DW_TAG_CLASS_TYPE => {
+                let name = die.attr_str(DW_AT_NAME).unwrap_or("").to_string();
+                let byte_size = die.attr_u64(DW_AT_BYTE_SIZE).unwrap_or(0) as u32;
+                let is_union = die.tag == DW_TAG_UNION_TYPE;
+                let mut members = Vec::new();
+                for &child_off in &die.children {
+                    if let Some(child) = raw_dies.get(&child_off)
+                        && child.tag == DW_TAG_MEMBER
+                    {
+                        members.push(parse_member_die(child, raw_dies));
+                    }
+                }
+                self.types.insert(
+                    die.offset,
+                    TypeNode::Composite {
+                        name,
+                        byte_size,
+                        is_union,
+                        members,
+                    },
+                );
+            }
+            DW_TAG_ARRAY_TYPE => {
+                let element = die.attr_ref(DW_AT_TYPE);
+                let mut dimensions = Vec::new();
+                for &child_off in &die.children {
+                    if let Some(child) = raw_dies.get(&child_off)
+                        && child.tag == DW_TAG_SUBRANGE_TYPE
+                    {
+                        let count = if let Some(c) = child.attr_u64(DW_AT_COUNT) {
+                            Some(c as u32)
+                        } else if let Some(upper) = child.attr_i64(DW_AT_UPPER_BOUND) {
+                            let lower = child.attr_i64(DW_AT_LOWER_BOUND).unwrap_or(0);
+                            if upper >= lower {
+                                let len = i128::from(upper) - i128::from(lower) + 1;
+                                u32::try_from(len).ok()
+                            } else {
+                                Some(0)
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(dim) = count {
+                            dimensions.push(dim);
+                        }
+                    }
+                }
+                self.types.insert(
+                    die.offset,
+                    TypeNode::Array {
+                        element,
+                        dimensions,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_variables(
+        &mut self,
+        die_off: usize,
+        raw_dies: &BTreeMap<usize, RawDie>,
+        scope_prefix: &mut Vec<String>,
+    ) {
+        let Some(die) = raw_dies.get(&die_off) else {
+            return;
+        };
+
+        let pushed_scope = match die.tag {
+            DW_TAG_NAMESPACE | DW_TAG_MODULE | DW_TAG_STRUCTURE_TYPE | DW_TAG_CLASS_TYPE => {
+                if let Some(name) = die.attr_str(DW_AT_NAME)
+                    && !name.is_empty()
+                {
+                    scope_prefix.push(name.to_string());
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+
+        if die.tag == DW_TAG_VARIABLE && !die.attr_flag(DW_AT_DECLARATION) {
+            self.record_variable_die(die, raw_dies, scope_prefix);
+        }
+
+        for &child_off in &die.children {
+            self.collect_variables(child_off, raw_dies, scope_prefix);
+        }
+
+        if pushed_scope {
+            scope_prefix.pop();
+        }
+    }
+
+    fn record_variable_die(
+        &mut self,
+        die: &RawDie,
+        raw_dies: &BTreeMap<usize, RawDie>,
+        scope_prefix: &[String],
+    ) {
+        let Some(loc) = die.get_attr(DW_AT_LOCATION) else {
+            return;
+        };
+        let Some(parsed_loc) = parse_static_location(loc, die.address_size) else {
+            return;
+        };
+
+        let spec_die = die
+            .attr_ref(DW_AT_SPECIFICATION)
+            .or_else(|| die.attr_ref(DW_AT_ABSTRACT_ORIGIN))
+            .and_then(|off| raw_dies.get(&off));
+
+        let name = die
+            .attr_str(DW_AT_NAME)
+            .or_else(|| spec_die.and_then(|s| s.attr_str(DW_AT_NAME)))
+            .unwrap_or("")
+            .to_string();
+        let linkage_name = die
+            .attr_str(DW_AT_LINKAGE_NAME)
+            .or_else(|| die.attr_str(DW_AT_MIPS_LINKAGE_NAME))
+            .or_else(|| {
+                spec_die.and_then(|s| {
+                    s.attr_str(DW_AT_LINKAGE_NAME)
+                        .or_else(|| s.attr_str(DW_AT_MIPS_LINKAGE_NAME))
+                })
+            })
+            .map(str::to_string);
+        let type_offset = die
+            .attr_ref(DW_AT_TYPE)
+            .or_else(|| spec_die.and_then(|s| s.attr_ref(DW_AT_TYPE)));
+
+        if name.is_empty() && linkage_name.is_none() {
+            return;
+        }
+
+        let qualified_name = if scope_prefix.is_empty() || name.is_empty() {
+            name.clone()
+        } else {
+            format!("{}::{name}", scope_prefix.join("::"))
+        };
+
+        match parsed_loc {
+            StaticLocation::Tombstone => {
+                if !name.is_empty() {
+                    self.tombstones.insert(name);
+                }
+                if !qualified_name.is_empty() {
+                    self.tombstones.insert(qualified_name);
+                }
+                if let Some(link) = linkage_name {
+                    self.tombstones.insert(link);
+                }
+            }
+            StaticLocation::Address(address) => {
+                let idx = self.variables.len();
+                if let Some(ref link) = linkage_name {
+                    self.by_linkage.entry(link.clone()).or_insert(idx);
+                }
+                if !qualified_name.is_empty() {
+                    self.by_qualified
+                        .entry(qualified_name.clone())
+                        .or_insert(idx);
+                }
+                if !name.is_empty() {
+                    self.by_name.entry(name.clone()).or_insert(idx);
+                }
+                self.variables.push(DwarfVariable {
+                    name,
+                    qualified_name,
+                    linkage_name,
+                    address,
+                    type_offset,
+                });
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathStep {
+    Member(String),
+    Index(u32),
+}
+
+fn parse_symbol_path(expr: &str) -> Result<(String, Vec<PathStep>), DwarfResolveError> {
+    let bytes = expr.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    // Base symbol name may contain C++/Rust `::`, `$`, `@`, `_`, alphanumerics, etc.
+    // Stops at `.` or `[`.
+    while i < len && bytes[i] != b'.' && bytes[i] != b'[' {
+        i += 1;
+    }
+    let base = expr[..i].trim();
+    if base.is_empty() {
+        return Err(DwarfResolveError::InvalidExpression {
+            expr: expr.to_string(),
+            reason: "missing base symbol name".to_string(),
+        });
+    }
+
+    let mut steps = Vec::new();
+    while i < len {
+        match bytes[i] {
+            b'.' => {
+                i += 1;
+                let start = i;
+                while i < len && bytes[i] != b'.' && bytes[i] != b'[' {
+                    i += 1;
+                }
+                let field = expr[start..i].trim();
+                if field.is_empty() {
+                    return Err(DwarfResolveError::InvalidExpression {
+                        expr: expr.to_string(),
+                        reason: "empty struct member name after '.'".to_string(),
+                    });
+                }
+                steps.push(PathStep::Member(field.to_string()));
+            }
+            b'[' => {
+                i += 1;
+                let start = i;
+                while i < len && bytes[i] != b']' {
+                    i += 1;
+                }
+                if i >= len || bytes[i] != b']' {
+                    return Err(DwarfResolveError::InvalidExpression {
+                        expr: expr.to_string(),
+                        reason: "unclosed '[' in array index".to_string(),
+                    });
+                }
+                let idx_str = expr[start..i].trim();
+                let idx =
+                    idx_str
+                        .parse::<u32>()
+                        .map_err(|_| DwarfResolveError::InvalidExpression {
+                            expr: expr.to_string(),
+                            reason: format!("invalid array index '{idx_str}'"),
+                        })?;
+                i += 1; // consume ']'
+                steps.push(PathStep::Index(idx));
+            }
+            other => {
+                return Err(DwarfResolveError::InvalidExpression {
+                    expr: expr.to_string(),
+                    reason: format!("unexpected character '{}'", other as char),
+                });
+            }
+        }
+    }
+
+    Ok((base.to_string(), steps))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaticLocation {
+    Address(u32),
+    Tombstone,
+}
+
+fn parse_static_location(attr: &AttrValue, address_size: u8) -> Option<StaticLocation> {
+    let AttrValue::Block(bytes) = attr else {
+        return None;
+    };
+    let addr_len = usize::from(address_size);
+    if bytes.len() < 1 + addr_len || bytes[0] != DW_OP_ADDR {
+        return None;
+    }
+    let raw_addr = if addr_len == 4 {
+        u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]])
+    } else {
+        let low = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        let high = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
+        if high != 0 && high != 0xffff_ffff {
+            return None;
+        }
+        low
+    };
+    if raw_addr == DWARF_TOMBSTONE_ADDR {
+        return Some(StaticLocation::Tombstone);
+    }
+
+    let mut pos = 1 + addr_len;
+    let mut final_addr = u64::from(raw_addr);
+    while pos < bytes.len() {
+        if bytes[pos] == DW_OP_PLUS_UCONST {
+            pos += 1;
+            let addend = read_uleb128(bytes, &mut pos, bytes.len()).ok()?;
+            final_addr = final_addr.checked_add(addend)?;
+        } else {
+            // Unsupported/dynamic DWARF expression opcode (not a static address).
+            return None;
+        }
+    }
+
+    u32::try_from(final_addr).ok().map(StaticLocation::Address)
+}
+
+fn parse_member_die(child: &RawDie, raw_dies: &BTreeMap<usize, RawDie>) -> DwarfMember {
+    let name = child.attr_str(DW_AT_NAME).unwrap_or("").to_string();
+    let type_offset = child.attr_ref(DW_AT_TYPE);
+
+    let explicit_member_loc =
+        parse_data_member_location(child.get_attr(DW_AT_DATA_MEMBER_LOCATION));
+    let bit_size = child.attr_u64(DW_AT_BIT_SIZE).map(|v| v as u32);
+    let data_bit_offset = child.attr_u64(DW_AT_DATA_BIT_OFFSET).map(|v| v as u32);
+    let legacy_bit_offset = child.attr_u64(DW_AT_BIT_OFFSET).map(|v| v as u32);
+
+    // Determine storage unit byte size for bitfields (from DW_AT_byte_size or member's type).
+    let storage_bytes = child
+        .attr_u64(DW_AT_BYTE_SIZE)
+        .map(|v| v as u32)
+        .or_else(|| resolve_raw_type_byte_size(type_offset, raw_dies, 0))
+        .unwrap_or(4);
+
+    if let Some(bs) = bit_size {
+        if let Some(dbo) = data_bit_offset {
+            // DWARF v4/v5 DW_AT_data_bit_offset: bit offset from start of containing struct.
+            let unit_bits = storage_bytes.saturating_mul(8).max(8);
+            let unit_index = dbo / unit_bits;
+            let byte_offset = explicit_member_loc.unwrap_or(unit_index * storage_bytes);
+            let bit_shift = dbo.saturating_sub(byte_offset.saturating_mul(8));
+            let bit_mask = compute_bit_mask(bs, bit_shift);
+            return DwarfMember {
+                name,
+                byte_offset,
+                type_offset,
+                bitfield: Some(BitfieldInfo {
+                    bit_size: bs,
+                    bit_shift,
+                    bit_mask,
+                }),
+            };
+        } else if let Some(bo) = legacy_bit_offset {
+            // DWARF v2/v3/v4 DW_AT_bit_offset: offset from MSB of storage unit.
+            let unit_bits = storage_bytes.saturating_mul(8).max(8);
+            let bit_shift = unit_bits.saturating_sub(bo).saturating_sub(bs);
+            let bit_mask = compute_bit_mask(bs, bit_shift);
+            return DwarfMember {
+                name,
+                byte_offset: explicit_member_loc.unwrap_or(0),
+                type_offset,
+                bitfield: Some(BitfieldInfo {
+                    bit_size: bs,
+                    bit_shift,
+                    bit_mask,
+                }),
+            };
+        }
+    }
+
+    DwarfMember {
+        name,
+        byte_offset: explicit_member_loc.unwrap_or(0),
+        type_offset,
+        bitfield: None,
+    }
+}
+
+fn compute_bit_mask(bit_size: u32, bit_shift: u32) -> u64 {
+    if bit_size == 0 || bit_shift >= 64 {
+        return 0;
+    }
+    let width_mask = if bit_size >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bit_size) - 1
+    };
+    width_mask.wrapping_shl(bit_shift)
+}
+
+fn parse_data_member_location(attr: Option<&AttrValue>) -> Option<u32> {
+    match attr? {
+        AttrValue::Unsigned(v) => u32::try_from(*v).ok(),
+        AttrValue::Signed(v) => u32::try_from(*v).ok(),
+        AttrValue::Block(bytes) => {
+            if bytes.first() == Some(&DW_OP_PLUS_UCONST) {
+                let mut pos = 1usize;
+                let off = read_uleb128(bytes, &mut pos, bytes.len()).ok()?;
+                u32::try_from(off).ok()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn resolve_raw_type_byte_size(
+    type_off: Option<usize>,
+    raw_dies: &BTreeMap<usize, RawDie>,
+    depth: usize,
+) -> Option<u32> {
+    if depth > MAX_TYPE_DEPTH {
+        return None;
+    }
+    let die = raw_dies.get(&type_off?)?;
+    if let Some(sz) = die.attr_u64(DW_AT_BYTE_SIZE) {
+        return u32::try_from(sz).ok();
+    }
+    match die.tag {
+        DW_TAG_TYPEDEF
+        | DW_TAG_CONST_TYPE
+        | DW_TAG_VOLATILE_TYPE
+        | DW_TAG_RESTRICT_TYPE
+        | DW_TAG_ATOMIC_TYPE
+        | DW_TAG_ENUMERATION_TYPE => {
+            resolve_raw_type_byte_size(die.attr_ref(DW_AT_TYPE), raw_dies, depth + 1)
+        }
+        DW_TAG_POINTER_TYPE => Some(u32::from(die.address_size)),
+        _ => None,
+    }
+}
+
+fn find_section_data<'a>(
+    bytes: &'a [u8],
+    sections: &[Elf32Shdr],
+    name: &str,
+) -> Result<Option<&'a [u8]>, String> {
+    for sh in sections {
+        if sh.name == name {
+            let off = sh.sh_offset as usize;
+            let sz = sh.sh_size as usize;
+            let slice = off
+                .checked_add(sz)
+                .and_then(|end| bytes.get(off..end))
+                .ok_or_else(|| format!("ELF32 section '{name}' out of bounds"))?;
+            return Ok(Some(slice));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_abbrev_table(
+    debug_abbrev: &[u8],
+    offset: usize,
+) -> Result<BTreeMap<u64, AbbrevDecl>, String> {
+    if offset > debug_abbrev.len() {
+        return Err(format!(
+            "DWARF .debug_abbrev offset 0x{offset:x} out of bounds (size 0x{:x})",
+            debug_abbrev.len()
+        ));
+    }
+    let mut cursor = offset;
+    let end = debug_abbrev.len();
+    let mut table = BTreeMap::new();
+
+    while cursor < end {
+        let code = read_uleb128(debug_abbrev, &mut cursor, end)?;
+        if code == 0 {
+            break;
+        }
+        let tag = read_uleb128(debug_abbrev, &mut cursor, end)?;
+        if cursor >= end {
+            return Err("truncated DWARF .debug_abbrev entry".to_string());
+        }
+        let has_children = debug_abbrev[cursor] != 0;
+        cursor += 1;
+
+        let mut attrs = Vec::new();
+        loop {
+            let attr_name = read_uleb128(debug_abbrev, &mut cursor, end)?;
+            let attr_form = read_uleb128(debug_abbrev, &mut cursor, end)?;
+            if attr_name == 0 && attr_form == 0 {
+                break;
+            }
+            let implicit_const = if attr_form == DW_FORM_IMPLICIT_CONST {
+                read_sleb128(debug_abbrev, &mut cursor, end)?
+            } else {
+                0
+            };
+            attrs.push(AbbrevAttr {
+                name: attr_name,
+                form: attr_form,
+                implicit_const,
+            });
+        }
+
+        table.insert(
+            code,
+            AbbrevDecl {
+                tag,
+                has_children,
+                attrs,
+            },
+        );
+    }
+
+    Ok(table)
+}
+
+struct AttrReadCtx<'a> {
+    data: &'a [u8],
+    cu_start: usize,
+    cu_end: usize,
+    address_size: u8,
+    debug_str: &'a [u8],
+    debug_line_str: &'a [u8],
+}
+
+fn read_attr_value(
+    ctx: &AttrReadCtx<'_>,
+    cursor: &mut usize,
+    attr: &AbbrevAttr,
+) -> Result<AttrValue, String> {
+    let data = ctx.data;
+    let cu_start = ctx.cu_start;
+    let cu_end = ctx.cu_end;
+    let address_size = ctx.address_size;
+    let debug_str = ctx.debug_str;
+    let debug_line_str = ctx.debug_line_str;
+    let mut form = attr.form;
+    let implicit_const = attr.implicit_const;
+    if form == DW_FORM_INDIRECT {
+        form = read_uleb128(data, cursor, cu_end)?;
+    }
+
+    match form {
+        DW_FORM_ADDR => {
+            let sz = usize::from(address_size);
+            let slice = take_bytes(data, cursor, cu_end, sz)?;
+            let addr = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+            Ok(AttrValue::Unsigned(u64::from(addr)))
+        }
+        DW_FORM_DATA1 => {
+            let b = take_bytes(data, cursor, cu_end, 1)?[0];
+            Ok(AttrValue::Unsigned(u64::from(b)))
+        }
+        DW_FORM_DATA2 => {
+            let s = take_bytes(data, cursor, cu_end, 2)?;
+            Ok(AttrValue::Unsigned(u64::from(u16::from_le_bytes([
+                s[0], s[1],
+            ]))))
+        }
+        DW_FORM_DATA4 | DW_FORM_SEC_OFFSET => {
+            let s = take_bytes(data, cursor, cu_end, 4)?;
+            Ok(AttrValue::Unsigned(u64::from(u32::from_le_bytes([
+                s[0], s[1], s[2], s[3],
+            ]))))
+        }
+        DW_FORM_DATA8 => {
+            let s = take_bytes(data, cursor, cu_end, 8)?;
+            Ok(AttrValue::Unsigned(u64::from_le_bytes([
+                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+            ])))
+        }
+        DW_FORM_DATA16 => {
+            let _ = take_bytes(data, cursor, cu_end, 16)?;
+            Ok(AttrValue::Skip)
+        }
+        DW_FORM_UDATA => {
+            let v = read_uleb128(data, cursor, cu_end)?;
+            Ok(AttrValue::Unsigned(v))
+        }
+        DW_FORM_SDATA => {
+            let v = read_sleb128(data, cursor, cu_end)?;
+            Ok(AttrValue::Signed(v))
+        }
+        DW_FORM_IMPLICIT_CONST => Ok(AttrValue::Signed(implicit_const)),
+        DW_FORM_FLAG => {
+            let b = take_bytes(data, cursor, cu_end, 1)?[0];
+            Ok(AttrValue::Flag(b != 0))
+        }
+        DW_FORM_FLAG_PRESENT => Ok(AttrValue::Flag(true)),
+        DW_FORM_STRING => {
+            let start = *cursor;
+            let tail = &data[start..cu_end];
+            let nul = tail
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or_else(|| "unterminated DW_FORM_string".to_string())?;
+            let s = String::from_utf8_lossy(&tail[..nul]).into_owned();
+            *cursor = start + nul + 1;
+            Ok(AttrValue::String(s))
+        }
+        DW_FORM_STRP => {
+            let s = take_bytes(data, cursor, cu_end, 4)?;
+            let off = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize;
+            Ok(AttrValue::String(read_cstr(debug_str, off)))
+        }
+        DW_FORM_LINE_STRP => {
+            let s = take_bytes(data, cursor, cu_end, 4)?;
+            let off = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize;
+            Ok(AttrValue::String(read_cstr(debug_line_str, off)))
+        }
+        DW_FORM_STRP_SUP => {
+            let _ = take_bytes(data, cursor, cu_end, 4)?;
+            Ok(AttrValue::Skip)
+        }
+        DW_FORM_BLOCK1 => {
+            let len = usize::from(take_bytes(data, cursor, cu_end, 1)?[0]);
+            let bytes = take_bytes(data, cursor, cu_end, len)?;
+            Ok(AttrValue::Block(bytes.to_vec()))
+        }
+        DW_FORM_BLOCK2 => {
+            let s = take_bytes(data, cursor, cu_end, 2)?;
+            let len = usize::from(u16::from_le_bytes([s[0], s[1]]));
+            let bytes = take_bytes(data, cursor, cu_end, len)?;
+            Ok(AttrValue::Block(bytes.to_vec()))
+        }
+        DW_FORM_BLOCK4 => {
+            let s = take_bytes(data, cursor, cu_end, 4)?;
+            let len = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize;
+            let bytes = take_bytes(data, cursor, cu_end, len)?;
+            Ok(AttrValue::Block(bytes.to_vec()))
+        }
+        DW_FORM_BLOCK | DW_FORM_EXPRLOC => {
+            let len = read_uleb128(data, cursor, cu_end)? as usize;
+            let bytes = take_bytes(data, cursor, cu_end, len)?;
+            Ok(AttrValue::Block(bytes.to_vec()))
+        }
+        DW_FORM_REF1 => {
+            let rel = usize::from(take_bytes(data, cursor, cu_end, 1)?[0]);
+            let target = cu_start
+                .checked_add(rel)
+                .ok_or_else(|| "DWARF DW_FORM_ref1 offset overflow".to_string())?;
+            Ok(AttrValue::DieRef(target))
+        }
+        DW_FORM_REF2 => {
+            let s = take_bytes(data, cursor, cu_end, 2)?;
+            let rel = usize::from(u16::from_le_bytes([s[0], s[1]]));
+            let target = cu_start
+                .checked_add(rel)
+                .ok_or_else(|| "DWARF DW_FORM_ref2 offset overflow".to_string())?;
+            Ok(AttrValue::DieRef(target))
+        }
+        DW_FORM_REF4 => {
+            let s = take_bytes(data, cursor, cu_end, 4)?;
+            let rel = usize::try_from(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+                .map_err(|_| "DWARF DW_FORM_ref4 offset overflow".to_string())?;
+            let target = cu_start
+                .checked_add(rel)
+                .ok_or_else(|| "DWARF DW_FORM_ref4 offset overflow".to_string())?;
+            Ok(AttrValue::DieRef(target))
+        }
+        DW_FORM_REF8 => {
+            let s = take_bytes(data, cursor, cu_end, 8)?;
+            let rel_u64 = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            let rel = usize::try_from(rel_u64)
+                .map_err(|_| "DWARF DW_FORM_ref8 offset overflow".to_string())?;
+            let target = cu_start
+                .checked_add(rel)
+                .ok_or_else(|| "DWARF DW_FORM_ref8 offset overflow".to_string())?;
+            Ok(AttrValue::DieRef(target))
+        }
+        DW_FORM_REF_UDATA => {
+            let rel_u64 = read_uleb128(data, cursor, cu_end)?;
+            let rel = usize::try_from(rel_u64)
+                .map_err(|_| "DWARF DW_FORM_ref_udata offset overflow".to_string())?;
+            let target = cu_start
+                .checked_add(rel)
+                .ok_or_else(|| "DWARF DW_FORM_ref_udata offset overflow".to_string())?;
+            Ok(AttrValue::DieRef(target))
+        }
+        DW_FORM_REF_ADDR => {
+            let s = take_bytes(data, cursor, cu_end, 4)?;
+            let abs = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize;
+            Ok(AttrValue::DieRef(abs))
+        }
+        DW_FORM_REF_SUP4 => {
+            let _ = take_bytes(data, cursor, cu_end, 4)?;
+            Ok(AttrValue::Skip)
+        }
+        DW_FORM_REF_SIG8 | DW_FORM_REF_SUP8 => {
+            let _ = take_bytes(data, cursor, cu_end, 8)?;
+            Ok(AttrValue::Skip)
+        }
+        DW_FORM_STRX | DW_FORM_ADDRX | DW_FORM_LOCLISTX | DW_FORM_RNGLISTX => {
+            let _ = read_uleb128(data, cursor, cu_end)?;
+            Ok(AttrValue::Skip)
+        }
+        DW_FORM_STRX1 | DW_FORM_ADDRX1 => {
+            let _ = take_bytes(data, cursor, cu_end, 1)?;
+            Ok(AttrValue::Skip)
+        }
+        DW_FORM_STRX2 | DW_FORM_ADDRX2 => {
+            let _ = take_bytes(data, cursor, cu_end, 2)?;
+            Ok(AttrValue::Skip)
+        }
+        DW_FORM_STRX3 | DW_FORM_ADDRX3 => {
+            let _ = take_bytes(data, cursor, cu_end, 3)?;
+            Ok(AttrValue::Skip)
+        }
+        DW_FORM_STRX4 | DW_FORM_ADDRX4 => {
+            let _ = take_bytes(data, cursor, cu_end, 4)?;
+            Ok(AttrValue::Skip)
+        }
+        other => Err(format!("unsupported DWARF attribute form 0x{other:02x}")),
+    }
+}
+
+fn take_bytes<'a>(
+    data: &'a [u8],
+    cursor: &mut usize,
+    limit: usize,
+    len: usize,
+) -> Result<&'a [u8], String> {
+    let end = cursor
+        .checked_add(len)
+        .ok_or_else(|| "DWARF cursor overflow".to_string())?;
+    if end > limit || end > data.len() {
+        return Err(format!(
+            "truncated DWARF section at offset 0x{:x} (needed {len} bytes)",
+            *cursor
+        ));
+    }
+    let slice = &data[*cursor..end];
+    *cursor = end;
+    Ok(slice)
+}
+
+fn read_uleb128(data: &[u8], cursor: &mut usize, limit: usize) -> Result<u64, String> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if *cursor >= limit || *cursor >= data.len() {
+            return Err("truncated ULEB128 in DWARF section".to_string());
+        }
+        let byte = data[*cursor];
+        *cursor += 1;
+        if shift >= 64 {
+            return Err("ULEB128 overflow in DWARF section".to_string());
+        }
+        result |= u64::from(byte & 0x7f) << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+    }
+}
+
+fn read_sleb128(data: &[u8], cursor: &mut usize, limit: usize) -> Result<i64, String> {
+    let mut result = 0i64;
+    let mut shift = 0u32;
+    loop {
+        if *cursor >= limit || *cursor >= data.len() {
+            return Err("truncated SLEB128 in DWARF section".to_string());
+        }
+        let byte = data[*cursor];
+        *cursor += 1;
+        if shift >= 64 {
+            return Err("SLEB128 overflow in DWARF section".to_string());
+        }
+        result |= i64::from(byte & 0x7f) << shift;
+        shift += 7;
+        if (byte & 0x80) == 0 {
+            if shift < 64 && (byte & 0x40) != 0 {
+                result |= !0i64 << shift;
+            }
+            return Ok(result);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{Elf32Builder, SectionSpec};
+    use crate::{EM_TRICORE, EM_V800, ET_EXEC};
+
+    fn push_uleb(buf: &mut Vec<u8>, mut val: u64) {
+        loop {
+            let mut b = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_sleb(buf: &mut Vec<u8>, mut val: i64) {
+        loop {
+            let b = (val & 0x7f) as u8;
+            val >>= 7;
+            let done = (val == 0 && (b & 0x40) == 0) || (val == -1 && (b & 0x40) != 0);
+            buf.push(if done { b } else { b | 0x80 });
+            if done {
+                break;
+            }
+        }
+    }
+
+    fn push_abbrev(
+        buf: &mut Vec<u8>,
+        code: u64,
+        tag: u64,
+        has_children: bool,
+        attrs: &[(u64, u64)],
+    ) {
+        push_uleb(buf, code);
+        push_uleb(buf, tag);
+        buf.push(u8::from(has_children));
+        for &(name, form) in attrs {
+            push_uleb(buf, name);
+            push_uleb(buf, form);
+        }
+        buf.push(0);
+        buf.push(0);
+    }
+
+    fn push_expr_addr(buf: &mut Vec<u8>, addr: u32) {
+        buf.push(5); // exprloc length
+        buf.push(DW_OP_ADDR);
+        buf.extend_from_slice(&addr.to_le_bytes());
+    }
+
+    fn push_str_table(strtab: &mut Vec<u8>, s: &str) -> u32 {
+        let off = strtab.len() as u32;
+        strtab.extend_from_slice(s.as_bytes());
+        strtab.push(0);
+        off
+    }
+
+    /// Build a rich DWARF v4 ELF32 fixture for TriCore (`EM_TRICORE`) containing:
+    /// - scalar `g_rpm: u16` at `0x7000_0100`
+    /// - scalar `g_temp: f32` at `0x7000_0104`
+    /// - pointer `g_ptr: *u32` at `0x7000_0108`
+    /// - nested struct `g_ecu` at `0x7000_0200` with `motor.rpm` (+0), `motor.torque` (+4),
+    ///   legacy DWARF v4 bitfield `flags.overtemp` (bit 0, 1 bit -> mask 0x1) and
+    ///   `flags.mode` (bits 1..4, 3 bits -> mask 0xe)
+    /// - 2D array `g_map: i16[2][3]` at `0x8001_0000`
+    /// - dead-stripped variable `g_dead` with `0xffffffff` tombstone
+    fn build_tricore_dwarf4_elf() -> Vec<u8> {
+        let mut abbrev = Vec::new();
+        // 1: CU
+        push_abbrev(&mut abbrev, 1, 0x11, true, &[(DW_AT_NAME, DW_FORM_STRP)]);
+        // 2: base_type
+        push_abbrev(
+            &mut abbrev,
+            2,
+            DW_TAG_BASE_TYPE,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_BYTE_SIZE, DW_FORM_DATA1),
+                (DW_AT_ENCODING, DW_FORM_DATA1),
+            ],
+        );
+        // 3: pointer_type
+        push_abbrev(
+            &mut abbrev,
+            3,
+            DW_TAG_POINTER_TYPE,
+            false,
+            &[(DW_AT_TYPE, DW_FORM_REF4)],
+        );
+        // 4: variable
+        push_abbrev(
+            &mut abbrev,
+            4,
+            DW_TAG_VARIABLE,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_LOCATION, DW_FORM_EXPRLOC),
+            ],
+        );
+        // 5: structure_type
+        push_abbrev(
+            &mut abbrev,
+            5,
+            DW_TAG_STRUCTURE_TYPE,
+            true,
+            &[(DW_AT_NAME, DW_FORM_STRP), (DW_AT_BYTE_SIZE, DW_FORM_DATA1)],
+        );
+        // 6: member (plain)
+        push_abbrev(
+            &mut abbrev,
+            6,
+            DW_TAG_MEMBER,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_DATA_MEMBER_LOCATION, DW_FORM_DATA1),
+            ],
+        );
+        // 7: member (DWARF v4 legacy bitfield with DW_AT_bit_offset)
+        push_abbrev(
+            &mut abbrev,
+            7,
+            DW_TAG_MEMBER,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_BYTE_SIZE, DW_FORM_DATA1),
+                (DW_AT_BIT_SIZE, DW_FORM_DATA1),
+                (DW_AT_BIT_OFFSET, DW_FORM_DATA1),
+                (DW_AT_DATA_MEMBER_LOCATION, DW_FORM_DATA1),
+            ],
+        );
+        // 8: array_type
+        push_abbrev(
+            &mut abbrev,
+            8,
+            DW_TAG_ARRAY_TYPE,
+            true,
+            &[(DW_AT_TYPE, DW_FORM_REF4)],
+        );
+        // 9: subrange_type
+        push_abbrev(
+            &mut abbrev,
+            9,
+            DW_TAG_SUBRANGE_TYPE,
+            false,
+            &[(DW_AT_COUNT, DW_FORM_DATA1)],
+        );
+        abbrev.push(0);
+
+        let mut strtab = vec![0u8];
+        let mut cu_body = Vec::new();
+        // Header placeholder: 11 bytes (unit_length:4, version:2, abbrev_off:4, addr_size:1)
+        let hdr_len = 11u32;
+
+        // CU DIE
+        let cu_name = push_str_table(&mut strtab, "ecu.c");
+        push_uleb(&mut cu_body, 1);
+        cu_body.extend_from_slice(&cu_name.to_le_bytes());
+
+        // u16 base type
+        let u16_off = hdr_len + cu_body.len() as u32;
+        let s_u16 = push_str_table(&mut strtab, "uint16_t");
+        push_uleb(&mut cu_body, 2);
+        cu_body.extend_from_slice(&s_u16.to_le_bytes());
+        cu_body.push(2);
+        cu_body.push(DW_ATE_UNSIGNED as u8);
+
+        // i16 base type
+        let i16_off = hdr_len + cu_body.len() as u32;
+        let s_i16 = push_str_table(&mut strtab, "int16_t");
+        push_uleb(&mut cu_body, 2);
+        cu_body.extend_from_slice(&s_i16.to_le_bytes());
+        cu_body.push(2);
+        cu_body.push(DW_ATE_SIGNED as u8);
+
+        // f32 base type
+        let f32_off = hdr_len + cu_body.len() as u32;
+        let s_f32 = push_str_table(&mut strtab, "float");
+        push_uleb(&mut cu_body, 2);
+        cu_body.extend_from_slice(&s_f32.to_le_bytes());
+        cu_body.push(4);
+        cu_body.push(DW_ATE_FLOAT as u8);
+
+        // u32 base type
+        let u32_off = hdr_len + cu_body.len() as u32;
+        let s_u32 = push_str_table(&mut strtab, "uint32_t");
+        push_uleb(&mut cu_body, 2);
+        cu_body.extend_from_slice(&s_u32.to_le_bytes());
+        cu_body.push(4);
+        cu_body.push(DW_ATE_UNSIGNED as u8);
+
+        // ptr to u32
+        let ptr_off = hdr_len + cu_body.len() as u32;
+        push_uleb(&mut cu_body, 3);
+        cu_body.extend_from_slice(&u32_off.to_le_bytes());
+
+        // struct Motor { uint16_t rpm; float torque; } (size 8)
+        let motor_off = hdr_len + cu_body.len() as u32;
+        let s_motor = push_str_table(&mut strtab, "Motor");
+        push_uleb(&mut cu_body, 5);
+        cu_body.extend_from_slice(&s_motor.to_le_bytes());
+        cu_body.push(8);
+        let s_rpm = push_str_table(&mut strtab, "rpm");
+        push_uleb(&mut cu_body, 6);
+        cu_body.extend_from_slice(&s_rpm.to_le_bytes());
+        cu_body.extend_from_slice(&u16_off.to_le_bytes());
+        cu_body.push(0);
+        let s_torque = push_str_table(&mut strtab, "torque");
+        push_uleb(&mut cu_body, 6);
+        cu_body.extend_from_slice(&s_torque.to_le_bytes());
+        cu_body.extend_from_slice(&f32_off.to_le_bytes());
+        cu_body.push(4);
+        cu_body.push(0); // end Motor children
+
+        // struct Flags { uint32_t overtemp:1; uint32_t mode:3; } (DWARF v4 DW_AT_bit_offset)
+        let flags_off = hdr_len + cu_body.len() as u32;
+        let s_flags_ty = push_str_table(&mut strtab, "Flags");
+        push_uleb(&mut cu_body, 5);
+        cu_body.extend_from_slice(&s_flags_ty.to_le_bytes());
+        cu_body.push(4);
+        // overtemp: bit_size=1, bit_offset=31 (MSB offset in 32-bit storage => LSB shift 0)
+        let s_overtemp = push_str_table(&mut strtab, "overtemp");
+        push_uleb(&mut cu_body, 7);
+        cu_body.extend_from_slice(&s_overtemp.to_le_bytes());
+        cu_body.extend_from_slice(&u32_off.to_le_bytes());
+        cu_body.push(4); // byte_size
+        cu_body.push(1); // bit_size
+        cu_body.push(31); // bit_offset from MSB => lsb shift 0
+        cu_body.push(0); // data_member_location
+        // mode: bit_size=3, bit_offset=28 (MSB offset in 32-bit storage => LSB shift 1)
+        let s_mode = push_str_table(&mut strtab, "mode");
+        push_uleb(&mut cu_body, 7);
+        cu_body.extend_from_slice(&s_mode.to_le_bytes());
+        cu_body.extend_from_slice(&u32_off.to_le_bytes());
+        cu_body.push(4);
+        cu_body.push(3);
+        cu_body.push(28);
+        cu_body.push(0);
+        cu_body.push(0); // end Flags children
+
+        // struct Ecu { Motor motor; Flags flags; } (size 12)
+        let ecu_off = hdr_len + cu_body.len() as u32;
+        let s_ecu = push_str_table(&mut strtab, "Ecu");
+        push_uleb(&mut cu_body, 5);
+        cu_body.extend_from_slice(&s_ecu.to_le_bytes());
+        cu_body.push(12);
+        let s_m = push_str_table(&mut strtab, "motor");
+        push_uleb(&mut cu_body, 6);
+        cu_body.extend_from_slice(&s_m.to_le_bytes());
+        cu_body.extend_from_slice(&motor_off.to_le_bytes());
+        cu_body.push(0);
+        let s_f = push_str_table(&mut strtab, "flags");
+        push_uleb(&mut cu_body, 6);
+        cu_body.extend_from_slice(&s_f.to_le_bytes());
+        cu_body.extend_from_slice(&flags_off.to_le_bytes());
+        cu_body.push(8);
+        cu_body.push(0); // end Ecu children
+
+        // int16_t[2][3]
+        let map_arr_off = hdr_len + cu_body.len() as u32;
+        push_uleb(&mut cu_body, 8);
+        cu_body.extend_from_slice(&i16_off.to_le_bytes());
+        push_uleb(&mut cu_body, 9);
+        cu_body.push(2);
+        push_uleb(&mut cu_body, 9);
+        cu_body.push(3);
+        cu_body.push(0); // end array children
+
+        // Variables
+        for (vname, ty, addr) in [
+            ("g_rpm", u16_off, 0x7000_0100u32),
+            ("g_temp", f32_off, 0x7000_0104),
+            ("g_ptr", ptr_off, 0x7000_0108),
+            ("g_ecu", ecu_off, 0x7000_0200),
+            ("g_map", map_arr_off, 0x8001_0000),
+            ("g_dead", u32_off, DWARF_TOMBSTONE_ADDR),
+        ] {
+            let s = push_str_table(&mut strtab, vname);
+            push_uleb(&mut cu_body, 4);
+            cu_body.extend_from_slice(&s.to_le_bytes());
+            cu_body.extend_from_slice(&ty.to_le_bytes());
+            push_expr_addr(&mut cu_body, addr);
+        }
+
+        cu_body.push(0); // end CU children
+
+        let mut debug_info = Vec::new();
+        let unit_length = (2 + 4 + 1 + cu_body.len()) as u32;
+        debug_info.extend_from_slice(&unit_length.to_le_bytes());
+        debug_info.extend_from_slice(&4u16.to_le_bytes()); // DWARF v4
+        debug_info.extend_from_slice(&0u32.to_le_bytes()); // abbrev_offset
+        debug_info.push(4); // address_size
+        debug_info.extend_from_slice(&cu_body);
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder
+            .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+            .add_section(SectionSpec::progbits(".debug_str", &strtab));
+        builder.build()
+    }
+
+    /// Build a DWARF v5 ELF32 fixture for RH850 (`EM_V800`) using:
+    /// - DWARF v5 CU header (`DW_UT_COMPILE`)
+    /// - `.debug_line_str` (`DW_FORM_line_strp`)
+    /// - `DW_FORM_implicit_const`
+    /// - `DW_AT_data_bit_offset` (DWARF v5 bitfields)
+    /// - `DW_TAG_namespace` + `DW_AT_linkage_name`
+    fn build_rh850_dwarf5_elf() -> Vec<u8> {
+        let mut abbrev = Vec::new();
+        // 1: CU with line_strp
+        push_abbrev(
+            &mut abbrev,
+            1,
+            0x11,
+            true,
+            &[(DW_AT_NAME, DW_FORM_LINE_STRP)],
+        );
+        // 2: base_type with implicit_const byte_size=4
+        push_uleb(&mut abbrev, 2);
+        push_uleb(&mut abbrev, DW_TAG_BASE_TYPE);
+        abbrev.push(0);
+        push_uleb(&mut abbrev, DW_AT_NAME);
+        push_uleb(&mut abbrev, DW_FORM_STRP);
+        push_uleb(&mut abbrev, DW_AT_BYTE_SIZE);
+        push_uleb(&mut abbrev, DW_FORM_IMPLICIT_CONST);
+        push_sleb(&mut abbrev, 4);
+        push_uleb(&mut abbrev, DW_AT_ENCODING);
+        push_uleb(&mut abbrev, DW_FORM_DATA1);
+        abbrev.push(0);
+        abbrev.push(0);
+        // 3: structure_type
+        push_abbrev(
+            &mut abbrev,
+            3,
+            DW_TAG_STRUCTURE_TYPE,
+            true,
+            &[(DW_AT_NAME, DW_FORM_STRP), (DW_AT_BYTE_SIZE, DW_FORM_DATA1)],
+        );
+        // 4: DWARF v5 bitfield member using DW_AT_data_bit_offset
+        push_abbrev(
+            &mut abbrev,
+            4,
+            DW_TAG_MEMBER,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_BIT_SIZE, DW_FORM_DATA1),
+                (DW_AT_DATA_BIT_OFFSET, DW_FORM_DATA1),
+            ],
+        );
+        // 5: namespace
+        push_abbrev(
+            &mut abbrev,
+            5,
+            DW_TAG_NAMESPACE,
+            true,
+            &[(DW_AT_NAME, DW_FORM_STRP)],
+        );
+        // 6: variable with linkage_name
+        push_abbrev(
+            &mut abbrev,
+            6,
+            DW_TAG_VARIABLE,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_LINKAGE_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_LOCATION, DW_FORM_EXPRLOC),
+            ],
+        );
+        abbrev.push(0);
+
+        let mut strtab = vec![0u8];
+        let mut line_str = vec![0u8];
+        let mut cu_body = Vec::new();
+        // DWARF v5 CU header: unit_length(4) + version(2) + unit_type(1) + addr_size(1) + abbrev_off(4) = 12
+        let hdr_len = 12u32;
+
+        let cu_name = push_str_table(&mut line_str, "rh850_cal.cpp");
+        push_uleb(&mut cu_body, 1);
+        cu_body.extend_from_slice(&cu_name.to_le_bytes());
+
+        // uint32_t (byte_size=4 via implicit_const)
+        let u32_off = hdr_len + cu_body.len() as u32;
+        let s_u32 = push_str_table(&mut strtab, "uint32_t");
+        push_uleb(&mut cu_body, 2);
+        cu_body.extend_from_slice(&s_u32.to_le_bytes());
+        cu_body.push(DW_ATE_UNSIGNED as u8);
+
+        // struct Status { uint32_t ok:1; uint32_t err_code:4; uint32_t hi_flag:2; (at bit 34 => byte 4, shift 2) }
+        let status_off = hdr_len + cu_body.len() as u32;
+        let s_status = push_str_table(&mut strtab, "Status");
+        push_uleb(&mut cu_body, 3);
+        cu_body.extend_from_slice(&s_status.to_le_bytes());
+        cu_body.push(8);
+        let s_ok = push_str_table(&mut strtab, "ok");
+        push_uleb(&mut cu_body, 4);
+        cu_body.extend_from_slice(&s_ok.to_le_bytes());
+        cu_body.extend_from_slice(&u32_off.to_le_bytes());
+        cu_body.push(1);
+        cu_body.push(0);
+        let s_err = push_str_table(&mut strtab, "err_code");
+        push_uleb(&mut cu_body, 4);
+        cu_body.extend_from_slice(&s_err.to_le_bytes());
+        cu_body.extend_from_slice(&u32_off.to_le_bytes());
+        cu_body.push(4);
+        cu_body.push(4);
+        let s_hi = push_str_table(&mut strtab, "hi_flag");
+        push_uleb(&mut cu_body, 4);
+        cu_body.extend_from_slice(&s_hi.to_le_bytes());
+        cu_body.extend_from_slice(&u32_off.to_le_bytes());
+        cu_body.push(2);
+        cu_body.push(34); // word 1 (byte 4), bit shift 2 => mask 0b1100 = 0xC
+        cu_body.push(0); // end Status
+
+        // namespace cal { Status g_status; }
+        let s_ns = push_str_table(&mut strtab, "cal");
+        push_uleb(&mut cu_body, 5);
+        cu_body.extend_from_slice(&s_ns.to_le_bytes());
+        let s_var = push_str_table(&mut strtab, "g_status");
+        let s_mangled = push_str_table(&mut strtab, "_ZN3cal8g_statusE");
+        push_uleb(&mut cu_body, 6);
+        cu_body.extend_from_slice(&s_var.to_le_bytes());
+        cu_body.extend_from_slice(&s_mangled.to_le_bytes());
+        cu_body.extend_from_slice(&status_off.to_le_bytes());
+        push_expr_addr(&mut cu_body, 0xfde0_1000);
+        cu_body.push(0); // end namespace
+
+        cu_body.push(0); // end CU
+
+        let mut debug_info = Vec::new();
+        let unit_length = (2 + 1 + 1 + 4 + cu_body.len()) as u32;
+        debug_info.extend_from_slice(&unit_length.to_le_bytes());
+        debug_info.extend_from_slice(&5u16.to_le_bytes()); // DWARF v5
+        debug_info.push(DW_UT_COMPILE);
+        debug_info.push(4); // address_size
+        debug_info.extend_from_slice(&0u32.to_le_bytes()); // abbrev_offset
+        debug_info.extend_from_slice(&cu_body);
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_V800);
+        builder
+            .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+            .add_section(SectionSpec::progbits(".debug_str", &strtab))
+            .add_section(SectionSpec::progbits(".debug_line_str", &line_str));
+        builder.build()
+    }
+
+    #[test]
+    fn parses_tricore_dwarf4_scalars_structs_arrays_bitfields_and_tombstones() {
+        let elf = build_tricore_dwarf4_elf();
+        let dwarf = DwarfDebugInfo::parse_elf32(&elf).unwrap();
+        assert!(dwarf.has_debug_info());
+        assert_eq!(dwarf.e_machine(), EM_TRICORE);
+        assert_eq!(dwarf.units_parsed(), 1);
+
+        let rpm = dwarf.resolve_symbol("g_rpm").unwrap();
+        assert_eq!(rpm.address, 0x7000_0100);
+        assert_eq!(
+            rpm.resolved_type,
+            ResolvedType::Scalar {
+                name: "uint16_t".to_string(),
+                byte_size: 2,
+                encoding: ScalarEncoding::Unsigned,
+            }
+        );
+
+        let temp = dwarf.resolve_symbol("g_temp").unwrap();
+        assert_eq!(temp.address, 0x7000_0104);
+        assert_eq!(
+            temp.resolved_type,
+            ResolvedType::Scalar {
+                name: "float".to_string(),
+                byte_size: 4,
+                encoding: ScalarEncoding::Float,
+            }
+        );
+
+        let ptr = dwarf.resolve_symbol("g_ptr").unwrap();
+        assert_eq!(ptr.address, 0x7000_0108);
+        assert_eq!(ptr.resolved_type, ResolvedType::Pointer { byte_size: 4 });
+
+        // Nested struct fields
+        let motor_torque = dwarf.resolve_symbol("g_ecu.motor.torque").unwrap();
+        assert_eq!(motor_torque.address, 0x7000_0204);
+        assert_eq!(
+            motor_torque.resolved_type,
+            ResolvedType::Scalar {
+                name: "float".to_string(),
+                byte_size: 4,
+                encoding: ScalarEncoding::Float,
+            }
+        );
+
+        // Legacy DWARF v4 bitfields
+        let overtemp = dwarf.resolve_symbol("g_ecu.flags.overtemp").unwrap();
+        assert_eq!(overtemp.address, 0x7000_0208);
+        assert_eq!(
+            overtemp.bitfield,
+            Some(BitfieldInfo {
+                bit_size: 1,
+                bit_shift: 0,
+                bit_mask: 0x1,
+            })
+        );
+        let mode = dwarf.resolve_symbol("g_ecu.flags.mode").unwrap();
+        assert_eq!(mode.address, 0x7000_0208);
+        assert_eq!(
+            mode.bitfield,
+            Some(BitfieldInfo {
+                bit_size: 3,
+                bit_shift: 1,
+                bit_mask: 0xE,
+            })
+        );
+
+        // 2D array: int16_t[2][3] at 0x8001_0000
+        let map_whole = dwarf.resolve_symbol("g_map").unwrap();
+        assert_eq!(map_whole.address, 0x8001_0000);
+        assert_eq!(
+            map_whole.resolved_type,
+            ResolvedType::Array {
+                element: Box::new(ResolvedType::Scalar {
+                    name: "int16_t".to_string(),
+                    byte_size: 2,
+                    encoding: ScalarEncoding::Signed,
+                }),
+                dimensions: vec![2, 3],
+                element_byte_size: 2,
+            }
+        );
+        // g_map[1][2] => offset (1*3 + 2) * 2 = 10
+        let map_elem = dwarf.resolve_symbol("g_map[1][2]").unwrap();
+        assert_eq!(map_elem.address, 0x8001_000a);
+        assert_eq!(
+            map_elem.resolved_type,
+            ResolvedType::Scalar {
+                name: "int16_t".to_string(),
+                byte_size: 2,
+                encoding: ScalarEncoding::Signed,
+            }
+        );
+
+        // Out-of-bounds array index
+        assert!(matches!(
+            dwarf.resolve_symbol("g_map[2][0]"),
+            Err(DwarfResolveError::IndexOutOfBounds {
+                index: 2,
+                len: 2,
+                ..
+            })
+        ));
+
+        // 0xffffffff dead-relocation tombstone must never resolve as a live address
+        assert!(dwarf.is_tombstone("g_dead"));
+        assert_eq!(
+            dwarf.resolve_symbol("g_dead"),
+            Err(DwarfResolveError::Tombstone {
+                symbol: "g_dead".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn parses_rh850_dwarf5_with_line_strp_implicit_const_namespaces_and_bitfields() {
+        let elf = build_rh850_dwarf5_elf();
+        let dwarf = DwarfDebugInfo::parse_elf32(&elf).unwrap();
+        assert!(dwarf.has_debug_info());
+        assert_eq!(dwarf.e_machine(), EM_V800);
+        assert_eq!(dwarf.units_parsed(), 1);
+
+        // Resolve via qualified C++ name, mangled linkage name, and unqualified name
+        let by_qual = dwarf.resolve_symbol("cal::g_status.err_code").unwrap();
+        assert_eq!(by_qual.address, 0xfde0_1000);
+        assert_eq!(
+            by_qual.bitfield,
+            Some(BitfieldInfo {
+                bit_size: 4,
+                bit_shift: 4,
+                bit_mask: 0xF0,
+            })
+        );
+
+        let by_mangled = dwarf.resolve_symbol("_ZN3cal8g_statusE.hi_flag").unwrap();
+        assert_eq!(by_mangled.address, 0xfde0_1004);
+        assert_eq!(
+            by_mangled.bitfield,
+            Some(BitfieldInfo {
+                bit_size: 2,
+                bit_shift: 2,
+                bit_mask: 0x0C,
+            })
+        );
+    }
+
+    #[test]
+    fn returns_empty_dwarf_when_debug_info_section_absent() {
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder.add_text(
+            0x8000_0000,
+            crate::SHF_ALLOC | crate::SHF_EXECINSTR,
+            &[0, 0],
+        );
+        let elf = builder.build();
+        let dwarf = DwarfDebugInfo::parse_elf32(&elf).unwrap();
+        assert!(!dwarf.has_debug_info());
+        assert_eq!(dwarf.units_parsed(), 0);
+        assert!(matches!(
+            dwarf.resolve_symbol("g_missing"),
+            Err(DwarfResolveError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_truncated_cu_headers_and_excessive_die_depth() {
+        // 1. Truncated CU header version (unit_length = 1 < 2 bytes)
+        let mut short_ver = Vec::new();
+        short_ver.extend_from_slice(&1u32.to_le_bytes());
+        short_ver.push(4);
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.add_section(SectionSpec::progbits(".debug_info", &short_ver))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &[0]));
+        let err = DwarfDebugInfo::parse_elf32(&b.build()).unwrap_err();
+        assert!(err.contains("truncated DWARF CU header version"), "{err}");
+
+        // 2. Truncated DWARF v4 CU header (unit_length = 4 < 2 + 5 bytes)
+        let mut short_v4 = Vec::new();
+        short_v4.extend_from_slice(&4u32.to_le_bytes());
+        short_v4.extend_from_slice(&4u16.to_le_bytes());
+        short_v4.extend_from_slice(&0u16.to_le_bytes());
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.add_section(SectionSpec::progbits(".debug_info", &short_v4))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &[0]));
+        let err = DwarfDebugInfo::parse_elf32(&b.build()).unwrap_err();
+        assert!(err.contains("truncated DWARF v4 CU header"), "{err}");
+
+        // 3. DIE nesting depth exceeding MAX_DIE_DEPTH (256)
+        let mut abbrev = Vec::new();
+        push_abbrev(&mut abbrev, 1, DW_TAG_NAMESPACE, true, &[]);
+        abbrev.push(0);
+        let mut cu_body = vec![1u8; 257];
+        cu_body.push(0);
+        let mut deep_info = Vec::new();
+        let unit_len = (2 + 4 + 1 + cu_body.len()) as u32;
+        deep_info.extend_from_slice(&unit_len.to_le_bytes());
+        deep_info.extend_from_slice(&4u16.to_le_bytes());
+        deep_info.extend_from_slice(&0u32.to_le_bytes());
+        deep_info.push(4);
+        deep_info.extend_from_slice(&cu_body);
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.add_section(SectionSpec::progbits(".debug_info", &deep_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev));
+        let err = DwarfDebugInfo::parse_elf32(&b.build()).unwrap_err();
+        assert!(err.contains("nesting depth exceeds limit"), "{err}");
+    }
+
+    #[test]
+    fn handles_malformed_subrange_bounds_bitfield_offset_and_ref_overflow() {
+        // 1. Subrange with lower=i64::MIN, upper=i64::MAX + bitfield dbo < member_loc * 8
+        let mut abbrev = Vec::new();
+        push_abbrev(&mut abbrev, 1, 0x11, true, &[]); // DW_TAG_compile_unit
+        push_abbrev(
+            &mut abbrev,
+            2,
+            DW_TAG_BASE_TYPE,
+            false,
+            &[
+                (DW_AT_BYTE_SIZE, DW_FORM_DATA1),
+                (DW_AT_ENCODING, DW_FORM_DATA1),
+            ],
+        );
+        push_abbrev(
+            &mut abbrev,
+            3,
+            DW_TAG_ARRAY_TYPE,
+            true,
+            &[(DW_AT_TYPE, DW_FORM_REF4)],
+        );
+        push_abbrev(
+            &mut abbrev,
+            4,
+            DW_TAG_SUBRANGE_TYPE,
+            false,
+            &[
+                (DW_AT_LOWER_BOUND, DW_FORM_SDATA),
+                (DW_AT_UPPER_BOUND, DW_FORM_SDATA),
+            ],
+        );
+        push_abbrev(
+            &mut abbrev,
+            5,
+            DW_TAG_STRUCTURE_TYPE,
+            true,
+            &[(DW_AT_BYTE_SIZE, DW_FORM_DATA1)],
+        );
+        push_abbrev(
+            &mut abbrev,
+            6,
+            DW_TAG_MEMBER,
+            false,
+            &[
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_BYTE_SIZE, DW_FORM_DATA1),
+                (DW_AT_BIT_SIZE, DW_FORM_DATA1),
+                (DW_AT_DATA_BIT_OFFSET, DW_FORM_DATA1),
+                (DW_AT_DATA_MEMBER_LOCATION, DW_FORM_DATA1),
+            ],
+        );
+        abbrev.push(0);
+
+        let hdr_len = 11u32;
+        let mut cu_body = Vec::new();
+        push_uleb(&mut cu_body, 1); // CU
+        let u32_off = hdr_len + cu_body.len() as u32;
+        push_uleb(&mut cu_body, 2); // base type u32
+        cu_body.push(4);
+        cu_body.push(DW_ATE_UNSIGNED as u8);
+        push_uleb(&mut cu_body, 3); // array type
+        cu_body.extend_from_slice(&u32_off.to_le_bytes());
+        push_uleb(&mut cu_body, 4); // subrange with extreme i64 bounds
+        push_sleb(&mut cu_body, i64::MIN);
+        push_sleb(&mut cu_body, i64::MAX);
+        cu_body.push(0); // end array children
+        push_uleb(&mut cu_body, 5); // struct
+        cu_body.push(8);
+        push_uleb(&mut cu_body, 6); // member with dbo=1 < member_loc(4)*8=32
+        cu_body.extend_from_slice(&u32_off.to_le_bytes());
+        cu_body.push(4);
+        cu_body.push(1);
+        cu_body.push(1);
+        cu_body.push(4);
+        cu_body.push(0); // end struct children
+        cu_body.push(0); // end CU children
+
+        let mut debug_info = Vec::new();
+        let unit_len = (2 + 4 + 1 + cu_body.len()) as u32;
+        debug_info.extend_from_slice(&unit_len.to_le_bytes());
+        debug_info.extend_from_slice(&4u16.to_le_bytes());
+        debug_info.extend_from_slice(&0u32.to_le_bytes());
+        debug_info.push(4);
+        debug_info.extend_from_slice(&cu_body);
+
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.add_section(SectionSpec::progbits(".debug_info", &debug_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev));
+        assert!(DwarfDebugInfo::parse_elf32(&b.build()).is_ok());
+
+        // 2. DW_FORM_ref8 overflow (cu_start > 0 + u64::MAX)
+        let mut ref_abbrev = Vec::new();
+        push_abbrev(
+            &mut ref_abbrev,
+            1,
+            DW_TAG_VARIABLE,
+            false,
+            &[(DW_AT_TYPE, DW_FORM_REF8)],
+        );
+        ref_abbrev.push(0);
+        let mut ref_body = Vec::new();
+        push_uleb(&mut ref_body, 1);
+        ref_body.extend_from_slice(&u64::MAX.to_le_bytes());
+        ref_body.push(0);
+        let mut ref_info = Vec::new();
+        // Leading empty CU so the second CU has cu_start > 0 (triggers checked_add overflow on 64-bit).
+        ref_info.extend_from_slice(&8u32.to_le_bytes());
+        ref_info.extend_from_slice(&4u16.to_le_bytes());
+        ref_info.extend_from_slice(&0u32.to_le_bytes());
+        ref_info.push(4);
+        ref_info.push(0);
+        let ref_unit_len = (2 + 4 + 1 + ref_body.len()) as u32;
+        ref_info.extend_from_slice(&ref_unit_len.to_le_bytes());
+        ref_info.extend_from_slice(&4u16.to_le_bytes());
+        ref_info.extend_from_slice(&0u32.to_le_bytes());
+        ref_info.push(4);
+        ref_info.extend_from_slice(&ref_body);
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.add_section(SectionSpec::progbits(".debug_info", &ref_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &ref_abbrev));
+        let err = DwarfDebugInfo::parse_elf32(&b.build()).unwrap_err();
+        assert!(err.contains("DW_FORM_ref8 offset overflow"), "{err}");
+
+        // 3. DW_FORM_ref_udata overflow (cu_start > 0 + u64::MAX)
+        let mut udata_abbrev = Vec::new();
+        push_abbrev(
+            &mut udata_abbrev,
+            1,
+            DW_TAG_VARIABLE,
+            false,
+            &[(DW_AT_TYPE, DW_FORM_REF_UDATA)],
+        );
+        udata_abbrev.push(0);
+        let mut udata_body = Vec::new();
+        push_uleb(&mut udata_body, 1);
+        push_uleb(&mut udata_body, u64::MAX);
+        udata_body.push(0);
+        let mut udata_info = Vec::new();
+        udata_info.extend_from_slice(&8u32.to_le_bytes());
+        udata_info.extend_from_slice(&4u16.to_le_bytes());
+        udata_info.extend_from_slice(&0u32.to_le_bytes());
+        udata_info.push(4);
+        udata_info.push(0);
+        let udata_unit_len = (2 + 4 + 1 + udata_body.len()) as u32;
+        udata_info.extend_from_slice(&udata_unit_len.to_le_bytes());
+        udata_info.extend_from_slice(&4u16.to_le_bytes());
+        udata_info.extend_from_slice(&0u32.to_le_bytes());
+        udata_info.push(4);
+        udata_info.extend_from_slice(&udata_body);
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.add_section(SectionSpec::progbits(".debug_info", &udata_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &udata_abbrev));
+        let err = DwarfDebugInfo::parse_elf32(&b.build()).unwrap_err();
+        assert!(err.contains("DW_FORM_ref_udata offset overflow"), "{err}");
+    }
+}

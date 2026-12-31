@@ -22,8 +22,8 @@ pub use bin::{BinOptions, DEFAULT_MAX_BIN_BYTES, encode_bin};
 pub use crc::{Crc16Profile, Crc32Profile, CrcEndianness, CrcProfile};
 pub use ihex::{DEFAULT_IHEX_WIDTH, DecodedIhex, IhexOptions, decode_ihex, encode_ihex};
 pub use manifest::{
-    ImageFormat, ImageManifest, ManifestCrc, ManifestCrcBlock, ManifestHash, ManifestPatch,
-    ManifestPatchData, ManifestSignature,
+    ImageFormat, ImageManifest, ManifestA2l, ManifestCrc, ManifestCrcBlock, ManifestHash,
+    ManifestPatch, ManifestPatchData, ManifestSignature,
 };
 pub use sha256::{SHA256_LEN, Sha256, format_digest_hex, sha256};
 pub use signer::{SignBlockConfig, SignBlockResult, SignHandoff, SignInputMode};
