@@ -1,8 +1,9 @@
 use rustauto_elf::test_support::{
-    Elf32Builder, ProgramHeaderSpec, SHF_ALLOC, SectionSpec, SegmentPayload,
+    Elf32Builder, ProgramHeaderSpec, SHF_ALLOC, SHN_ABS, SectionSpec, SegmentPayload, SymbolSpec,
 };
 use rustauto_elf::{
-    EM_TRICORE, EM_V800, ET_EXEC, PF_R, PF_W, PF_X, PT_LOAD, SHF_EXECINSTR, SHF_WRITE,
+    EM_TRICORE, EM_V800, ET_EXEC, PF_R, PF_W, PF_X, PT_LOAD, SHF_EXECINSTR, SHF_WRITE, STB_GLOBAL,
+    STB_LOCAL, STB_WEAK, STT_FILE, STT_FUNC, STT_OBJECT,
 };
 use rustauto_targets::temp_fs::PrivateTempDir;
 use std::fs;
@@ -391,4 +392,470 @@ fn csv_out_neutralizes_formula_prefixed_section_names() {
         csv.contains("FLASH,'=1+1,VMA,0x80000000,0x80000000,16\n"),
         "expected neutralized section cell in CSV:\n{csv}"
     );
+}
+
+fn build_tricore_symbols_v1() -> Vec<u8> {
+    let text = vec![0x00u8; 4096];
+    let data = vec![0x11u8; 256];
+
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x8000_0000);
+    b.add_phdr(make_load_phdr(
+        0x8000_0000,
+        0x8000_0000,
+        &text,
+        4096,
+        PF_R | PF_X,
+    ));
+    b.add_phdr(make_load_phdr(
+        0x7000_0000,
+        0x8000_1000,
+        &data,
+        256,
+        PF_R | PF_W,
+    ));
+
+    let text_shndx = b.add_text(0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &text);
+    // With symtab: 0=NULL, 1=.text, 2=.symtab, 3=.strtab, 4=.shstrtab, 5=.data, 6=.bss
+    let mut data_sec = SectionSpec::progbits(".data", &data);
+    data_sec.sh_flags = SHF_ALLOC | SHF_WRITE;
+    data_sec.sh_addr = 0x7000_0000;
+    b.add_section(data_sec);
+    b.add_section(SectionSpec::nobits(
+        ".bss",
+        SHF_ALLOC | SHF_WRITE,
+        0x7000_0100,
+        512,
+    ));
+
+    b.add_symbol(SymbolSpec::typed(
+        "motor.c",
+        0,
+        0,
+        (STB_LOCAL << 4) | STT_FILE,
+        SHN_ABS,
+    ));
+    b.add_symbol(SymbolSpec::typed(
+        "pid_calc",
+        0x8000_0000,
+        512,
+        (STB_LOCAL << 4) | STT_FUNC,
+        text_shndx,
+    ));
+    b.add_func_symbol("main", 0x8000_0200, 1024, text_shndx);
+    b.add_symbol(SymbolSpec::typed(
+        "main_weak_alias",
+        0x8000_0200,
+        1024,
+        (STB_WEAK << 4) | STT_FUNC,
+        text_shndx,
+    ));
+    b.add_func_symbol("legacy_helper", 0x8000_0600, 256, text_shndx);
+    b.add_symbol(SymbolSpec::typed(
+        "g_lut",
+        0x7000_0000,
+        256,
+        (STB_GLOBAL << 4) | STT_OBJECT,
+        5,
+    ));
+    b.add_symbol(SymbolSpec::typed(
+        "g_state",
+        0x7000_0100,
+        512,
+        (STB_GLOBAL << 4) | STT_OBJECT,
+        6,
+    ));
+    b.build()
+}
+
+fn build_tricore_symbols_v2() -> Vec<u8> {
+    let text = vec![0x00u8; 6144];
+    let data = vec![0x22u8; 512];
+
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x8000_0000);
+    b.add_phdr(make_load_phdr(
+        0x8000_0000,
+        0x8000_0000,
+        &text,
+        6144,
+        PF_R | PF_X,
+    ));
+    b.add_phdr(make_load_phdr(
+        0x7000_0000,
+        0x8000_1800,
+        &data,
+        512,
+        PF_R | PF_W,
+    ));
+
+    let text_shndx = b.add_text(0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &text);
+    let mut data_sec = SectionSpec::progbits(".data", &data);
+    data_sec.sh_flags = SHF_ALLOC | SHF_WRITE;
+    data_sec.sh_addr = 0x7000_0000;
+    b.add_section(data_sec);
+    b.add_section(SectionSpec::nobits(
+        ".bss",
+        SHF_ALLOC | SHF_WRITE,
+        0x7000_0200,
+        256,
+    ));
+
+    b.add_symbol(SymbolSpec::typed(
+        "motor.c",
+        0,
+        0,
+        (STB_LOCAL << 4) | STT_FILE,
+        SHN_ABS,
+    ));
+    // pid_calc shrunk: 512 -> 384 (-128)
+    b.add_symbol(SymbolSpec::typed(
+        "pid_calc",
+        0x8000_0000,
+        384,
+        (STB_LOCAL << 4) | STT_FUNC,
+        text_shndx,
+    ));
+    // main grown: 1024 -> 2048 (+1024)
+    b.add_func_symbol("main", 0x8000_0200, 2048, text_shndx);
+    // legacy_helper removed (-256), diag_handler added (+768)
+    b.add_func_symbol("diag_handler", 0x8000_0A00, 768, text_shndx);
+    // g_lut grown: 256 -> 512 (+256 in both DSPR0 VMA and PFLASH0 LMA)
+    b.add_symbol(SymbolSpec::typed(
+        "g_lut",
+        0x7000_0000,
+        512,
+        (STB_GLOBAL << 4) | STT_OBJECT,
+        5,
+    ));
+    // g_state shrunk: 512 -> 256 (-256 in DSPR0)
+    b.add_symbol(SymbolSpec::typed(
+        "g_state",
+        0x7000_0200,
+        256,
+        (STB_GLOBAL << 4) | STT_OBJECT,
+        6,
+    ));
+    b.build()
+}
+
+fn build_rh850_with_symbols() -> Vec<u8> {
+    let text = vec![0x00u8; 2048];
+    let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+    b.entry(0x0000_0000);
+    b.add_phdr(make_load_phdr(
+        0x0000_0000,
+        0x0000_0000,
+        &text,
+        2048,
+        PF_R | PF_X,
+    ));
+    let text_shndx = b.add_text(0x0000_0000, SHF_ALLOC | SHF_EXECINSTR, &text);
+    b.add_func_symbol("rh850_init", 0x0000_0000, 512, text_shndx);
+    b.add_func_symbol("rh850_step", 0x0000_0200, 1024, text_shndx);
+    b.build()
+}
+
+#[test]
+fn symbols_flag_reports_grouped_symbols_with_top_and_region_for_tricore_and_rh850() {
+    let td = PrivateTempDir::new("rustauto-size-syms").unwrap();
+    let tc_elf = td.path().join("tc_v1.elf");
+    let rh_elf = td.path().join("rh.elf");
+    fs::write(&tc_elf, build_tricore_symbols_v1()).unwrap();
+    fs::write(&rh_elf, build_rh850_with_symbols()).unwrap();
+    let tc_script = repo_root().join("bsp/tricore-tc3xx/memory.x");
+    let rh_script = repo_root().join("bsp/rh850-u2x/memory.x");
+
+    let out = Command::new(BIN)
+        .args([
+            tc_elf.to_str().unwrap(),
+            "--script",
+            tc_script.to_str().unwrap(),
+            "--symbols",
+            "--region",
+            "PFLASH0",
+            "--top",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Symbols (grouped by region):"), "{stdout}");
+    assert!(
+        stdout.contains("PFLASH0 (showing top 2 of 4 symbol(s)):"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("main"), "{stdout}");
+    assert!(stdout.contains("[aliases: main_weak_alias]"), "{stdout}");
+    assert!(stdout.contains("pid_calc"), "{stdout}");
+    assert!(stdout.contains("(motor.c)"), "{stdout}");
+    // DSPR0 filtered out by --region PFLASH0
+    assert!(!stdout.contains("DSPR0"), "{stdout}");
+
+    // RH850 CSV with --symbols
+    let rh_csv = Command::new(BIN)
+        .args([
+            rh_elf.to_str().unwrap(),
+            "--script",
+            rh_script.to_str().unwrap(),
+            "--symbols",
+            "--csv",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(rh_csv.status.code(), Some(0));
+    let csv = String::from_utf8_lossy(&rh_csv.stdout);
+    assert!(
+        csv.starts_with("region,section,placement,kind,symbol,file,addr,size_bytes\n"),
+        "{csv}"
+    );
+    assert!(
+        csv.contains("CFLASH,.text,VMA,FUNC,rh850_step,,0x00000200,1024"),
+        "{csv}"
+    );
+    assert!(
+        csv.contains("CFLASH,.text,VMA,FUNC,rh850_init,,0x00000000,512"),
+        "{csv}"
+    );
+}
+
+#[test]
+fn baseline_and_diff_modes_work_for_elf_and_json_snapshots_deterministically() {
+    let td = PrivateTempDir::new("rustauto-size-diff").unwrap();
+    let v1 = td.path().join("v1.elf");
+    let v2 = td.path().join("v2.elf");
+    let v1_json = td.path().join("v1.json");
+    fs::write(&v1, build_tricore_symbols_v1()).unwrap();
+    fs::write(&v2, build_tricore_symbols_v2()).unwrap();
+    let script = repo_root().join("bsp/tricore-tc3xx/memory.x");
+
+    // Save v1 JSON snapshot with sections + symbols
+    let snap = Command::new(BIN)
+        .args([
+            v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--sections",
+            "--symbols",
+            "--json-out",
+            v1_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(snap.status.code(), Some(0));
+
+    // 1. `diff <old.elf> <new.elf>` table, JSON, CSV
+    let d1 = Command::new(BIN)
+        .args([
+            "diff",
+            v1.to_str().unwrap(),
+            v2.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        d1.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&d1.stderr)
+    );
+    let table = String::from_utf8_lossy(&d1.stdout);
+    assert!(table.contains("rustauto-size diff: tricore"), "{table}");
+    assert!(
+        table.contains("+2304"),
+        "expected PFLASH0 delta +2304 in:\n{table}"
+    );
+    assert!(table.contains("main") && table.contains("grown"), "{table}");
+    assert!(
+        table.contains("diag_handler") && table.contains("added"),
+        "{table}"
+    );
+    assert!(
+        table.contains("legacy_helper") && table.contains("removed"),
+        "{table}"
+    );
+    assert!(
+        table.contains("pid_calc") && table.contains("shrunk"),
+        "{table}"
+    );
+
+    // 2. `--baseline <old.elf> --symbols --json` deterministic across runs
+    let j1 = Command::new(BIN)
+        .args([
+            v2.to_str().unwrap(),
+            "--baseline",
+            v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--symbols",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let j2 = Command::new(BIN)
+        .args([
+            v2.to_str().unwrap(),
+            "--baseline",
+            v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--symbols",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(j1.status.code(), Some(0));
+    assert_eq!(j1.stdout, j2.stdout, "diff JSON must be byte-identical");
+    let json_s = String::from_utf8_lossy(&j1.stdout);
+    assert!(json_s.contains("\"mode\": \"diff\""), "{json_s}");
+    assert!(json_s.contains("\"delta_bytes\": 2304"), "{json_s}");
+    assert!(json_s.contains("\"diag_handler\""), "{json_s}");
+
+    // 3. `--baseline <old.json> --symbols --csv` matches ELF baseline deltas
+    let c_elf = Command::new(BIN)
+        .args([
+            "diff",
+            v1.to_str().unwrap(),
+            v2.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--csv",
+        ])
+        .output()
+        .unwrap();
+    let c_json = Command::new(BIN)
+        .args([
+            v2.to_str().unwrap(),
+            "--baseline",
+            v1_json.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--symbols",
+            "--csv",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(c_elf.status.code(), Some(0));
+    assert_eq!(c_json.status.code(), Some(0));
+    assert_eq!(
+        c_elf.stdout, c_json.stdout,
+        "JSON baseline CSV diff must match ELF baseline CSV diff"
+    );
+}
+
+#[test]
+fn max_delta_cli_and_budget_json_gate_growth_with_exit_codes() {
+    let td = PrivateTempDir::new("rustauto-size-delta-gate").unwrap();
+    let v1 = td.path().join("v1.elf");
+    let v2 = td.path().join("v2.elf");
+    fs::write(&v1, build_tricore_symbols_v1()).unwrap();
+    fs::write(&v2, build_tricore_symbols_v2()).unwrap();
+    let script = repo_root().join("bsp/tricore-tc3xx/memory.x");
+
+    // PFLASH0 grew from 4352 B to 6656 B (+2304 B, +52.94%).
+    // Within 4K limit -> exit 0
+    let pass = Command::new(BIN)
+        .args([
+            v2.to_str().unwrap(),
+            "--baseline",
+            v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--max-delta",
+            "PFLASH0:4K",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        pass.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&pass.stderr)
+    );
+
+    // Exceeds 1K limit -> exit 1
+    let fail_bytes = Command::new(BIN)
+        .args([
+            v2.to_str().unwrap(),
+            "--baseline",
+            v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--max-delta",
+            "PFLASH0:1K",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail_bytes.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&fail_bytes.stderr).contains("PFLASH0"));
+
+    // Exceeds 10% limit via --budget JSON -> exit 1
+    let budget = td.path().join("delta_budget.json");
+    fs::write(
+        &budget,
+        r#"{"regions": {"PFLASH0": {"max_delta_percent": 10.0}}}"#,
+    )
+    .unwrap();
+    let fail_pct = Command::new(BIN)
+        .args([
+            "diff",
+            v1.to_str().unwrap(),
+            v2.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--budget",
+            budget.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail_pct.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&fail_pct.stderr).contains("percentage delta budget"));
+}
+
+#[test]
+fn stripped_elf_warns_and_falls_back_gracefully() {
+    let td = PrivateTempDir::new("rustauto-size-stripped").unwrap();
+    let stripped = td.path().join("stripped.elf");
+    fs::write(&stripped, build_tricore_tc3xx_fixture()).unwrap();
+    let script = repo_root().join("bsp/tricore-tc3xx/memory.x");
+
+    let single = Command::new(BIN)
+        .args([
+            stripped.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--symbols",
+            "--sections",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(single.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&single.stderr).contains("no .symtab"),
+        "expected stripped warning in stderr: {}",
+        String::from_utf8_lossy(&single.stderr)
+    );
+    assert!(String::from_utf8_lossy(&single.stdout).contains("PFLASH0"));
+
+    let diff_out = Command::new(BIN)
+        .args([
+            "diff",
+            stripped.to_str().unwrap(),
+            stripped.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(diff_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&diff_out.stderr).contains("no .symtab"));
+    assert!(String::from_utf8_lossy(&diff_out.stdout).contains("rustauto-size diff"));
 }

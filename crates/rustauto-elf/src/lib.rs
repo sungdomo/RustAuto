@@ -11,8 +11,8 @@ pub mod test_support;
 
 pub mod memory;
 pub use memory::{
-    MemoryRegion, MemoryUsageReport, PlacementKind, RegionUsage, SectionPlacement, UnmappedSection,
-    analyze_elf32_memory, parse_linker_script_memory,
+    MemoryRegion, MemoryUsageReport, PlacementKind, RegionUsage, SectionPlacement, SymbolKind,
+    SymbolPlacement, UnmappedSection, analyze_elf32_memory, parse_linker_script_memory,
 };
 
 pub const EM_V800: u16 = 36;
@@ -37,7 +37,16 @@ pub const SHF_WRITE: u32 = 0x1;
 pub const SHF_ALLOC: u32 = 0x2;
 pub const SHF_EXECINSTR: u32 = 0x4;
 
+pub const STT_OBJECT: u8 = 1;
 pub const STT_FUNC: u8 = 2;
+pub const STT_FILE: u8 = 4;
+
+pub const STB_LOCAL: u8 = 0;
+pub const STB_GLOBAL: u8 = 1;
+pub const STB_WEAK: u8 = 2;
+
+pub const SHN_UNDEF: u16 = 0;
+pub const SHN_LORESERVE: u16 = 0xff00;
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
@@ -103,6 +112,10 @@ impl Elf32Sym {
     pub fn st_type(&self) -> u8 {
         self.st_info & 0x0f
     }
+
+    pub fn st_bind(&self) -> u8 {
+        self.st_info >> 4
+    }
 }
 
 /// Zero-allocation borrowed view of an ELF32 `.symtab` entry.
@@ -120,6 +133,10 @@ pub struct Elf32SymRef<'a> {
 impl Elf32SymRef<'_> {
     pub fn st_type(&self) -> u8 {
         self.st_info & 0x0f
+    }
+
+    pub fn st_bind(&self) -> u8 {
+        self.st_info >> 4
     }
 }
 

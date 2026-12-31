@@ -3,8 +3,11 @@ use rustauto_elf::{
     parse_linker_script_memory,
 };
 use rustauto_size::{
-    BudgetConfig, RegionBudget, evaluate_budgets, load_profile_regions, merge_region_budget,
-    parse_budget_json, parse_max_usage_spec, render_csv, render_json, render_table,
+    BudgetConfig, RegionBudget, RenderOptions, compute_diff, evaluate_budgets,
+    evaluate_diff_budgets, load_profile_regions, merge_region_budget, parse_budget_json,
+    parse_max_delta_spec, parse_max_usage_spec, parse_size_report_json, render_csv_with_options,
+    render_diff_csv, render_diff_json, render_diff_table, render_json_with_options,
+    render_table_with_options,
 };
 use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, discover_repo_root, print_arg_error,
@@ -16,7 +19,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 const TOOL_NAME: &str = "rustauto-size";
-const USAGE_LINE: &str = "rustauto-size <elf32> [OPTIONS]";
+const USAGE_LINE: &str =
+    "rustauto-size <elf32> [OPTIONS] | rustauto-size diff <old> <new> [OPTIONS]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
@@ -28,12 +32,18 @@ enum OutputFormat {
 #[derive(Debug, Clone, PartialEq)]
 struct CliArgs {
     elf_path: String,
+    baseline_path: Option<String>,
+    diff_subcommand: bool,
     script_path: Option<String>,
     profile: Option<String>,
     targets_json_path: Option<String>,
     budget_path: Option<String>,
     max_usages: Vec<(String, RegionBudget)>,
+    max_deltas: Vec<(String, RegionBudget)>,
     sections: bool,
+    symbols: bool,
+    top: Option<usize>,
+    regions: Vec<String>,
     format: OutputFormat,
     json_out: Option<String>,
     csv_out: Option<String>,
@@ -49,12 +59,14 @@ enum CliOutcome {
 fn help_text() -> &'static str {
     "\
 Usage: rustauto-size <elf32> [OPTIONS]
+       rustauto-size diff <old> <new> [OPTIONS]
 
-Per-region Flash and RAM utilization reporter and CI budget gate for
-TriCore (EM_TRICORE) and RH850 (EM_V800) ELF32 binaries.
+Per-region Flash and RAM utilization reporter, ELF32 symbol attribution/diffing
+tool, and CI budget gate for TriCore (EM_TRICORE) and RH850 (EM_V800) binaries.
 
 Arguments:
   <elf32>                       Path to ELF32 executable or object (use '--' before paths starting with '-')
+  diff <old> <new>              Compare baseline <old> (ELF32 or prior JSON report) against <new> ELF32
 
 Options:
   --script <path>               GNU linker script (.x / .ld) defining MEMORY regions
@@ -63,8 +75,13 @@ Options:
                                  tricore-tc4xx-illd, tricore-tc4xx-ram-hil,
                                  tricore-tc4xx-ram-hil-std, rh850-u2x)
   --targets-json <path>         Override path to bsp/common/ld/targets.json for profile fallback
+  --baseline <path>             Compare against baseline ELF32 binary or prior rustauto-size JSON report
   --sections                    Include per-section VMA and LMA breakdown under each region
+  --symbols                     Include per-symbol (.symtab) attribution or symbol deltas
+  --top <N>                     Limit displayed symbols to the top <N> entries
+  --region <NAME>               Filter output to a specific memory region (repeatable)
   --max-usage <REGION>:<LIMIT>  Fail if region exceeds <BYTES> (e.g. 64K, 2M) or <PCT>% (repeatable)
+  --max-delta <REGION>:<LIMIT>  Fail if region grows more than <BYTES> or <PCT>% vs baseline (repeatable)
   --budget <file.json>          Load JSON region budget manifest
   --json                        Emit deterministic JSON report to stdout
   --csv                         Emit deterministic CSV report to stdout
@@ -79,7 +96,7 @@ Exit codes:
   2  Invalid command-line arguments
 
 Budget schema (--budget <file.json>):
-  regions          {\"<REGION>\": u64 | \"<BYTES|PCT>\" | {\"max_bytes\"?: u64, \"max_percent\"?: f64}}
+  regions          {\"<REGION>\": u64 | \"<BYTES|PCT>\" | {\"max_bytes\"?: u64, \"max_percent\"?: f64, \"max_delta_bytes\"?: u64, \"max_delta_percent\"?: f64}}
   fail_on_unmapped bool         Fail if any SHF_ALLOC section does not map to a declared region
 "
 }
@@ -89,13 +106,19 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
         return Err("missing required <elf32> input file".to_string());
     }
 
-    let mut elf_path: Option<String> = None;
+    let mut diff_subcommand = false;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut baseline_flag: Option<String> = None;
     let mut script_path: Option<String> = None;
     let mut profile: Option<String> = None;
     let mut targets_json_path: Option<String> = None;
     let mut budget_path: Option<String> = None;
     let mut max_usages: Vec<(String, RegionBudget)> = Vec::new();
+    let mut max_deltas: Vec<(String, RegionBudget)> = Vec::new();
     let mut sections = false;
+    let mut symbols = false;
+    let mut top: Option<usize> = None;
+    let mut regions: Vec<String> = Vec::new();
     let mut as_json = false;
     let mut as_csv = false;
     let mut json_out: Option<String> = None;
@@ -143,6 +166,16 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
                 );
             }
             ArgToken::Flag {
+                name: "--baseline",
+                inline_value,
+            } => {
+                baseline_flag = Some(
+                    parser
+                        .take_value("--baseline", inline_value, Some("<path>"))?
+                        .to_string(),
+                );
+            }
+            ArgToken::Flag {
                 name: "--budget",
                 inline_value,
             } => {
@@ -162,11 +195,50 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
                 max_usages.push(parsed);
             }
             ArgToken::Flag {
+                name: "--max-delta",
+                inline_value,
+            } => {
+                let spec =
+                    parser.take_value("--max-delta", inline_value, Some("<REGION>:<LIMIT>"))?;
+                let parsed = parse_max_delta_spec(spec)?;
+                max_deltas.push(parsed);
+            }
+            ArgToken::Flag {
                 name: "--sections",
                 inline_value,
             } => {
                 ArgParser::reject_value("--sections", inline_value)?;
                 sections = true;
+            }
+            ArgToken::Flag {
+                name: "--symbols",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--symbols", inline_value)?;
+                symbols = true;
+            }
+            ArgToken::Flag {
+                name: "--top",
+                inline_value,
+            } => {
+                let raw = parser.take_value("--top", inline_value, Some("<N>"))?;
+                let n: usize = raw.parse().map_err(|_| {
+                    format!("invalid --top value '{raw}': expected positive integer")
+                })?;
+                if n == 0 {
+                    return Err("invalid --top value '0': must be >= 1".to_string());
+                }
+                top = Some(n);
+            }
+            ArgToken::Flag {
+                name: "--region",
+                inline_value,
+            } => {
+                let r = parser.take_value("--region", inline_value, Some("<NAME>"))?;
+                if r.trim().is_empty() {
+                    return Err("invalid --region value: region name cannot be empty".to_string());
+                }
+                regions.push(r.trim().to_string());
             }
             ArgToken::Flag {
                 name: "--json",
@@ -206,12 +278,15 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
                 return Err(format!("unknown flag '{name}'"));
             }
             ArgToken::Positional(other) => {
-                if let Some(existing) = &elf_path {
-                    return Err(format!(
-                        "unexpected positional argument '{other}' (ELF path already set to '{existing}')"
-                    ));
+                if !diff_subcommand
+                    && positionals.is_empty()
+                    && !parser.is_positional_only()
+                    && other == "diff"
+                {
+                    diff_subcommand = true;
+                } else {
+                    positionals.push(other.to_string());
                 }
-                elf_path = Some(other.to_string());
             }
         }
     }
@@ -223,9 +298,43 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
         return Err("cannot combine --script and --profile".to_string());
     }
 
-    let Some(elf_path) = elf_path else {
-        return Err("missing required <elf32> input file".to_string());
+    let (elf_path, baseline_path) = if diff_subcommand {
+        if baseline_flag.is_some() {
+            return Err("cannot combine 'diff <old> <new>' with --baseline".to_string());
+        }
+        match positionals.len() {
+            0 => return Err("diff requires <old> and <new> arguments".to_string()),
+            1 => return Err("diff requires a second <new> ELF32 argument".to_string()),
+            2 => (positionals[1].clone(), Some(positionals[0].clone())),
+            _ => {
+                return Err(format!(
+                    "unexpected positional argument '{}' in diff mode",
+                    positionals[2]
+                ));
+            }
+        }
+    } else {
+        match positionals.len() {
+            0 => return Err("missing required <elf32> input file".to_string()),
+            1 => (positionals[0].clone(), baseline_flag),
+            _ => {
+                return Err(format!(
+                    "unexpected positional argument '{}' (ELF path already set to '{}')",
+                    positionals[1], positionals[0]
+                ));
+            }
+        }
     };
+
+    if !max_deltas.is_empty() && baseline_path.is_none() {
+        return Err("--max-delta requires --baseline or 'diff <old> <new>' mode".to_string());
+    }
+
+    // In explicit `diff <old> <new>` mode, default to showing section and symbol deltas.
+    if diff_subcommand {
+        sections = true;
+        symbols = true;
+    }
 
     let format = if as_json {
         OutputFormat::Json
@@ -237,12 +346,18 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
 
     Ok(CliOutcome::Run(Box::new(CliArgs {
         elf_path,
+        baseline_path,
+        diff_subcommand,
         script_path,
         profile,
         targets_json_path,
         budget_path,
         max_usages,
+        max_deltas,
         sections,
+        symbols,
+        top,
+        regions,
         format,
         json_out,
         csv_out,
@@ -359,6 +474,9 @@ fn main() {
     for (region, limit) in cli.max_usages {
         merge_region_budget(&mut budget_cfg, region, limit);
     }
+    for (region, limit) in cli.max_deltas {
+        merge_region_budget(&mut budget_cfg, region, limit);
+    }
 
     let report = analyze_elf32_memory(&bytes, &regions).unwrap_or_else(|e| {
         eprintln!("{TOOL_NAME}: analysis error: {e}");
@@ -366,17 +484,165 @@ fn main() {
     });
 
     let has_budgets = !budget_cfg.regions.is_empty() || budget_cfg.fail_on_unmapped;
-    let eval = evaluate_budgets(&report, &budget_cfg);
 
-    if let Some(jp) = &cli.json_out {
-        write_output_file(jp, render_json(&report, &source_label, cli.sections, &eval))
+    if let Some(baseline_path) = &cli.baseline_path {
+        let baseline_bytes = fs::read(baseline_path).unwrap_or_else(|e| {
+            eprintln!("{TOOL_NAME}: error reading baseline '{baseline_path}': {e}");
+            process::exit(EXIT_ERROR);
+        });
+        let baseline_report = if baseline_bytes.starts_with(&[0x7F, b'E', b'L', b'F']) {
+            analyze_elf32_memory(&baseline_bytes, &regions).unwrap_or_else(|e| {
+                eprintln!("{TOOL_NAME}: baseline ELF32 error in '{baseline_path}': {e}");
+                process::exit(EXIT_ERROR);
+            })
+        } else {
+            let raw_json = std::str::from_utf8(&baseline_bytes).unwrap_or_else(|e| {
+                eprintln!("{TOOL_NAME}: baseline '{baseline_path}' is neither ELF32 nor valid UTF-8 JSON: {e}");
+                process::exit(EXIT_ERROR);
+            });
+            parse_size_report_json(raw_json).unwrap_or_else(|e| {
+                eprintln!("{TOOL_NAME}: baseline JSON error in '{baseline_path}': {e}");
+                process::exit(EXIT_ERROR);
+            })
+        };
+
+        if baseline_report.arch != report.arch {
+            eprintln!(
+                "{TOOL_NAME}: architecture mismatch between baseline '{}' ({:?}) and current '{}' ({:?})",
+                baseline_path, baseline_report.arch, cli.elf_path, report.arch
+            );
+            process::exit(EXIT_ERROR);
+        }
+
+        let mut warnings = Vec::new();
+        if cli.symbols {
+            if !report.has_symtab {
+                let msg = format!(
+                    "'{}' has no .symtab (stripped binary); falling back to section-level diffing",
+                    cli.elf_path
+                );
+                eprintln!("{TOOL_NAME}: warning: {msg}");
+                warnings.push(msg);
+            }
+            if !baseline_report.has_symtab {
+                let msg = format!(
+                    "baseline '{}' has no .symtab or symbol data; falling back to section-level diffing",
+                    baseline_path
+                );
+                eprintln!("{TOOL_NAME}: warning: {msg}");
+                warnings.push(msg);
+            }
+        }
+
+        let diff = compute_diff(&baseline_report, &report);
+        let eval = evaluate_diff_budgets(&report, &diff, &budget_cfg);
+        let opts = RenderOptions {
+            show_sections: cli.sections,
+            show_symbols: cli.symbols,
+            top: cli.top,
+            regions: cli.regions,
+            warnings,
+        };
+
+        if let Some(jp) = &cli.json_out {
+            write_output_file(
+                jp,
+                render_diff_json(
+                    &diff,
+                    baseline_path,
+                    &cli.elf_path,
+                    &source_label,
+                    &opts,
+                    &eval,
+                ),
+            )
             .unwrap_or_else(|e| {
                 eprintln!("{TOOL_NAME}: error writing JSON '{jp}': {e}");
                 process::exit(EXIT_ERROR);
             });
+        }
+        if let Some(cp) = &cli.csv_out {
+            write_output_file(cp, render_diff_csv(&diff, &opts)).unwrap_or_else(|e| {
+                eprintln!("{TOOL_NAME}: error writing CSV '{cp}': {e}");
+                process::exit(EXIT_ERROR);
+            });
+        }
+
+        match cli.format {
+            OutputFormat::Table => {
+                print!(
+                    "{}",
+                    render_diff_table(
+                        &diff,
+                        baseline_path,
+                        &cli.elf_path,
+                        &source_label,
+                        &opts,
+                        has_budgets.then_some(&eval),
+                    )
+                );
+            }
+            OutputFormat::Json => {
+                print!(
+                    "{}",
+                    render_diff_json(
+                        &diff,
+                        baseline_path,
+                        &cli.elf_path,
+                        &source_label,
+                        &opts,
+                        &eval
+                    )
+                );
+            }
+            OutputFormat::Csv => {
+                print!("{}", render_diff_csv(&diff, &opts));
+            }
+        }
+
+        if !eval.passed {
+            for v in &eval.violations {
+                eprintln!(
+                    "{TOOL_NAME}: budget violation [{}]: {}",
+                    v.region, v.message
+                );
+            }
+            process::exit(EXIT_ERROR);
+        }
+        return;
+    }
+
+    let mut warnings = Vec::new();
+    if cli.symbols && !report.has_symtab {
+        let msg = format!(
+            "'{}' has no .symtab (stripped binary); falling back to section-level reporting",
+            cli.elf_path
+        );
+        eprintln!("{TOOL_NAME}: warning: {msg}");
+        warnings.push(msg);
+    }
+
+    let eval = evaluate_budgets(&report, &budget_cfg);
+    let opts = RenderOptions {
+        show_sections: cli.sections,
+        show_symbols: cli.symbols,
+        top: cli.top,
+        regions: cli.regions,
+        warnings,
+    };
+
+    if let Some(jp) = &cli.json_out {
+        write_output_file(
+            jp,
+            render_json_with_options(&report, &source_label, &opts, &eval),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("{TOOL_NAME}: error writing JSON '{jp}': {e}");
+            process::exit(EXIT_ERROR);
+        });
     }
     if let Some(cp) = &cli.csv_out {
-        write_output_file(cp, render_csv(&report, cli.sections)).unwrap_or_else(|e| {
+        write_output_file(cp, render_csv_with_options(&report, &opts)).unwrap_or_else(|e| {
             eprintln!("{TOOL_NAME}: error writing CSV '{cp}': {e}");
             process::exit(EXIT_ERROR);
         });
@@ -386,10 +652,10 @@ fn main() {
         OutputFormat::Table => {
             print!(
                 "{}",
-                render_table(
+                render_table_with_options(
                     &report,
                     &source_label,
-                    cli.sections,
+                    &opts,
                     has_budgets.then_some(&eval),
                 )
             );
@@ -397,11 +663,11 @@ fn main() {
         OutputFormat::Json => {
             print!(
                 "{}",
-                render_json(&report, &source_label, cli.sections, &eval)
+                render_json_with_options(&report, &source_label, &opts, &eval)
             );
         }
         OutputFormat::Csv => {
-            print!("{}", render_csv(&report, cli.sections));
+            print!("{}", render_csv_with_options(&report, &opts));
         }
     }
 
@@ -470,6 +736,43 @@ mod tests {
         assert_eq!(cli.format, OutputFormat::Table);
         assert_eq!(cli.json_out.as_deref(), Some("out.json"));
         assert_eq!(cli.csv_out.as_deref(), Some("out.csv"));
+    }
+
+    #[test]
+    fn parses_diff_subcommand_and_symbol_delta_flags() {
+        let out = parse_cli_args(&s(&[
+            "diff",
+            "old.elf",
+            "new.elf",
+            "--top",
+            "10",
+            "--region",
+            "PFLASH0",
+            "--max-delta",
+            "PFLASH0:4K",
+            "--max-delta=DSPR0:5%",
+        ]))
+        .unwrap();
+        let CliOutcome::Run(cli) = out else {
+            panic!("expected Run");
+        };
+        assert!(cli.diff_subcommand);
+        assert_eq!(cli.baseline_path.as_deref(), Some("old.elf"));
+        assert_eq!(cli.elf_path, "new.elf");
+        assert!(cli.sections);
+        assert!(cli.symbols);
+        assert_eq!(cli.top, Some(10));
+        assert_eq!(cli.regions, vec!["PFLASH0"]);
+        assert_eq!(cli.max_deltas.len(), 2);
+
+        // --max-delta without --baseline or diff is rejected
+        assert!(parse_cli_args(&s(&["fw.elf", "--max-delta", "PFLASH0:4K"])).is_err());
+        // diff combined with --baseline is rejected
+        assert!(
+            parse_cli_args(&s(&["diff", "old.elf", "new.elf", "--baseline", "x.elf"])).is_err()
+        );
+        // --top 0 is rejected
+        assert!(parse_cli_args(&s(&["fw.elf", "--symbols", "--top", "0"])).is_err());
     }
 
     #[test]
