@@ -136,12 +136,14 @@ C_RUNTIME_HOST_CFLAGS := -O2 -ffreestanding -fno-builtin -nostdlibinc -I runtime
 C_RUNTIME_HOST_CXX_TEST_FLAGS := -std=c++17 -O2 -nostdinc++ -nostdlibinc -I runtime/c/include/c++/v1 -I runtime/c/include -Wall -Werror
 
 C_RUNTIME_HOST_STDLIB_DEFS := \
-	-Dmalloc=ra_malloc -Dcalloc=ra_calloc -Drealloc=ra_realloc -Dfree=ra_free \
+	-Dmalloc=ra_malloc -Dcalloc=ra_calloc -Drealloc=ra_realloc -Daligned_alloc=ra_aligned_alloc -Dmemalign=ra_memalign -Dfree=ra_free \
+	-Dmallinfo=ra_mallinfo -Dmallinfo2=ra_mallinfo2 -Dmalloc_stats=ra_malloc_stats \
 	-Dqsort=ra_qsort -Dbsearch=ra_bsearch -Dstrtol=ra_strtol -Dstrtoul=ra_strtoul \
-	-Dstrtoll=ra_strtoll -Dstrtoull=ra_strtoull -Dstrtod=ra_strtod -Dstrtof=ra_strtof \
+	-Dstrtoll=ra_strtoll -Dstrtoull=ra_strtoull -Dstrtoimax=ra_strtoimax -Dstrtoumax=ra_strtoumax \
+	-Dstrtod=ra_strtod -Dstrtof=ra_strtof \
 	-Drand=ra_rand -Dsrand=ra_srand -Datoll=ra_atoll -Datof=ra_atof \
-	-Datoi=ra_atoi -Datol=ra_atol -Dabs=ra_abs -Dlabs=ra_labs -Dllabs=ra_llabs \
-	-Ddiv=ra_div -Dldiv=ra_ldiv -Dlldiv=ra_lldiv
+	-Datoi=ra_atoi -Datol=ra_atol -Dabs=ra_abs -Dlabs=ra_labs -Dllabs=ra_llabs -Dimaxabs=ra_imaxabs \
+	-Ddiv=ra_div -Dldiv=ra_ldiv -Dlldiv=ra_lldiv -Dimaxdiv=ra_imaxdiv
 
 C_RUNTIME_HOST_STDIO_DEFS := \
 	-Dvsnprintf=ra_vsnprintf -Dsnprintf=ra_snprintf -Dvsprintf=ra_vsprintf -Dsprintf=ra_sprintf \
@@ -222,7 +224,7 @@ build/c-runtime-host/cxxabi_irqhook.o: runtime/c/src/cxxabi.cpp $(C_RUNTIME_HOST
 	$(HOST_CXX) -std=c++17 -O2 -ffreestanding -fno-builtin -fno-exceptions -frtti -nostdlibinc \
 		-I runtime/c/include/c++/v1 -I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-DRUSTAUTO_LOCK_TEST_HOOKS \
-		-Dmalloc=ra_malloc -Dfree=ra_free \
+		-Dmalloc=ra_malloc -Daligned_alloc=ra_aligned_alloc -Dfree=ra_free \
 		-D__cxa_guard_acquire=ra_cxa_guard_acquire -D__cxa_guard_release=ra_cxa_guard_release \
 		-D__cxa_guard_abort=ra_cxa_guard_abort \
 		-D__cxa_atexit=ra_cxa_atexit -D__cxa_finalize=ra_cxa_finalize \
@@ -440,9 +442,52 @@ build/c-runtime-host/cxxabi_rtti_test: build/c-runtime-host/cxxabi_rtti_test.o b
 	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/cxxabi_rtti_test.o build/c-runtime-host/cxxabi.o -o $@
 
+build/c-runtime-host/cxxabi_ra_alloc.o: runtime/c/src/cxxabi.cpp $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CXX) -std=c++17 -O2 -ffreestanding -fno-builtin -fno-exceptions -frtti -nostdlibinc \
+		-I runtime/c/include/c++/v1 -I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-Dmalloc=ra_malloc -Daligned_alloc=ra_aligned_alloc -Dfree=ra_free \
+		-D__cxa_atexit=ra_cxa_atexit -D__cxa_finalize=ra_cxa_finalize \
+		-c runtime/c/src/cxxabi.cpp -o $@
+
+build/c-runtime-host/stdlib_aligned_telemetry_test.o: $(wildcard tests/runtime/stdlib_aligned_telemetry_test.c) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) $(C_RUNTIME_HOST_STDLIB_DEFS) \
+		-c tests/runtime/stdlib_aligned_telemetry_test.c -o $@
+
+build/c-runtime-host/stdlib_aligned_telemetry_test: build/c-runtime-host/stdlib_aligned_telemetry_test.o build/c-runtime-host/stdlib.o build/c-runtime-host/decimal_float.o $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/stdlib_aligned_telemetry_test.o \
+		build/c-runtime-host/stdlib.o build/c-runtime-host/decimal_float.o -o $@
+
+build/c-runtime-host/inttypes_test.o: $(wildcard tests/runtime/inttypes_test.c) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) $(C_RUNTIME_HOST_STDLIB_DEFS) $(C_RUNTIME_HOST_STDIO_DEFS) \
+		-c tests/runtime/inttypes_test.c -o $@
+
+build/c-runtime-host/inttypes_test: build/c-runtime-host/inttypes_test.o build/c-runtime-host/stdlib.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o build/c-runtime-host/crt_start.o $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/inttypes_test.o \
+		build/c-runtime-host/stdlib.o build/c-runtime-host/stdio.o \
+		build/c-runtime-host/decimal_float.o build/c-runtime-host/crt_start.o -lm -o $@
+
+build/c-runtime-host/cxx17_aligned_new_test.o: $(wildcard tests/runtime/cxx17_aligned_new_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CXX) $(C_RUNTIME_HOST_CXX_TEST_FLAGS) -fno-exceptions -fno-rtti $(C_RUNTIME_HOST_STDLIB_DEFS) \
+		-c tests/runtime/cxx17_aligned_new_test.cpp -o $@
+
+build/c-runtime-host/cxx17_aligned_new_test: build/c-runtime-host/cxx17_aligned_new_test.o build/c-runtime-host/cxxabi_ra_alloc.o build/c-runtime-host/stdlib.o build/c-runtime-host/decimal_float.o $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/cxx17_aligned_new_test.o \
+		build/c-runtime-host/cxxabi_ra_alloc.o build/c-runtime-host/stdlib.o \
+		build/c-runtime-host/decimal_float.o -o $@
+
 C_RUNTIME_HOST_TESTS := \
 	stdlib_alloc_overflow_test \
+	stdlib_aligned_telemetry_test \
 	stdlib_realloc_concurrency_test \
+	inttypes_test \
+	cxx17_aligned_new_test \
 	stdio_rtt_test \
 	stdio_rtt_override_test \
 	stdio_rtt_write_override_test \

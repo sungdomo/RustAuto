@@ -18,6 +18,7 @@ typedef struct { long long quot; long long rem; } lldiv_t;
 void *malloc(size_t size);
 void *calloc(size_t nmemb, size_t size);
 void *realloc(void *ptr, size_t size);
+void *aligned_alloc(size_t alignment, size_t size);
 void free(void *ptr);
 
 void abort(void) __attribute__((noreturn));
