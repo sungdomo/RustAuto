@@ -1,7 +1,10 @@
 #include <ctype.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
+#include <malloc.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -52,6 +55,11 @@ _Static_assert((HEAP_MIN_PAYLOAD & 7u) == 0u,
 static RUSTAUTO_SHARED_BSS FreeNode *g_free_bins[HEAP_NUM_BINS];
 static RUSTAUTO_SHARED_BSS uint32_t g_nonempty_mask;
 static RUSTAUTO_SHARED_BSS int g_heap_initialized;
+static RUSTAUTO_SHARED_BSS size_t g_heap_total_bytes;
+static RUSTAUTO_SHARED_BSS size_t g_heap_used_bytes;
+static RUSTAUTO_SHARED_BSS size_t g_heap_peak_bytes;
+static RUSTAUTO_SHARED_BSS size_t g_heap_free_blocks;
+static RUSTAUTO_SHARED_BSS rustauto_oom_hook_t g_oom_hook;
 static RUSTAUTO_SHARED_BSS rustauto_spinlock_t g_heap_lock = RUSTAUTO_SPINLOCK_INIT;
 
 static int align8_checked(size_t n, size_t *out) {
@@ -160,6 +168,7 @@ static void free_list_insert(HeapBlock *b) {
     head->prev = node;
   g_free_bins[bin] = node;
   g_nonempty_mask |= ((uint32_t)1u << bin);
+  ++g_heap_free_blocks;
 }
 
 static void free_list_remove(HeapBlock *b) {
@@ -173,6 +182,7 @@ static void free_list_remove(HeapBlock *b) {
     node->next->prev = node->prev;
   if (!g_free_bins[bin])
     g_nonempty_mask &= ~((uint32_t)1u << bin);
+  --g_heap_free_blocks;
 }
 
 static void mark_block_free(HeapBlock *b, size_t sz) {
@@ -199,6 +209,10 @@ static void heap_init(void) {
   if (end <= begin || (size_t)(end - begin) < 2u * HEAP_HDR_SIZE + HEAP_MIN_PAYLOAD)
     return;
   size_t init_size = (size_t)(end - begin) - 2u * HEAP_HDR_SIZE;
+  g_heap_total_bytes = init_size + HEAP_HDR_SIZE;
+  g_heap_used_bytes = 0u;
+  g_heap_peak_bytes = 0u;
+  g_heap_free_blocks = 0u;
   HeapBlock *b = (HeapBlock *)begin;
   b->prev_size = 0u;
   b->size_flags = init_size | HEAP_FLAG_FREE;
@@ -279,7 +293,118 @@ static void *malloc_unlocked(size_t size) {
 
   free_list_remove(best);
   split_block(best, need);
+  g_heap_used_bytes += HEAP_HDR_SIZE + block_size(best);
+  if (g_heap_used_bytes > g_heap_peak_bytes)
+    g_heap_peak_bytes = g_heap_used_bytes;
   return block_payload(best);
+}
+
+static int is_power_of_two(size_t n) {
+  return n != 0u && (n & (n - 1u)) == 0u;
+}
+
+static int block_fits_aligned(HeapBlock *cand, size_t alignment, size_t need,
+                              uintptr_t *out_aligned_payload) {
+  uintptr_t p0 = (uintptr_t)block_payload(cand);
+  uintptr_t mask = (uintptr_t)(alignment - 1u);
+  uintptr_t p_aligned;
+  if ((p0 & mask) == 0u) {
+    p_aligned = p0;
+  } else {
+    uintptr_t min_p = p0 + HEAP_HDR_SIZE + HEAP_MIN_PAYLOAD;
+    if (min_p < p0 || min_p > UINTPTR_MAX - mask)
+      return 0;
+    p_aligned = (min_p + mask) & ~mask;
+  }
+  size_t prefix = (size_t)(p_aligned - p0);
+  size_t sz = block_size(cand);
+  if (sz < prefix || sz - prefix < need)
+    return 0;
+  if (out_aligned_payload)
+    *out_aligned_payload = p_aligned;
+  return 1;
+}
+
+static void *memalign_unlocked(size_t alignment, size_t size) {
+  if (size == 0u)
+    return NULL;
+  if (alignment <= 8u)
+    return malloc_unlocked(size);
+  size_t need;
+  if (!request_size_checked(size, &need))
+    return NULL;
+  if (alignment > SIZE_MAX - (HEAP_HDR_SIZE + HEAP_MIN_PAYLOAD))
+    return NULL;
+  size_t pad = alignment + HEAP_HDR_SIZE + HEAP_MIN_PAYLOAD;
+  if (need > SIZE_MAX - pad)
+    return NULL;
+
+  heap_init();
+  unsigned start_bin = size_to_bin(need);
+  uint32_t mask = g_nonempty_mask & (~(uint32_t)0u << start_bin);
+  HeapBlock *best = NULL;
+  uintptr_t best_aligned = 0u;
+
+  while (mask != 0u && !best) {
+    unsigned bin = ctz32(mask);
+    mask &= mask - 1u;
+    for (FreeNode *node = g_free_bins[bin]; node; node = node->next) {
+      HeapBlock *cand = payload_to_block(node);
+      uintptr_t p_aligned = 0u;
+      if (block_fits_aligned(cand, alignment, need, &p_aligned)) {
+        best = cand;
+        best_aligned = p_aligned;
+        break;
+      }
+    }
+  }
+
+  if (!best)
+    return NULL;
+
+  free_list_remove(best);
+
+  uintptr_t p0 = (uintptr_t)block_payload(best);
+  if (best_aligned > p0) {
+    size_t total_sz = block_size(best);
+    size_t prefix = (size_t)(best_aligned - p0);
+    size_t prefix_sz = prefix - HEAP_HDR_SIZE;
+    HeapBlock *ab = (HeapBlock *)(best_aligned - HEAP_HDR_SIZE);
+    size_t ab_sz = total_sz - prefix;
+    ab->prev_size = prefix_sz;
+    ab->size_flags = ab_sz | HEAP_FLAG_PREV_FREE;
+    mark_block_free(best, prefix_sz);
+    free_list_insert(best);
+    best = ab;
+  }
+
+  split_block(best, need);
+  g_heap_used_bytes += HEAP_HDR_SIZE + block_size(best);
+  if (g_heap_used_bytes > g_heap_peak_bytes)
+    g_heap_peak_bytes = g_heap_used_bytes;
+  return block_payload(best);
+}
+
+static size_t largest_free_block_unlocked(void) {
+  heap_init();
+  if (g_nonempty_mask == 0u)
+    return 0u;
+  unsigned top_bin = HEAP_NUM_BINS - 1u;
+  while (top_bin > 0u && (g_nonempty_mask & ((uint32_t)1u << top_bin)) == 0u)
+    --top_bin;
+  size_t best = 0u;
+  for (FreeNode *node = g_free_bins[top_bin]; node; node = node->next) {
+    size_t sz = block_size(payload_to_block(node));
+    if (sz > best)
+      best = sz;
+  }
+  return best;
+}
+
+static void notify_oom(size_t requested_size, size_t alignment) {
+  rustauto_oom_hook_t hook = rustauto_get_oom_hook();
+  if (hook)
+    hook(requested_size, alignment);
 }
 
 void *malloc(size_t size) {
@@ -287,10 +412,47 @@ void *malloc(size_t size) {
     return NULL;
   uint32_t irq_state = rustauto_spin_lock_irqsave(&g_heap_lock);
   void *p = malloc_unlocked(size);
+  rustauto_oom_hook_t hook = p ? NULL : g_oom_hook;
   rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
-  if (!p)
+  if (!p) {
     errno = ENOMEM;
+    if (hook)
+      hook(size, 8u);
+  }
   return p;
+}
+
+void *memalign(size_t alignment, size_t size) {
+  if (!is_power_of_two(alignment)) {
+    errno = EINVAL;
+    return NULL;
+  }
+  if (size == 0u)
+    return NULL;
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_heap_lock);
+  void *p = memalign_unlocked(alignment, size);
+  rustauto_oom_hook_t hook = p ? NULL : g_oom_hook;
+  rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
+  if (!p) {
+    errno = ENOMEM;
+    if (hook)
+      hook(size, alignment);
+  }
+  return p;
+}
+
+void *aligned_alloc(size_t alignment, size_t size) {
+  if (!is_power_of_two(alignment)) {
+    errno = EINVAL;
+    return NULL;
+  }
+  if ((size & (alignment - 1u)) != 0u) {
+    errno = EINVAL;
+    return NULL;
+  }
+  if (size == 0u)
+    return NULL;
+  return memalign(alignment, size);
 }
 
 void *calloc(size_t nmemb, size_t size) {
@@ -298,6 +460,7 @@ void *calloc(size_t nmemb, size_t size) {
     return NULL;
   if (nmemb > (size_t)-1 / size) {
     errno = ENOMEM;
+    notify_oom(SIZE_MAX, 8u);
     return NULL;
   }
   size_t total = nmemb * size;
@@ -312,6 +475,7 @@ static void free_unlocked(void *ptr) {
     return;
   HeapBlock *b = payload_to_block(ptr);
   size_t sz = block_size(b);
+  g_heap_used_bytes -= HEAP_HDR_SIZE + sz;
 
   HeapBlock *next = next_block(b);
   if (block_is_free(next)) {
@@ -348,6 +512,7 @@ void *realloc(void *ptr, size_t size) {
   size_t need;
   if (!request_size_checked(size, &need)) {
     errno = ENOMEM;
+    notify_oom(size, 8u);
     return NULL;
   }
   uint32_t irq_state = rustauto_spin_lock_irqsave(&g_heap_lock);
@@ -355,6 +520,8 @@ void *realloc(void *ptr, size_t size) {
   size_t sz = block_size(b);
   if (sz >= need) {
     split_block(b, need);
+    size_t new_sz = block_size(b);
+    g_heap_used_bytes -= (sz - new_sz);
     rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
     return ptr;
   }
@@ -364,19 +531,104 @@ void *realloc(void *ptr, size_t size) {
     size_t combined = sz + HEAP_HDR_SIZE + block_size(n);
     b->size_flags = combined | (b->size_flags & HEAP_FLAG_PREV_FREE);
     split_block(b, need);
+    size_t new_sz = block_size(b);
+    g_heap_used_bytes += (new_sz - sz);
+    if (g_heap_used_bytes > g_heap_peak_bytes)
+      g_heap_peak_bytes = g_heap_used_bytes;
     rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
     return ptr;
   }
   void *np = malloc_unlocked(size);
   if (!np) {
+    rustauto_oom_hook_t hook = g_oom_hook;
     rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
     errno = ENOMEM;
+    if (hook)
+      hook(size, 8u);
     return NULL;
   }
   rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
   memcpy(np, ptr, sz);
   free(ptr);
   return np;
+}
+
+static int clamp_size_to_int(size_t v) {
+  return v > (size_t)INT_MAX ? INT_MAX : (int)v;
+}
+
+struct mallinfo2 mallinfo2(void) {
+  struct mallinfo2 mi;
+  memset(&mi, 0, sizeof(mi));
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_heap_lock);
+  heap_init();
+  mi.arena = g_heap_total_bytes;
+  mi.ordblks = g_heap_free_blocks;
+  mi.usmblks = g_heap_peak_bytes;
+  mi.uordblks = g_heap_used_bytes;
+  mi.fordblks = g_heap_total_bytes - g_heap_used_bytes;
+  mi.keepcost = largest_free_block_unlocked();
+  rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
+  return mi;
+}
+
+struct mallinfo mallinfo(void) {
+  struct mallinfo2 mi2 = mallinfo2();
+  struct mallinfo mi;
+  mi.arena = clamp_size_to_int(mi2.arena);
+  mi.ordblks = clamp_size_to_int(mi2.ordblks);
+  mi.smblks = 0;
+  mi.hblks = 0;
+  mi.hblkhd = 0;
+  mi.usmblks = clamp_size_to_int(mi2.usmblks);
+  mi.fsmblks = 0;
+  mi.uordblks = clamp_size_to_int(mi2.uordblks);
+  mi.fordblks = clamp_size_to_int(mi2.fordblks);
+  mi.keepcost = clamp_size_to_int(mi2.keepcost);
+  return mi;
+}
+
+void malloc_stats(void) {
+  struct mallinfo2 mi = mallinfo2();
+  fprintf(stderr,
+          "max system bytes = %10zu\n"
+          "system bytes     = %10zu\n"
+          "in use bytes     = %10zu\n"
+          "peak use bytes   = %10zu\n"
+          "free blocks      = %10zu\n"
+          "largest free     = %10zu\n",
+          mi.arena, mi.arena, mi.uordblks, mi.usmblks,
+          mi.ordblks, mi.keepcost);
+}
+
+size_t rustauto_heap_largest_free_block(void) {
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_heap_lock);
+  size_t largest = largest_free_block_unlocked();
+  rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
+  return largest;
+}
+
+size_t rustauto_heap_peak_usage(void) {
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_heap_lock);
+  heap_init();
+  size_t peak = g_heap_peak_bytes;
+  rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
+  return peak;
+}
+
+rustauto_oom_hook_t rustauto_set_oom_hook(rustauto_oom_hook_t hook) {
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_heap_lock);
+  rustauto_oom_hook_t prev = g_oom_hook;
+  g_oom_hook = hook;
+  rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
+  return prev;
+}
+
+rustauto_oom_hook_t rustauto_get_oom_hook(void) {
+  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_heap_lock);
+  rustauto_oom_hook_t hook = g_oom_hook;
+  rustauto_spin_unlock_irqrestore(&g_heap_lock, irq_state);
+  return hook;
 }
 
 int abs(int j) { return j < 0 ? -j : j; }
@@ -395,6 +647,13 @@ ldiv_t ldiv(long numer, long denom) {
 
 lldiv_t lldiv(long long numer, long long denom) {
   lldiv_t r = {numer / denom, numer % denom};
+  return r;
+}
+
+intmax_t imaxabs(intmax_t j) { return j < 0 ? -j : j; }
+
+imaxdiv_t imaxdiv(intmax_t numer, intmax_t denom) {
+  imaxdiv_t r = {numer / denom, numer % denom};
   return r;
 }
 
@@ -602,6 +861,31 @@ long long strtoll(const char *nptr, char **endptr, int base) {
   if (neg && acc == neg_limit)
     return LLONG_MIN;
   return neg ? -(long long)acc : (long long)acc;
+}
+
+intmax_t strtoimax(const char *nptr, char **endptr, int base) {
+  int neg = 0;
+  int overflow = 0;
+  unsigned long long pos_limit = (unsigned long long)INTMAX_MAX;
+  unsigned long long neg_limit = pos_limit + 1ULL;
+  unsigned long long acc = strto_ull_core(
+      nptr, endptr, base, pos_limit, neg_limit, &neg, &overflow);
+  if (overflow)
+    return neg ? INTMAX_MIN : INTMAX_MAX;
+  if (neg && acc == neg_limit)
+    return INTMAX_MIN;
+  return neg ? -(intmax_t)acc : (intmax_t)acc;
+}
+
+uintmax_t strtoumax(const char *nptr, char **endptr, int base) {
+  int neg = 0;
+  int overflow = 0;
+  unsigned long long acc = strto_ull_core(
+      nptr, endptr, base, (unsigned long long)UINTMAX_MAX,
+      (unsigned long long)UINTMAX_MAX, &neg, &overflow);
+  if (overflow)
+    return UINTMAX_MAX;
+  return neg ? ((uintmax_t)0u - (uintmax_t)acc) : (uintmax_t)acc;
 }
 
 static int ci_prefix_match(const char *s, const char *lit) {

@@ -67,6 +67,49 @@ void operator delete(void *ptr) noexcept { std::free(ptr); }
 void operator delete(void *ptr, size_t) noexcept { std::free(ptr); }
 void operator delete[](void *ptr) noexcept { std::free(ptr); }
 void operator delete[](void *ptr, size_t) noexcept { std::free(ptr); }
+void operator delete(void *ptr, const std::nothrow_t &) noexcept { std::free(ptr); }
+void operator delete[](void *ptr, const std::nothrow_t &) noexcept { std::free(ptr); }
+
+static void *alloc_aligned_cxx(size_t size, std::align_val_t al) noexcept {
+  size_t alignment = static_cast<size_t>(al);
+  if (alignment == 0u || (alignment & (alignment - 1u)) != 0u)
+    return nullptr;
+  size_t req = size ? size : 1u;
+  if (req > SIZE_MAX - (alignment - 1u))
+    return nullptr;
+  req = (req + (alignment - 1u)) & ~(alignment - 1u);
+  return std::aligned_alloc(alignment, req);
+}
+
+void *operator new(size_t size, std::align_val_t al) {
+  void *p = alloc_aligned_cxx(size, al);
+  if (!p)
+    std::terminate();
+  return p;
+}
+
+void *operator new[](size_t size, std::align_val_t al) {
+  return ::operator new(size, al);
+}
+
+void *operator new(size_t size, std::align_val_t al, const std::nothrow_t &) noexcept {
+  return alloc_aligned_cxx(size, al);
+}
+
+void *operator new[](size_t size, std::align_val_t al, const std::nothrow_t &) noexcept {
+  return alloc_aligned_cxx(size, al);
+}
+
+void operator delete(void *ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete(void *ptr, size_t, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void *ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void *ptr, size_t, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete(void *ptr, std::align_val_t, const std::nothrow_t &) noexcept {
+  std::free(ptr);
+}
+void operator delete[](void *ptr, std::align_val_t, const std::nothrow_t &) noexcept {
+  std::free(ptr);
+}
 
 namespace __cxxabiv1 {
 
