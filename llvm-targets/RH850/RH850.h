@@ -38,6 +38,10 @@ enum NodeType : unsigned {
   STV_W,
   BUILD_F64,
   SPLIT_F64,
+  SINT64_TO_F64,
+  UINT64_TO_F64,
+  F64_TO_SINT64,
+  F64_TO_UINT64,
 };
 } // namespace RH850ISD
 

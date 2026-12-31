@@ -324,6 +324,10 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::SELECT, MVT::f64, Legal);
     setOperationAction(ISD::FP_TO_SINT, MVT::f64, Legal);
     setOperationAction(ISD::FP_TO_UINT, MVT::f64, Legal);
+    setOperationAction(ISD::SINT_TO_FP, MVT::i64, Custom);
+    setOperationAction(ISD::UINT_TO_FP, MVT::i64, Custom);
+    setOperationAction(ISD::FP_TO_SINT, MVT::i64, Custom);
+    setOperationAction(ISD::FP_TO_UINT, MVT::i64, Custom);
     setOperationAction(ISD::FP_ROUND, MVT::f32, Legal);
     setOperationAction(ISD::FP_EXTEND, MVT::f64, Legal);
     setOperationAction(ISD::SETCC, MVT::f64, Custom);
@@ -623,6 +627,14 @@ const char *TriCoreTargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "TriCoreISD::F64_TO_PAIR";
   case TriCoreISD::PAIR_TO_F64:
     return "TriCoreISD::PAIR_TO_F64";
+  case TriCoreISD::SINT64_TO_F64:
+    return "TriCoreISD::SINT64_TO_F64";
+  case TriCoreISD::UINT64_TO_F64:
+    return "TriCoreISD::UINT64_TO_F64";
+  case TriCoreISD::F64_TO_SINT64:
+    return "TriCoreISD::F64_TO_SINT64";
+  case TriCoreISD::F64_TO_UINT64:
+    return "TriCoreISD::F64_TO_UINT64";
   case TriCoreISD::HI:
     return "TriCoreISD::HI";
   case TriCoreISD::LO:
@@ -670,6 +682,23 @@ SDValue TriCoreTargetLowering::LowerOperation(SDValue Op,
     return LowerShiftParts(Op, DAG);
   case ISD::BITCAST:
     return LowerBITCAST(Op, DAG);
+  case ISD::SINT_TO_FP:
+  case ISD::UINT_TO_FP: {
+    if (!Subtarget.hasDFPU() || Op.getValueType() != MVT::f64 ||
+        Op.getOperand(0).getValueType() != MVT::i64)
+      return SDValue();
+    SDLoc dl(Op);
+    unsigned TCOpc = (Op.getOpcode() == ISD::SINT_TO_FP)
+                         ? TriCoreISD::SINT64_TO_F64
+                         : TriCoreISD::UINT64_TO_F64;
+    SDValue Zero = DAG.getIntPtrConstant(0, dl);
+    SDValue One = DAG.getIntPtrConstant(1, dl);
+    SDValue Lo =
+        DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, Op.getOperand(0), Zero);
+    SDValue Hi =
+        DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, Op.getOperand(0), One);
+    return DAG.getNode(TCOpc, dl, MVT::f64, Lo, Hi);
+  }
   default:
     llvm_unreachable("Unhandled custom lowering operation in TriCore");
   }
@@ -758,7 +787,8 @@ SDValue TriCoreTargetLowering::LowerBITCAST(SDValue Op,
 void TriCoreTargetLowering::ReplaceNodeResults(
     SDNode *N, SmallVectorImpl<SDValue> &Results, SelectionDAG &DAG) const {
   SDLoc dl(N);
-  if (N->getOpcode() == ISD::BITCAST) {
+  switch (N->getOpcode()) {
+  case ISD::BITCAST: {
     if (!Subtarget.hasDFPU() || N->getValueType(0) != MVT::i64 ||
         N->getOperand(0).getValueType() != MVT::f64)
       return;
@@ -769,6 +799,28 @@ void TriCoreTargetLowering::ReplaceNodeResults(
     Results.push_back(DAG.getNode(ISD::BUILD_PAIR, dl, MVT::i64,
                                   Split.getValue(0), Split.getValue(1)));
     return;
+  }
+  case ISD::FP_TO_SINT:
+  case ISD::FP_TO_UINT: {
+    if (!Subtarget.hasDFPU() || N->getValueType(0) != MVT::i64 ||
+        N->getOperand(0).getValueType() != MVT::f64)
+      return;
+    unsigned TCOpc = (N->getOpcode() == ISD::FP_TO_SINT)
+                         ? TriCoreISD::F64_TO_SINT64
+                         : TriCoreISD::F64_TO_UINT64;
+    SDValue Res = DAG.getNode(TCOpc, dl, DAG.getVTList(MVT::i32, MVT::i32),
+                              N->getOperand(0));
+    Results.push_back(DAG.getNode(ISD::BUILD_PAIR, dl, MVT::i64,
+                                  Res.getValue(0), Res.getValue(1)));
+    return;
+  }
+  case ISD::SDIV:
+  case ISD::UDIV:
+  case ISD::SREM:
+  case ISD::UREM:
+    break;
+  default:
+    llvm_unreachable("Unhandled ReplaceNodeResults in TriCore");
   }
   unsigned TCOpc = 0;
   switch (N->getOpcode()) {

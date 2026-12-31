@@ -834,6 +834,27 @@ public:
       ReplaceNode(N, Copy);
       return;
     }
+    case TriCoreISD::SINT64_TO_F64:
+    case TriCoreISD::UINT64_TO_F64: {
+      unsigned Opc = (N->getOpcode() == TriCoreISD::SINT64_TO_F64)
+                         ? TriCore::LTODF
+                         : TriCore::ULTODF;
+      SDNode *SrcPair =
+          buildExtRegPair(dl, MVT::Untyped, N->getOperand(0), N->getOperand(1));
+      ReplaceNode(N, CurDAG->getMachineNode(Opc, dl, MVT::f64,
+                                            SDValue(SrcPair, 0)));
+      return;
+    }
+    case TriCoreISD::F64_TO_SINT64:
+    case TriCoreISD::F64_TO_UINT64: {
+      unsigned Opc = (N->getOpcode() == TriCoreISD::F64_TO_SINT64)
+                         ? TriCore::DFTOLZ
+                         : TriCore::DFTOULZ;
+      SDNode *Conv =
+          CurDAG->getMachineNode(Opc, dl, MVT::Untyped, N->getOperand(0));
+      replaceWithExtPairSubRegs(N, dl, SDValue(Conv, 0));
+      return;
+    }
     case ISD::LOAD: {
       auto *LD = cast<LoadSDNode>(N);
       EVT VT = N->getValueType(0);
