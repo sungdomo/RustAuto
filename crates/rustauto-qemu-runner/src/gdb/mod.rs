@@ -19,7 +19,6 @@ mod script;
 mod tests;
 
 use mi::{GdbElfSymbols, run_elf_gdb_mi};
-use script::decode_rtt_dump;
 pub use script::{
     build_gdb_attach_batch_script_with_rtt, build_gdb_attach_interactive_script,
     build_gdb_batch_script, build_gdb_batch_script_with_rtt, build_gdb_flash_batch_script,
@@ -27,6 +26,7 @@ pub use script::{
     build_gdb_interactive_script_with_rtt, build_gdb_timeout_diag_script, parse_gdb_return_value,
     parse_gdb_rtt_dropped, verify_gdb_flash_output,
 };
+use script::{decode_rtt_dump, validate_gdb_path};
 
 pub(super) const MAX_RTT_UP_BUFFERS: usize = 64;
 const GDB_TIMEOUT_DIAG_GRACE_MS: u64 = 2000;
@@ -649,6 +649,7 @@ pub fn run_elf_gdb_with_stream(
 ) -> Result<GdbRunReport, String> {
     validate_gdb_target(&cfg.target)?;
     validate_halt_symbol(&cfg.halt_symbol)?;
+    validate_gdb_path(elf_path)?;
     if let Some(ref entry_sym) = cfg.rtt_entry_symbol {
         validate_halt_symbol(entry_sym)?;
     }

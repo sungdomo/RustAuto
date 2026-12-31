@@ -172,6 +172,19 @@ pub(super) struct GdbElfSymbols {
     pub(super) rtt_dropped_addr: Option<u32>,
 }
 
+pub(super) fn validate_mi_command(cmd: &str) -> Result<(), String> {
+    if cmd
+        .chars()
+        .any(|c| matches!(c, '\n' | '\r' | '\0') || c.is_control())
+    {
+        return Err(
+            "GDB-MI command must not contain newlines, carriage returns, or control characters"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 struct GdbMiSession {
     child: Child,
     stdin: ChildStdin,
@@ -278,6 +291,7 @@ impl GdbMiSession {
     }
 
     fn send_cmd(&mut self, cmd: &str, deadline: Instant) -> Result<String, String> {
+        validate_mi_command(cmd)?;
         self.stdin
             .write_all(cmd.as_bytes())
             .and_then(|_| self.stdin.write_all(b"\n"))
@@ -306,6 +320,7 @@ impl GdbMiSession {
         cmd: &str,
         deadline: Instant,
     ) -> Result<(String, String), String> {
+        validate_mi_command(cmd)?;
         self.stdin
             .write_all(cmd.as_bytes())
             .and_then(|_| self.stdin.write_all(b"\n"))
@@ -364,7 +379,8 @@ impl GdbMiSession {
         }
 
         let reg_output = if Instant::now() < deadline {
-            self.send_cmd_collecting_console(&format_mi_console_cmd("info registers"), deadline)
+            format_mi_console_cmd("info registers")
+                .and_then(|cmd| self.send_cmd_collecting_console(&cmd, deadline))
                 .map(|(_, out)| out)
                 .unwrap_or_default()
         } else {
@@ -372,7 +388,8 @@ impl GdbMiSession {
         };
 
         let bt_output = if Instant::now() < deadline {
-            self.send_cmd_collecting_console(&format_mi_console_cmd("bt 16"), deadline)
+            format_mi_console_cmd("bt 16")
+                .and_then(|cmd| self.send_cmd_collecting_console(&cmd, deadline))
                 .map(|(_, out)| out)
                 .unwrap_or_default()
         } else {
@@ -605,21 +622,22 @@ pub(super) fn run_elf_gdb_mi(
         mi.send_cmd("-gdb-set confirm off", deadline)?;
         let _ = mi.send_cmd("-gdb-set mi-async on", deadline);
         if cfg.no_load {
-            mi.send_cmd(
-                &format!("-file-symbol-file {}", format_gdb_path(elf_path)),
-                deadline,
-            )?;
+            let sym_path = format_gdb_path(elf_path)?;
+            mi.send_cmd(&format!("-file-symbol-file {sym_path}"), deadline)?;
         }
         mi.send_cmd(&format!("-target-select remote {}", cfg.target), deadline)?;
 
         if !cfg.no_load {
             if let (Some(addr), Some(zpath)) = (syms.mb_addr, zero_bin) {
-                let cmd = format!("restore {} binary 0x{addr:08x}", format_gdb_path(zpath));
-                mi.send_cmd(&format_mi_console_cmd(&cmd), deadline)?;
+                let cmd = format!("restore {} binary 0x{addr:08x}", format_gdb_path(zpath)?);
+                mi.send_cmd(&format_mi_console_cmd(&cmd)?, deadline)?;
             }
             for (paddr, seg_path) in seg_refs {
-                let cmd = format!("restore {} binary 0x{paddr:08x}", format_gdb_path(seg_path));
-                mi.send_cmd(&format_mi_console_cmd(&cmd), deadline)?;
+                let cmd = format!(
+                    "restore {} binary 0x{paddr:08x}",
+                    format_gdb_path(seg_path)?
+                );
+                mi.send_cmd(&format_mi_console_cmd(&cmd)?, deadline)?;
             }
             mi.send_cmd(&format!("-gdb-set $pc = 0x{:08x}", syms.entry), deadline)?;
         }
