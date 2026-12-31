@@ -12,9 +12,12 @@ Pure decoding helpers are importable outside GDB for offline host unit tests.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib
+import os
 import shlex
 import struct
-from typing import Callable, Sequence
+import sys
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 try:
     import gdb  # type: ignore[import-not-found]
@@ -549,6 +552,341 @@ def _detect_tc18() -> bool:
     return False
 
 
+MAX_PRETTY_PRINT_ELEMENTS = 64
+MAX_PRETTY_PRINT_STRING_LEN = 256
+
+
+def resolve_rust_gdb_etc_dir(
+    script_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Locate ``lib/rustlib/etc`` containing upstream Rust ``gdb_lookup.py``."""
+    environ = os.environ if env is None else env
+    candidates: list[str] = []
+
+    for env_key in ("RUSTAUTO_PREFIX", "RUSTAUTO_TOOLCHAIN_DIR"):
+        prefix = environ.get(env_key, "").strip()
+        if prefix:
+            candidates.append(os.path.join(prefix, "lib", "rustlib", "etc"))
+
+    resolved_script: str | None = None
+    if script_path is not None:
+        resolved_script = os.fspath(script_path)
+    else:
+        file_hint = globals().get("__file__")
+        if isinstance(file_hint, str) and file_hint:
+            resolved_script = file_hint
+        else:
+            co_file = getattr(resolve_rust_gdb_etc_dir.__code__, "co_filename", "")
+            if isinstance(co_file, str) and co_file and not co_file.startswith("<"):
+                resolved_script = co_file
+
+    if resolved_script:
+        script_dir = os.path.dirname(os.path.abspath(resolved_script))
+        # Installed layout: <prefix>/share/rustauto/bsp/common/rustauto_gdb.py
+        candidates.append(
+            os.path.normpath(
+                os.path.join(script_dir, "..", "..", "..", "..", "lib", "rustlib", "etc")
+            )
+        )
+        # Source checkout layout: <repo>/bsp/common/rustauto_gdb.py
+        candidates.append(
+            os.path.normpath(
+                os.path.join(script_dir, "..", "..", "build", "toolchain", "lib", "rustlib", "etc")
+            )
+        )
+        candidates.append(
+            os.path.normpath(
+                os.path.join(script_dir, "..", "..", "upstream", "rust", "src", "etc")
+            )
+        )
+
+    for cand in candidates:
+        if cand and os.path.isfile(os.path.join(cand, "gdb_lookup.py")):
+            return cand
+    return None
+
+
+def format_cxx_vector_summary(
+    size: int,
+    cap: int,
+    data_addr: int,
+    max_elements: int = MAX_PRETTY_PRINT_ELEMENTS,
+) -> tuple[str, int]:
+    """Format a ``std::vector`` summary and return a clamped element count."""
+    if size < 0 or cap < 0 or size > cap or (size > 0 and data_addr == 0):
+        return (
+            f"std::vector (invalid/uninitialized: size={size}, capacity={cap}, "
+            f"data=0x{data_addr & 0xFFFFFFFF:x})",
+            0,
+        )
+    return (f"std::vector of length {size}, capacity {cap}", min(size, max(0, max_elements)))
+
+
+def format_cxx_span_summary(
+    length: int,
+    ptr_addr: int,
+    max_elements: int = MAX_PRETTY_PRINT_ELEMENTS,
+) -> tuple[str, int]:
+    """Format a ``std::span`` summary and return a clamped element count."""
+    if length < 0 or (length > 0 and ptr_addr == 0):
+        return (
+            f"std::span (invalid/uninitialized: length={length}, "
+            f"data=0x{ptr_addr & 0xFFFFFFFF:x})",
+            0,
+        )
+    return (f"std::span of length {length}", min(length, max(0, max_elements)))
+
+
+def format_cxx_string_preview(
+    text: str | None,
+    total_len: int,
+    data_addr: int,
+    max_len: int = MAX_PRETTY_PRINT_STRING_LEN,
+    is_corrupt: bool = False,
+) -> str:
+    """Format a ``std::basic_string`` preview with truncation and corruption guards."""
+    if is_corrupt or total_len < 0 or (total_len > 0 and data_addr == 0):
+        return (
+            f"<uninitialized std::basic_string (size={total_len}, "
+            f"data=0x{data_addr & 0xFFFFFFFF:x})>"
+        )
+    if total_len == 0:
+        return ""
+    if text is None:
+        return (
+            f"<unreadable std::basic_string (size={total_len}, "
+            f"data=0x{data_addr & 0xFFFFFFFF:x})>"
+        )
+    limit = max(0, max_len)
+    if total_len > limit:
+        return f"{text[:limit]}... <{total_len - limit} more chars truncated>"
+    return text
+
+
+def format_cxx_optional_summary(engaged: bool, value_repr: str | None = None) -> str:
+    """Format a ``std::optional`` summary."""
+    if not engaged:
+        return "std::nullopt"
+    if value_repr is not None:
+        return f"std::optional = {value_repr}"
+    return "std::optional (engaged)"
+
+
+class RustAutoStdVectorPrinter:
+    """GDB pretty-printer for RustAuto freestanding ``std::vector<T>``."""
+
+    def __init__(self, val: Any) -> None:
+        self.val = val
+
+    def display_hint(self) -> str:
+        return "array"
+
+    def _inspect(self) -> tuple[str, int, int, Any]:
+        size = int(self.val["size_"])
+        cap = int(self.val["cap_"])
+        data = self.val["data_"]
+        data_addr = int(data)
+        summary, safe_count = format_cxx_vector_summary(size, cap, data_addr)
+        return summary, size, safe_count, data
+
+    def to_string(self) -> str:
+        summary, _, _, _ = self._inspect()
+        return summary
+
+    def children(self) -> Iterator[tuple[str, Any]]:
+        _, size, safe_count, data = self._inspect()
+        for idx in range(safe_count):
+            try:
+                yield (f"[{idx}]", data[idx])
+            except Exception as exc:
+                yield (f"[{idx}]", f"<unreadable element: {exc}>")
+                return
+        if size > safe_count > 0:
+            yield ("...", f"<{size - safe_count} more elements truncated>")
+
+
+class RustAutoStdStringPrinter:
+    """GDB pretty-printer for RustAuto freestanding ``std::basic_string<CharT>``."""
+
+    def __init__(self, val: Any) -> None:
+        self.val = val
+
+    def display_hint(self) -> str:
+        return "string"
+
+    def to_string(self) -> str:
+        data = self.val["data_"]
+        size = int(self.val["size_"])
+        data_addr = int(data)
+
+        is_corrupt = False
+        try:
+            sso_field = self.val["sso_"]
+            sso_addr = getattr(sso_field, "address", None)
+            is_sso = sso_addr is not None and int(sso_addr) == data_addr
+            if not is_sso:
+                cap = int(self.val["cap_"])
+                if cap < 0 or size > cap:
+                    is_corrupt = True
+        except Exception:
+            pass
+
+        if is_corrupt or size <= 0 or data_addr == 0:
+            return format_cxx_string_preview(
+                None, size, data_addr, is_corrupt=is_corrupt
+            )
+
+        clamped = min(size, MAX_PRETTY_PRINT_STRING_LEN)
+        text: str | None = None
+        try:
+            text = data.string(length=clamped)
+        except Exception:
+            text = None
+        return format_cxx_string_preview(text, size, data_addr)
+
+
+class RustAutoStdSpanPrinter:
+    """GDB pretty-printer for RustAuto freestanding ``std::span<T, Extent>``."""
+
+    def __init__(self, val: Any) -> None:
+        self.val = val
+
+    def display_hint(self) -> str:
+        return "array"
+
+    def _inspect(self) -> tuple[str, int, int, Any]:
+        length = int(self.val["len_"])
+        ptr = self.val["ptr_"]
+        ptr_addr = int(ptr)
+        summary, safe_count = format_cxx_span_summary(length, ptr_addr)
+        return summary, length, safe_count, ptr
+
+    def to_string(self) -> str:
+        summary, _, _, _ = self._inspect()
+        return summary
+
+    def children(self) -> Iterator[tuple[str, Any]]:
+        _, length, safe_count, ptr = self._inspect()
+        for idx in range(safe_count):
+            try:
+                yield (f"[{idx}]", ptr[idx])
+            except Exception as exc:
+                yield (f"[{idx}]", f"<unreadable element: {exc}>")
+                return
+        if length > safe_count > 0:
+            yield ("...", f"<{length - safe_count} more elements truncated>")
+
+
+class RustAutoStdOptionalPrinter:
+    """GDB pretty-printer for RustAuto freestanding ``std::optional<T>``."""
+
+    def __init__(self, val: Any) -> None:
+        self.val = val
+
+    def to_string(self) -> str:
+        engaged = bool(self.val["engaged"])
+        if not engaged:
+            return format_cxx_optional_summary(False)
+        try:
+            inner_type = self.val.type.template_argument(0)
+            inner_val = self.val["storage"].address.cast(inner_type.pointer()).dereference()
+            return format_cxx_optional_summary(True, str(inner_val))
+        except Exception:
+            return format_cxx_optional_summary(True, None)
+
+
+def build_cxx_pretty_printer(gdb_printing_mod: Any) -> Any:
+    """Create the ``rustauto-cxx`` RegexpCollectionPrettyPrinter for C++17 containers."""
+    pp = gdb_printing_mod.RegexpCollectionPrettyPrinter("rustauto-cxx")
+    pp.add_printer("std::vector", r"^std::(__1::)?vector<.*>$", RustAutoStdVectorPrinter)
+    pp.add_printer(
+        "std::basic_string",
+        r"^std::(__1::)?(basic_string<.*>|string)$",
+        RustAutoStdStringPrinter,
+    )
+    pp.add_printer("std::span", r"^std::(__1::)?span<.*>$", RustAutoStdSpanPrinter)
+    pp.add_printer("std::optional", r"^std::(__1::)?optional<.*>$", RustAutoStdOptionalPrinter)
+    return pp
+
+
+def _load_gdb_printing() -> Any | None:
+    """Return ``gdb.printing`` if available, otherwise ``None``."""
+    if gdb is None:
+        return None
+    printing = getattr(gdb, "printing", None)
+    if printing is not None:
+        return printing
+    try:
+        return importlib.import_module("gdb.printing")
+    except Exception:
+        return None
+
+
+def register_pretty_printers(
+    script_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Register Rust and freestanding C++17 pretty-printers in the active GDB session."""
+    if gdb is None:
+        return []
+
+    gdb_printing = _load_gdb_printing()
+    if gdb_printing is None:
+        gdb.write(
+            "[rustauto-gdb] WARNING: gdb.printing module unavailable; "
+            "skipping Rust and C++17 pretty-printers\n"
+        )
+        return []
+
+    registered: list[str] = []
+
+    cxx_pp = build_cxx_pretty_printer(gdb_printing)
+    gdb_printing.register_pretty_printer(None, cxx_pp, replace=True)
+    registered.append("rustauto-cxx")
+
+    etc_dir = resolve_rust_gdb_etc_dir(script_path=script_path, env=env)
+    if etc_dir is None:
+        gdb.write(
+            "[rustauto-gdb] WARNING: Rust GDB pretty-printers "
+            "(lib/rustlib/etc/gdb_lookup.py) not found; continuing with "
+            "rustauto-cxx and hardware decoders\n"
+        )
+        return registered
+
+    if etc_dir not in sys.path:
+        sys.path.insert(0, etc_dir)
+    try:
+        gdb_lookup = importlib.import_module("gdb_lookup")
+        if hasattr(gdb_lookup, "printer"):
+            gdb_printing.register_pretty_printer(None, gdb_lookup.printer, replace=True)
+        elif hasattr(gdb_lookup, "register_printers"):
+            target = None
+            if hasattr(gdb, "current_objfile"):
+                target = gdb.current_objfile()
+            if target is None and hasattr(gdb, "selected_inferior"):
+                try:
+                    target = gdb.selected_inferior().progspace
+                except Exception:
+                    target = None
+            if target is None:
+                target = gdb
+            existing = getattr(target, "pretty_printers", None)
+            already = existing is not None and any(
+                getattr(p, "name", None) == "rust" for p in existing
+            )
+            if not already:
+                gdb_lookup.register_printers(target)
+        registered.insert(0, "rust")
+    except Exception as exc:
+        gdb.write(
+            f"[rustauto-gdb] WARNING: failed to load Rust GDB pretty-printers "
+            f"from {etc_dir}: {exc}\n"
+        )
+
+    return registered
+
+
 if gdb is not None:
 
     class RustAutoCsaCommand(gdb.Command):
@@ -775,6 +1113,9 @@ if gdb is not None:
     RustAutoTrapCommand()
     RustAutoExcCommand()
     RustAutoWatchCommand()
+    _registered_printers = register_pretty_printers()
+    _printers_desc = ", ".join(_registered_printers) if _registered_printers else "none"
     gdb.write(
-        "[rustauto-gdb] Loaded decoders: rustauto-csa, rustauto-trap, rustauto-exc, rustauto-watch\n"
+        "[rustauto-gdb] Loaded decoders: rustauto-csa, rustauto-trap, "
+        f"rustauto-exc, rustauto-watch; pretty-printers: {_printers_desc}\n"
     )

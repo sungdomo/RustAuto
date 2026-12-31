@@ -42,6 +42,7 @@ REQUIRED_TOOLCHAIN_BINS=(
   rustfmt
   cargo-fmt
   rust-analyzer-proc-macro-srv
+  rust-gdb
 )
 
 HELPER_SCRIPTS=(
@@ -1043,6 +1044,67 @@ install_from_source_tree() {
   if [[ "$(realpath -m "${RUST_SRC_DIR}")" != "$(realpath -m "${RUST_SRC_DST}")" ]]; then
     sync_dir_incremental "${RUST_SRC_DIR}" "${RUST_SRC_DST}" 1
   fi
+
+  local gdb_etc_src=""
+  for cand_etc in \
+    "${ROOT_DIR}/upstream/rust/src/etc" \
+    "${STAGE1}/lib/rustlib/etc" \
+    "${ROOT_DIR}/build/toolchain/lib/rustlib/etc"; do
+    if [[ -f "${cand_etc}/gdb_lookup.py" && -f "${cand_etc}/gdb_providers.py" ]]; then
+      gdb_etc_src="${cand_etc}"
+      break
+    fi
+  done
+  if [[ -z "${gdb_etc_src}" ]]; then
+    echo "ERROR: Rust GDB pretty-printer scripts (gdb_lookup.py, gdb_providers.py) not found in upstream/rust/src/etc or staged lib/rustlib/etc; run './scripts/sync-upstream.sh --confirm' first." >&2
+    exit 1
+  fi
+  local gdb_etc_dst="${PREFIX}/lib/rustlib/etc"
+  mkdir -p "${gdb_etc_dst}"
+  for gdb_py in gdb_load_rust_pretty_printers.py gdb_lookup.py gdb_providers.py rust_types.py; do
+    if [[ ! -f "${gdb_etc_src}/${gdb_py}" ]]; then
+      echo "ERROR: missing required Rust GDB pretty-printer script ${gdb_etc_src}/${gdb_py}." >&2
+      exit 1
+    fi
+    if [[ "$(realpath -m "${gdb_etc_src}/${gdb_py}")" != "$(realpath -m "${gdb_etc_dst}/${gdb_py}")" ]]; then
+      copy_if_newer "${gdb_etc_src}/${gdb_py}" "${gdb_etc_dst}/${gdb_py}"
+    fi
+  done
+
+  cat > "${PREFIX}/bin/rust-gdb" <<'EOF'
+#!/bin/sh
+set -e
+
+DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+if [ -x "$DIR/rustc" ]; then
+  RUSTC="$DIR/rustc"
+else
+  RUSTC="rustc"
+fi
+
+RUSTC_SYSROOT="$("$RUSTC" --print=sysroot 2>/dev/null || dirname -- "$DIR")"
+GDB_PYTHON_MODULE_DIRECTORY="$RUSTC_SYSROOT/lib/rustlib/etc"
+RUSTC_COMMIT_HASH="$("$RUSTC" -vV 2>/dev/null | sed -n 's/commit-hash: \([a-zA-Z0-9_]*\)/\1/p')"
+
+RUST_GDB="${RUST_GDB:-gdb-multiarch}"
+if [ "$RUST_GDB" = "gdb-multiarch" ] && ! command -v gdb-multiarch >/dev/null 2>&1 && command -v gdb >/dev/null 2>&1; then
+  RUST_GDB="gdb"
+fi
+
+set -- \
+  --directory="$GDB_PYTHON_MODULE_DIRECTORY" \
+  -iex "add-auto-load-safe-path $GDB_PYTHON_MODULE_DIRECTORY" \
+  "$@"
+
+if [ -n "$RUSTC_COMMIT_HASH" ] && [ -d "$RUSTC_SYSROOT/lib/rustlib/src/rust" ]; then
+  set -- -iex "set substitute-path /rustc/$RUSTC_COMMIT_HASH $RUSTC_SYSROOT/lib/rustlib/src/rust" "$@"
+fi
+
+PYTHONPATH="${PYTHONPATH:+${PYTHONPATH}:}$GDB_PYTHON_MODULE_DIRECTORY"
+export PYTHONPATH
+exec "$RUST_GDB" "$@"
+EOF
+  chmod 0755 "${PREFIX}/bin/rust-gdb"
   for drv in "${STAGE1}"/lib/librustc_driver*.so; do
     if [[ -f "${drv}" ]]; then
       copy_if_newer "${drv}" "${PREFIX}/lib/$(basename "${drv}")"

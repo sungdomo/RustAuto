@@ -50,6 +50,7 @@ pub const REQUIRED_BINARIES: &[&str] = &[
     "rustfmt",
     "cargo-fmt",
     "rust-analyzer-proc-macro-srv",
+    "rust-gdb",
 ];
 
 pub const REQUIRED_LIBEXEC_BINARIES: &[&str] = &["rust-analyzer-proc-macro-srv"];

@@ -421,7 +421,7 @@ const SAMPLE_VALID_SBOM: &str = r#"{
 
 #[test]
 fn required_constants_match_release_layout() {
-    assert_eq!(REQUIRED_BINARIES.len(), 25);
+    assert_eq!(REQUIRED_BINARIES.len(), 26);
     for expected in [
         "rustc",
         "cargo",
@@ -448,6 +448,7 @@ fn required_constants_match_release_layout() {
         "rustfmt",
         "cargo-fmt",
         "rust-analyzer-proc-macro-srv",
+        "rust-gdb",
     ] {
         assert!(
             REQUIRED_BINARIES.contains(&expected),

@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
+import re
 import struct
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -570,6 +573,389 @@ class TestGdbDecoders(unittest.TestCase):
             explicit_exc = "".join(written)
             self.assertNotIn("MEA", explicit_exc)
             self.assertNotIn("PEID", explicit_exc)
+
+    def test_rust_gdb_etc_discovery_priority_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix_a = root / "prefix_a"
+            prefix_b = root / "prefix_b"
+            installed_prefix = root / "installed"
+            for p in (prefix_a, prefix_b, installed_prefix):
+                etc = p / "lib" / "rustlib" / "etc"
+                etc.mkdir(parents=True, exist_ok=True)
+                (etc / "gdb_lookup.py").write_text("# mock lookup\n", encoding="utf-8")
+
+            installed_script = (
+                installed_prefix / "share" / "rustauto" / "bsp" / "common" / "rustauto_gdb.py"
+            )
+            installed_script.parent.mkdir(parents=True, exist_ok=True)
+            installed_script.write_text("# helper\n", encoding="utf-8")
+
+            # Priority 1: RUSTAUTO_PREFIX
+            self.assertEqual(
+                rustauto_gdb.resolve_rust_gdb_etc_dir(
+                    script_path=installed_script,
+                    env={
+                        "RUSTAUTO_PREFIX": str(prefix_a),
+                        "RUSTAUTO_TOOLCHAIN_DIR": str(prefix_b),
+                    },
+                ),
+                str(prefix_a / "lib" / "rustlib" / "etc"),
+            )
+            # Priority 2: RUSTAUTO_TOOLCHAIN_DIR
+            self.assertEqual(
+                rustauto_gdb.resolve_rust_gdb_etc_dir(
+                    script_path=installed_script,
+                    env={"RUSTAUTO_TOOLCHAIN_DIR": str(prefix_b)},
+                ),
+                str(prefix_b / "lib" / "rustlib" / "etc"),
+            )
+            # Priority 3: installed script layout
+            self.assertEqual(
+                rustauto_gdb.resolve_rust_gdb_etc_dir(
+                    script_path=installed_script,
+                    env={},
+                ),
+                str(installed_prefix / "lib" / "rustlib" / "etc"),
+            )
+            # Missing etc directory returns None cleanly
+            isolated_script = root / "standalone" / "bsp" / "common" / "rustauto_gdb.py"
+            isolated_script.parent.mkdir(parents=True, exist_ok=True)
+            isolated_script.write_text("# helper\n", encoding="utf-8")
+            self.assertIsNone(
+                rustauto_gdb.resolve_rust_gdb_etc_dir(
+                    script_path=isolated_script,
+                    env={},
+                )
+            )
+
+    def test_mock_gdb_pretty_printer_registration_fallback_and_idempotency(self) -> None:
+        class FakeRegexpCollection:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.subprinters: list[tuple[str, re.Pattern[str], object]] = []
+
+            def add_printer(self, name: str, regexp: str, factory: object) -> None:
+                self.subprinters.append((name, re.compile(regexp), factory))
+
+            def __call__(self, val: object) -> object | None:
+                tag = getattr(getattr(val, "type", None), "tag", "")
+                for _, pattern, factory in self.subprinters:
+                    if pattern.search(tag):
+                        return factory(val)
+                return None
+
+        registered_printers: dict[str, object] = {}
+
+        def _fake_register_pp(_objfile: object, printer: object, replace: bool = False) -> None:
+            name = getattr(printer, "name", "")
+            if name in registered_printers and not replace:
+                raise RuntimeError(f"duplicate pretty-printer: {name}")
+            registered_printers[name] = printer
+
+        fake_printing = types.ModuleType("gdb.printing")
+        fake_printing.RegexpCollectionPrettyPrinter = FakeRegexpCollection
+        fake_printing.register_pretty_printer = _fake_register_pp
+
+        class FakeCommand:
+            def __init__(self, name: str, _cmd_class: int) -> None:
+                registered_cmds[name] = self
+
+        registered_cmds: dict[str, object] = {}
+        written: list[str] = []
+
+        fake_gdb = types.ModuleType("gdb")
+        fake_gdb.Command = FakeCommand
+        fake_gdb.COMMAND_STACK = 1
+        fake_gdb.COMMAND_STATUS = 2
+        fake_gdb.COMMAND_BREAKPOINTS = 3
+        fake_gdb.printing = fake_printing
+        fake_gdb.write = lambda msg: written.append(msg)
+
+        def _exec_helper(env_overrides: dict[str, str], with_printing: bool = True) -> types.ModuleType:
+            registered_cmds.clear()
+            written.clear()
+            if with_printing:
+                fake_gdb.printing = fake_printing
+            elif hasattr(fake_gdb, "printing"):
+                delattr(fake_gdb, "printing")
+
+            prev_gdb = sys.modules.get("gdb")
+            prev_printing = sys.modules.get("gdb.printing")
+            prev_lookup = sys.modules.get("gdb_lookup")
+            sys.modules["gdb"] = fake_gdb
+            if with_printing:
+                sys.modules["gdb.printing"] = fake_printing
+            else:
+                sys.modules.pop("gdb.printing", None)
+            sys.modules.pop("gdb_lookup", None)
+            try:
+                with mock.patch.dict(os.environ, env_overrides, clear=True):
+                    spec = importlib.util.spec_from_file_location(
+                        "rustauto_gdb_pp_mocked", BSP_COMMON_DIR / "rustauto_gdb.py"
+                    )
+                    assert spec is not None and spec.loader is not None
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[spec.name] = mod
+                    try:
+                        spec.loader.exec_module(mod)
+                    finally:
+                        sys.modules.pop(spec.name, None)
+                    return mod
+            finally:
+                if prev_gdb is None:
+                    sys.modules.pop("gdb", None)
+                else:
+                    sys.modules["gdb"] = prev_gdb
+                if prev_printing is None:
+                    sys.modules.pop("gdb.printing", None)
+                else:
+                    sys.modules["gdb.printing"] = prev_printing
+                if prev_lookup is None:
+                    sys.modules.pop("gdb_lookup", None)
+                else:
+                    sys.modules["gdb_lookup"] = prev_lookup
+
+        with tempfile.TemporaryDirectory() as td:
+            prefix = Path(td) / "toolchain"
+            etc_dir = prefix / "lib" / "rustlib" / "etc"
+            etc_dir.mkdir(parents=True, exist_ok=True)
+            (etc_dir / "gdb_lookup.py").write_text(
+                "class _RustPrinter:\n"
+                "    name = 'rust'\n"
+                "printer = _RustPrinter()\n",
+                encoding="utf-8",
+            )
+
+            # 1. Both Rust and C++17 printers register cleanly when lib/rustlib/etc exists.
+            orig_sys_path = list(sys.path)
+            try:
+                _exec_helper({"RUSTAUTO_PREFIX": str(prefix)}, with_printing=True)
+                self.assertEqual(
+                    set(registered_cmds.keys()),
+                    {"rustauto-csa", "rustauto-trap", "rustauto-exc", "rustauto-watch"},
+                )
+                self.assertEqual(set(registered_printers.keys()), {"rust", "rustauto-cxx"})
+                banner = "".join(written)
+                self.assertIn("pretty-printers: rust, rustauto-cxx", banner)
+                self.assertNotIn("WARNING:", banner)
+
+                # 2. Duplicate sourcing replaces cleanly without errors or duplicates.
+                _exec_helper({"RUSTAUTO_PREFIX": str(prefix)}, with_printing=True)
+                self.assertEqual(set(registered_printers.keys()), {"rust", "rustauto-cxx"})
+            finally:
+                sys.path[:] = orig_sys_path
+
+            # 3. Missing lib/rustlib/etc emits a single warning, keeps rustauto-cxx + commands.
+            registered_printers.clear()
+            _exec_helper({"RUSTAUTO_PREFIX": str(Path(td) / "missing")}, with_printing=True)
+            self.assertEqual(set(registered_printers.keys()), {"rustauto-cxx"})
+            self.assertEqual(
+                set(registered_cmds.keys()),
+                {"rustauto-csa", "rustauto-trap", "rustauto-exc", "rustauto-watch"},
+            )
+            missing_out = "".join(written)
+            self.assertEqual(missing_out.count("WARNING:"), 1)
+            self.assertIn("pretty-printers: rustauto-cxx", missing_out)
+
+            # 4. Missing gdb.printing emits a single warning and keeps all 4 commands.
+            registered_printers.clear()
+            _exec_helper({}, with_printing=False)
+            self.assertEqual(registered_printers, {})
+            self.assertEqual(
+                set(registered_cmds.keys()),
+                {"rustauto-csa", "rustauto-trap", "rustauto-exc", "rustauto-watch"},
+            )
+            no_pp_out = "".join(written)
+            self.assertEqual(no_pp_out.count("WARNING:"), 1)
+            self.assertIn("pretty-printers: none", no_pp_out)
+
+    def test_cxx17_pretty_printers_on_mock_gdb_values(self) -> None:
+        class MockPtr:
+            def __init__(self, addr: int, items: list[object] | None = None, text: str = "") -> None:
+                self._addr = addr
+                self._items = items or []
+                self._text = text
+
+            def __int__(self) -> int:
+                return self._addr
+
+            def __getitem__(self, idx: int) -> object:
+                return self._items[idx]
+
+            def string(self, length: int | None = None) -> str:
+                return self._text if length is None else self._text[:length]
+
+        class MockAddress:
+            def __init__(self, addr: int, target_val: object | None = None) -> None:
+                self._addr = addr
+                self._target_val = target_val
+
+            def __int__(self) -> int:
+                return self._addr
+
+            def cast(self, _ptr_type: object) -> MockAddress:
+                return self
+
+            def dereference(self) -> object:
+                return self._target_val
+
+        class MockField:
+            def __init__(self, addr: int, target_val: object | None = None) -> None:
+                self.address = MockAddress(addr, target_val)
+
+        class MockType:
+            def __init__(self, tag: str, elem_type: object | None = None) -> None:
+                self.tag = tag
+                self._elem_type = elem_type
+
+            def pointer(self) -> MockType:
+                return MockType(f"{self.tag} *")
+
+            def template_argument(self, idx: int) -> object:
+                if idx != 0 or self._elem_type is None:
+                    raise RuntimeError("no template argument")
+                return self._elem_type
+
+        class MockValue:
+            def __init__(self, fields: dict[str, object], tag: str = "", elem_type: object | None = None) -> None:
+                self._fields = fields
+                self.type = MockType(tag, elem_type)
+
+            def __getitem__(self, key: str) -> object:
+                return self._fields[key]
+
+        # std::vector: normal, clamped large size, and corrupted/null cases
+        vec_val = MockValue(
+            {"data_": MockPtr(0x70001000, [10, 20, 30]), "size_": 3, "cap_": 4},
+            tag="std::vector<int>",
+        )
+        vec_pp = rustauto_gdb.RustAutoStdVectorPrinter(vec_val)
+        self.assertEqual(vec_pp.display_hint(), "array")
+        self.assertEqual(vec_pp.to_string(), "std::vector of length 3, capacity 4")
+        self.assertEqual(list(vec_pp.children()), [("[0]", 10), ("[1]", 20), ("[2]", 30)])
+
+        big_items = list(range(100))
+        big_vec = MockValue(
+            {"data_": MockPtr(0x70002000, big_items), "size_": 100, "cap_": 128},
+            tag="std::vector<int>",
+        )
+        big_children = list(rustauto_gdb.RustAutoStdVectorPrinter(big_vec).children())
+        self.assertEqual(len(big_children), rustauto_gdb.MAX_PRETTY_PRINT_ELEMENTS + 1)
+        self.assertEqual(big_children[-1][0], "...")
+        self.assertIn("36 more elements truncated", big_children[-1][1])
+
+        corrupt_vec = MockValue(
+            {"data_": MockPtr(0x0, []), "size_": 500000, "cap_": 4},
+            tag="std::vector<int>",
+        )
+        corrupt_pp = rustauto_gdb.RustAutoStdVectorPrinter(corrupt_vec)
+        self.assertIn("invalid/uninitialized", corrupt_pp.to_string())
+        self.assertEqual(list(corrupt_pp.children()), [])
+
+        # std::basic_string: SSO, heap, clamped long string, and corrupted heap
+        sso_addr = 0x70003010
+        sso_str = MockValue(
+            {
+                "data_": MockPtr(sso_addr, text="tricore"),
+                "size_": 7,
+                "sso_": MockField(sso_addr),
+                "cap_": 0,
+            },
+            tag="std::basic_string<char>",
+        )
+        sso_pp = rustauto_gdb.RustAutoStdStringPrinter(sso_str)
+        self.assertEqual(sso_pp.display_hint(), "string")
+        self.assertEqual(sso_pp.to_string(), "tricore")
+
+        heap_str = MockValue(
+            {
+                "data_": MockPtr(0x70004000, text="rustauto-long-heap-string"),
+                "size_": 25,
+                "sso_": MockField(0x70003020),
+                "cap_": 32,
+            },
+            tag="std::basic_string<char>",
+        )
+        self.assertEqual(
+            rustauto_gdb.RustAutoStdStringPrinter(heap_str).to_string(),
+            "rustauto-long-heap-string",
+        )
+
+        huge_text = "A" * (rustauto_gdb.MAX_PRETTY_PRINT_STRING_LEN + 20)
+        long_str = MockValue(
+            {
+                "data_": MockPtr(0x70005000, text=huge_text),
+                "size_": len(huge_text),
+                "sso_": MockField(0x70003030),
+                "cap_": len(huge_text),
+            },
+            tag="std::basic_string<char>",
+        )
+        long_preview = rustauto_gdb.RustAutoStdStringPrinter(long_str).to_string()
+        self.assertIn("20 more chars truncated", long_preview)
+
+        corrupt_str = MockValue(
+            {
+                "data_": MockPtr(0x70006000, text="bad"),
+                "size_": 999999,
+                "sso_": MockField(0x70003040),
+                "cap_": 16,
+            },
+            tag="std::basic_string<char>",
+        )
+        self.assertIn(
+            "uninitialized std::basic_string",
+            rustauto_gdb.RustAutoStdStringPrinter(corrupt_str).to_string(),
+        )
+
+        # std::span: normal, null/corrupt, and clamped large length
+        span_val = MockValue(
+            {"ptr_": MockPtr(0x70007000, [0xAA, 0xBB]), "len_": 2},
+            tag="std::span<unsigned char, 18446744073709551615>",
+        )
+        span_pp = rustauto_gdb.RustAutoStdSpanPrinter(span_val)
+        self.assertEqual(span_pp.display_hint(), "array")
+        self.assertEqual(span_pp.to_string(), "std::span of length 2")
+        self.assertEqual(list(span_pp.children()), [("[0]", 0xAA), ("[1]", 0xBB)])
+
+        null_span = MockValue(
+            {"ptr_": MockPtr(0, []), "len_": 12},
+            tag="std::span<int>",
+        )
+        self.assertIn(
+            "invalid/uninitialized",
+            rustauto_gdb.RustAutoStdSpanPrinter(null_span).to_string(),
+        )
+        self.assertEqual(list(rustauto_gdb.RustAutoStdSpanPrinter(null_span).children()), [])
+
+        # std::optional: disengaged, engaged, and fallback without template_argument
+        opt_none = MockValue(
+            {"engaged": False, "storage": MockField(0x70008000, None)},
+            tag="std::optional<int>",
+            elem_type=MockType("int"),
+        )
+        self.assertEqual(rustauto_gdb.RustAutoStdOptionalPrinter(opt_none).to_string(), "std::nullopt")
+
+        opt_some = MockValue(
+            {"engaged": True, "storage": MockField(0x70008008, 42)},
+            tag="std::optional<int>",
+            elem_type=MockType("int"),
+        )
+        self.assertEqual(
+            rustauto_gdb.RustAutoStdOptionalPrinter(opt_some).to_string(),
+            "std::optional = 42",
+        )
+
+        opt_fallback = MockValue(
+            {"engaged": True, "storage": MockField(0x70008010, None)},
+            tag="std::optional<int>",
+            elem_type=None,
+        )
+        self.assertEqual(
+            rustauto_gdb.RustAutoStdOptionalPrinter(opt_fallback).to_string(),
+            "std::optional (engaged)",
+        )
 
 
 if __name__ == "__main__":

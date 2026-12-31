@@ -900,6 +900,7 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
         "rustfmt",
         "cargo-fmt",
         "rust-analyzer-proc-macro-srv",
+        "rust-gdb",
     )
     REQUIRED_HELPERS = (
         "lsl-to-ld.py",
