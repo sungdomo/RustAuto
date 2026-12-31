@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <rustauto_twoway.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -393,116 +394,18 @@ char *strrchr(const char *s, int c) {
   }
 }
 
-static size_t twoway_max_suffix(const uint8_t *n, size_t l, int rev,
-                                size_t *out_p) {
-  size_t ms = (size_t)-1;
-  size_t j = 0u;
-  size_t k = 1u;
-  size_t p = 1u;
-  while (j + k < l) {
-    uint8_t a = n[j + k];
-    uint8_t b = n[ms + k];
-    int cmp = rev ? ((int)b - (int)a) : ((int)a - (int)b);
-    if (cmp < 0) {
-      j += k;
-      k = 1u;
-      p = j - ms;
-    } else if (cmp == 0) {
-      if (k != p) {
-        ++k;
-      } else {
-        j += p;
-        k = 1u;
-      }
-    } else {
-      ms = j;
-      j = ms + 1u;
-      k = 1u;
-      p = 1u;
-    }
-  }
-  *out_p = p;
-  return ms + 1u;
-}
-
 char *strstr(const char *haystack, const char *needle) {
   if (needle[0] == '\0')
     return (char *)haystack;
   if (needle[1] == '\0')
     return strchr(haystack, (unsigned char)needle[0]);
 
-  const uint8_t *n = (const uint8_t *)needle;
-  const uint8_t *h = (const uint8_t *)strchr(haystack, n[0]);
+  const char *h = strchr(haystack, (unsigned char)needle[0]);
   if (!h)
     return NULL;
 
-  size_t l = strlen(needle);
-  size_t p1 = 0u;
-  size_t p2 = 0u;
-  size_t ip1 = twoway_max_suffix(n, l, 0, &p1);
-  size_t ip2 = twoway_max_suffix(n, l, 1, &p2);
-  size_t ip = ip1;
-  size_t p = p1;
-  if (ip2 > ip1) {
-    ip = ip2;
-    p = p2;
-  }
-
-  int periodic = (memcmp(n, n + p, ip) == 0);
-  if (!periodic) {
-    size_t right = l - ip;
-    p = (ip > right ? ip : right) + 1u;
-  }
-
-  const uint8_t *z = h;
-  int end_known = 0;
-  size_t mem = 0u;
-  size_t grow = l < 256u ? 256u : l;
-
-  for (;;) {
-    if ((size_t)(z - h) < l) {
-      if (end_known)
-        return NULL;
-      const uint8_t *z2 = (const uint8_t *)memchr(z, 0, grow);
-      if (z2) {
-        z = z2;
-        end_known = 1;
-        if ((size_t)(z - h) < l)
-          return NULL;
-      } else {
-        z += grow;
-      }
-    }
-
-    if (mem == 0u && *h != n[0]) {
-      size_t rem = (size_t)(z - h) - l;
-      const uint8_t *next = rem > 0u ? (const uint8_t *)memchr(h + 1, n[0], rem) : NULL;
-      if (next) {
-        h = next;
-      } else {
-        h = z - l + 1u;
-        continue;
-      }
-    }
-
-    size_t k = ip > mem ? ip : mem;
-    while (k < l && n[k] == h[k])
-      ++k;
-    if (k < l) {
-      h += k - ip + 1u;
-      mem = 0u;
-      continue;
-    }
-
-    k = ip;
-    while (k > mem && n[k - 1u] == h[k - 1u])
-      --k;
-    if (k <= mem)
-      return (char *)h;
-
-    h += p;
-    mem = periodic ? (l - p) : 0u;
-  }
+  return (char *)__rustauto_twoway_find_cstr(
+      (const unsigned char *)h, (const unsigned char *)needle, strlen(needle));
 }
 
 size_t strspn(const char *s, const char *accept) {

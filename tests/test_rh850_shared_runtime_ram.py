@@ -178,6 +178,7 @@ class TestRh850SharedRuntimeRam(unittest.TestCase):
             ("decimal_float.o", "runtime/c/src/decimal_float.c", False),
             ("profile_baremetal.o", "runtime/c/src/profile_baremetal.c", True),
             ("string.o", "runtime/c/src/string.c", False),
+            ("twoway.o", "runtime/c/src/twoway.c", False),
             ("ctype.o", "runtime/c/src/ctype.c", False),
             # crt_start.c contains RH850 inline asm in _Exit(); its g_errno is
             # intentionally unannotated (LOCAL_RAM on RH850).

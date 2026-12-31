@@ -183,6 +183,12 @@ build/c-runtime-host/decimal_float.o: runtime/c/src/decimal_float.c $(C_RUNTIME_
 		-I runtime/c/include -I runtime/c/src -Wall -Werror \
 		-c runtime/c/src/decimal_float.c -o $@
 
+build/c-runtime-host/twoway.o: runtime/c/src/twoway.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -nostdlibinc \
+		-I runtime/c/include -I runtime/c/src -Wall -Werror \
+		-c runtime/c/src/twoway.c -o $@
+
 build/c-runtime-host/stdlib.o: runtime/c/src/stdlib.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) $(C_RUNTIME_HOST_STDLIB_DEFS) \
@@ -372,10 +378,10 @@ build/c-runtime-host/c11_headers_test.o: $(wildcard tests/runtime/c11_headers_te
 		$(C_RUNTIME_HOST_WCHAR_DEFS) \
 		-c tests/runtime/c11_headers_test.c -o $@
 
-build/c-runtime-host/c11_headers_test: build/c-runtime-host/c11_headers_test.o build/c-runtime-host/time.o build/c-runtime-host/string.o build/c-runtime-host/fenv.o build/c-runtime-host/wchar.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(FORCE_PREREQ)
+build/c-runtime-host/c11_headers_test: build/c-runtime-host/c11_headers_test.o build/c-runtime-host/time.o build/c-runtime-host/string.o build/c-runtime-host/twoway.o build/c-runtime-host/fenv.o build/c-runtime-host/wchar.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/c11_headers_test.o \
-		build/c-runtime-host/time.o build/c-runtime-host/string.o build/c-runtime-host/fenv.o \
+		build/c-runtime-host/time.o build/c-runtime-host/string.o build/c-runtime-host/twoway.o build/c-runtime-host/fenv.o \
 		build/c-runtime-host/wchar.o build/c-runtime-host/crt_start.o \
 		build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
 
@@ -384,22 +390,22 @@ build/c-runtime-host/cpp17_stl_noexc.o: $(wildcard tests/runtime/cpp17_stl_test.
 	$(HOST_CXX) $(C_RUNTIME_HOST_CXX_TEST_FLAGS) -fno-exceptions -fno-rtti \
 		-c tests/runtime/cpp17_stl_test.cpp -o $@
 
-build/c-runtime-host/cpp17_stl_noexc: build/c-runtime-host/cpp17_stl_noexc.o build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(FORCE_PREREQ)
+build/c-runtime-host/cpp17_stl_noexc: build/c-runtime-host/cpp17_stl_noexc.o build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o build/c-runtime-host/twoway.o $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -Wall -Werror build/c-runtime-host/cpp17_stl_noexc.o \
 		build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o \
-		build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
+		build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o build/c-runtime-host/twoway.o -lm -o $@
 
 build/c-runtime-host/cpp17_stl_exc.o: $(wildcard tests/runtime/cpp17_stl_test.cpp) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CXX) $(C_RUNTIME_HOST_CXX_TEST_FLAGS) -fexceptions -frtti \
 		-c tests/runtime/cpp17_stl_test.cpp -o $@
 
-build/c-runtime-host/cpp17_stl_exc: build/c-runtime-host/cpp17_stl_exc.o build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o $(FORCE_PREREQ)
+build/c-runtime-host/cpp17_stl_exc: build/c-runtime-host/cpp17_stl_exc.o build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o build/c-runtime-host/twoway.o $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CXX) -O2 -Wall -Werror build/c-runtime-host/cpp17_stl_exc.o \
 		build/c-runtime-host/mutex.o build/c-runtime-host/crt_start.o \
-		build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o -lm -o $@
+		build/c-runtime-host/stdio.o build/c-runtime-host/decimal_float.o build/c-runtime-host/twoway.o -lm -o $@
 
 build/c-runtime-host/stack_protector.o: $(wildcard runtime/c/src/stack_protector.c) $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)

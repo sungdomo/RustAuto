@@ -1452,6 +1452,55 @@ static int check_vector_deque_perf_and_edge_cases() {
   return 0;
 }
 
+static int check_string_view_twoway_find() {
+  constexpr std::string_view kSv = "RustAuto-CPP17-Full";
+  static_assert(kSv.find('C') == 9u);
+  static_assert(kSv.find("CPP17") == 9u);
+  static_assert(kSv.find("") == 0u);
+  static_assert(kSv.find("", kSv.size()) == kSv.size());
+  static_assert(kSv.find("missing") == std::string_view::npos);
+
+  volatile size_t sv_len = kSv.size();
+  std::string_view sv(kSv.data(), sv_len);
+  if (sv.find("CPP17") != 9u || sv.find("CPP17", 10u) != std::string_view::npos ||
+      sv.find("") != 0u || sv.find("", sv_len) != sv_len ||
+      sv.find("", sv_len + 1u) != std::string_view::npos ||
+      sv.find("Full") != 15u)
+    return 255;
+
+  static const char kNulHaystack[] = {'a', 'b', '\0', 'c', 'd', '\0', 'e', 'f'};
+  static const char kNulNeedle[] = {'\0', 'c', 'd', '\0', 'e'};
+  volatile size_t nul_hlen = sizeof(kNulHaystack);
+  volatile size_t nul_nlen = sizeof(kNulNeedle);
+  std::string_view nul_h(kNulHaystack, nul_hlen);
+  std::string_view nul_n(kNulNeedle, nul_nlen);
+  if (nul_h.find('\0') != 2u || nul_h.find('\0', 3u) != 5u ||
+      nul_h.find(nul_n) != 2u || nul_h.find(nul_n, 3u) != std::string_view::npos)
+    return 256;
+
+  /* Periodic and non-periodic needles via string_view::find and string::find */
+  char rep_h[96];
+  char rep_n[17];
+  for (size_t i = 0u; i < 95u; ++i)
+    rep_h[i] = 'a';
+  rep_h[95] = 'b';
+  for (size_t i = 0u; i < 16u; ++i)
+    rep_n[i] = 'a';
+  rep_n[16] = 'b';
+  volatile size_t rep_hlen = sizeof(rep_h);
+  volatile size_t rep_nlen = sizeof(rep_n);
+  std::string_view rep_hv(rep_h, rep_hlen);
+  std::string_view rep_nv(rep_n, rep_nlen);
+  if (rep_hv.find(rep_nv) != 79u || rep_hv.find(rep_nv, 80u) != std::string_view::npos)
+    return 257;
+
+  std::string s_per("abababababababc");
+  if (s_per.find("abababc") != 8u || s_per.find("abababd") != std::string::npos)
+    return 258;
+
+  return 0;
+}
+
 int main() {
   int rc = check_atomic();
   if (rc) return rc;
@@ -1472,6 +1521,8 @@ int main() {
   rc = check_string_sso_and_fast_paths();
   if (rc) return rc;
   rc = check_vector_deque_perf_and_edge_cases();
+  if (rc) return rc;
+  rc = check_string_view_twoway_find();
   if (rc) return rc;
   return 0;
 }
