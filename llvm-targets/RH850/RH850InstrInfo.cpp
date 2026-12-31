@@ -11,6 +11,7 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Target/TargetMachine.h"
 
@@ -287,6 +288,192 @@ bool RH850InstrInfo::reverseBranchCondition(
   }
   Cond[0].setImm(RevOpc);
   return false;
+}
+
+namespace {
+enum class RH850FlagKind {
+  None,
+  LogicalOrShift, // Sets Z and S, clears OV = 0: supports EQ, NE, LT, GE.
+  Arithmetic,     // Sets Z, S, OV: supports EQ and NE only.
+};
+} // end anonymous namespace
+
+static RH850FlagKind classifyRH850FlagProducer(unsigned Opc) {
+  switch (Opc) {
+  case RH850::AND16_rr:
+  case RH850::ANDI32_ri:
+  case RH850::OR16_rr:
+  case RH850::ORI32_ri:
+  case RH850::XOR16_rr:
+  case RH850::XORI32_ri:
+  case RH850::NOT16_rr:
+  case RH850::SHL16_ri:
+  case RH850::SHL32_rr:
+  case RH850::SHL32_rrr:
+  case RH850::SHR16_ri:
+  case RH850::SHR32_rr:
+  case RH850::SHR32_rrr:
+  case RH850::SAR16_ri:
+  case RH850::SAR32_rr:
+  case RH850::SAR32_rrr:
+    return RH850FlagKind::LogicalOrShift;
+  case RH850::ADD16_ri:
+  case RH850::ADD16_rr:
+  case RH850::ADDI32_ri:
+  case RH850::SUB16_rr:
+  case RH850::SUBR16_rr:
+    return RH850FlagKind::Arithmetic;
+  default:
+    return RH850FlagKind::None;
+  }
+}
+
+static bool isCompatibleCondCode(int64_t CC, RH850FlagKind Kind) {
+  switch (CC) {
+  case 0x2: // EQ / Z
+  case 0xA: // NE / NZ
+    return Kind == RH850FlagKind::LogicalOrShift ||
+           Kind == RH850FlagKind::Arithmetic;
+  case 0x6: // LT (S ^ OV)
+  case 0xE: // GE !(S ^ OV)
+    return Kind == RH850FlagKind::LogicalOrShift;
+  default:
+    return false;
+  }
+}
+
+static bool isCompatiblePSWConsumer(const MachineInstr &MI,
+                                    RH850FlagKind Kind) {
+  switch (MI.getOpcode()) {
+  case RH850::BEQ16:
+  case RH850::BNE16:
+  case RH850::BEQ32:
+  case RH850::BNE32:
+    return Kind == RH850FlagKind::LogicalOrShift ||
+           Kind == RH850FlagKind::Arithmetic;
+  case RH850::BLT16:
+  case RH850::BGE16:
+  case RH850::BLT32:
+  case RH850::BGE32:
+    return Kind == RH850FlagKind::LogicalOrShift;
+  case RH850::SETF32:
+  case RH850::CMOV32_rrr:
+  case RH850::CMOV32_rir:
+  case RH850::CMOV64_PSEUDO:
+    return MI.getNumOperands() > 1 && MI.getOperand(1).isImm() &&
+           isCompatibleCondCode(MI.getOperand(1).getImm(), Kind);
+  default:
+    return false;
+  }
+}
+
+bool RH850InstrInfo::analyzeCompare(const MachineInstr &MI, Register &SrcReg,
+                                    Register &SrcReg2, int64_t &Mask,
+                                    int64_t &Value) const {
+  switch (MI.getOpcode()) {
+  case RH850::CMP16_ri:
+    if (MI.getNumOperands() < 2 || !MI.getOperand(0).isReg() ||
+        MI.getOperand(0).getSubReg() || !MI.getOperand(1).isImm())
+      return false;
+    SrcReg = MI.getOperand(0).getReg();
+    SrcReg2 = Register();
+    Mask = ~0LL;
+    Value = MI.getOperand(1).getImm();
+    return true;
+  case RH850::CMP16_rr:
+    if (MI.getNumOperands() < 2 || !MI.getOperand(0).isReg() ||
+        MI.getOperand(0).getSubReg() || !MI.getOperand(1).isReg() ||
+        MI.getOperand(1).getSubReg())
+      return false;
+    SrcReg = MI.getOperand(0).getReg();
+    SrcReg2 = MI.getOperand(1).getReg();
+    Mask = ~0LL;
+    Value = 0;
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool RH850InstrInfo::optimizeCompareInstr(
+    MachineInstr &CmpInstr, Register SrcReg, Register SrcReg2, int64_t Mask,
+    int64_t Value, const MachineRegisterInfo *MRI) const {
+  if (CmpInstr.getOpcode() != RH850::CMP16_ri || !SrcReg.isVirtual() ||
+      SrcReg2.isValid() || Value != 0 || !MRI)
+    return false;
+
+  MachineInstr *MI = MRI->getVRegDef(SrcReg);
+  if (!MI)
+    return false;
+
+  MachineBasicBlock *MBB = CmpInstr.getParent();
+  if (!MBB || MI->getParent() != MBB)
+    return false;
+
+  if (MI->getNumOperands() < 1 || !MI->getOperand(0).isReg() ||
+      MI->getOperand(0).getReg() != SrcReg || MI->getOperand(0).getSubReg())
+    return false;
+
+  RH850FlagKind Kind = classifyRH850FlagProducer(MI->getOpcode());
+  if (Kind == RH850FlagKind::None || !MI->modifiesRegister(RH850::PSW, &RI))
+    return false;
+
+  // Verify MI precedes CmpInstr and no intervening instruction clobbers PSW.
+  bool ReachedCmp = false;
+  for (MachineBasicBlock::iterator It = std::next(MI->getIterator()),
+                                   End = MBB->end();
+       It != End; ++It) {
+    if (&*It == &CmpInstr) {
+      ReachedCmp = true;
+      break;
+    }
+    if (It->isDebugInstr())
+      continue;
+    if (It->modifiesRegister(RH850::PSW, &RI) || It->isInlineAsm())
+      return false;
+  }
+  if (!ReachedCmp)
+    return false;
+
+  // Inspect every PSW consumer between CmpInstr and the next PSW definition.
+  bool FoundConsumer = false;
+  bool PSWRedefined = false;
+  for (MachineBasicBlock::iterator It = std::next(CmpInstr.getIterator()),
+                                   End = MBB->end();
+       It != End; ++It) {
+    if (It->isDebugInstr())
+      continue;
+    if (It->readsRegister(RH850::PSW, &RI)) {
+      if (!isCompatiblePSWConsumer(*It, Kind))
+        return false;
+      FoundConsumer = true;
+    }
+    if (It->modifiesRegister(RH850::PSW, &RI)) {
+      PSWRedefined = true;
+      break;
+    }
+  }
+
+  if (!FoundConsumer)
+    return false;
+
+  if (!PSWRedefined) {
+    for (const MachineBasicBlock *Succ : MBB->successors()) {
+      if (Succ->isLiveIn(RH850::PSW))
+        return false;
+    }
+  }
+
+  MI->clearRegisterDeads(RH850::PSW);
+  for (MachineBasicBlock::iterator It = std::next(MI->getIterator()),
+                                   End = CmpInstr.getIterator();
+       It != End; ++It) {
+    if (!It->isDebugInstr())
+      It->clearRegisterKills(RH850::PSW, &RI);
+  }
+
+  CmpInstr.eraseFromParent();
+  return true;
 }
 
 bool RH850InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
