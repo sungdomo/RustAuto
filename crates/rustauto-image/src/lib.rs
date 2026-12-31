@@ -679,9 +679,10 @@ impl FlashImage {
     /// Compute and write one or more CRC-32 or CRC-16 blocks in order.
     ///
     /// Resolves any symbol-based targets against `elf_sources` (rejecting missing or
-    /// ambiguous symbols across multiple ELF32 inputs) and validates every CRC target
-    /// against 32-bit overflow, its own input range, every other CRC target range,
-    /// and any active `output_window` before mutating the image.
+    /// ambiguous symbols across multiple ELF32 inputs) and validates every CRC range
+    /// (both per-block and cumulative byte budget against [`DEFAULT_MAX_BIN_BYTES`])
+    /// and every CRC target against 32-bit overflow, its own input range, every other
+    /// CRC target range, and any active `output_window` before mutating the image.
     pub fn apply_crc_blocks(
         &mut self,
         elf_sources: &[ElfSource<'_>],
@@ -704,7 +705,25 @@ impl FlashImage {
         let resolved_symbols = resolve_symbols_across_elfs(elf_sources, &unique_symbols)?;
 
         let mut resolved_targets: Vec<(u32, AddressRange)> = Vec::with_capacity(blocks.len());
+        let mut total_crc_bytes: u64 = 0;
         for block in blocks {
+            let range_len = block.range.len();
+            if range_len > DEFAULT_MAX_BIN_BYTES {
+                return Err(format!(
+                    "CRC range 0x{:08x}..0x{:08x} spans {range_len} bytes (limit: {DEFAULT_MAX_BIN_BYTES} bytes)",
+                    block.range.start, block.range.end
+                ));
+            }
+            total_crc_bytes = total_crc_bytes.checked_add(range_len).ok_or_else(|| {
+                format!(
+                    "cumulative CRC range size overflows u64 (limit: {DEFAULT_MAX_BIN_BYTES} bytes)"
+                )
+            })?;
+            if total_crc_bytes > DEFAULT_MAX_BIN_BYTES {
+                return Err(format!(
+                    "cumulative CRC range size ({total_crc_bytes} bytes) exceeds limit: {DEFAULT_MAX_BIN_BYTES} bytes"
+                ));
+            }
             let target_addr = match &block.target {
                 CrcTarget::Address(addr) => *addr,
                 CrcTarget::Symbol(sym) => {
@@ -1981,6 +2000,117 @@ mod tests {
             img.read_range(AddressRange::parse("0x80010010..0x80010012").unwrap(), 0)
                 .unwrap(),
             0x29B1u16.to_be_bytes()
+        );
+    }
+
+    #[test]
+    fn apply_crc_blocks_enforces_per_block_and_cumulative_byte_budget() {
+        let base_img = FlashImage::from_regions(
+            EM_TRICORE,
+            0x8000_0000,
+            vec![Region {
+                start: 0x8000_0000,
+                data: vec![0x01, 0x02, 0x03, 0x04],
+            }],
+        )
+        .unwrap();
+
+        // 1. Single CRC block exceeding 256 MiB by 1 byte fails fast without mutating the image.
+        let mut img = base_img.clone();
+        let over_limit_end = 0x8000_0000u64 + DEFAULT_MAX_BIN_BYTES + 1;
+        let single_err = img
+            .apply_crc_blocks(
+                &[],
+                &[CrcBlockConfig {
+                    range: AddressRange::new(0x8000_0000, over_limit_end).unwrap(),
+                    target: CrcTarget::Address(0xA000_0000),
+                    profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                    endianness: CrcEndianness::Little,
+                    fill_byte: 0xFF,
+                }],
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            single_err.contains(&DEFAULT_MAX_BIN_BYTES.to_string()),
+            "{single_err}"
+        );
+        assert_eq!(img, base_img);
+
+        // Also propagated through apply_crc32.
+        let crc32_err = img
+            .apply_crc32(
+                &[],
+                &CrcConfig {
+                    range: AddressRange::new(0x8000_0000, over_limit_end).unwrap(),
+                    target: CrcTarget::Address(0xA000_0000),
+                    profile: Crc32Profile::Ieee,
+                    endianness: CrcEndianness::Little,
+                    fill_byte: 0xFF,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            crc32_err.contains(&DEFAULT_MAX_BIN_BYTES.to_string()),
+            "{crc32_err}"
+        );
+        assert_eq!(img, base_img);
+
+        // 2. Multiple smaller blocks whose cumulative sum exceeds 256 MiB fail without mutating.
+        let half_plus_one = (DEFAULT_MAX_BIN_BYTES / 2) + 1;
+        let cumulative_err = img
+            .apply_crc_blocks(
+                &[],
+                &[
+                    CrcBlockConfig {
+                        range: AddressRange::new(0x8000_0000, 0x8000_0000u64 + half_plus_one)
+                            .unwrap(),
+                        target: CrcTarget::Address(0xA000_0000),
+                        profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                        endianness: CrcEndianness::Little,
+                        fill_byte: 0xFF,
+                    },
+                    CrcBlockConfig {
+                        range: AddressRange::new(0x8000_0000, 0x8000_0000u64 + half_plus_one)
+                            .unwrap(),
+                        target: CrcTarget::Address(0xA000_0004),
+                        profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                        endianness: CrcEndianness::Little,
+                        fill_byte: 0xFF,
+                    },
+                ],
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            cumulative_err.contains("cumulative CRC range size")
+                && cumulative_err.contains(&DEFAULT_MAX_BIN_BYTES.to_string()),
+            "{cumulative_err}"
+        );
+        assert_eq!(img, base_img);
+
+        // 3. A valid block at the exact 256 MiB boundary succeeds.
+        let exact_end = 0x8000_0000u64 + DEFAULT_MAX_BIN_BYTES;
+        let results = img
+            .apply_crc_blocks(
+                &[],
+                &[CrcBlockConfig {
+                    range: AddressRange::new(0x8000_0000, exact_end).unwrap(),
+                    target: CrcTarget::Address(0x9000_0000),
+                    profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                    endianness: CrcEndianness::Little,
+                    fill_byte: 0xFF,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].range.len(), DEFAULT_MAX_BIN_BYTES);
+        assert_eq!(results[0].target_addr, 0x9000_0000);
+        assert_eq!(
+            img.read_range(AddressRange::parse("0x90000000..0x90000004").unwrap(), 0)
+                .unwrap(),
+            results[0].checksum.to_le_bytes()
         );
     }
 }
