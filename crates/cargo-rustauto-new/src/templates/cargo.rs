@@ -520,11 +520,11 @@ pub fn render_c_ffi_build_rs(
 ) -> String {
     let bsp = select_bsp(target, cpu, board);
     let is_std = target.os == "rustauto";
-    let (command_import, locate_fn_section, bsp_assembly) = if !is_std && bsp.needs_custom_link {
+    let (extra_imports, locate_fn_section, bsp_assembly) = if !is_std && bsp.needs_custom_link {
         let start_s = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.start_asm);
         let snippets = render_bsp_assembly_snippets(target, cpu, board, assets);
         (
-            "use std::process::Command;\n",
+            "use std::env;\nuse std::path::PathBuf;\nuse std::process::Command;\n",
             format!("\n{}\n", snippets.locate_fn),
             format!(
                 "\n    // Assemble physical BSP startup ({})\n{}\n",
@@ -537,23 +537,7 @@ pub fn render_c_ffi_build_rs(
     };
 
     format!(
-        r##"use std::env;
-use std::error::Error;
-use std::fs;
-use std::path::PathBuf;
-{command_import}
-const FALLBACK_BINDINGS: &str = r#"#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct SensorSample {{
-    pub raw: i32,
-    pub gain: i32,
-}}
-
-unsafe extern "C" {{
-    pub fn c_sensor_scale(s: SensorSample, bias_out: *mut i32) -> i32;
-    pub fn cpp_pid_eval(e0: i32, e1: i32) -> i32;
-}}
-"#;
+        r##"{extra_imports}use std::error::Error;
 {locate_fn_section}
 fn main() -> Result<(), Box<dyn Error>> {{
     let tc = rustauto_cc::Toolchain::from_env()?;
@@ -566,22 +550,13 @@ fn main() -> Result<(), Box<dyn Error>> {{
         .export_compile_commands(true)
         .compile("native_drivers")?;
 
-    match tc
-        .bindgen()
+    tc.bindgen()
         .header("csrc/native.h")
         .include("csrc")
         .allowlist_type("SensorSample")
         .allowlist_function("c_sensor_scale")
         .allowlist_function("cpp_pid_eval")
-        .generate_to_out_dir("bindings.rs")
-    {{
-        Ok(_) => {{}}
-        Err(rustauto_cc::Error::BindgenNotFound {{ .. }}) => {{
-            let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR not set")?);
-            fs::write(out_dir.join("bindings.rs"), FALLBACK_BINDINGS)?;
-        }}
-        Err(err) => return Err(err.into()),
-    }}
+        .generate_to_out_dir("bindings.rs")?;
 {bsp_assembly}
     Ok(())
 }}

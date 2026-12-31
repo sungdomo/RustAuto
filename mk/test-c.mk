@@ -340,10 +340,17 @@ test-cmake-validation-staticlib-mock:
 	done; \
 	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$* [RUSTC=$${RUSTC:-} RUSTFLAGS=$${RUSTFLAGS:-}]" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\ntgt=""; tdir=""; prof="debug"\nwhile [ $$# -gt 0 ]; do\n  case "$$1" in\n    --target) tgt="$$2"; shift 2 ;; \n    --target-dir) tdir="$$2"; shift 2 ;; \n    --release) prof="release"; shift ;; \n    --profile) prof="$$2"; shift 2 ;; \n    *) shift ;; \n  esac\ndone\nmkdir -p "$$tdir/$$tgt/$$prof"\n: > "$$tdir/$$tgt/$$prof/librust_dsp.a"\n' > "$$root/staticlib-tc/bin/cargo"; \
 	chmod +x "$$root/staticlib-tc/bin/cargo"; \
-	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$*" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\nout=""\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "--output" ]; then out="$$2"; shift 2; continue; fi\n  shift\ndone\nmkdir -p "$$(dirname "$$out")"\nprintf "/* mock header */\\n" > "$$out"\n' > "$$root/staticlib-tc/bin/cbindgen"; \
+	if [ -x "$(CURDIR)/build/toolchain/bin/cbindgen" ]; then \
+		printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$*" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\nexec "$(CURDIR)/build/toolchain/bin/cbindgen" "$$@"\n' > "$$root/staticlib-tc/bin/cbindgen"; \
+	else \
+		printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$*" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\nout=""\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "--output" ]; then out="$$2"; shift 2; continue; fi\n  shift\ndone\nmkdir -p "$$(dirname "$$out")"\nprintf "/* mock header */\\n" > "$$out"\n' > "$$root/staticlib-tc/bin/cbindgen"; \
+	fi; \
 	chmod +x "$$root/staticlib-tc/bin/cbindgen"; \
+	mkdir -p "$$root/decoy-bin"; \
+	printf '#!/bin/sh\necho "ERROR: decoy PATH cbindgen should not be selected over bundled toolchain" >&2\nexit 99\n' > "$$root/decoy-bin/cbindgen"; \
+	chmod +x "$$root/decoy-bin/cbindgen"; \
 	printf '[package]\nname = "rust_dsp"\nversion = "0.1.0"\nedition = "2024"\n[lib]\ncrate-type = ["staticlib"]\n' > "$$root/probe-staticlib/crate/Cargo.toml"; \
-	printf '#![no_std]\n' > "$$root/probe-staticlib/crate/src/lib.rs"; \
+	printf '#![no_std]\n#[unsafe(no_mangle)]\npub extern "C" fn rust_dsp_probe(x: u32) -> u32 { x }\n' > "$$root/probe-staticlib/crate/src/lib.rs"; \
 	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_staticlib LANGUAGES NONE)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" BAD_FLAG 1)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_RUSTC")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate")\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_CBINDGEN")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" HEADER "rust_dsp.h")\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "SOURCE_MODE")\n  rustauto_add_rust_staticlib(rust_src SOURCE "$${CMAKE_CURRENT_SOURCE_DIR}/crate/src/lib.rs" CRATE_NAME rust_src THIN_LTO)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "ABI_CCRH")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" ABI ccrh)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "ABI_EABI")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" ABI eabi)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "TARGET_CCRH")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" TARGET rh850-g4mh-unknown-none-ccrh)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "TARGET_EABI")\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" TARGET rh850-g4mh-unknown-none-eabi)\nelse()\n  rustauto_add_rust_staticlib(rust_dsp CRATE_DIR "$${CMAKE_CURRENT_SOURCE_DIR}/crate" HEADER "rust_dsp.h" THIN_LTO OFFLINE)\n  get_target_property(_inc rust_dsp INTERFACE_INCLUDE_DIRECTORIES)\n  get_target_property(_copts rust_dsp INTERFACE_COMPILE_OPTIONS)\n  get_target_property(_lopts rust_dsp INTERFACE_LINK_OPTIONS)\n  file(WRITE "$${CMAKE_CURRENT_BINARY_DIR}/props.txt" "INC=$${_inc}\\nCOPTS=$${_copts}\\nLOPTS=$${_lopts}\\n")\nendif()\n' > "$$root/probe-staticlib/CMakeLists.txt"; \
 	if cmake -S "$$root/probe-staticlib" -B "$$root/sl-bad-kw" \
 		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
@@ -377,7 +384,7 @@ test-cmake-validation-staticlib-mock:
 		old_ifs="$$IFS"; IFS=:; set -- $$spec; IFS="$$old_ifs"; \
 		tc="$$1"; cpu="$$2"; abi="$$3"; exp_triple="$$4"; \
 		bdir="$$root/sl-ok-$$cpu-$$abi"; log="$$root/sl-ok-$$cpu-$$abi.log"; \
-		cmake -S "$$root/probe-staticlib" -B "$$bdir" \
+		PATH="$$root/decoy-bin:$$PATH" cmake -S "$$root/probe-staticlib" -B "$$bdir" \
 			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
 			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/staticlib-tc" \
 			-DRUSTAUTO_CPU="$$cpu" \
@@ -387,7 +394,7 @@ test-cmake-validation-staticlib-mock:
 		if [ "$$abi" = "ccrh" ]; then \
 			grep -q -- "-mabi=ccrh" "$$bdir/props.txt"; \
 		fi; \
-		RUSTAUTO_STATICLIB_LOG="$$log" cmake --build "$$bdir" --target rust_dsp_rustauto_build >/dev/null; \
+		PATH="$$root/decoy-bin:$$PATH" RUSTAUTO_STATICLIB_LOG="$$log" cmake --build "$$bdir" --target rust_dsp_rustauto_build >/dev/null; \
 		grep -q -- "--target $$exp_triple" "$$log"; \
 		grep -q -- "\"-C\",\"target-cpu=$$cpu\"" "$$log"; \
 		grep -q -- "\"-C\",\"linker-plugin-lto\",\"-C\",\"lto=thin\"" "$$log"; \

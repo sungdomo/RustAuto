@@ -387,6 +387,48 @@ fi
 exit 0
 "#;
 
+const MOCK_BINDGEN_SCRIPT: &str = r#"#!/bin/sh
+if [ -z "${LIBCLANG_PATH:-}" ]; then
+  echo "bindgen: missing LIBCLANG_PATH" >&2
+  exit 1
+fi
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--output" ]; then
+    out="$arg"
+    prev=""
+    continue
+  fi
+  if [ "$arg" = "--output" ]; then
+    prev="--output"
+  fi
+done
+if [ -n "$out" ]; then
+  printf 'pub struct FfiSmoke { pub value: u32 }\nunsafe extern "C" { pub fn ffi_smoke_add(); }\n' > "$out"
+fi
+exit 0
+"#;
+
+const MOCK_CBINDGEN_SCRIPT: &str = r#"#!/bin/sh
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--output" ]; then
+    out="$arg"
+    prev=""
+    continue
+  fi
+  if [ "$arg" = "--output" ]; then
+    prev="--output"
+  fi
+done
+if [ -n "$out" ]; then
+  printf 'typedef struct SwcSample { uint32_t value; } SwcSample;\nuint32_t swc_eval(const SwcSample *sample);\n' > "$out"
+fi
+exit 0
+"#;
+
 const SAMPLE_VALID_SBOM: &str = r#"{
   "SPDXID": "SPDXRef-DOCUMENT",
   "creationInfo": {
@@ -421,7 +463,7 @@ const SAMPLE_VALID_SBOM: &str = r#"{
 
 #[test]
 fn required_constants_match_release_layout() {
-    assert_eq!(REQUIRED_BINARIES.len(), 26);
+    assert_eq!(REQUIRED_BINARIES.len(), 28);
     for expected in [
         "rustc",
         "cargo",
@@ -447,6 +489,8 @@ fn required_constants_match_release_layout() {
         "cargo-clippy",
         "rustfmt",
         "cargo-fmt",
+        "bindgen",
+        "cbindgen",
         "rust-analyzer-proc-macro-srv",
         "rust-gdb",
     ] {
@@ -456,6 +500,7 @@ fn required_constants_match_release_layout() {
         );
     }
     assert_eq!(REQUIRED_LIBEXEC_BINARIES, &["rust-analyzer-proc-macro-srv"]);
+    assert_eq!(REQUIRED_LIBS, &["libclang.so"]);
     assert_eq!(REQUIRED_RUST_SRC_FILES.len(), 4);
     assert_eq!(REQUIRED_CLANG_MULTILIBS.len(), 8);
     for expected in [
@@ -560,12 +605,49 @@ fn check_sbom_validates_presence_json_and_spdx_fields() {
 
 #[test]
 #[cfg(unix)]
+fn check_binaries_validates_required_bins_and_libclang() {
+    let dir = unique_test_dir("check_binaries_libclang");
+    for bin in REQUIRED_BINARIES {
+        write_exec_script(&dir.join("bin").join(bin), "#!/bin/sh\nexit 0\n");
+    }
+    for bin in REQUIRED_LIBEXEC_BINARIES {
+        write_exec_script(&dir.join("libexec").join(bin), "#!/bin/sh\nexit 0\n");
+    }
+    fs::create_dir_all(dir.join("lib")).unwrap();
+    for lib in REQUIRED_LIBS {
+        fs::write(dir.join("lib").join(lib), b"ELF-stub").unwrap();
+    }
+
+    let ok = check_binaries(&dir);
+    assert_eq!(ok.status, CheckStatus::Pass, "errors={:?}", ok.errors);
+    assert_eq!(
+        ok.checked_count,
+        REQUIRED_BINARIES.len() + REQUIRED_LIBS.len() + REQUIRED_LIBEXEC_BINARIES.len()
+    );
+
+    fs::remove_file(dir.join("lib").join("libclang.so")).unwrap();
+    let fail = check_binaries(&dir);
+    assert_eq!(fail.status, CheckStatus::Fail);
+    assert_eq!(fail.exit_code, EXIT_BINARY_FAILURE);
+    assert!(
+        fail.errors.iter().any(|e| e.contains("libclang.so")),
+        "errors={:?}",
+        fail.errors
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(unix)]
 fn check_compile_link_passes_skips_and_reports_exit_15_on_broken_tools() {
     let dir = unique_test_dir("compile_link_unit");
     let bin_dir = dir.join("bin");
     for tool in ["rustc", "clang", "clang++", "lld"] {
         write_exec_script(&bin_dir.join(tool), MOCK_ELF_COMPILER_SCRIPT);
     }
+    write_exec_script(&bin_dir.join("bindgen"), MOCK_BINDGEN_SCRIPT);
+    write_exec_script(&bin_dir.join("cbindgen"), MOCK_CBINDGEN_SCRIPT);
 
     let skipped = check_compile_link(&dir, true);
     assert_eq!(skipped.status, CheckStatus::Skipped);
@@ -580,7 +662,7 @@ fn check_compile_link_passes_skips_and_reports_exit_15_on_broken_tools() {
         passed.errors
     );
     assert_eq!(passed.exit_code, EXIT_COMPILE_LINK_FAILURE);
-    assert_eq!(passed.checked_count, 18);
+    assert_eq!(passed.checked_count, 21);
     assert!(passed.errors.is_empty());
 
     // Broken lld fails with exit code 15 and remediation message.
@@ -617,6 +699,24 @@ fn check_compile_link_passes_skips_and_reports_exit_15_on_broken_tools() {
             .any(|e| e.contains("rustc") && e.contains("too small")),
         "errors={:?}",
         non_elf_fail.errors
+    );
+
+    // Broken bindgen failing to emit expected symbols fails with exit code 15.
+    write_exec_script(&bin_dir.join("rustc"), MOCK_ELF_COMPILER_SCRIPT);
+    write_exec_script(
+        &bin_dir.join("bindgen"),
+        "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--output\" ]; then out=\"$a\"; prev=\"\"; continue; fi\n  if [ \"$a\" = \"--output\" ]; then prev=\"--output\"; fi\ndone\n[ -n \"$out\" ] && printf '// empty\\n' > \"$out\"\nexit 0\n",
+    );
+    let bindgen_fail = check_compile_link(&dir, false);
+    assert_eq!(bindgen_fail.status, CheckStatus::Fail);
+    assert_eq!(bindgen_fail.exit_code, EXIT_COMPILE_LINK_FAILURE);
+    assert!(
+        bindgen_fail
+            .errors
+            .iter()
+            .any(|e| e.contains("bindgen (tc162)") && e.contains("missing expected symbol")),
+        "errors={:?}",
+        bindgen_fail.errors
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -719,9 +819,12 @@ exit 0
         ),
     );
 
+    write_exec_script(&bin_dir.join("bindgen"), MOCK_BINDGEN_SCRIPT);
+    write_exec_script(&bin_dir.join("cbindgen"), MOCK_CBINDGEN_SCRIPT);
+
     let serial = check_compile_link_with_workers(&dir, false, 1);
     assert_eq!(serial.status, CheckStatus::Fail);
-    assert_eq!(serial.checked_count, 18);
+    assert_eq!(serial.checked_count, 21);
     assert_eq!(serial.errors.len(), 6, "errors={:?}", serial.errors);
     assert!(serial.errors[0].contains("rustc no_std (tricore-tc18-unknown-none-eabi)"));
     assert!(serial.errors[1].contains("rustc std (rh850-g4mh-unknown-rustauto-eabi)"));
@@ -738,14 +841,14 @@ exit 0
     // Verify 0-worker fallback matches 1-worker output.
     let zero_workers = check_compile_link_with_workers(&dir, false, 0);
     assert_eq!(zero_workers.status, serial.status);
-    assert_eq!(zero_workers.checked_count, 18);
+    assert_eq!(zero_workers.checked_count, 21);
     assert_eq!(zero_workers.errors, serial.errors);
 
     // Verify multi-worker execution preserves exact deterministic error order.
     for _ in 0..8 {
         let parallel = check_compile_link_with_workers(&dir, false, 4);
         assert_eq!(parallel.status, serial.status);
-        assert_eq!(parallel.checked_count, 18);
+        assert_eq!(parallel.checked_count, 21);
         assert_eq!(parallel.errors, serial.errors);
     }
 
@@ -799,6 +902,8 @@ exit 0
     for tool in ["rustc", "clang", "clang++", "lld"] {
         write_exec_script(&bin_dir.join(tool), &barrier_script);
     }
+    write_exec_script(&bin_dir.join("bindgen"), MOCK_BINDGEN_SCRIPT);
+    write_exec_script(&bin_dir.join("cbindgen"), MOCK_CBINDGEN_SCRIPT);
 
     let report = check_compile_link_with_workers(&dir, false, 4);
     assert_eq!(
@@ -807,7 +912,7 @@ exit 0
         "errors={:?}",
         report.errors
     );
-    assert_eq!(report.checked_count, 18);
+    assert_eq!(report.checked_count, 21);
     assert!(report.errors.is_empty());
 
     let _ = fs::remove_dir_all(&dir);

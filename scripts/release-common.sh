@@ -26,6 +26,8 @@ TOOLCHAIN_BINARIES=(
   clang++
   clangd
   clang-tidy
+  bindgen
+  cbindgen
   lld
   llvm-profdata
   llvm-cov
@@ -377,12 +379,28 @@ patch_sha256_manifest() {
   mv -f "${tmp_manifest}" "${manifest_path}"
 }
 
+verify_toolchain_ffi_libs() {
+  local toolchain_dir="$1"
+  local context="${2:-}"
+  local libclang_so="${toolchain_dir}/lib/libclang.so"
+
+  if [[ ! -f "${libclang_so}" ]]; then
+    if [[ -n "${context}" ]]; then
+      echo "ERROR: ${context} missing target-aware shared library ${libclang_so}" >&2
+    else
+      echo "ERROR: missing required target-aware shared library ${libclang_so}." >&2
+    fi
+    return 1
+  fi
+}
+
 verify_toolchain_layout() {
   local toolchain_dir="$1"
   local sysroot_dir="${2:-}"
   local tgt
 
   verify_toolchain_binaries "${toolchain_dir}/bin" || return 1
+  verify_toolchain_ffi_libs "${toolchain_dir}" || return 1
   verify_toolchain_ide_assets "${toolchain_dir}" || return 1
   verify_share_assets "${toolchain_dir}" || return 1
 

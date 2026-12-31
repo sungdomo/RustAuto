@@ -82,6 +82,37 @@ class TestGenerateSbom(unittest.TestCase):
             self.assertEqual(pkgs["rust"]["versionInfo"], "1.101.0")
             self.assertEqual(pkgs["rust"]["licenseDeclared"], "Apache-2.0 OR MIT")
 
+            self.assertIn("libclang", pkgs)
+            self.assertEqual(pkgs["libclang"]["SPDXID"], "SPDXRef-Package-libclang")
+            self.assertEqual(pkgs["libclang"]["versionInfo"], "llvmorg-22.1.8")
+            self.assertEqual(
+                pkgs["libclang"]["licenseDeclared"], "Apache-2.0 WITH LLVM-exception"
+            )
+
+            self.assertIn("bindgen-cli", pkgs)
+            self.assertEqual(pkgs["bindgen-cli"]["SPDXID"], "SPDXRef-Package-bindgen-cli")
+            self.assertEqual(pkgs["bindgen-cli"]["versionInfo"], "0.72.1")
+            self.assertEqual(pkgs["bindgen-cli"]["licenseDeclared"], "BSD-3-Clause")
+
+            self.assertIn("cbindgen", pkgs)
+            self.assertEqual(pkgs["cbindgen"]["SPDXID"], "SPDXRef-Package-cbindgen")
+            self.assertEqual(pkgs["cbindgen"]["versionInfo"], "0.29.2")
+            self.assertEqual(pkgs["cbindgen"]["licenseDeclared"], "MPL-2.0")
+
+            for ffi_spdx_id in (
+                "SPDXRef-Package-libclang",
+                "SPDXRef-Package-bindgen-cli",
+                "SPDXRef-Package-cbindgen",
+            ):
+                self.assertIn(
+                    {
+                        "spdxElementId": "SPDXRef-Package-RustAuto",
+                        "relationshipType": "CONTAINS",
+                        "relatedSpdxElement": ffi_spdx_id,
+                    },
+                    doc["relationships"],
+                )
+
             cargo_data = tomllib.loads((ROOT_DIR / "Cargo.toml").read_text(encoding="utf-8"))
             for member in cargo_data["workspace"]["members"]:
                 crate_name = Path(member).name

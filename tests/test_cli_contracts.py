@@ -899,6 +899,8 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
         "cargo-clippy",
         "rustfmt",
         "cargo-fmt",
+        "bindgen",
+        "cbindgen",
         "rust-analyzer-proc-macro-srv",
         "rust-gdb",
     )
@@ -946,6 +948,7 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
             f"driver-{version}\n",
             encoding="utf-8",
         )
+        (archive_dir / "toolchain" / "lib" / "libclang.so").write_bytes(b"\x7fELFmock-libclang")
 
         metadata = (
             "Product: RustAuto Compiler Distribution\n"

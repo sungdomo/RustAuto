@@ -55,8 +55,9 @@ fn make_mock_toolchain(root: &Path, log_file: &Path) {
     for tool in ["clang", "clang++", "llvm-ar"] {
         write_executable(&root.join("bin").join(tool), &logger);
     }
-    // Create realistic sysroot include directories for bindgen tests
+    // Create realistic sysroot include directories and bundled libclang.so for bindgen tests
     fs::create_dir_all(root.join("lib/clang/22/include")).expect("clang resource include");
+    fs::write(root.join("lib/libclang.so"), b"mock-libclang").expect("mock libclang.so");
     fs::create_dir_all(root.join("lib/clang-runtimes/tricore/tc162/include"))
         .expect("tc162 include");
     fs::create_dir_all(root.join("lib/clang-runtimes/rh850/g4mh/include")).expect("g4mh include");
@@ -726,9 +727,73 @@ fn bindgen_builds_sysroot_args_and_fails_cleanly_when_missing() {
             .any(|a| a.ends_with("lib/clang-runtimes/tricore/tc162/include"))
     );
 
-    // Missing bindgen must fail with clear diagnostic
+    // Missing bindgen must fail with clear diagnostic (without suggesting online cargo install)
     let missing_err = bg.resolve_bindgen_bin_with_env(|_| None).unwrap_err();
-    assert!(missing_err.to_string().contains("bindgen CLI not found"));
+    let missing_msg = missing_err.to_string();
+    assert!(missing_msg.contains("bindgen CLI not found"));
+    assert!(
+        !missing_msg.contains("cargo install"),
+        "missing bindgen diagnostic must not suggest online cargo install: {missing_msg}"
+    );
+
+    // Bundled <prefix>/bin/bindgen takes precedence over PATH, while RUSTAUTO_BINDGEN overrides both
+    let bundled_bg = tc_root.join("bin/bindgen");
+    write_executable(&bundled_bg, "#!/bin/sh\nexit 0\n");
+    let path_dir = tmp.path().join("path-bin");
+    let path_bg = path_dir.join("bindgen");
+    write_executable(&path_bg, "#!/bin/sh\nexit 1\n");
+    let resolved_bundled = bg
+        .resolve_bindgen_bin_with_env(|k| match k {
+            "PATH" => Some(path_dir.display().to_string()),
+            _ => None,
+        })
+        .expect("bundled bindgen");
+    assert_eq!(resolved_bundled, bundled_bg);
+
+    let override_bg = tmp.path().join("override-bindgen");
+    write_executable(&override_bg, "#!/bin/sh\nexit 0\n");
+    let resolved_override = bg
+        .resolve_bindgen_bin_with_env(|k| match k {
+            "RUSTAUTO_BINDGEN" => Some(override_bg.display().to_string()),
+            "PATH" => Some(path_dir.display().to_string()),
+            _ => None,
+        })
+        .expect("RUSTAUTO_BINDGEN override");
+    assert_eq!(resolved_override, override_bg);
+
+    // Bundled lib/libclang.so is resolved by default; LIBCLANG_PATH overrides it; missing libclang.so fails closed
+    let resolved_libclang = bg
+        .resolve_libclang_path_with_env(|_| None)
+        .expect("bundled libclang");
+    assert_eq!(resolved_libclang, tc_root.join("lib"));
+
+    let custom_libclang_dir = tmp.path().join("custom-libclang");
+    fs::create_dir_all(&custom_libclang_dir).expect("custom libclang dir");
+    let resolved_custom_libclang = bg
+        .resolve_libclang_path_with_env(|k| match k {
+            "LIBCLANG_PATH" => Some(custom_libclang_dir.display().to_string()),
+            _ => None,
+        })
+        .expect("LIBCLANG_PATH override");
+    assert_eq!(resolved_custom_libclang, custom_libclang_dir);
+
+    let bad_libclang = bg
+        .resolve_libclang_path_with_env(|k| match k {
+            "LIBCLANG_PATH" => Some("/nonexistent/libclang".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+    assert!(bad_libclang.to_string().contains("LIBCLANG_PATH"));
+
+    fs::remove_file(tc_root.join("lib/libclang.so")).expect("remove mock libclang.so");
+    let missing_libclang = bg.resolve_libclang_path_with_env(|_| None).unwrap_err();
+    assert!(
+        missing_libclang
+            .to_string()
+            .contains("refusing to fall back silently to host system libclang.so"),
+        "unexpected missing libclang error: {missing_libclang}"
+    );
+    fs::write(tc_root.join("lib/libclang.so"), b"mock-libclang").expect("restore mock libclang.so");
 
     // Mock bindgen execution
     let mock_bg = tmp.path().join("bin/mock-bindgen");

@@ -19,6 +19,12 @@ import cli_util  # noqa: E402
 
 LLVM_BASELINE = "llvmorg-22.1.8"
 RUST_BASELINE = "1.101.0"
+LIBCLANG_VERSION = LLVM_BASELINE
+LIBCLANG_LICENSE = "Apache-2.0 WITH LLVM-exception"
+BINDGEN_CLI_VERSION = "0.72.1"
+BINDGEN_CLI_LICENSE = "BSD-3-Clause"
+CBINDGEN_VERSION = "0.29.2"
+CBINDGEN_LICENSE = "MPL-2.0"
 SPDX_VERSION = "SPDX-2.3"
 SPDX_DATA_LICENSE = "CC0-1.0"
 SPDX_LICENSE_LIST_VERSION = "3.24"
@@ -163,6 +169,9 @@ def build_sbom_document(
     root_spdx_id = "SPDXRef-Package-RustAuto"
     llvm_spdx_id = "SPDXRef-Package-LLVM"
     rust_spdx_id = "SPDXRef-Package-Rust"
+    libclang_spdx_id = "SPDXRef-Package-libclang"
+    bindgen_spdx_id = "SPDXRef-Package-bindgen-cli"
+    cbindgen_spdx_id = "SPDXRef-Package-cbindgen"
 
     packages: list[dict] = [
         {
@@ -202,6 +211,45 @@ def build_sbom_document(
             "copyrightText": "NOASSERTION",
             "supplier": "Organization: The Rust Project Developers",
         },
+        {
+            "SPDXID": libclang_spdx_id,
+            "name": "libclang",
+            "versionInfo": LIBCLANG_VERSION,
+            "downloadLocation": (
+                f"https://github.com/llvm/llvm-project/releases/tag/{LIBCLANG_VERSION}"
+            ),
+            "filesAnalyzed": False,
+            "licenseConcluded": LIBCLANG_LICENSE,
+            "licenseDeclared": LIBCLANG_LICENSE,
+            "copyrightText": "NOASSERTION",
+            "supplier": "Organization: LLVM Project",
+        },
+        {
+            "SPDXID": bindgen_spdx_id,
+            "name": "bindgen-cli",
+            "versionInfo": BINDGEN_CLI_VERSION,
+            "downloadLocation": (
+                f"https://crates.io/crates/bindgen-cli/{BINDGEN_CLI_VERSION}"
+            ),
+            "filesAnalyzed": False,
+            "licenseConcluded": BINDGEN_CLI_LICENSE,
+            "licenseDeclared": BINDGEN_CLI_LICENSE,
+            "copyrightText": "NOASSERTION",
+            "supplier": "Organization: rust-bindgen Contributors",
+        },
+        {
+            "SPDXID": cbindgen_spdx_id,
+            "name": "cbindgen",
+            "versionInfo": CBINDGEN_VERSION,
+            "downloadLocation": (
+                f"https://crates.io/crates/cbindgen/{CBINDGEN_VERSION}"
+            ),
+            "filesAnalyzed": False,
+            "licenseConcluded": CBINDGEN_LICENSE,
+            "licenseDeclared": CBINDGEN_LICENSE,
+            "copyrightText": "NOASSERTION",
+            "supplier": "Organization: Mozilla",
+        },
     ]
 
     relationships: list[dict[str, str]] = [
@@ -219,6 +267,21 @@ def build_sbom_document(
             "spdxElementId": root_spdx_id,
             "relationshipType": "DEPENDS_ON",
             "relatedSpdxElement": rust_spdx_id,
+        },
+        {
+            "spdxElementId": root_spdx_id,
+            "relationshipType": "CONTAINS",
+            "relatedSpdxElement": libclang_spdx_id,
+        },
+        {
+            "spdxElementId": root_spdx_id,
+            "relationshipType": "CONTAINS",
+            "relatedSpdxElement": bindgen_spdx_id,
+        },
+        {
+            "spdxElementId": root_spdx_id,
+            "relationshipType": "CONTAINS",
+            "relatedSpdxElement": cbindgen_spdx_id,
         },
     ]
 

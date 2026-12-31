@@ -319,10 +319,12 @@ function(rustauto_add_rust_staticlib TARGET_NAME)
       CACHE_VAR RUSTAUTO_CBINDGEN
       EXECUTABLE cbindgen
       DOC "cbindgen header generator"
+      CHECK_DIRECT_PATHS
       ALLOW_PATH_FALLBACK
-      INVALID_CACHE_HINT "Install cbindgen ('cargo install cbindgen') or set -DRUSTAUTO_CBINDGEN=/path/to/cbindgen."
-      INVALID_ENV_HINT "Install cbindgen or set -DRUSTAUTO_CBINDGEN=/path/to/cbindgen."
-      NOT_FOUND_MESSAGE "cbindgen not found, but HEADER generation was requested in rustauto_add_rust_staticlib(). Install cbindgen ('cargo install cbindgen') or set -DRUSTAUTO_CBINDGEN=/path/to/cbindgen (or export RUSTAUTO_CBINDGEN)."
+      INVALID_CACHE_HINT "Re-install a complete RustAuto toolchain containing bin/cbindgen or set -DRUSTAUTO_CBINDGEN=/path/to/cbindgen."
+      INVALID_ENV_HINT "Re-install a complete RustAuto toolchain containing bin/cbindgen or set -DRUSTAUTO_CBINDGEN=/path/to/cbindgen."
+      INVALID_ENV_DIR_HINT "Point RUSTAUTO_CBINDGEN to the cbindgen binary or a directory containing cbindgen."
+      NOT_FOUND_MESSAGE "cbindgen not found in RUSTAUTO_TOOLCHAIN_DIR/bin or PATH, but HEADER generation was requested in rustauto_add_rust_staticlib(). Re-install a complete RustAuto toolchain bundle containing bin/cbindgen or set -DRUSTAUTO_CBINDGEN=/path/to/cbindgen (or export RUSTAUTO_CBINDGEN)."
     )
 
     if(IS_ABSOLUTE "${RARS_HEADER}")
