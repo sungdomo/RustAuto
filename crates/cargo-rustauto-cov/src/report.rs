@@ -57,40 +57,10 @@ pub fn validate_profraw_v10_header(bytes: &[u8]) -> Result<ProfRawHeaderInfo, St
 /// Reassemble streamed `.profraw` chunks (either explicit chunk file list or a directory
 /// of lexically ordered chunk files) into a single validated `.profraw` file.
 pub fn reassemble_chunks(inputs: &[PathBuf], out_profraw: &Path) -> Result<usize, String> {
-    let mut files = Vec::new();
-    for p in inputs {
-        if p.is_dir() {
-            let mut dir_entries: Vec<PathBuf> = fs::read_dir(p)
-                .map_err(|e| format!("failed to read chunk dir {}: {e}", p.display()))?
-                .filter_map(|e| e.ok().map(|de| de.path()))
-                .filter(|path| path.is_file())
-                .collect();
-            dir_entries.sort();
-            files.extend(dir_entries);
-        } else {
-            files.push(p.clone());
-        }
-    }
-    if files.is_empty() {
-        return Err("no chunk files found to reassemble".to_string());
-    }
-
-    let mut combined = Vec::new();
-    for f in &files {
-        let chunk =
-            fs::read(f).map_err(|e| format!("failed to read chunk {}: {e}", f.display()))?;
-        combined.extend_from_slice(&chunk);
-    }
-
-    validate_profraw_v10_header(&combined)?;
-    if let Some(parent) = out_profraw.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-    }
-    fs::write(out_profraw, &combined)
-        .map_err(|e| format!("failed to write {}: {e}", out_profraw.display()))?;
+    let combined =
+        rustauto_capture::reassemble_chunks_with_validator(inputs, Some(out_profraw), |bytes| {
+            validate_profraw_v10_header(bytes).map(|_| ())
+        })?;
     Ok(combined.len())
 }
 

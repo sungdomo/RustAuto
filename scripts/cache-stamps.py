@@ -95,6 +95,7 @@ SAFETY_TOOL_CRATES = (
     "rustauto-prof",
     "rustauto-elf",
     "rustauto-bmhd",
+    "rustauto-capture",
 )
 
 

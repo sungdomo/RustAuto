@@ -14,6 +14,7 @@ name = "cargo-rustauto-cov"
 path = "src/main.rs"
 
 [dependencies]
+rustauto-capture = { path = "../rustauto-capture" }
 rustauto-elf = { path = "../rustauto-elf" }
 rustauto-targets = { path = "../rustauto-targets" }
 

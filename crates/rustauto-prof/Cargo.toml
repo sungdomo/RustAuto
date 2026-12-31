@@ -3,9 +3,10 @@ name = "rustauto-prof"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zero-dependency offline execution-time profiler, WCET analyzer, Chrome Trace exporter, and flamegraph generator for RustAuto"
+description = "Zero-dependency live target capture and offline execution-time profiler, WCET analyzer, Chrome Trace exporter, and flamegraph generator for RustAuto"
 
 [dependencies]
+rustauto-capture = { path = "../rustauto-capture" }
 rustauto-elf = { path = "../rustauto-elf" }
 rustauto-targets = { path = "../rustauto-targets" }
 

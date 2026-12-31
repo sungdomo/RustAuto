@@ -1,3 +1,11 @@
+pub use rustauto_capture::{
+    DEFAULT_HALT_SYMBOL, DEFAULT_HIL_MAILBOX_ADDR, ENV_RUSTAUTO_GDB_TARGET, QemuLengthStrategy,
+    RH850_U2B24E_MAILBOX_ADDR, RH850_U2B24E_PROFILE, RunnerKind, TARGET_PROFILES,
+    TC3XX_DSPR0_RANGE, TC3XX_PROFILE, TC3XX_PSPR0_RANGE, TC4D9_DSPR0_RANGE, TC4D9_PSPR0_RANGE,
+    TC4D9XP_PROFILE, TargetProfile, U2B24E_CLUSTER_RAM_RANGE, U2B24E_LOCAL_RAM_RANGE,
+    WINIDEA_MAILBOX_MAGIC, WINIDEA_MAILBOX_SIZE, WinIdeaConfig, lookup_target_profile,
+    parse_gdb_tcp_target, parse_u32_hex_or_dec, resolve_target_profile,
+};
 use rustauto_targets::Architecture;
 use rustauto_targets::cli::{ArgParser, ArgToken};
 use rustauto_targets::json::{JsonValue, parse_json};
@@ -8,151 +16,11 @@ use std::process::Command;
 
 pub const DEFAULT_TARGET: &str = "tricore-tc162-unknown-none-eabi";
 pub const DEFAULT_MIN_MCDC: f64 = 100.0;
-pub const DEFAULT_HALT_SYMBOL: &str = "_halt";
 pub const DEFAULT_BUF_SYMBOL: &str = "g_prof_buf";
 pub const MIN_PROFRAW_BYTES: usize = 128;
-pub const DEFAULT_MAX_PROFRAW_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_PROFRAW_BYTES_CEILING: usize = 64 * 1024 * 1024;
-pub const DEFAULT_HIL_MAILBOX_ADDR: u32 = 0x7003_0000;
-pub const RH850_U2B24E_MAILBOX_ADDR: u32 = 0xFDE0_0000;
+pub const DEFAULT_MAX_PROFRAW_BYTES: usize = rustauto_capture::DEFAULT_MAX_CAPTURE_BYTES;
+pub const MAX_PROFRAW_BYTES_CEILING: usize = rustauto_capture::MAX_CAPTURE_BYTES_CEILING;
 pub const ENV_RUSTAUTO_COV_MODE: &str = "RUSTAUTO_COV_MODE";
-pub const ENV_RUSTAUTO_GDB_TARGET: &str = "RUSTAUTO_GDB_TARGET";
-
-/// Canonical TC4D9XP RAM windows `[lo, hi)` matching `scripts/elf32_util.py`.
-pub const TC4D9_PSPR0_RANGE: (u32, u32) = (0x7010_0000, 0x7011_0000);
-pub const TC4D9_DSPR0_RANGE: (u32, u32) = (0x7001_0000, 0x7003_8000);
-
-/// Canonical AURIX TC3xx CPU0 RAM windows `[lo, hi)` matching `bsp/tricore-tc3xx/memory.x`.
-pub const TC3XX_PSPR0_RANGE: (u32, u32) = (0x7010_0000, 0x7011_0000);
-pub const TC3XX_DSPR0_RANGE: (u32, u32) = (0x7000_0000, 0x7003_C000);
-
-/// Canonical Renesas RH850/U2B24E RAM windows `[lo, hi)` matching `scripts/elf32_util.py`
-/// and `scripts/hil-u2b24e.py`.
-pub const U2B24E_LOCAL_RAM_RANGE: (u32, u32) = (0xFDE0_0000, 0xFDE1_0000);
-pub const U2B24E_CLUSTER_RAM_RANGE: (u32, u32) = (0xFE00_0000, 0xFE06_0000);
-
-pub(super) const WINIDEA_MAILBOX_SIZE: u32 = 16;
-pub(super) const WINIDEA_MAILBOX_MAGIC: u32 = 0xC0DE_0010;
-
-/// How QEMU GDB-RSP retrieves the dumped `.profraw` byte length after hitting `_halt`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QemuLengthStrategy {
-    /// Read TriCore `$d2` from the GDB-RSP `g` register packet.
-    TriCoreRegD2,
-    /// Read a 32-bit little-endian byte length from a named ELF symbol (e.g. `g_prof_len`)
-    /// or fall back to the target's HIL mailbox header `[magic, size, reserved, ok]`.
-    SymbolOrMailbox { len_symbol: &'static str },
-}
-
-/// Built-in target extraction profile describing RAM windows, HIL registers/mailbox,
-/// and QEMU GDB-RSP settings for a supported microcontroller family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TargetProfile {
-    pub name: &'static str,
-    pub arch: Architecture,
-    pub expected_elf_machine: u16,
-    pub ram_windows: &'static [(u32, u32)],
-    pub default_mailbox_addr: u32,
-    pub winidea_startup_regs: &'static [(&'static str, u32)],
-    pub default_qemu_bin: &'static str,
-    pub default_qemu_machine: &'static str,
-    pub default_qemu_cpu: &'static str,
-    pub upstream_qemu_supported: bool,
-    pub qemu_breakpoint_kind: u8,
-    pub qemu_length_strategy: QemuLengthStrategy,
-}
-
-pub(super) const TC4D9XP_RAM_WINDOWS: &[(u32, u32)] = &[TC4D9_PSPR0_RANGE, TC4D9_DSPR0_RANGE];
-pub(super) const TC3XX_RAM_WINDOWS: &[(u32, u32)] = &[TC3XX_PSPR0_RANGE, TC3XX_DSPR0_RANGE];
-pub(super) const U2B24E_RAM_WINDOWS: &[(u32, u32)] =
-    &[U2B24E_LOCAL_RAM_RANGE, U2B24E_CLUSTER_RAM_RANGE];
-pub(super) const TRICORE_STARTUP_REGS: &[(&str, u32)] = &[("PSW", 0x0000_0B80)];
-pub(super) const RH850_STARTUP_REGS: &[(&str, u32)] = &[];
-
-pub const TC4D9XP_PROFILE: TargetProfile = TargetProfile {
-    name: "tc4d9xp",
-    arch: Architecture::TriCore,
-    expected_elf_machine: rustauto_elf::EM_TRICORE,
-    ram_windows: TC4D9XP_RAM_WINDOWS,
-    default_mailbox_addr: DEFAULT_HIL_MAILBOX_ADDR,
-    winidea_startup_regs: TRICORE_STARTUP_REGS,
-    default_qemu_bin: "qemu-system-tricore",
-    default_qemu_machine: "tricore_testboard",
-    default_qemu_cpu: "tc49x",
-    upstream_qemu_supported: true,
-    qemu_breakpoint_kind: 2,
-    qemu_length_strategy: QemuLengthStrategy::TriCoreRegD2,
-};
-
-pub const TC3XX_PROFILE: TargetProfile = TargetProfile {
-    name: "tc3xx",
-    arch: Architecture::TriCore,
-    expected_elf_machine: rustauto_elf::EM_TRICORE,
-    ram_windows: TC3XX_RAM_WINDOWS,
-    default_mailbox_addr: DEFAULT_HIL_MAILBOX_ADDR,
-    winidea_startup_regs: TRICORE_STARTUP_REGS,
-    default_qemu_bin: "qemu-system-tricore",
-    default_qemu_machine: "tricore_testboard",
-    default_qemu_cpu: "tc37x",
-    upstream_qemu_supported: true,
-    qemu_breakpoint_kind: 2,
-    qemu_length_strategy: QemuLengthStrategy::TriCoreRegD2,
-};
-
-pub const RH850_U2B24E_PROFILE: TargetProfile = TargetProfile {
-    name: "rh850-u2b24e",
-    arch: Architecture::Rh850,
-    expected_elf_machine: rustauto_elf::EM_V800,
-    ram_windows: U2B24E_RAM_WINDOWS,
-    default_mailbox_addr: RH850_U2B24E_MAILBOX_ADDR,
-    winidea_startup_regs: RH850_STARTUP_REGS,
-    default_qemu_bin: "qemu-system-rh850",
-    default_qemu_machine: "rh850-u2b24e",
-    default_qemu_cpu: "rh850g4mh",
-    upstream_qemu_supported: false,
-    qemu_breakpoint_kind: 2,
-    qemu_length_strategy: QemuLengthStrategy::SymbolOrMailbox {
-        len_symbol: "g_prof_len",
-    },
-};
-
-pub const TARGET_PROFILES: &[&TargetProfile] =
-    &[&TC4D9XP_PROFILE, &TC3XX_PROFILE, &RH850_U2B24E_PROFILE];
-
-/// Look up a built-in [`TargetProfile`] by profile name or canonical alias.
-pub fn lookup_target_profile(name: &str) -> Result<&'static TargetProfile, String> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "tc4d9xp" | "tc4d9" | "tc4xx" | "tc49x" => Ok(&TC4D9XP_PROFILE),
-        "tc3xx" | "tc37x" | "tc39x" => Ok(&TC3XX_PROFILE),
-        "rh850-u2b24e" | "u2b24e" | "rh850" => Ok(&RH850_U2B24E_PROFILE),
-        other => Err(format!(
-            "unknown target profile '{other}' (expected one of: tc4d9xp, tc3xx, rh850-u2b24e)"
-        )),
-    }
-}
-
-/// Resolve the active [`TargetProfile`] from an optional explicit `--target-profile`
-/// override or automatically from the `--target` triple.
-pub fn resolve_target_profile(
-    target: &str,
-    explicit_profile: Option<&str>,
-) -> Result<&'static TargetProfile, String> {
-    if let Some(profile_name) = explicit_profile {
-        return lookup_target_profile(profile_name);
-    }
-    let lowered = target.trim().to_ascii_lowercase();
-    if lowered.starts_with("tricore-tc18") {
-        Ok(&TC4D9XP_PROFILE)
-    } else if lowered.starts_with("tricore-tc162") || lowered.starts_with("tricore") {
-        Ok(&TC3XX_PROFILE)
-    } else if lowered.starts_with("rh850") {
-        Ok(&RH850_U2B24E_PROFILE)
-    } else {
-        Err(format!(
-            "cannot infer target extraction profile for target '{target}' (specify --target-profile tc4d9xp|tc3xx|rh850-u2b24e)"
-        ))
-    }
-}
 
 /// LLVM Raw Profile v10 32-bit magic (`0xff 'l' 'p' 'r' 'o' 'f' 'R' 0x81`).
 pub const PROF_RAW_MAGIC_32: u64 = ((255u64) << 56)
@@ -165,52 +33,6 @@ pub const PROF_RAW_MAGIC_32: u64 = ((255u64) << 56)
     | 129u64;
 
 pub const PROF_RAW_VERSION: u64 = 10;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunnerKind {
-    Qemu,
-    Gdb,
-    WinIdea,
-    None,
-}
-
-impl RunnerKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Qemu => "qemu",
-            Self::Gdb => "gdb",
-            Self::WinIdea => "winidea",
-            Self::None => "none",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct WinIdeaConfig {
-    pub workspace: String,
-    pub winidea_bin: String,
-    pub host: String,
-    pub port: u16,
-    pub mailbox_addr: u32,
-    pub timeout_ms: u32,
-    pub launch: bool,
-    pub reboot_flash: bool,
-}
-
-impl Default for WinIdeaConfig {
-    fn default() -> Self {
-        Self {
-            workspace: String::from("~/Documents/RustAuto.xjrf"),
-            winidea_bin: String::from("/snap/bin/winidea"),
-            host: String::from("127.0.0.1"),
-            port: 5315,
-            mailbox_addr: DEFAULT_HIL_MAILBOX_ADDR,
-            timeout_ms: 5000,
-            launch: true,
-            reboot_flash: false,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThresholdConfig {
@@ -478,107 +300,6 @@ pub fn format_unsupported_qemu_diagnostic(target: &str, profile: &TargetProfile)
     )
 }
 
-pub(super) fn parse_gdb_port(port_str: &str) -> Result<u16, String> {
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
-            "invalid port '{port_str}' in GDB target (expected 1..=65535)"
-        ));
-    }
-    let port = port_str
-        .parse::<u16>()
-        .map_err(|_| format!("invalid port '{port_str}' in GDB target (expected 1..=65535)"))?;
-    if port == 0 {
-        return Err("invalid port '0' in GDB target (expected 1..=65535)".to_string());
-    }
-    Ok(port)
-}
-
-pub(super) fn is_valid_ipv6_addr(addr: &str) -> bool {
-    if addr.is_empty() || !addr.contains(':') {
-        return false;
-    }
-    let (host, zone) = match addr.split_once('%') {
-        Some((h, z)) => (h, Some(z)),
-        None => (addr, None),
-    };
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-    {
-        return false;
-    }
-    if let Some(z) = zone
-        && (z.is_empty()
-            || !z
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
-    {
-        return false;
-    }
-    true
-}
-
-/// Validate a remote TCP GDB server address (`<host>:<port>`, `:<port>`, or
-/// `[<ipv6>]:<port>`) and return a normalized address suitable for TCP connection.
-pub fn parse_gdb_tcp_target(target: &str) -> Result<String, String> {
-    if target.is_empty() {
-        return Err("GDB target must not be empty (expected <host>:<port>)".to_string());
-    }
-    if target.starts_with('|') {
-        return Err("GDB pipe targets starting with '|' are not supported over TCP".to_string());
-    }
-    if target
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || !c.is_ascii())
-    {
-        return Err(
-            "GDB target must not contain whitespace, newlines, or control characters".to_string(),
-        );
-    }
-
-    if let Some(rest) = target.strip_prefix('[') {
-        let Some((addr, port_str)) = rest.split_once("]:") else {
-            return Err(format!(
-                "invalid IPv6 GDB target '{target}' (expected [ipv6]:<port>)"
-            ));
-        };
-        if !is_valid_ipv6_addr(addr) {
-            return Err(format!(
-                "invalid IPv6 address in GDB target '{target}' (expected [ipv6]:<port>)"
-            ));
-        }
-        let port = parse_gdb_port(port_str)?;
-        return Ok(format!("[{addr}]:{port}"));
-    }
-
-    if let Some((host, port_str)) = target.split_once(':') {
-        if port_str.contains(':') {
-            return Err(format!(
-                "invalid GDB target '{target}' (use [ipv6]:<port> for IPv6 addresses)"
-            ));
-        }
-        let port = parse_gdb_port(port_str)?;
-        if host.is_empty() {
-            return Ok(format!("127.0.0.1:{port}"));
-        }
-        if host.starts_with('-')
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        {
-            return Err(format!(
-                "invalid host '{host}' in GDB target '{target}' (expected <host>:<port> or [ipv6]:<port>)"
-            ));
-        }
-        return Ok(format!("{host}:{port}"));
-    }
-
-    Err(format!(
-        "invalid GDB target '{target}' (expected <host>:<port> or [ipv6]:<port>)"
-    ))
-}
-
 /// Validate runner readiness before invoking Cargo compilation.
 ///
 /// Fails fast when:
@@ -697,15 +418,6 @@ pub(super) fn parse_max_profraw_bytes(s: &str) -> Result<usize, String> {
         )
     })?;
     validate_max_profraw_bytes(bytes)
-}
-
-pub(super) fn parse_u32_hex_or_dec(s: &str) -> Result<u32, String> {
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).map_err(|e| format!("invalid hex value '{s}': {e}"))
-    } else {
-        s.parse::<u32>()
-            .map_err(|e| format!("invalid integer value '{s}': {e}"))
-    }
 }
 
 pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {

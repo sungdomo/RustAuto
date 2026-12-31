@@ -882,28 +882,30 @@ rustauto-size rh850_app.elf \
 
 ## 11. `rustauto-prof`
 
-Zero-dependency offline execution-time profiler, WCET analyzer, Chrome Trace Event JSON exporter, and folded flamegraph generator for TriCore and RH850 binary span traces (`RAPR` v1) captured with `rustauto-profile::timing::SpanRingBuffer`. Resolves function addresses offline against ELF32 symbol tables via `rustauto-elf` and supports deterministic CI budget gating via `--budget`.
+Zero-dependency live target-capture and offline execution-time profiler, WCET analyzer, Chrome Trace Event JSON exporter, and folded flamegraph generator for TriCore and RH850 binary span traces (`RAPR` v1) captured with `rustauto-profile::timing::SpanRingBuffer`. Captures live traces from QEMU, remote GDB-RSP servers (TRACE32, J-Link, OpenOCD, Renesas E2), and TASKING winIDEA (`iC7mini`) via the shared `rustauto-capture` crate, reassembles streamed chunk files via `--reassemble-chunks`, resolves function addresses against ELF32 symbol tables via `rustauto-elf`, and supports deterministic CI budget gating via `--budget`.
 
 ### Usage
 
 ```bash
-rustauto-prof [report|check] <TRACE> [OPTIONS]
+rustauto-prof [report|check|capture] [TRACE] [OPTIONS]
 ```
 
 ### Subcommands
 
 | Subcommand | Description |
 | :--- | :--- |
-| `report <TRACE>` | Analyze a `RAPR` v1 binary trace and emit WCET tables/JSON, Chrome Trace JSON, and/or folded flamegraph stacks (default subcommand) |
-| `check <TRACE>` | Evaluate a `RAPR` v1 binary trace against `--budget <FILE>` and exit with code `1` on any threshold violation |
+| `report <TRACE>` | Analyze a `RAPR` v1 binary trace (or `--reassemble-chunks` input) and emit WCET tables/JSON, Chrome Trace JSON, and/or folded flamegraph stacks (default subcommand) |
+| `check <TRACE>` | Evaluate a `RAPR` v1 binary trace (or `--reassemble-chunks` input) against `--budget <FILE>` and exit with code `1` on any threshold violation |
+| `capture --elf <PATH>` | Capture a live `RAPR` v1 trace from QEMU, a remote GDB-RSP server, or winIDEA, optionally save it to `--out <PATH>`, and chain directly into report exports and/or `--budget` gating |
 
-### Flags
+### Input & Analysis Flags
 
 | Flag | Description |
 | :--- | :--- |
-| `<TRACE>` | Input binary `RAPR` v1 trace dump file (required unless `--trace` is supplied) |
+| `<TRACE>` | Input binary `RAPR` v1 trace dump file (required for `report`/`check` unless `--trace` or `--reassemble-chunks` is supplied) |
 | `--trace <PATH>` | Input binary `RAPR` v1 trace dump file (alternative to positional `<TRACE>`) |
-| `--elf <PATH>` | ELF32 binary for offline function symbol resolution via `rustauto-elf` |
+| `--reassemble-chunks <PATH>` | Combine streamed `RAPR` v1 chunk files or a chunk directory in lexical order into a validated `RAPR` v1 trace before reporting or checking budgets (repeatable) |
+| `--elf <PATH>` | ELF32 binary for offline function symbol resolution via `rustauto-elf` (required for `capture`) |
 | `--format <FMT>` | Stdout format: `table` (default), `json`, `chrome-trace`, or `folded` |
 | `--json` | Shorthand for `--format json` |
 | `--chrome-trace <PATH>` | Write Chrome Trace Event JSON (Perfetto / `chrome://tracing`) to `<PATH>` |
@@ -913,6 +915,35 @@ rustauto-prof [report|check] <TRACE> [OPTIONS]
 | `--sort <KEY>` | Sort functions by `max` (default), `mean`, `p99`, `total`, `calls`, or `name` |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
+
+### Live Capture Flags (`capture` Subcommand)
+
+| Flag | Description |
+| :--- | :--- |
+| `--runner <BACKEND>` | Target execution backend: `qemu` (default), `gdb` (remote GDB-RSP TCP server), or `winidea` (`isystem.connect` HIL bridge) |
+| `--out <PATH>` | Write the captured (or `--reassemble-chunks` reassembled) validated `RAPR` v1 trace to `<PATH>` |
+| `--target-profile <PROFILE>` | Target extraction profile: `tc4d9xp`, `tc3xx`, or `rh850-u2b24e` (default: inferred from ELF `e_machine`) |
+| `--halt-symbol <SYM>` | Halt breakpoint symbol where the trace buffer is ready to read (default: `_halt`) |
+| `--buf-symbol <SYM>` | Trace buffer symbol in target RAM written by `SpanRingBuffer::write_buffer` (default: `g_trace_buf`) |
+| `--len-symbol <SYM>` | Optional 32-bit little-endian length symbol fallback if a `RAPR` v1 header is absent |
+| `--max-capture-bytes <BYTES>` | Maximum allowed capture size in bytes (default: `16777216`, range: `32..=67108864`) |
+| `--qemu-bin <PATH>` | QEMU executable path for `--runner qemu` (default: profile-selected) |
+| `--qemu-machine <MACHINE>` | QEMU `-M` machine model (default: profile-selected) |
+| `--qemu-cpu <CPU>` | QEMU `-cpu` model (default: profile-selected) |
+| `--gdb-target <HOST:PORT>` | Remote GDB-RSP TCP server address for `--runner gdb` (fallback: `RUSTAUTO_GDB_TARGET`) |
+| `--gdb-no-load` | Skip writing ELF `PT_LOAD` segments over GDB-RSP (for pre-flashed targets) |
+| `--workspace <PATH>` | winIDEA `.xjrf` workspace path for `--runner winidea` |
+| `--winidea <PATH>` | winIDEA executable path for `--runner winidea` |
+| `--host <IP>` | winIDEA host IP (default: `127.0.0.1`) |
+| `--port <PORT>` | winIDEA port (default: `5315`) |
+| `--mailbox-addr <HEX>` | HIL mailbox address (default: profile-selected, e.g. `0x70030000` on TriCore or `0xFDE00000` on RH850) |
+| `--timeout-ms <MS>` | GDB-RSP / winIDEA execution timeout in milliseconds (default: `5000`) |
+| `--no-launch` | Do not auto-launch winIDEA if not already listening |
+| `--reboot-flash` | Reset and run target after winIDEA capture completes |
+
+### Target Symbol Conventions & `RAPR` v1 Self-Describing Length
+
+Target firmware serializes its `SpanRingBuffer` into a RAM buffer (typically `#[unsafe(no_mangle)] static mut g_trace_buf: [u8; N]`) via `SpanRingBuffer::write_buffer(&mut g_trace_buf)` before reaching `--halt-symbol` (default `_halt`). Upon halting, `rustauto-prof capture` validates target RAM windows and capture bounds, reads the 32-byte `RAPR` v1 header at `--buf-symbol`, and computes the exact capture length as `32 + record_count * record_size` (`record_size == 40`). If the buffer does not start with the `RAPR` magic prefix, capture falls back to `--len-symbol`, the target HIL mailbox (`HIL_MAILBOX` / `--mailbox-addr`), or TriCore register `$d2`.
 
 ### Budget JSON Format (`--budget <FILE>`)
 
@@ -933,20 +964,52 @@ Accepts either a flat map of function names to maximum allowed WCET cycles (`{"c
 
 | Code | Meaning |
 | :---: | :--- |
-| `0` | Analysis and optional `--budget` check passed (or `--help` / `--version` displayed) |
-| `1` | Trace/ELF/budget parse error, I/O error, or `--budget` threshold violation |
+| `0` | Capture, analysis, and optional `--budget` check passed (or `--help` / `--version` displayed) |
+| `1` | Capture/trace/ELF/budget parse error, RAM-window/bounds rejection, I/O error, or `--budget` threshold violation |
 | `2` | Invalid command-line arguments |
 
-### Offline Examples
+### Examples
 
 ```bash
-# Print per-function WCET summary and export Perfetto timeline + folded flamegraph in one command
+# One-command QEMU live timing capture + trace archive + CI WCET budget gate
+rustauto-prof capture \
+  --elf target/tricore-tc162-unknown-none-eabi/release/ecu_app \
+  --runner qemu \
+  --out target/trace.rapr \
+  --budget wcet-budget.json \
+  --json
+
+# Hardware-in-the-loop capture over remote GDB-RSP (TRACE32 / J-Link / OpenOCD / E2)
+rustauto-prof capture \
+  --elf target/rh850-g4mh-unknown-none-eabi/release/ecu_app \
+  --runner gdb \
+  --gdb-target 127.0.0.1:3333 \
+  --target-profile rh850-u2b24e \
+  --out target/hil.rapr \
+  --chrome-trace target/timeline.json \
+  --folded target/stacks.folded
+
+# Hardware-in-the-loop capture via TASKING winIDEA (iC7mini)
+rustauto-prof capture \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
+  --runner winidea \
+  --target-profile tc4d9xp \
+  --out target/tc4d9.rapr
+
+# Reassemble streamed SpanRingBuffer::stream_chunks files and check WCET budgets
+rustauto-prof check \
+  --reassemble-chunks target/trace_chunks/ \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
+  --budget wcet-budget.json \
+  --out target/reassembled.rapr
+
+# Offline report: print per-function WCET summary and export Perfetto timeline + folded flamegraph
 rustauto-prof report capture.rapr \
   --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
   --chrome-trace target/timeline.json \
   --folded target/stacks.folded
 
-# Gate CI on per-function WCET budgets with deterministic JSON output
+# Offline CI gate on per-function WCET budgets with deterministic JSON output
 rustauto-prof check capture.rapr \
   --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
   --budget wcet-budget.json \

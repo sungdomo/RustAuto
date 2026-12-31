@@ -58,13 +58,14 @@ While assembly emission (`.s`) is supported for instruction-selection inspection
   - RH850 ELF-EABI (3): `rh850/g3m`, `rh850/g4mh`, `rh850/g4mh-fxu`
   - RH850 CC-RH (3): `rh850/g3m-ccrh`, `rh850/g4mh-ccrh`, `rh850/g4mh-fxu-ccrh`
 
-### Offline Host Workspace & Target Crates (`Cargo.toml`, 17 directories under `crates/`)
+### Offline Host Workspace & Target Crates (`Cargo.toml`, 18 directories under `crates/`)
 
-RustAuto maintains **13 offline host workspace crates** (zero external crate dependencies) and **4 excluded target-only `#![no_std]` crates**:
+RustAuto maintains **14 offline host workspace crates** (zero external crate dependencies) and **4 excluded target-only `#![no_std]` crates**:
 
-- **Host Workspace Members (13)**:
+- **Host Workspace Members (14)**:
   - `rustauto-targets`: Validates target spec invariants (`little`-endian, 32-bit pointers, `panic=abort` for `no_std`, `static` relocations, 32-bit atomics) and safety wrapper flags.
   - `rustauto-elf`: Builds, parses, and validates ELF32 headers, `PT_LOAD` program headers, GNU linker-script `MEMORY` regions, and per-region VMA/LMA utilization for `EM_TRICORE` (`44`) and `EM_V800` (`36`).
+  - `rustauto-capture`: Zero-dependency shared target-capture library providing TriCore/RH850 target profiles, QEMU GDB-RSP, remote GDB-RSP, winIDEA `isystem.connect` HIL capture, `RAPR` v1 self-describing header sizing, and lexical chunk reassembly.
   - `rustauto-abi-harness`: Executable oracle for **TriCore EABI** and **Renesas CC-RH ABI** argument/return assignment and C/Rust FFI test generation.
   - `rustauto-qemu-runner`: Executes generated TriCore ELF32 images in `qemu-system-tricore` (`tricore_testboard`, `-cpu tc37x`) and inspects live CPU/instruction traces.
   - `rustauto-stack-analyzer`: Static worst-case stack-usage, TriCore CSA frame depth, ISR preemption-priority nesting, and call-graph analyzer (`.stack_sizes` + disassembly fallback).

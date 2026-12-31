@@ -269,3 +269,463 @@ fn cli_overlapping_ranges_and_matching_format_flags_preserve_parity() {
         "outer_fn 120\nouter_fn;overlap_tail 120\n"
     );
 }
+
+fn build_capture_ram_elf(dir: &std::path::Path) -> (std::path::PathBuf, u32, u32) {
+    use rustauto_elf::test_support::{ProgramHeaderSpec, SymbolSpec};
+    let halt_addr: u32 = 0x7010_0020;
+    let buf_addr: u32 = 0x7002_0000;
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x7010_0000);
+    let text = b.add_text(0x7010_0000, SHF_EXECINSTR, &[0u8; 0x300]);
+    b.add_phdr(ProgramHeaderSpec::load_bytes(0x7010_0000, &[0u8; 0x300]))
+        .add_func_symbol("_halt", halt_addr, 4, text)
+        .add_func_symbol("control_loop", 0x7010_0100, 0x80, text)
+        .add_func_symbol("pid_step", 0x7010_0200, 0x40, text)
+        .add_symbol(SymbolSpec::typed("g_trace_buf", buf_addr, 4096, 0x11, text));
+    let elf_path = dir.join("capture_ram.elf");
+    fs::write(&elf_path, b.build()).unwrap();
+    (elf_path, halt_addr, buf_addr)
+}
+
+fn make_capture_trace_bytes() -> Vec<u8> {
+    let ring: SpanRingBuffer<16> = SpanRingBuffer::new(TraceArch::TriCore, 300_000_000);
+    let clk = TestClock::new();
+    clk.advance(500, 0);
+    for iter in 0..2u64 {
+        let _outer = ring.enter_span(0x7010_0100, &clk);
+        clk.advance(100, 90);
+        {
+            let _inner = ring.enter_span(0x7010_0200, &clk);
+            clk.advance(300 + iter * 200, 270 + iter * 180);
+        }
+        clk.advance(50, 45);
+    }
+    let mut scratch = [0u8; 40];
+    let mut trace_bytes = Vec::new();
+    ring.stream_chunks(&mut scratch, |chunk| -> Result<(), ()> {
+        trace_bytes.extend_from_slice(chunk);
+        Ok(())
+    })
+    .unwrap();
+    trace_bytes
+}
+
+fn spawn_mock_gdb_rsp_server(
+    buf_addr: u32,
+    ram_payload: Vec<u8>,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    use rustauto_capture::{encode_hex_lower, encode_rsp_packet};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let read_pkt = |s: &mut std::net::TcpStream| -> Option<String> {
+            let mut b = [0u8; 1];
+            loop {
+                if s.read_exact(&mut b).is_err() {
+                    return None;
+                }
+                if b[0] == b'$' {
+                    break;
+                }
+            }
+            let mut payload = Vec::new();
+            loop {
+                s.read_exact(&mut b).ok()?;
+                if b[0] == b'#' {
+                    break;
+                }
+                payload.push(b[0]);
+            }
+            let mut csum = [0u8; 2];
+            s.read_exact(&mut csum).ok()?;
+            let _ = s.write_all(b"+");
+            String::from_utf8(payload).ok()
+        };
+
+        while let Some(pkt) = read_pkt(&mut stream) {
+            if pkt.starts_with('M') || pkt.starts_with("Z0,") || pkt.starts_with("z0,") {
+                let _ = stream.write_all(&encode_rsp_packet("OK"));
+            } else if pkt.starts_with('c') {
+                let _ = stream.write_all(&encode_rsp_packet("S05"));
+            } else if let Some(rest) = pkt.strip_prefix('m') {
+                let (a_s, l_s) = rest.split_once(',').unwrap();
+                let req_addr = u32::from_str_radix(a_s, 16).unwrap();
+                let req_len = usize::from_str_radix(l_s, 16).unwrap();
+                let off = req_addr.saturating_sub(buf_addr) as usize;
+                let end = (off + req_len).min(ram_payload.len());
+                let slice = if off < ram_payload.len() {
+                    &ram_payload[off..end]
+                } else {
+                    &[]
+                };
+                let _ = stream.write_all(&encode_rsp_packet(&encode_hex_lower(slice)));
+            } else if pkt == "D" || pkt == "k" {
+                if pkt == "D" {
+                    let _ = stream.write_all(&encode_rsp_packet("OK"));
+                }
+                break;
+            } else {
+                let _ = stream.write_all(&encode_rsp_packet(""));
+            }
+        }
+    });
+    (addr, handle)
+}
+
+#[test]
+fn cli_capture_gdb_writes_out_chains_exports_and_gates_budget() {
+    let td = PrivateTempDir::new("rustauto-prof-capture-gdb").unwrap();
+    let (elf_path, _halt_addr, buf_addr) = build_capture_ram_elf(td.path());
+    let trace_bytes = make_capture_trace_bytes();
+
+    // 1. Capture + --out + --json + --chrome-trace + --folded + passing --budget
+    let (addr1, srv1) = spawn_mock_gdb_rsp_server(buf_addr, trace_bytes.clone());
+    let out_rapr = td.path().join("captured.rapr");
+    let chrome_out = td.path().join("captured.chrome.json");
+    let folded_out = td.path().join("captured.folded");
+    let pass_budget = td.path().join("pass.json");
+    fs::write(&pass_budget, r#"{"control_loop": 700, "pid_step": 500}"#).unwrap();
+
+    let res = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "capture",
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--runner",
+            "gdb",
+            "--gdb-target",
+            &addr1.to_string(),
+            "--target-profile",
+            "tc4d9xp",
+            "--out",
+            out_rapr.to_str().unwrap(),
+            "--budget",
+            pass_budget.to_str().unwrap(),
+            "--json",
+            "--chrome-trace",
+            chrome_out.to_str().unwrap(),
+            "--folded",
+            folded_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    srv1.join().unwrap();
+
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(fs::read(&out_rapr).unwrap(), trace_bytes);
+    let stdout = String::from_utf8(res.stdout).unwrap();
+    assert!(stdout.contains("\"passed\": true"), "{stdout}");
+    assert!(stdout.contains("\"control_loop\""), "{stdout}");
+    assert!(chrome_out.is_file());
+    assert!(
+        fs::read_to_string(&folded_out)
+            .unwrap()
+            .contains("control_loop;pid_step 800\n")
+    );
+
+    // 2. Capture with violating --budget returns exit code 1
+    let (addr2, srv2) = spawn_mock_gdb_rsp_server(buf_addr, trace_bytes);
+    let fail_budget = td.path().join("fail.json");
+    fs::write(&fail_budget, r#"{"control_loop": 500}"#).unwrap();
+
+    let res2 = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "capture",
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--runner",
+            "gdb",
+            "--gdb-target",
+            &addr2.to_string(),
+            "--gdb-no-load",
+            "--target-profile",
+            "tc4d9xp",
+            "--budget",
+            fail_budget.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    srv2.join().unwrap();
+
+    assert_eq!(res2.status.code(), Some(1));
+    let stdout2 = String::from_utf8(res2.stdout).unwrap();
+    assert!(stdout2.contains("\"passed\": false"), "{stdout2}");
+}
+
+#[test]
+fn cli_capture_qemu_with_mock_qemu_binary_writes_out_and_reports() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let td = PrivateTempDir::new("rustauto-prof-capture-qemu").unwrap();
+    let (elf_path, _halt_addr, buf_addr) = build_capture_ram_elf(td.path());
+    let trace_bytes = make_capture_trace_bytes();
+    let payload_path = td.path().join("mock_ram.bin");
+    fs::write(&payload_path, &trace_bytes).unwrap();
+
+    let mock_qemu = td.path().join("mock-qemu.py");
+    let script = format!(
+        r##"#!/usr/bin/env python3
+import socket, sys
+from pathlib import Path
+
+port = None
+for i, a in enumerate(sys.argv):
+    if a == "-gdb" and i + 1 < len(sys.argv):
+        port = int(sys.argv[i + 1].rsplit(":", 1)[1])
+assert port is not None
+
+payload = Path({payload:?}).read_bytes()
+buf_addr = {buf_addr}
+
+def pkt(s):
+    cs = sum(s.encode()) & 0xff
+    return f"${{s}}#{{cs:02x}}".encode()
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(1)
+conn, _ = srv.accept()
+
+def recv_pkt():
+    while True:
+        b = conn.recv(1)
+        if not b:
+            return None
+        if b == b"$":
+            break
+    data = bytearray()
+    while True:
+        b = conn.recv(1)
+        if not b:
+            return None
+        if b == b"#":
+            break
+        data.extend(b)
+    conn.recv(2)
+    conn.sendall(b"+")
+    return data.decode()
+
+while True:
+    p = recv_pkt()
+    if p is None or p == "k":
+        break
+    if p.startswith("Z0,"):
+        conn.sendall(pkt("OK"))
+    elif p.startswith("c"):
+        conn.sendall(pkt("S05"))
+    elif p.startswith("m"):
+        a_s, l_s = p[1:].split(",")
+        ra, rl = int(a_s, 16), int(l_s, 16)
+        off = ra - buf_addr
+        conn.sendall(pkt(payload[off:off + rl].hex()))
+    else:
+        conn.sendall(pkt(""))
+conn.close()
+srv.close()
+"##,
+        payload = payload_path.to_str().unwrap(),
+        buf_addr = buf_addr
+    );
+    fs::write(&mock_qemu, script).unwrap();
+    let mut perms = fs::metadata(&mock_qemu).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_qemu, perms).unwrap();
+
+    let out_rapr = td.path().join("qemu_out.rapr");
+    let res = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "capture",
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--runner",
+            "qemu",
+            "--qemu-bin",
+            mock_qemu.to_str().unwrap(),
+            "--target-profile",
+            "tc3xx",
+            "--out",
+            out_rapr.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(fs::read(&out_rapr).unwrap(), trace_bytes);
+    let stdout = String::from_utf8(res.stdout).unwrap();
+    assert!(stdout.contains("\"total_spans\": 4"), "{stdout}");
+}
+
+#[test]
+fn cli_capture_winidea_with_mock_python_bridge_writes_out_and_reports() {
+    let td = PrivateTempDir::new("rustauto-prof-capture-winidea").unwrap();
+    let (elf_path, _halt_addr, buf_addr) = build_capture_ram_elf(td.path());
+    let trace_bytes = make_capture_trace_bytes();
+    let payload_path = td.path().join("winidea_ram.bin");
+    fs::write(&payload_path, &trace_bytes).unwrap();
+
+    // Create mock isystem.connect Python package on PYTHONPATH
+    let mock_pkg = td.path().join("pylib").join("isystem");
+    fs::create_dir_all(&mock_pkg).unwrap();
+    fs::write(mock_pkg.join("__init__.py"), "").unwrap();
+    let connect_py = format!(
+        r#"from pathlib import Path
+PAYLOAD = Path({payload:?}).read_bytes()
+BUF_ADDR = {buf_addr}
+
+class IConnectDebug:
+    fMonitor = 0
+
+class VectorBYTE(bytes):
+    pass
+
+class CValueType:
+    def __init__(self, bits, val):
+        self.bits = bits
+        self.val = val
+
+class ConnectionMgr:
+    def connect(self, host, port): pass
+    def disconnect(self): pass
+
+class CSessionCtrl:
+    def __init__(self, cmgr): pass
+    def begin_attach(self): pass
+
+class CExecutionController:
+    def __init__(self, cmgr): pass
+    def reset(self): pass
+    def waitUntilStopped(self, ms): return True
+    def runUntilAddress(self, area, addr): pass
+    def run(self): pass
+    def stop(self): pass
+
+class CDataController:
+    def __init__(self, cmgr): pass
+    def writeMemory(self, flags, area, addr, size, width, data): pass
+    def writeRegister(self, flags, name, val): pass
+    def readMemory(self, flags, area, addr, size, width):
+        if addr >= BUF_ADDR and addr + size <= BUF_ADDR + len(PAYLOAD):
+            off = addr - BUF_ADDR
+            return PAYLOAD[off:off + size]
+        return bytes(size)
+"#,
+        payload = payload_path.to_str().unwrap(),
+        buf_addr = buf_addr
+    );
+    fs::write(mock_pkg.join("connect.py"), connect_py).unwrap();
+
+    let out_rapr = td.path().join("winidea_out.rapr");
+    let res = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .env("PYTHONPATH", td.path().join("pylib"))
+        .args([
+            "capture",
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--runner",
+            "winidea",
+            "--target-profile",
+            "tc4d9xp",
+            "--out",
+            out_rapr.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(fs::read(&out_rapr).unwrap(), trace_bytes);
+    let stdout = String::from_utf8(res.stdout).unwrap();
+    assert!(stdout.contains("\"total_spans\": 4"), "{stdout}");
+    assert!(stdout.contains("\"control_loop\""), "{stdout}");
+}
+
+#[test]
+fn cli_reassemble_chunks_combines_valid_rapr_and_rejects_truncated_or_bad_magic() {
+    let td = PrivateTempDir::new("rustauto-prof-chunks").unwrap();
+    let (elf_path, _halt_addr, _buf_addr) = build_capture_ram_elf(td.path());
+    let trace_bytes = make_capture_trace_bytes();
+
+    // Split trace into 3 lexically ordered chunk files in a directory
+    let chunks_dir = td.path().join("chunks");
+    fs::create_dir_all(&chunks_dir).unwrap();
+    fs::write(chunks_dir.join("001.bin"), &trace_bytes[..32]).unwrap();
+    fs::write(chunks_dir.join("002.bin"), &trace_bytes[32..112]).unwrap();
+    fs::write(chunks_dir.join("003.bin"), &trace_bytes[112..]).unwrap();
+
+    let reassembled_out = td.path().join("reassembled.rapr");
+    let ok_res = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "report",
+            "--reassemble-chunks",
+            chunks_dir.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--out",
+            reassembled_out.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_res.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_res.stderr)
+    );
+    assert_eq!(fs::read(&reassembled_out).unwrap(), trace_bytes);
+    let ok_stdout = String::from_utf8(ok_res.stdout).unwrap();
+    assert!(ok_stdout.contains("\"total_spans\": 4"), "{ok_stdout}");
+
+    // Truncated chunks (missing final chunk) -> rejected with clear error
+    let trunc_res = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "report",
+            "--reassemble-chunks",
+            chunks_dir.join("001.bin").to_str().unwrap(),
+            "--reassemble-chunks",
+            chunks_dir.join("002.bin").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(trunc_res.status.code(), Some(1));
+    let trunc_stderr = String::from_utf8(trunc_res.stderr).unwrap();
+    assert!(trunc_stderr.contains("truncated trace"), "{trunc_stderr}");
+
+    // Invalid-magic chunks -> rejected with clear error
+    let bad_dir = td.path().join("bad_magic");
+    fs::create_dir_all(&bad_dir).unwrap();
+    let mut bad_bytes = trace_bytes;
+    bad_bytes[0..4].copy_from_slice(b"XXXX");
+    fs::write(bad_dir.join("001.bin"), &bad_bytes[..40]).unwrap();
+    fs::write(bad_dir.join("002.bin"), &bad_bytes[40..]).unwrap();
+
+    let bad_res = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args(["report", "--reassemble-chunks", bad_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(bad_res.status.code(), Some(1));
+    let bad_stderr = String::from_utf8(bad_res.stderr).unwrap();
+    assert!(bad_stderr.contains("invalid trace magic"), "{bad_stderr}");
+}
