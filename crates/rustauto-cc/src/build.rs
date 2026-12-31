@@ -1,13 +1,18 @@
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Error;
 use crate::depfile;
@@ -25,6 +30,7 @@ pub const ENV_COV_MODE: &str = "RUSTAUTO_COV_MODE";
 pub const ENV_EXPORT_COMPILE_COMMANDS: &str = "RUSTAUTO_EXPORT_COMPILE_COMMANDS";
 
 static COMPILE_DB_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_COMPILE_DB_TMP_ATTEMPTS: usize = 64;
 
 /// Source-based LLVM coverage instrumentation mode for freestanding C/C++ builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1364,12 +1370,59 @@ pub(crate) fn merge_compile_commands_json(existing_text: &str, new_json: &str) -
     merge_compile_entries(existing, incoming)
 }
 
+fn random_hex_128(pid: u32, seq: u64) -> String {
+    let mut bytes = [0u8; 16];
+    let filled_from_os = fill_os_random(&mut bytes);
+    if !filled_from_os {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u32(pid);
+        h1.write_u64(seq);
+        h1.write_u128(nanos);
+        let a = h1.finish();
+
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u64(a);
+        h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let b = h2.finish();
+
+        bytes[..8].copy_from_slice(&a.to_le_bytes());
+        bytes[8..].copy_from_slice(&b.to_le_bytes());
+    }
+
+    let mut hex = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .is_ok()
+}
+
+#[cfg(not(unix))]
+fn fill_os_random(_buf: &mut [u8]) -> bool {
+    false
+}
+
 fn write_compile_commands_atomic(
     dest_path: &Path,
     working_dir: &Path,
     jobs: &[CompileJob],
 ) -> Result<(), Error> {
-    let parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = match dest_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     fs::create_dir_all(parent).map_err(|source| Error::Io {
         context: format!(
             "creating compilation database directory '{}'",
@@ -1395,23 +1448,61 @@ fn write_compile_commands_atomic(
         Some(existing) => merge_compile_entries(existing, incoming),
         None => format_compile_commands_array(&incoming),
     };
-    let seq = COMPILE_DB_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = dest_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("compile_commands.json");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let pid = std::process::id();
 
-    if let Err(source) = fs::write(&tmp_path, json.as_bytes()) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(Error::Io {
-            context: format!(
-                "writing temporary compilation database '{}'",
-                tmp_path.display()
-            ),
-            source,
-        });
+    let mut tmp_path = None;
+    for _ in 0..MAX_COMPILE_DB_TMP_ATTEMPTS {
+        let seq = COMPILE_DB_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let rand_hex = random_hex_128(pid, seq);
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{seq}.{rand_hex}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&candidate) {
+            Ok(mut file) => {
+                if let Err(source) = file.write_all(json.as_bytes()).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(Error::Io {
+                        context: format!(
+                            "writing temporary compilation database '{}'",
+                            candidate.display()
+                        ),
+                        source,
+                    });
+                }
+                drop(file);
+                tmp_path = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(Error::Io {
+                    context: format!(
+                        "creating temporary compilation database '{}'",
+                        candidate.display()
+                    ),
+                    source,
+                });
+            }
+        }
     }
+
+    let tmp_path = tmp_path.ok_or_else(|| Error::Io {
+        context: format!(
+            "creating unique temporary compilation database under '{}' after {MAX_COMPILE_DB_TMP_ATTEMPTS} attempts",
+            parent.display()
+        ),
+        source: io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "temporary compilation database path collision",
+        ),
+    })?;
 
     if let Err(source) = fs::rename(&tmp_path, dest_path) {
         let _ = fs::remove_file(&tmp_path);

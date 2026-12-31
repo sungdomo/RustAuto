@@ -735,3 +735,56 @@ fn cmd_install_tarball_rejects_toolchain_symlink_escaping_to_parent_metadata() {
         "expected toolchain symlink escape rejection, got: {err}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cmd_archive_ignores_preexisting_predictable_temp_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let base = PrivateTempDir::new("rustauto-up-archive-tmp-sym").unwrap();
+    let home = RustAutoHome::from_root(base.path().join("home"));
+    let src_dir = home.toolchain_dir("0.4.0");
+    fs::create_dir_all(src_dir.join("bin")).unwrap();
+    fs::write(src_dir.join("bin").join("tool"), b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(
+        src_dir.join("BUILD_METADATA.txt"),
+        b"Product: RustAuto Compiler Distribution\nVersion: 0.4.0\n",
+    )
+    .unwrap();
+    generate_manifest_file(&src_dir, &src_dir.join("MANIFEST.sha256")).unwrap();
+
+    let out_dir = base.path().join("shared_out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let out_tar = out_dir.join("bundle.tar.gz");
+    let victim = base.path().join("victim.txt");
+    fs::write(&victim, b"CANARY-UNTOUCHED\n").unwrap();
+
+    let pid = std::process::id();
+    for seq in 0..=8 {
+        let predictable = out_dir.join(format!(".bundle.tar.gz.tmp.{pid}.{seq}"));
+        symlink(&victim, &predictable).unwrap();
+    }
+
+    let msg = cmd_archive(&home, Some("0.4.0"), &out_tar).expect("cmd_archive should succeed");
+    assert!(
+        msg.contains("Exported offline archive"),
+        "unexpected message: {msg}"
+    );
+
+    let out_meta = fs::symlink_metadata(&out_tar).expect("stat output archive");
+    assert!(
+        out_meta.file_type().is_file() && !out_meta.file_type().is_symlink(),
+        "expected regular archive file at {}",
+        out_tar.display()
+    );
+    let archive_bytes = fs::read(&out_tar).expect("read archive");
+    assert!(
+        archive_bytes.starts_with(&[0x1f, 0x8b]),
+        "expected gzip header in output archive"
+    );
+    assert_eq!(
+        fs::read(&victim).expect("read victim"),
+        b"CANARY-UNTOUCHED\n",
+        "victim canary file must remain untouched"
+    );
+}

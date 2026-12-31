@@ -9,9 +9,6 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Default `RUSTAUTO_HOME` environment variable name.
 pub const ENV_RUSTAUTO_HOME: &str = "RUSTAUTO_HOME";
@@ -176,84 +173,16 @@ fn make_absolute(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn next_temp_suffix() -> String {
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{}.{}", std::process::id(), seq)
-}
-
 fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     crate::temp_fs::write_atomic_file(path, data)
 }
 
 fn atomic_copy_file(src: &Path, dst: &Path) -> Result<(), String> {
-    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
-    let file_name = dst
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tmpfile");
-    let tmp = parent.join(format!(".{file_name}.tmp.{}", next_temp_suffix()));
-    let meta = fs::metadata(src).map_err(|e| format!("failed to stat '{}': {e}", src.display()))?;
-    if let Err(err) = fs::copy(src, &tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "failed to copy '{}' to '{}': {err}",
-            src.display(),
-            tmp.display()
-        ));
-    }
-    if let Err(err) = fs::set_permissions(&tmp, meta.permissions()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "failed to set permissions on '{}': {err}",
-            tmp.display()
-        ));
-    }
-    if let Err(err) = fs::rename(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "failed to move '{}' to '{}': {err}",
-            tmp.display(),
-            dst.display()
-        ));
-    }
-    Ok(())
+    crate::temp_fs::copy_atomic_file(src, dst)
 }
 
-#[cfg(unix)]
 fn atomic_symlink(target: &Path, link_path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::symlink;
-
-    let parent = link_path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
-    let link_base = link_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("current");
-    let tmp_link = parent.join(format!(".{link_base}.tmp.{}", next_temp_suffix()));
-    let _ = fs::remove_file(&tmp_link);
-    symlink(target, &tmp_link).map_err(|e| {
-        format!(
-            "failed to create symlink '{}' -> '{}': {e}",
-            tmp_link.display(),
-            target.display()
-        )
-    })?;
-    if let Err(err) = fs::rename(&tmp_link, link_path) {
-        let _ = fs::remove_file(&tmp_link);
-        return Err(format!(
-            "failed to atomically swap symlink '{}': {err}",
-            link_path.display()
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn atomic_symlink(_target: &Path, _link_path: &Path) -> Result<(), String> {
-    Err("atomic symlink swaps are only supported on Unix platforms".to_string())
+    crate::temp_fs::symlink_atomic(target, link_path)
 }
 
 const MAX_SYMLINK_HOPS: usize = 40;
@@ -1841,13 +1770,9 @@ pub fn cmd_archive(
         .or_else(|| read_metadata_epoch(&pkg_dir.join("BUILD_METADATA.txt")))
         .unwrap_or_else(|| "1700000000".to_string());
 
-    let out_file_name = output_abs
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("archive.tar.gz");
-    let tmp_archive = output_parent.join(format!(".{out_file_name}.tmp.{}", next_temp_suffix()));
+    let (tmp_file, tmp_archive) = crate::temp_fs::create_atomic_temp_file(&output_abs)?;
 
-    let pack_res = pack_deterministic_tar_gz(stage_guard.path(), &pkg_name, &epoch, &tmp_archive);
+    let pack_res = pack_deterministic_tar_gz(stage_guard.path(), &pkg_name, &epoch, tmp_file);
     if let Err(err) = pack_res {
         let _ = fs::remove_file(&tmp_archive);
         return Err(err);
@@ -1922,7 +1847,7 @@ fn pack_deterministic_tar_gz(
     stage_root: &Path,
     pkg_name: &str,
     epoch: &str,
-    tmp_archive: &Path,
+    out_file: File,
 ) -> Result<(), String> {
     let mut tar_child = Command::new("tar")
         .arg("--sort=name")
@@ -1944,9 +1869,6 @@ fn pack_deterministic_tar_gz(
         .stdout
         .take()
         .ok_or_else(|| "failed to capture tar stdout pipe".to_string())?;
-
-    let out_file = File::create(tmp_archive)
-        .map_err(|e| format!("failed to create '{}': {e}", tmp_archive.display()))?;
 
     let gzip_out = Command::new("gzip")
         .arg("-n")
