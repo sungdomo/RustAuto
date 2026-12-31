@@ -1310,4 +1310,74 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn rejects_oversized_manifest_and_cumulative_cli_crc_ranges() {
+        let pid = std::process::id();
+        let bin_in = std::env::temp_dir().join(format!("rustauto-image-crc-budget-{pid}.bin"));
+        let manifest_path =
+            std::env::temp_dir().join(format!("rustauto-image-crc-budget-{pid}.json"));
+        let hex_out = std::env::temp_dir().join(format!("rustauto-image-crc-budget-{pid}.hex"));
+        let _ = std::fs::remove_file(&hex_out);
+
+        std::fs::write(&bin_in, [0x01u8, 0x02, 0x03, 0x04]).unwrap();
+        std::fs::write(
+            &manifest_path,
+            r#"{"schema_version":1,"image":{"format":"hex","crc":{"range":"0x00000000..0xFFFFFFF0","addr":"0xFFFFFFF8","algo":"ieee"}}}"#,
+        )
+        .unwrap();
+
+        let input_arg = format!("{}@0x00000000", bin_in.to_str().unwrap());
+
+        // 1. Oversized single CRC range from --manifest is rejected immediately.
+        let ParseOutcome::Run(manifest_cfg) = parse_args(&to_vec(&[
+            "--input",
+            &input_arg,
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--hex",
+            hex_out.to_str().unwrap(),
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+        let manifest_err = run(&manifest_cfg).unwrap_err();
+        assert!(
+            manifest_err.contains(&rustauto_image::DEFAULT_MAX_BIN_BYTES.to_string()),
+            "unexpected error: {manifest_err}"
+        );
+        assert!(
+            !hex_out.exists(),
+            "oversized manifest CRC must not create an output file"
+        );
+
+        // 2. Multiple smaller --crc blocks whose sum exceeds 256 MiB are rejected immediately.
+        let ParseOutcome::Run(multi_cfg) = parse_args(&to_vec(&[
+            "--input",
+            &input_arg,
+            "--hex",
+            hex_out.to_str().unwrap(),
+            "--crc",
+            "range=0x00000000..0x09000000,addr=0x20000000,profile=ieee",
+            "--crc",
+            "range=0x00000000..0x09000000,addr=0x20000004,profile=ieee",
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+        let multi_err = run(&multi_cfg).unwrap_err();
+        assert!(
+            multi_err.contains("cumulative CRC range size")
+                && multi_err.contains(&rustauto_image::DEFAULT_MAX_BIN_BYTES.to_string()),
+            "unexpected error: {multi_err}"
+        );
+        assert!(
+            !hex_out.exists(),
+            "oversized cumulative --crc must not create an output file"
+        );
+
+        let _ = std::fs::remove_file(&bin_in);
+        let _ = std::fs::remove_file(&manifest_path);
+        let _ = std::fs::remove_file(&hex_out);
+    }
 }
