@@ -272,6 +272,37 @@ fn irq_restore(_prev: u32) {
     }
 }
 
+/// Maximum number of [`SpanRecord`] entries copied per IRQ-masked lock
+/// acquisition during [`SpanRingBuffer::write_buffer`] and
+/// [`SpanRingBuffer::stream_chunks`].
+const EXPORT_BATCH: usize = 8;
+
+/// Branch-based circular index addition `(base + offset) % cap` without division.
+///
+/// Preconditions: `cap > 0`, `base < cap`, and `offset <= cap`.
+#[inline(always)]
+const fn wrap_add(base: usize, offset: usize, cap: usize) -> usize {
+    let sum = base + offset;
+    if sum >= cap { sum - cap } else { sum }
+}
+
+/// Copy `dst.len()` contiguous logical records starting at `start` (mod `N`)
+/// from `slots` into `dst` using at most two contiguous slice copies.
+#[inline]
+fn copy_ring_batch<const N: usize>(slots: &[SpanRecord; N], start: usize, dst: &mut [SpanRecord]) {
+    let len = dst.len();
+    if len == 0 || N == 0 {
+        return;
+    }
+    let tail = N - start;
+    if len <= tail {
+        dst.copy_from_slice(&slots[start..start + len]);
+    } else {
+        dst[..tail].copy_from_slice(&slots[start..N]);
+        dst[tail..].copy_from_slice(&slots[..len - tail]);
+    }
+}
+
 struct RingState<const N: usize> {
     slots: [SpanRecord; N],
     head: usize,
@@ -279,6 +310,10 @@ struct RingState<const N: usize> {
     dropped: u32,
     has_instructions: bool,
     overflow_seen: bool,
+    active_exports: usize,
+    pin_head: usize,
+    pin_len: usize,
+    live_offset: usize,
 }
 
 impl<const N: usize> RingState<N> {
@@ -290,7 +325,47 @@ impl<const N: usize> RingState<N> {
             dropped: 0,
             has_instructions: false,
             overflow_seen: false,
+            active_exports: 0,
+            pin_head: 0,
+            pin_len: 0,
+            live_offset: 0,
         }
+    }
+
+    #[inline]
+    fn pin_current(&mut self) {
+        if self.active_exports == 0 {
+            self.pin_head = self.head;
+            self.pin_len = self.len;
+            self.live_offset = 0;
+        } else {
+            let end = self.live_offset + self.len;
+            if end > self.pin_len {
+                self.pin_len = end;
+            }
+        }
+        self.active_exports += 1;
+    }
+
+    #[inline]
+    fn unpin_one(&mut self) {
+        self.active_exports = self.active_exports.saturating_sub(1);
+        if self.active_exports == 0 {
+            self.pin_head = 0;
+            self.pin_len = 0;
+            self.live_offset = 0;
+        }
+    }
+}
+
+struct ExportPinGuard<'a, const N: usize> {
+    buffer: &'a SpanRingBuffer<N>,
+}
+
+impl<const N: usize> Drop for ExportPinGuard<'_, N> {
+    #[inline]
+    fn drop(&mut self) {
+        self.buffer.with_lock(|s| s.unpin_one());
     }
 }
 
@@ -395,7 +470,17 @@ impl<const N: usize> SpanRingBuffer<N> {
     /// Clear all stored spans, reset the dropped counter, and clear overflow/IPC flags.
     pub fn reset(&self) {
         self.with_lock(|s| {
-            s.head = 0;
+            if s.active_exports > 0 {
+                s.head = if N > 0 {
+                    wrap_add(s.pin_head, s.pin_len, N)
+                } else {
+                    0
+                };
+                s.live_offset = s.pin_len;
+            } else {
+                s.head = 0;
+                s.live_offset = 0;
+            }
             s.len = 0;
             s.dropped = 0;
             s.has_instructions = false;
@@ -409,11 +494,12 @@ impl<const N: usize> SpanRingBuffer<N> {
     /// case [`dropped_count`](Self::dropped_count) is incremented saturatingly).
     pub fn record_span(&self, span: SpanRecord) -> bool {
         self.with_lock(|s| {
-            if N == 0 || s.len >= N {
+            let avail = N.saturating_sub(s.live_offset);
+            if N == 0 || s.len >= avail {
                 s.dropped = s.dropped.saturating_add(1);
                 return false;
             }
-            let write_idx = (s.head + s.len) % N;
+            let write_idx = wrap_add(s.head, s.len, N);
             s.slots[write_idx] = span;
             s.len += 1;
             if span.instructions != 0 {
@@ -504,35 +590,78 @@ impl<const N: usize> SpanRingBuffer<N> {
     ///
     /// If `buf.len()` is smaller than required, returns
     /// `Err(ProfileError::BufferTooSmall)` without modifying `buf`.
+    ///
+    /// Copies records in bounded [`EXPORT_BATCH`] slices under brief IRQ-masked
+    /// locks and encodes header and records outside the lock.
     pub fn write_buffer(&self, buf: &mut [u8]) -> Result<usize, ProfileError> {
-        self.with_lock(|s| {
-            let required = TRACE_HEADER_SIZE + s.len * SPAN_RECORD_SIZE;
-            if buf.len() < required {
-                return Err(ProfileError::BufferTooSmall {
+        let mut batch = [SpanRecord::EMPTY; EXPORT_BATCH];
+        let (head, count, dropped, has_instructions, overflow_seen, required, pinned) = self
+            .with_lock(|s| {
+                let count = s.len;
+                let required = TRACE_HEADER_SIZE + count * SPAN_RECORD_SIZE;
+                if buf.len() < required {
+                    return Err(ProfileError::BufferTooSmall {
+                        required,
+                        available: buf.len(),
+                    });
+                }
+                let first = count.min(EXPORT_BATCH);
+                copy_ring_batch(&s.slots, s.head, &mut batch[..first]);
+                let pinned = count > EXPORT_BATCH;
+                if pinned {
+                    s.pin_current();
+                }
+                Ok((
+                    s.head,
+                    count,
+                    s.dropped,
+                    s.has_instructions,
+                    s.overflow_seen,
                     required,
-                    available: buf.len(),
-                });
-            }
-            let hdr = self.encode_header(s.len, s.dropped, s.has_instructions, s.overflow_seen);
-            buf[..TRACE_HEADER_SIZE].copy_from_slice(&hdr);
+                    pinned,
+                ))
+            })?;
 
-            let mut offset = TRACE_HEADER_SIZE;
-            for i in 0..s.len {
-                let idx = (s.head + i) % N;
-                let rec = s.slots[idx].to_le_bytes();
-                buf[offset..offset + SPAN_RECORD_SIZE].copy_from_slice(&rec);
-                offset += SPAN_RECORD_SIZE;
+        let _pin_guard = pinned.then_some(ExportPinGuard { buffer: self });
+
+        let hdr = self.encode_header(count, dropped, has_instructions, overflow_seen);
+        buf[..TRACE_HEADER_SIZE].copy_from_slice(&hdr);
+
+        let mut offset = TRACE_HEADER_SIZE;
+        let first = count.min(EXPORT_BATCH);
+        for rec in &batch[..first] {
+            let bytes = rec.to_le_bytes();
+            buf[offset..offset + SPAN_RECORD_SIZE].copy_from_slice(&bytes);
+            offset += SPAN_RECORD_SIZE;
+        }
+
+        if count > first {
+            let mut copied = first;
+            let mut cursor = wrap_add(head, first, N);
+            while copied < count {
+                let take = (count - copied).min(EXPORT_BATCH);
+                self.with_lock(|s| copy_ring_batch(&s.slots, cursor, &mut batch[..take]));
+                cursor = wrap_add(cursor, take, N);
+                copied += take;
+                for rec in &batch[..take] {
+                    let bytes = rec.to_le_bytes();
+                    buf[offset..offset + SPAN_RECORD_SIZE].copy_from_slice(&bytes);
+                    offset += SPAN_RECORD_SIZE;
+                }
             }
-            Ok(required)
-        })
+        }
+
+        Ok(required)
     }
 
     /// Stream the versioned `RAPR` v1 timing trace in chunks of at most
-    /// `scratch.len()` bytes into `sink`, using zero heap allocation.
+    /// `scratch.len()` bytes into `sink`, using zero heap allocation and
+    /// bounded `O(1)` stack usage.
     ///
-    /// Snapshots header metadata and all stored records under a single brief lock
-    /// so concurrent writers cannot tear records mid-stream, then releases the lock
-    /// and IRQ mask before invoking `sink`.
+    /// Copies records in bounded [`EXPORT_BATCH`] slices under brief IRQ-masked
+    /// locks and pins the snapshot range when more than `EXPORT_BATCH` spans are
+    /// present so concurrent writers cannot tear records mid-stream, then
+    /// releases the lock and IRQ mask before encoding or invoking `sink`.
     pub fn stream_chunks<F, E>(
         &self,
         scratch: &mut [u8],
@@ -545,12 +674,28 @@ impl<const N: usize> SpanRingBuffer<N> {
             return Err(StreamError::InvalidScratchBuffer);
         }
 
-        // Snapshot header and records atomically under a single lock so concurrent
-        // writers cannot tear or reorder entries while streaming to `sink`.
-        let (head, count, hdr, snapshot) = self.with_lock(|s| {
-            let hdr = self.encode_header(s.len, s.dropped, s.has_instructions, s.overflow_seen);
-            (s.head, s.len, hdr, s.slots)
+        let mut batch = [SpanRecord::EMPTY; EXPORT_BATCH];
+        let (head, count, dropped, has_instructions, overflow_seen, pinned) = self.with_lock(|s| {
+            let count = s.len;
+            let first = count.min(EXPORT_BATCH);
+            copy_ring_batch(&s.slots, s.head, &mut batch[..first]);
+            let pinned = count > EXPORT_BATCH;
+            if pinned {
+                s.pin_current();
+            }
+            (
+                s.head,
+                count,
+                s.dropped,
+                s.has_instructions,
+                s.overflow_seen,
+                pinned,
+            )
         });
+
+        let _pin_guard = pinned.then_some(ExportPinGuard { buffer: self });
+
+        let hdr = self.encode_header(count, dropped, has_instructions, overflow_seen);
 
         let mut total_written = 0usize;
         let mut scratch_used = 0usize;
@@ -578,10 +723,25 @@ impl<const N: usize> SpanRingBuffer<N> {
 
         push_bytes(&hdr, scratch, &mut scratch_used, &mut total_written)?;
 
-        for i in 0..count {
-            let idx = (head + i) % N;
-            let rec_bytes = snapshot[idx].to_le_bytes();
+        let first = count.min(EXPORT_BATCH);
+        for rec in &batch[..first] {
+            let rec_bytes = rec.to_le_bytes();
             push_bytes(&rec_bytes, scratch, &mut scratch_used, &mut total_written)?;
+        }
+
+        if count > first {
+            let mut copied = first;
+            let mut cursor = wrap_add(head, first, N);
+            while copied < count {
+                let take = (count - copied).min(EXPORT_BATCH);
+                self.with_lock(|s| copy_ring_batch(&s.slots, cursor, &mut batch[..take]));
+                cursor = wrap_add(cursor, take, N);
+                copied += take;
+                for rec in &batch[..take] {
+                    let rec_bytes = rec.to_le_bytes();
+                    push_bytes(&rec_bytes, scratch, &mut scratch_used, &mut total_written)?;
+                }
+            }
         }
 
         if scratch_used > 0 {
@@ -895,5 +1055,292 @@ mod tests {
         })
         .unwrap();
         assert_eq!(streamed, expected);
+    }
+
+    fn make_test_span(idx: u32) -> SpanRecord {
+        SpanRecord {
+            func_addr: 0x8000_0000 + idx * 0x10,
+            caller_addr: 0x8000_0000,
+            start_cycles: u64::from(idx) * 100,
+            end_cycles: u64::from(idx) * 100 + 50,
+            instructions: u64::from(idx) * 10 + 1,
+            core_id: (idx % 4) as u16,
+            depth: (idx % 3) as u16,
+            flags: 0,
+            reserved: 0,
+        }
+    }
+
+    #[test]
+    fn empty_and_zero_capacity_ring_exports() {
+        let empty_ring: SpanRingBuffer<16> = SpanRingBuffer::new(TraceArch::TriCore, 300_000_000);
+        assert_eq!(empty_ring.len(), 0);
+        assert!(empty_ring.is_empty());
+        assert_eq!(empty_ring.buffer_size(), TRACE_HEADER_SIZE);
+
+        let mut buf = [0u8; TRACE_HEADER_SIZE];
+        assert_eq!(
+            empty_ring.write_buffer(&mut buf).unwrap(),
+            TRACE_HEADER_SIZE
+        );
+        assert_eq!(&buf[0..4], &TRACE_MAGIC);
+        assert_eq!(u32::from_le_bytes(buf[16..20].try_into().unwrap()), 0);
+
+        let mut scratch = [0u8; 16];
+        let mut streamed = Vec::new();
+        let n = empty_ring
+            .stream_chunks(&mut scratch, |chunk| -> Result<(), ()> {
+                assert!(!empty_ring.is_locked());
+                streamed.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, TRACE_HEADER_SIZE);
+        assert_eq!(streamed, buf);
+
+        // Zero-capacity ring buffer (N = 0).
+        let zero_ring: SpanRingBuffer<0> = SpanRingBuffer::new(TraceArch::Rh850, 400_000_000);
+        assert_eq!(zero_ring.capacity(), 0);
+        assert!(!zero_ring.record_span(make_test_span(0)));
+        assert_eq!(zero_ring.len(), 0);
+        assert_eq!(zero_ring.dropped_count(), 1);
+
+        let mut zbuf = [0u8; TRACE_HEADER_SIZE];
+        assert_eq!(
+            zero_ring.write_buffer(&mut zbuf).unwrap(),
+            TRACE_HEADER_SIZE
+        );
+        assert_eq!(u32::from_le_bytes(zbuf[16..20].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(zbuf[20..24].try_into().unwrap()), 1);
+
+        let mut zstreamed = Vec::new();
+        let zn = zero_ring
+            .stream_chunks(&mut scratch, |chunk| -> Result<(), ()> {
+                zstreamed.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(zn, TRACE_HEADER_SIZE);
+        assert_eq!(zstreamed, zbuf);
+
+        zero_ring.reset();
+        assert_eq!(zero_ring.dropped_count(), 0);
+    }
+
+    #[test]
+    fn pinned_multi_batch_export_isolates_concurrent_reset_and_records_and_wraps() {
+        let ring: SpanRingBuffer<20> = SpanRingBuffer::new(TraceArch::TriCore, 300_000_000);
+        let initial_count = EXPORT_BATCH + 5; // 13 spans (> EXPORT_BATCH, < N)
+        for i in 0..initial_count as u32 {
+            assert!(ring.record_span(make_test_span(i)));
+        }
+
+        let mut expected = vec![0u8; ring.buffer_size()];
+        assert_eq!(ring.write_buffer(&mut expected).unwrap(), expected.len());
+
+        let mut scratch = [0u8; 32];
+        let mut streamed = Vec::with_capacity(expected.len());
+        let mut mutated = false;
+        let mut post_reset_accepted = 0usize;
+        let mut post_reset_dropped = 0usize;
+
+        let n = ring
+            .stream_chunks(&mut scratch, |chunk| -> Result<(), ()> {
+                assert!(!ring.is_locked());
+                if !mutated {
+                    mutated = true;
+                    ring.reset();
+                    // Remaining unpinned capacity is N - initial_count = 7.
+                    for j in 0..9u32 {
+                        if ring.record_span(make_test_span(1000 + j)) {
+                            post_reset_accepted += 1;
+                        } else {
+                            post_reset_dropped += 1;
+                        }
+                    }
+                }
+                streamed.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(n, expected.len());
+        assert_eq!(streamed, expected);
+        assert_eq!(post_reset_accepted, 20 - initial_count);
+        assert_eq!(post_reset_dropped, 2);
+        assert_eq!(ring.len(), 20 - initial_count);
+        assert_eq!(ring.dropped_count(), 2);
+
+        // After pin drops, full capacity is available again and writes wrap around `head = 13`.
+        for j in 0..6u32 {
+            assert!(ring.record_span(make_test_span(2000 + j)));
+        }
+        assert_eq!(ring.len(), (20 - initial_count) + 6);
+
+        // Verify wrapped multi-batch write_buffer and stream_chunks match bit-for-bit.
+        let mut wrapped_buf = vec![0u8; ring.buffer_size()];
+        ring.write_buffer(&mut wrapped_buf).unwrap();
+        let mut wrapped_stream = Vec::with_capacity(wrapped_buf.len());
+        ring.stream_chunks(&mut scratch, |chunk| -> Result<(), ()> {
+            wrapped_stream.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(wrapped_stream, wrapped_buf);
+
+        // Confirm first post-reset span and last wrapped span decoded in exact order.
+        let first_rec = SpanRecord::from_le_bytes(wrapped_buf[32..72].try_into().unwrap());
+        assert_eq!(first_rec.func_addr, make_test_span(1000).func_addr);
+        let last_off = TRACE_HEADER_SIZE + (ring.len() - 1) * SPAN_RECORD_SIZE;
+        let last_rec =
+            SpanRecord::from_le_bytes(wrapped_buf[last_off..last_off + 40].try_into().unwrap());
+        assert_eq!(last_rec.func_addr, make_test_span(2005).func_addr);
+    }
+
+    #[test]
+    fn full_buffer_pinned_export_drops_post_reset_writes_until_unpinned() {
+        let ring: SpanRingBuffer<12> = SpanRingBuffer::new(TraceArch::Rh850, 400_000_000);
+        for i in 0..12u32 {
+            assert!(ring.record_span(make_test_span(i)));
+        }
+        assert!(!ring.record_span(make_test_span(99)));
+        assert_eq!(ring.dropped_count(), 1);
+
+        let mut expected = vec![0u8; ring.buffer_size()];
+        ring.write_buffer(&mut expected).unwrap();
+
+        let mut scratch = [0u8; 40];
+        let mut streamed = Vec::with_capacity(expected.len());
+        let mut mutated = false;
+
+        ring.stream_chunks(&mut scratch, |chunk| -> Result<(), ()> {
+            assert!(!ring.is_locked());
+            if !mutated {
+                mutated = true;
+                ring.reset();
+                // All 12 slots are pinned (N - live_offset == 0), so writes must drop safely.
+                assert!(!ring.record_span(make_test_span(500)));
+                assert!(!ring.record_span(make_test_span(501)));
+                assert_eq!(ring.len(), 0);
+                assert_eq!(ring.dropped_count(), 2);
+            }
+            streamed.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(streamed, expected);
+        // Pin guard has dropped: all 12 slots can now be written again.
+        for i in 0..12u32 {
+            assert!(ring.record_span(make_test_span(600 + i)));
+        }
+        assert_eq!(ring.len(), 12);
+    }
+
+    #[test]
+    fn early_sink_error_and_unwind_release_export_pin() {
+        let ring: SpanRingBuffer<12> = SpanRingBuffer::new(TraceArch::TriCore, 300_000_000);
+        for i in 0..12u32 {
+            assert!(ring.record_span(make_test_span(i)));
+        }
+
+        // 1. Early StreamError::Sink must drop the pin guard.
+        let mut scratch = [0u8; 32];
+        let mut calls = 0usize;
+        let err = ring
+            .stream_chunks(&mut scratch, |_| -> Result<(), &'static str> {
+                calls += 1;
+                if calls == 1 {
+                    ring.reset();
+                    assert!(!ring.record_span(make_test_span(700)));
+                    return Err("uart busy");
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err, StreamError::Sink("uart busy"));
+        assert_eq!(calls, 1);
+
+        // Pin must now be released so all 12 slots are writable.
+        ring.reset();
+        for i in 0..12u32 {
+            assert!(ring.record_span(make_test_span(800 + i)));
+        }
+        assert_eq!(ring.len(), 12);
+
+        // 2. Panic unwind inside sink must also drop the pin guard.
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut s = [0u8; 32];
+            let _ = ring.stream_chunks(&mut s, |_| -> Result<(), ()> {
+                ring.reset();
+                assert!(!ring.record_span(make_test_span(900)));
+                panic!("simulated sink panic");
+            });
+        }));
+        assert!(unwind_res.is_err());
+
+        ring.reset();
+        for i in 0..12u32 {
+            assert!(ring.record_span(make_test_span(1000 + i)));
+        }
+        assert_eq!(ring.len(), 12);
+    }
+
+    #[test]
+    fn nested_pinned_exports_preserve_both_snapshots() {
+        let ring: SpanRingBuffer<24> = SpanRingBuffer::new(TraceArch::TriCore, 300_000_000);
+        for i in 0..10u32 {
+            assert!(ring.record_span(make_test_span(i)));
+        }
+        let mut expected_outer = vec![0u8; ring.buffer_size()];
+        ring.write_buffer(&mut expected_outer).unwrap();
+
+        let mut outer_scratch = [0u8; 40];
+        let mut outer_streamed = Vec::new();
+        let mut nested_done = false;
+        let mut inner_expected = Vec::new();
+        let mut inner_streamed = Vec::new();
+
+        ring.stream_chunks(&mut outer_scratch, |chunk| -> Result<(), ()> {
+            if !nested_done {
+                nested_done = true;
+                ring.reset();
+                // 10 slots pinned by outer -> 14 slots available; write 10 for inner (> EXPORT_BATCH).
+                for j in 0..10u32 {
+                    assert!(ring.record_span(make_test_span(500 + j)));
+                }
+                inner_expected.resize(ring.buffer_size(), 0);
+                ring.write_buffer(&mut inner_expected).unwrap();
+
+                let mut inner_scratch = [0u8; 32];
+                let mut inner_mutated = false;
+                ring.stream_chunks(&mut inner_scratch, |ichunk| -> Result<(), ()> {
+                    if !inner_mutated {
+                        inner_mutated = true;
+                        ring.reset();
+                        // 20 slots pinned across outer+inner -> 4 slots available.
+                        for k in 0..4u32 {
+                            assert!(ring.record_span(make_test_span(900 + k)));
+                        }
+                        assert!(!ring.record_span(make_test_span(999)));
+                    }
+                    inner_streamed.extend_from_slice(ichunk);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            outer_streamed.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(outer_streamed, expected_outer);
+        assert_eq!(inner_streamed, inner_expected);
+        // Both pins dropped: remaining 4 spans from inner reset are intact, plus 20 more fit.
+        assert_eq!(ring.len(), 4);
+        for k in 4..24u32 {
+            assert!(ring.record_span(make_test_span(900 + k)));
+        }
+        assert_eq!(ring.len(), 24);
     }
 }
