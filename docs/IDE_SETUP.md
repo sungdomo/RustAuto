@@ -22,6 +22,8 @@ When you install RustAuto via `./scripts/install-toolchain.sh --link`, the insta
 | `rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`, `rustauto-tricore`, `rustauto-rh850` | `share/rustauto/crates/` | Offline companion crates for C/C++ FFI `build.rs` compilation, AURIX UCB BMHD generation, bare-metal MC/DC profiling, and TriCore/RH850 HAL & `multicore` `SyncBarrier` support |
 | `rust-src` | `lib/rustlib/src/rust/library/` | Full `core`, `alloc`, `std`, and `proc_macro` sources for `rust-analyzer` go-to-definition and type inference |
 | `rust-analyzer-proc-macro-srv` | `libexec/rust-analyzer-proc-macro-srv` (symlinked in `bin/`) | Procedural macro expansion server automatically discovered by `rust-analyzer` |
+| `rust-gdb` | `bin/rust-gdb` | Multi-arch GDB wrapper targeting `gdb-multiarch` by default with `lib/rustlib/etc` search and auto-load paths configured |
+| Rust & C++17 GDB pretty-printers | `lib/rustlib/etc/gdb_*.py`, `share/rustauto/bsp/common/rustauto_gdb.py` | Upstream Rust pretty-printers (`gdb_lookup.py`, `gdb_providers.py`, `rust_types.py`) and RustAuto freestanding C++17 container printers (`rustauto-cxx`: `std::vector`, `std::basic_string`, `std::span`, `std::optional`) |
 | `clippy-driver` & `cargo-clippy` | `bin/clippy-driver`, `bin/cargo-clippy` | Target-aware Rust static analysis (`cargo clippy`) |
 | `rustfmt` & `cargo-fmt` | `bin/rustfmt`, `bin/cargo-fmt` | Canonical Rust code formatting (`cargo fmt`) |
 | `clangd` | `bin/clangd` | LLVM 22 C11 / C++17 language server with TriCore and RH850 target awareness |

@@ -588,7 +588,7 @@ pub(super) fn render_launch_setup_commands(
         ));
     }
     cmds.push((
-        "Load RustAuto GDB Python decoders".to_string(),
+        "Load RustAuto GDB Python decoders and Rust/C++17 pretty-printers".to_string(),
         format!("source {gdb_helper_escaped}"),
     ));
     if let Some(entry) = entry_sym {

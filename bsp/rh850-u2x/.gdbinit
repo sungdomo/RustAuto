@@ -59,7 +59,11 @@ document rustauto-rtt
 Inspect and dump buffered target console output from the _SEGGER_RTT ring buffer.
 end
 
-# Load RustAuto Python GDB decoders (rustauto-csa, rustauto-trap, rustauto-exc, rustauto-watch).
+# Load RustAuto Python GDB decoders (rustauto-csa, rustauto-trap, rustauto-exc, rustauto-watch)
+# and auto-register Rust (lib/rustlib/etc/gdb_lookup.py) + C++17 (rustauto-cxx) pretty-printers.
+# To allow GDB to auto-load local scripts or toolchain printers when launching gdb-multiarch
+# directly (or use the bundled `rust-gdb` wrapper), add to ~/.gdbinit:
+#   add-auto-load-safe-path /path/to/rustauto/lib/rustlib/etc
 # If gdb-multiarch is built without Python support, GDB prints a warning below while
 # rustauto-regs, rustauto-mailbox, rustauto-rtt, and default breakpoints above remain active.
 python
@@ -68,6 +72,7 @@ _candidates = [
     "bsp/common/rustauto_gdb.py",
     os.path.join(os.path.dirname(os.path.abspath("bsp/rh850-u2x/.gdbinit")), "..", "common", "rustauto_gdb.py"),
     os.path.join(os.environ.get("RUSTAUTO_PREFIX", ""), "share", "rustauto", "bsp", "common", "rustauto_gdb.py"),
+    os.path.join(os.environ.get("RUSTAUTO_TOOLCHAIN_DIR", ""), "share", "rustauto", "bsp", "common", "rustauto_gdb.py"),
 ]
 _loaded = False
 for _path in _candidates:

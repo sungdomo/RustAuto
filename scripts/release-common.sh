@@ -45,6 +45,7 @@ TOOLCHAIN_BINARIES=(
   rustfmt
   cargo-fmt
   rust-analyzer-proc-macro-srv
+  rust-gdb
 )
 
 HELPER_SCRIPTS=(

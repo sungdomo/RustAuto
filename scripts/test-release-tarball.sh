@@ -154,6 +154,7 @@ for manifest_entry in \
   "./toolchain/bin/rustfmt" \
   "./toolchain/bin/cargo-fmt" \
   "./toolchain/libexec/rust-analyzer-proc-macro-srv" \
+  "./toolchain/bin/rust-gdb" \
   "./scripts/lsl-to-ld.py" \
   "./scripts/rlink-to-ld.py" \
   "./scripts/cargo-stack-check.sh" \
