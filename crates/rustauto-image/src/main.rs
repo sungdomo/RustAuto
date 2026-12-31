@@ -1,3 +1,4 @@
+use rustauto_a2l::{A2lSyncOptions, sync_a2l_multi_elf};
 use rustauto_image::{
     AddressRange, AlignResult, BinOptions, CrcBlockConfig, CrcBlockResult, CrcEndianness,
     CrcProfile, CrcTarget, DEFAULT_IHEX_WIDTH, ElfSource, FlashImage, HashAlgo, HashBlockConfig,
@@ -119,6 +120,10 @@ struct CliConfig {
     hash_specs: Vec<HashSpec>,
     sign_specs: Vec<SignSpec>,
     emit_start_address: bool,
+    a2l_in: Option<PathBuf>,
+    a2l_out: Option<PathBuf>,
+    a2l_sync_types: bool,
+    a2l_strict: bool,
     json: bool,
 }
 
@@ -186,6 +191,10 @@ Options:
                             crc16-ccitt, crc16-xmodem, crc16-modbus.
   --crc-endian <ORDER>      CRC byte order: little (default) or big.
   --no-start-address        Omit Intel HEX type-05 Start Linear Address record.
+  --a2l-in <PATH>           Input/template ASAP2 (.a2l) file to synchronize from ELF32 input(s).
+  --a2l-out <PATH>          Write synchronized ASAP2 (.a2l) file to <PATH>.
+  --a2l-sync-types          Also update mismatched DATATYPE, MATRIX_DIM, and BIT_MASK from DWARF.
+  --a2l-strict              Fail if any A2L symbol is missing, dead-stripped, or type-mismatched.
   --json                    Emit machine-readable JSON summary to stdout.
   -h, --help                Show this help message and exit.
   -V, --version             Show version information and exit."
@@ -716,6 +725,10 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut hash_specs: Vec<HashSpec> = Vec::new();
     let mut sign_specs: Vec<SignSpec> = Vec::new();
     let mut emit_start_address = true;
+    let mut a2l_in: Option<PathBuf> = None;
+    let mut a2l_out: Option<PathBuf> = None;
+    let mut a2l_sync_types = false;
+    let mut a2l_strict = false;
     let mut json = false;
 
     let mut parser = ArgParser::new(args);
@@ -915,6 +928,40 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 emit_start_address = false;
             }
             ArgToken::Flag {
+                name: "--a2l-in",
+                inline_value,
+            } => {
+                let val = parser.take_value("--a2l-in", inline_value, Some("<PATH>"))?;
+                if val.trim().is_empty() {
+                    return Err("--a2l-in path must not be empty".to_string());
+                }
+                a2l_in = Some(PathBuf::from(val));
+            }
+            ArgToken::Flag {
+                name: "--a2l-out",
+                inline_value,
+            } => {
+                let val = parser.take_value("--a2l-out", inline_value, Some("<PATH>"))?;
+                if val.trim().is_empty() {
+                    return Err("--a2l-out path must not be empty".to_string());
+                }
+                a2l_out = Some(PathBuf::from(val));
+            }
+            ArgToken::Flag {
+                name: "--a2l-sync-types",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--a2l-sync-types", inline_value)?;
+                a2l_sync_types = true;
+            }
+            ArgToken::Flag {
+                name: "--a2l-strict",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--a2l-strict", inline_value)?;
+                a2l_strict = true;
+            }
+            ArgToken::Flag {
                 name: "--json",
                 inline_value,
             } => {
@@ -979,6 +1026,9 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         if crc_range.is_none() && (crc_addr.is_some() || crc_symbol.is_some()) {
             return Err("--crc-addr / --crc-symbol requires --crc-range <START..END>".to_string());
         }
+        if a2l_in.is_some() != a2l_out.is_some() {
+            return Err("--a2l-in and --a2l-out must both be specified together".to_string());
+        }
     }
 
     Ok(ParseOutcome::Run(Box::new(CliConfig {
@@ -1007,6 +1057,10 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         hash_specs,
         sign_specs,
         emit_start_address,
+        a2l_in,
+        a2l_out,
+        a2l_sync_types,
+        a2l_strict,
         json,
     })))
 }
@@ -1295,11 +1349,29 @@ fn apply_manifest(cfg: &mut CliConfig, manifest: &ImageManifest) -> Result<(), S
         }
     }
 
+    if let Some(ref ma2l) = manifest.a2l {
+        if cfg.a2l_in.is_none() {
+            cfg.a2l_in = Some(ma2l.input.clone());
+        }
+        if cfg.a2l_out.is_none() {
+            cfg.a2l_out = Some(ma2l.output.clone());
+        }
+        if !cfg.a2l_sync_types {
+            cfg.a2l_sync_types = ma2l.sync_types;
+        }
+        if !cfg.a2l_strict {
+            cfg.a2l_strict = ma2l.strict;
+        }
+    }
+
     if cfg.hex_out.is_none() && cfg.srec_out.is_none() && cfg.bin_out.is_none() {
         return Err(
             "at least one output format is required (via --hex/--srec/--bin or manifest image.format)"
                 .to_string(),
         );
+    }
+    if cfg.a2l_in.is_some() != cfg.a2l_out.is_some() {
+        return Err("--a2l-in and --a2l-out must both be specified together".to_string());
     }
     if cfg.srec_out.is_some() {
         let max_width = cfg.srec_variant.max_record_width();
@@ -1518,7 +1590,53 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
         }
     }
 
-    // Stage 9: Emit outputs and --json metadata
+    // Stage 9: Validate A2L sync (before writing any files), then emit outputs and --json metadata
+
+    let a2l_pending: Option<(PathBuf, PathBuf, String, String)> = if let (
+        Some(a2l_in_path),
+        Some(a2l_out_path),
+    ) = (&cfg.a2l_in, &cfg.a2l_out)
+    {
+        if elf_buffers.is_empty() {
+            return Err("A2L synchronization requires at least one ELF32 input binary".to_string());
+        }
+        let a2l_source = fs::read_to_string(a2l_in_path)
+            .map_err(|e| format!("failed to read A2L {}: {e}", a2l_in_path.display()))?;
+        let elf_slices: Vec<&[u8]> = elf_buffers.iter().map(|(_, b)| b.as_slice()).collect();
+        let a2l_opts = A2lSyncOptions {
+            check_only: false,
+            strict: cfg.a2l_strict,
+            validate_types: true,
+            sync_types: cfg.a2l_sync_types,
+        };
+        let a2l_res = sync_a2l_multi_elf(&elf_slices, &a2l_source, &a2l_opts)?;
+        if a2l_res.report.has_errors() {
+            let msgs: Vec<String> = a2l_res
+                .report
+                .diagnostics
+                .iter()
+                .map(|d| format!("line {}: {}", d.line, d.message))
+                .collect();
+            return Err(format!("A2L synchronization failed: {}", msgs.join("; ")));
+        }
+        let field = format!(
+            ",\"a2l\":{{\"input\":\"{}\",\"output\":\"{}\",\"total_blocks\":{},\"resolved_blocks\":{},\"updated_addresses\":{},\"updated_types\":{}}}",
+            json_escape(&a2l_in_path.display().to_string()),
+            json_escape(&a2l_out_path.display().to_string()),
+            a2l_res.report.total_blocks,
+            a2l_res.report.resolved_blocks,
+            a2l_res.report.updated_addresses,
+            a2l_res.report.updated_types,
+        );
+        Some((
+            a2l_in_path.clone(),
+            a2l_out_path.clone(),
+            a2l_res.content,
+            field,
+        ))
+    } else {
+        None
+    };
 
     for res in &hash_results {
         if let Some(ref out_path) = res.out_path {
@@ -1554,6 +1672,13 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
         })?;
         write_output(bin_path, &bin)?;
         written.push(("bin", bin_path.as_path(), bin.len()));
+    }
+
+    let mut a2l_json_field = String::new();
+    if let Some((_a2l_in_path, ref a2l_out_path, ref content, ref field)) = a2l_pending {
+        write_output(a2l_out_path, content.as_bytes())?;
+        written.push(("a2l", a2l_out_path.as_path(), content.len()));
+        a2l_json_field.push_str(field);
     }
 
     if cfg.json {
@@ -1596,7 +1721,7 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
         let hashes_json: Vec<String> = hash_results.iter().map(format_hash_json).collect();
         let signatures_json: Vec<String> = sign_results.iter().map(format_sign_json).collect();
         println!(
-            "{{\"tool\":\"{TOOL_NAME}\",\"arch\":\"{}\",\"entry\":\"0x{:08x}\",\"inputs\":[{}],\"regions\":{},\"total_bytes\":{},\"remaps\":[{}],\"align\":{},\"patches\":[{}],\"crc\":{},\"crcs\":[{}],\"hashes\":[{}],\"signatures\":[{}],\"outputs\":[{}]}}",
+            "{{\"tool\":\"{TOOL_NAME}\",\"arch\":\"{}\",\"entry\":\"0x{:08x}\",\"inputs\":[{}],\"regions\":{},\"total_bytes\":{},\"remaps\":[{}],\"align\":{},\"patches\":[{}],\"crc\":{},\"crcs\":[{}],\"hashes\":[{}],\"signatures\":[{}],\"outputs\":[{}]{a2l_json_field}}}",
             image.arch_label(),
             image.entry(),
             inputs_json.join(","),
@@ -2101,6 +2226,7 @@ mod tests {
         let _ = std::fs::remove_file(&manifest_path);
         let _ = std::fs::remove_file(&hex_out);
     }
+
     #[test]
     fn parses_remap_align_patch_hash_and_sign_cli_flags() {
         let ParseOutcome::Run(cfg) = parse_args(&to_vec(&[
@@ -2203,5 +2329,68 @@ mod tests {
             "hash sidecar must not be written when signing fails"
         );
         assert!(!hex_out.exists());
+    }
+
+    #[test]
+    fn generates_flash_image_and_synchronizes_a2l_together() {
+        use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec, SymbolSpec};
+        use rustauto_elf::{EM_TRICORE, ET_EXEC, SHF_ALLOC};
+        use rustauto_targets::temp_fs::PrivateTempDir;
+
+        let tmp = PrivateTempDir::new("rustauto-image-a2l").unwrap();
+        let elf_path = tmp.path().join("app.elf");
+        let hex_path = tmp.path().join("app.hex");
+        let a2l_in = tmp.path().join("template.a2l");
+        let a2l_out = tmp.path().join("synced.a2l");
+
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        let data_idx = b.add_text_section(".data", 0x7000_0500, SHF_ALLOC, &[0u8; 16]);
+        b.entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(
+                0x8000_0000,
+                &[0x11, 0x22, 0x33, 0x44],
+            ))
+            .add_symbol(SymbolSpec::typed(
+                "g_cal_param",
+                0x7000_0504,
+                4,
+                0x11,
+                data_idx,
+            ));
+        fs::write(&elf_path, b.build()).unwrap();
+
+        fs::write(
+            &a2l_in,
+            r#"/begin PROJECT P ""
+  /begin MODULE M ""
+    /begin MEASUREMENT CalParam ""
+      ULONG NO_COMPU_METHOD 1 0 0 1000
+      ECU_ADDRESS 0x00000000
+      SYMBOL_LINK "g_cal_param" 0
+    /end MEASUREMENT
+  /end MODULE
+/end PROJECT
+"#,
+        )
+        .unwrap();
+
+        let ParseOutcome::Run(cfg) = parse_args(&to_vec(&[
+            elf_path.to_str().unwrap(),
+            "--hex",
+            hex_path.to_str().unwrap(),
+            "--a2l-in",
+            a2l_in.to_str().unwrap(),
+            "--a2l-out",
+            a2l_out.to_str().unwrap(),
+            "--a2l-strict",
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+        run(&cfg).unwrap();
+
+        assert!(hex_path.is_file());
+        let synced = fs::read_to_string(&a2l_out).unwrap();
+        assert!(synced.contains("ECU_ADDRESS 0x70000504"), "{synced}");
     }
 }

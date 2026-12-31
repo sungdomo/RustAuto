@@ -733,7 +733,11 @@ rustauto-image [ELF_PATH] [--input <SPEC> ...] [OPTIONS]
 | `--crc-algo <ALGO>` | CRC profile: `ieee` (default), `autosar-p4`, `castagnoli`, `mpeg2`, `bzip2`, `crc16-ccitt`, `crc16-xmodem`, or `crc16-modbus` |
 | `--crc-endian <ENDIAN>` | Byte order for the checksum value: `little` (default) or `big` |
 | `--no-start-address` | Omit the Intel HEX type-05 start linear address record |
-| `--json` | Emit a deterministic JSON summary of merged inputs, applied `remaps`, `align`, `patches`, `crc`/`crcs`, `hashes`, `signatures`, and `outputs` to stdout |
+| `--a2l-in <PATH>` | Input/template ASAP2 (`.a2l`) file to synchronize against loaded ELF32 input(s) via `rustauto-a2l` |
+| `--a2l-out <PATH>` | Write synchronized ASAP2 (`.a2l`) calibration output to `<PATH>` |
+| `--a2l-sync-types` | Also synchronize mismatched `DATATYPE`, `MATRIX_DIM`, and `BIT_MASK` fields from DWARF metadata |
+| `--a2l-strict` | Fail if any referenced A2L symbol is missing, dead-stripped (`0xffffffff`), or type-mismatched |
+| `--json` | Emit a deterministic JSON summary of merged inputs, applied `remaps`, `align`, `patches`, `crc`/`crcs`, `hashes`, `signatures`, optional `a2l` sync summary, and `outputs` to stdout |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
 
@@ -774,7 +778,7 @@ rustauto-image app.elf \
   --hex app_signed.hex \
   --json
 
-# Remap, align to 256-byte pages, patch header, compute CRC + SHA-256, and sign via external wrapper
+# Remap, align to 256-byte pages, patch header, compute CRC + SHA-256, sign, and sync A2L
 rustauto-image \
   --input boot.hex \
   --input app.elf \
@@ -786,6 +790,9 @@ rustauto-image \
   --crc profile=crc16-ccitt,range=0xA0020000..0xA00200FE,addr=0xA00200FE,endian=big \
   --hash algo=sha256,range=0xA0004000..0xA0020000,symbol=__app_sha256,out=build/app.sha256 \
   --sign range=0xA0004000..0xA0020000,symbol=__app_sig,cmd=./sign-hsm.py,sig-len=64,input=digest,handoff=stdin \
+  --a2l-in cal/ecu_template.a2l \
+  --a2l-out build/ecu_release.a2l \
+  --a2l-strict \
   --srec release.srec \
   --json
 ```
@@ -1013,6 +1020,62 @@ rustauto-prof report capture.rapr \
 rustauto-prof check capture.rapr \
   --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
   --budget wcet-budget.json \
+  --json
+```
+
+---
+
+## `rustauto-a2l`
+
+Zero-dependency ASAP2 (`.a2l`) calibration synchronizer and CI drift checker for TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) ELF32 binaries. Uses the native DWARF v4/v5 parser in `rustauto-elf` (with `.symtab` fallback for flat symbols) to resolve `SYMBOL_LINK` expressions (including nested structs, unions, multi-dimensional array indices, and bitfields), ignores `0xffffffff` dead-relocation tombstones from `--gc-sections`, preserves original comments, whitespace, `IF_DATA` XCP/CCP transport blocks, `COMPU_METHOD`, and `RECORD_LAYOUT` definitions, and produces bit-for-bit deterministic `.a2l` and JSON outputs.
+
+### Usage
+
+```bash
+rustauto-a2l --elf <ELF_PATH> --a2l <INPUT.a2l> [--output <OUT.a2l> | --in-place | --check] [OPTIONS]
+```
+
+### Flags
+
+| Flag | Description |
+| :--- | :--- |
+| `--elf <PATH>` | Linked TriCore or RH850 ELF32 binary (required) |
+| `--a2l <PATH>` | Input/template ASAP2 (`.a2l`) file (required) |
+| `-o`, `--output <PATH>` | Write synchronized `.a2l` file to `<PATH>` (mutually exclusive with `--in-place` and `--check`) |
+| `--in-place` | Overwrite `--a2l` file in place (mutually exclusive with `--output` and `--check`) |
+| `--check` | CI verification mode: do not write files; exit `1` on any address drift, missing symbol, `0xffffffff` dead-relocation tombstone, or DWARF type/dimension/bitmask mismatch |
+| `--strict` | Fail with exit code `1` if any referenced symbol is missing or invalid (always enabled in `--check` mode) |
+| `--sync-types` | Automatically update mismatched `DATATYPE`, `MATRIX_DIM`, and `BIT_MASK` fields from DWARF metadata (update mode only) |
+| `--no-type-check` | Skip DWARF `DATATYPE`, `MATRIX_DIM`, and `BIT_MASK` validation |
+| `--json` | Emit deterministic JSON summary report to stdout |
+| `--json-out <PATH>` | Write deterministic JSON summary report to `<PATH>` |
+| `-h`, `--help` | Print help message and exit `0` |
+| `-V`, `--version` | Print version information and exit `0` |
+
+### Exit Codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | Synchronization succeeded or `--check` confirmed zero address/symbol/type drift (or `--help` / `--version` displayed) |
+| `1` | Missing symbol (in `--strict` / `--check` mode), `0xffffffff` dead-relocation tombstone, address drift (`--check`), type/dimension/bitmask mismatch, ELF/DWARF/A2L parse error, or I/O error |
+| `2` | Invalid or conflicting command-line arguments |
+
+### Offline Examples
+
+```bash
+# Synchronize ECU_ADDRESS fields for Vector CANape / ETAS INCA after linking a TriCore ELF32
+rustauto-a2l \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app.elf \
+  --a2l cal/ecu_template.a2l \
+  --output build/ecu_synced.a2l \
+  --strict \
+  --json-out build/a2l_report.json
+
+# Gate calibration drift in CI against a committed .a2l file (fails on missing, tombstoned, or mistyped symbols)
+rustauto-a2l \
+  --elf target/rh850-g4mh-unknown-none-eabi/release/ecu_app.elf \
+  --a2l cal/ecu_committed.a2l \
+  --check \
   --json
 ```
 

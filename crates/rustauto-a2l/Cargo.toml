@@ -1,0 +1,17 @@
+[package]
+name = "rustauto-a2l"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency ASAP2 (.a2l) ECU calibration synchronizer and CI drift checker for RustAuto"
+
+[dependencies]
+rustauto-elf = { path = "../rustauto-elf" }
+rustauto-targets = { path = "../rustauto-targets" }
+
+[dev-dependencies]
+rustauto-elf = { path = "../rustauto-elf", features = ["test-support"] }
+
+[[bin]]
+name = "rustauto-a2l"
+path = "src/main.rs"

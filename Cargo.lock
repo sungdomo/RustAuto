@@ -19,6 +19,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustauto-a2l"
+version = "0.1.0"
+dependencies = [
+ "rustauto-elf",
+ "rustauto-targets",
+]
+
+[[package]]
 name = "rustauto-abi-harness"
 version = "0.1.0"
 
@@ -47,6 +55,7 @@ version = "0.1.0"
 name = "rustauto-image"
 version = "0.1.0"
 dependencies = [
+ "rustauto-a2l",
  "rustauto-bmhd",
  "rustauto-elf",
  "rustauto-targets",

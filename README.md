@@ -102,7 +102,7 @@ In CMake projects using `cmake/rh850-rustauto.cmake`, pass `-DRUSTAUTO_ABI=ccrh`
 
 | Check | Status | Coverage |
 | :--- | :---: | :--- |
-| TableGen & Host Workspace | **PASS** | `TriCore.td` / `RH850.td` verification + **498** workspace unit/integration tests (+ 3 doctests) across all 14 workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-capture`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`, `rustauto-profile`, `rustauto-bmhd`, `cargo-rustauto-cov`, `cargo-rustauto-new`, `rustauto-cc`, `rustauto-image`, `rustauto-size`, `rustauto-prof`; zero external crate deps) |
+| TableGen & Host Workspace | **PASS** | `TriCore.td` / `RH850.td` verification + **498** workspace unit/integration tests (+ 3 doctests) across all 15 workspace crates (`rustauto-targets`, `rustauto-elf`, `rustauto-capture`, `rustauto-abi-harness`, `rustauto-qemu-runner`, `rustauto-stack-analyzer`, `rustauto-profile`, `rustauto-bmhd`, `cargo-rustauto-cov`, `cargo-rustauto-new`, `rustauto-cc`, `rustauto-image`, `rustauto-size`, `rustauto-prof`, `rustauto-a2l`; zero external crate deps) |
 | `llvm-lit` Regression Suite | **85/85 PASS** | Target ABI, interrupt attributes, iLLD ISA encodings (+11 16-bit ops), large-frame BOL subwords/diagnostics, `i64` stack arguments, `-Oz` commutative PHI binop folding, RH850 `LOOP32`/`isr-large-frame`/`dynamic-alloca-align`, loop density (`density-v2.ll`), aligned `R_TRICORE_16SM=5`, and `multilib.yaml` selection |
 | Static Stack & Call-Graph | **PASS** | `make test-stack-analyzer` v2 (disasm fallback, ISR preemption-priority nesting + CSA, JSON `--config`/`--isr`/`stack_overrides`; TriCore `152 B`/`6` CSA, RH850 `160 B`, strict/negative checks) |
 | C/C++17 Differential Torture | **84/84 PASS** | 28 C11/C++17 tests × (`-O0`, `-O2`, `-Oz`) live on QEMU `tc37x` + `tc49x`/`fxu` ELF+DWARF |
@@ -144,7 +144,7 @@ rustauto-up archive 0.4.0 --output rustauto-0.4.0.tar.gz # Export verifiable off
 rustauto-up install rustauto-0.4.0.tar.gz --link       # Verify & install offline bundle into RUSTAUTO_HOME
 ```
 
-See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all ten shipped CLIs (`rustauto-up`, `rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`, `rustauto-image`, `rustauto-size`, `rustauto-prof`) and companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`).
+See [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) for all eleven shipped CLIs (`rustauto-up`, `rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`, `rustauto-image`, `rustauto-size`, `rustauto-prof`, `rustauto-a2l`) and companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`).
 
 ### 1. Host Verification (Offline)
 
@@ -214,7 +214,7 @@ make hil-u2b24e hil-u2b24e-ext hil-u2b24e-hv
 
 ```text
 RustAuto/
-├── Cargo.toml                  # Offline host workspace (14 host crates + 4 excluded target crates)
+├── Cargo.toml                  # Offline host workspace (15 host crates + 4 excluded target crates)
 ├── Makefile                    # Entry-point Makefile (includes mk/*.mk fragments)
 ├── mk/
 │   ├── common.mk               # Shared toolchain variables, target lists, Make macros & BSP startup
@@ -243,9 +243,10 @@ RustAuto/
 │   ├── rustauto-stack-analyzer/# Static worst-case stack, CSA & call-graph analyzer
 │   ├── rustauto-profile/       # Safe no_std LLVM Raw Profile v10 MC/DC buffer & streaming API
 │   ├── rustauto-bmhd/          # Zero-dep no_std AURIX TC3xx/TC4xx UCB BMHD CRC32 & RH850/U2x Option Bytes (`Rh850OptionBytes`) generator
-│   ├── rustauto-image/         # Zero-dep ECU flash image CLI/lib (HEX, SREC, BIN, gap fill, CRC32)
+│   ├── rustauto-image/         # Zero-dep ECU flash image CLI/lib (HEX, SREC, BIN, gap fill, CRC32, A2L sync)
 │   ├── rustauto-size/          # Zero-dep per-region Flash/RAM reporter & CI budget gate CLI
 │   ├── rustauto-prof/          # Zero-dep offline WCET profiler, Chrome Trace & flamegraph CLI
+│   ├── rustauto-a2l/           # Zero-dep ASAP2 (.a2l) calibration synchronizer & CI drift checker CLI/lib
 │   ├── cargo-rustauto-cov/     # Zero-dep Cargo MC/DC instrumentation & reporting CLI
 │   ├── cargo-rustauto-new/     # Zero-dep offline project scaffolding CLI for TriCore & RH850
 │   ├── rustauto-cc/            # Build-script crate for C/C++ compilation, llvm-ar & bindgen FFI
@@ -290,7 +291,7 @@ RustAuto/
 | Category | Document | Description |
 | :--- | :--- | :--- |
 | Architecture | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Compiler pipeline, direct ELF32/DWARF emission & LLD design |
-| CLI Reference | [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) | Shipped host CLIs (`rustauto-up`, `rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `rustauto-image`, `rustauto-size`, `rustauto-prof`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`), helper scripts (`run-qkit.py`, `rlink-to-ld.py`, `lsl-to-ld.py`, `clang-tidy-report.py`, `cargo-stack-check.sh`, `verify-tricore-flash-elf.py`), & companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`) |
+| CLI Reference | [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) | Shipped host CLIs (`rustauto-up`, `rustauto-self-test`, `cargo-rustauto-new`, `rustauto-runner`, `rustauto-image`, `rustauto-size`, `rustauto-prof`, `rustauto-a2l`, `cargo-rustauto-cov`, `rustauto-safety-check`, `rustauto-stack-analyzer`), helper scripts (`run-qkit.py`, `rlink-to-ld.py`, `lsl-to-ld.py`, `clang-tidy-report.py`, `cargo-stack-check.sh`, `verify-tricore-flash-elf.py`), & companion crates (`rustauto-cc`, `rustauto-bmhd`, `rustauto-profile`) |
 | IDE & Linting | [docs/IDE_SETUP.md](docs/IDE_SETUP.md) | VS Code (`rust-analyzer`, `clangd`), `rust-src`, formatting, automotive safety Clippy presets & vendor debugger setup (TRACE32, GDB, UDE, winIDEA, Renesas CS+, e2 studio) |
 | Roadmap | [docs/ROADMAP.md](docs/ROADMAP.md) | Engineering milestones and qualification roadmap |
 | TriCore ABI | [docs/abi/TRICORE_EABI.md](docs/abi/TRICORE_EABI.md) | Split register file, CSA, EABI, DWARF & atomics |

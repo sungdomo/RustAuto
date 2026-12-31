@@ -9,6 +9,12 @@ pub enum Architecture {
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+pub mod dwarf;
+pub use dwarf::{
+    BitfieldInfo, DWARF_TOMBSTONE_ADDR, DwarfDebugInfo, DwarfMember, DwarfResolveError,
+    DwarfVariable, ResolvedSymbol, ResolvedType, ScalarEncoding,
+};
+
 pub mod memory;
 pub use memory::{
     MemoryRegion, MemoryUsageReport, PlacementKind, RegionUsage, SectionPlacement, SymbolKind,

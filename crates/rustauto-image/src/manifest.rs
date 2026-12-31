@@ -106,6 +106,15 @@ pub struct ManifestSignature {
     pub fill_byte: Option<u8>,
 }
 
+/// Optional ASAP2 (`.a2l`) calibration sync settings decoded from a manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestA2l {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub sync_types: bool,
+    pub strict: bool,
+}
+
 /// Post-link flash image settings decoded from an `rlink-to-ld.py` or custom JSON manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImageManifest {
@@ -120,6 +129,7 @@ pub struct ImageManifest {
     pub patches: Vec<ManifestPatch>,
     pub hashes: Vec<ManifestHash>,
     pub signatures: Vec<ManifestSignature>,
+    pub a2l: Option<ManifestA2l>,
 }
 
 impl ImageManifest {
@@ -377,6 +387,19 @@ fn parse_image_section(image: &BTreeMap<String, JsonValue>) -> Result<ImageManif
         }
     }
 
+    let a2l = match image.get("a2l") {
+        None | Some(JsonValue::Null) => None,
+        Some(val) => {
+            let a2l_obj = val.as_object().ok_or_else(|| {
+                format!(
+                    "manifest 'image.a2l' must be an object or null, found {}",
+                    val.type_name()
+                )
+            })?;
+            Some(parse_a2l_section(a2l_obj)?)
+        }
+    };
+
     Ok(ImageManifest {
         format,
         srec_variant,
@@ -389,6 +412,62 @@ fn parse_image_section(image: &BTreeMap<String, JsonValue>) -> Result<ImageManif
         patches,
         hashes,
         signatures,
+        a2l,
+    })
+}
+
+fn parse_a2l_section(a2l: &BTreeMap<String, JsonValue>) -> Result<ManifestA2l, String> {
+    let input_val = a2l
+        .get("input")
+        .ok_or_else(|| "manifest 'image.a2l' missing required 'input' field".to_string())?;
+    let input_str = input_val.as_str().ok_or_else(|| {
+        format!(
+            "manifest 'image.a2l.input' must be a string, found {}",
+            input_val.type_name()
+        )
+    })?;
+    if input_str.trim().is_empty() {
+        return Err("manifest 'image.a2l.input' must not be empty".to_string());
+    }
+
+    let output_val = a2l
+        .get("output")
+        .ok_or_else(|| "manifest 'image.a2l' missing required 'output' field".to_string())?;
+    let output_str = output_val.as_str().ok_or_else(|| {
+        format!(
+            "manifest 'image.a2l.output' must be a string, found {}",
+            output_val.type_name()
+        )
+    })?;
+    if output_str.trim().is_empty() {
+        return Err("manifest 'image.a2l.output' must not be empty".to_string());
+    }
+
+    let sync_types = match a2l.get("sync_types") {
+        None | Some(JsonValue::Null) => false,
+        Some(val) => val.as_bool().ok_or_else(|| {
+            format!(
+                "manifest 'image.a2l.sync_types' must be a boolean or null, found {}",
+                val.type_name()
+            )
+        })?,
+    };
+
+    let strict = match a2l.get("strict") {
+        None | Some(JsonValue::Null) => false,
+        Some(val) => val.as_bool().ok_or_else(|| {
+            format!(
+                "manifest 'image.a2l.strict' must be a boolean or null, found {}",
+                val.type_name()
+            )
+        })?,
+    };
+
+    Ok(ManifestA2l {
+        input: PathBuf::from(input_str),
+        output: PathBuf::from(output_str),
+        sync_types,
+        strict,
     })
 }
 
@@ -1106,5 +1185,27 @@ mod tests {
             .unwrap_err()
             .contains("sig_len")
         );
+    }
+
+    #[test]
+    fn parses_manifest_with_optional_a2l_section() {
+        let json = r#"{
+  "schema_version": 1,
+  "image": {
+    "format": "hex",
+    "a2l": {
+      "input": "cal/ecu.a2l",
+      "output": "build/ecu_synced.a2l",
+      "sync_types": true,
+      "strict": true
+    }
+  }
+}"#;
+        let m = ImageManifest::parse_json_str(json).unwrap();
+        let a2l = m.a2l.unwrap();
+        assert_eq!(a2l.input, PathBuf::from("cal/ecu.a2l"));
+        assert_eq!(a2l.output, PathBuf::from("build/ecu_synced.a2l"));
+        assert!(a2l.sync_types);
+        assert!(a2l.strict);
     }
 }

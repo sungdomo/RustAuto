@@ -83,6 +83,7 @@ SAFETY_TOOL_BINS = (
     "target/release/rustauto-image",
     "target/release/rustauto-size",
     "target/release/rustauto-prof",
+    "target/release/rustauto-a2l",
 )
 SAFETY_TOOL_CRATES = (
     "rustauto-targets",
@@ -93,6 +94,7 @@ SAFETY_TOOL_CRATES = (
     "rustauto-image",
     "rustauto-size",
     "rustauto-prof",
+    "rustauto-a2l",
     "rustauto-elf",
     "rustauto-bmhd",
     "rustauto-capture",
