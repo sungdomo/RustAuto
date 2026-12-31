@@ -310,6 +310,143 @@
           "mailbox"
         ]
       }
+    },
+    {
+      "output": "bsp/tricore-tc3xx/qemu-testboard.x",
+      "template": "bsp/common/ld/tricore-qemu.x.in",
+      "header_comments": [
+        "/* RustAuto LLD Linker Script for QEMU tricore_testboard (-M tricore_testboard) */"
+      ],
+      "memory_groups": [
+        [
+          ["PFLASH0", "(rx)", "0x80000000", "3M"],
+          ["PSPR0", "(rwx)", "0xC0000000", "48K"],
+          ["DSPR0", "(rwx)", "0xD0000000", "48K"]
+        ]
+      ],
+      "vars": {
+        "CSA_SIZE": "8K",
+        "STACK_SIZE": "12K",
+        "HEAP_SIZE": "12K",
+        "ISTACK0_SIZE": "2K"
+      },
+      "flags": {
+        "has_extern_start": false,
+        "has_istack": true,
+        "has_separate_trap_int_tabs": true,
+        "has_inline_trap_int_tabs": false,
+        "has_zdata": false
+      },
+      "blocks": {
+        "section_order": [
+          "prf_ro",
+          "pspr_csa",
+          "data_and_stacks",
+          "prf_rw"
+        ]
+      }
+    },
+    {
+      "output": "runtime/c/ld/tricore_default.ld",
+      "template": "bsp/common/ld/tricore-qemu.x.in",
+      "header_comments": [
+        "/* RustAuto Standalone C/C++17 Default Linker Script for TriCore (QEMU tc37x compatible) */"
+      ],
+      "memory_groups": [
+        [
+          ["PFLASH0", "(rx)", "0x80000000", "3M"],
+          ["PSPR0", "(rwx)", "0xC0000000", "48K"],
+          ["DSPR0", "(rwx)", "0xD0000000", "48K"]
+        ]
+      ],
+      "vars": {
+        "CSA_SIZE": "8K",
+        "STACK_SIZE": "16K",
+        "HEAP_SIZE": "16K"
+      },
+      "flags": {
+        "has_extern_start": true,
+        "has_istack": false,
+        "has_separate_trap_int_tabs": false,
+        "has_inline_trap_int_tabs": true,
+        "has_zdata": true
+      },
+      "blocks": {
+        "section_order": [
+          "pspr_csa",
+          "prf_ro",
+          "prf_rw",
+          "data_and_stacks"
+        ]
+      }
+    },
+    {
+      "output": "bsp/rh850-u2x/memory.x",
+      "template": "bsp/common/ld/rh850-flash.x.in",
+      "header_comments": [
+        "/* RustAuto LLD Linker Script Template for Renesas RH850/U2B (Multi-PE PE0..PE3) */",
+        "/* Memory map per RH850/U2B Group Hardware User's Manual Table 4.1 (Single Map).",
+        " * CFLASH defaults to 6M (valid on U2B6/U2B10/U2B24; U2B10=10M, U2B24=24M).",
+        " * LOCAL_RAM is the 64 KB self-mapped PE LRAM (0xFDE00000-0xFDE0FFFF) — each PE",
+        " * accesses its own private Local RAM through this identical virtual window.",
+        " * PE0_LRAM..PE3_LRAM provide global inter-PE views of each PE's Local RAM.",
+        " * CLUSTER_RAM / CLUSTER1_RAM provide shared Cluster RAM across PEs. */"
+      ],
+      "memory_groups": [
+        [
+          ["CFLASH", "(rx)", "0x00000000", "6M"],
+          ["OPBT_AREA", "(rx)", "0xFF320080", "32"],
+          ["LOCAL_RAM", "(rwx)", "0xFDE00000", "64K"],
+          ["PE0_LRAM", "(rwx)", "0xFDC00000", "64K"],
+          ["PE1_LRAM", "(rwx)", "0xFDA00000", "64K"],
+          ["PE2_LRAM", "(rwx)", "0xFD800000", "64K"],
+          ["PE3_LRAM", "(rwx)", "0xFD600000", "64K"],
+          ["CLUSTER_RAM", "(rwx)", "0xFE000000", "384K"],
+          ["CLUSTER1_RAM", "(rwx)", "0xFE100000", "384K"]
+        ]
+      ],
+      "vars": {},
+      "flags": {
+        "has_extern_start": false,
+        "has_register_base_comment": true,
+        "has_opbt": true,
+        "has_tdata": true,
+        "has_cluster_ram_comment": true
+      },
+      "blocks": {
+        "tail_section_order": [
+          "stack",
+          "cluster_ram"
+        ]
+      }
+    },
+    {
+      "output": "runtime/c/ld/rh850_default.ld",
+      "template": "bsp/common/ld/rh850-flash.x.in",
+      "header_comments": [
+        "/* RustAuto Standalone C/C++17 Default Linker Script for Renesas RH850/U2B (PE0 self view) */"
+      ],
+      "memory_groups": [
+        [
+          ["CFLASH", "(rx)", "0x00000000", "6M"],
+          ["LOCAL_RAM", "(rwx)", "0xFDE00000", "64K"],
+          ["CLUSTER_RAM", "(rwx)", "0xFE000000", "384K"]
+        ]
+      ],
+      "vars": {},
+      "flags": {
+        "has_extern_start": true,
+        "has_register_base_comment": false,
+        "has_opbt": false,
+        "has_tdata": false,
+        "has_cluster_ram_comment": false
+      },
+      "blocks": {
+        "tail_section_order": [
+          "cluster_ram",
+          "stack"
+        ]
+      }
     }
   ]
 }

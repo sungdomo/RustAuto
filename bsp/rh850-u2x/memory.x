@@ -1,3 +1,9 @@
+/* GENERATED FILE -- DO NOT EDIT DIRECTLY.
+ * Template:   bsp/common/ld/rh850-flash.x.in
+ * Parameters: bsp/common/ld/targets.json
+ * Regenerate: python3 scripts/gen-bsp-linker-scripts.py
+ */
+
 /* RustAuto LLD Linker Script Template for Renesas RH850/U2B (Multi-PE PE0..PE3) */
 /* Memory map per RH850/U2B Group Hardware User's Manual Table 4.1 (Single Map).
  * CFLASH defaults to 6M (valid on U2B6/U2B10/U2B24; U2B10=10M, U2B24=24M).
@@ -8,15 +14,15 @@
 
 MEMORY
 {
-  CFLASH       (rx)  : ORIGIN = 0x00000000, LENGTH = 6M
-  OPBT_AREA    (rx)  : ORIGIN = 0xFF320080, LENGTH = 32
-  LOCAL_RAM    (rwx) : ORIGIN = 0xFDE00000, LENGTH = 64K
-  PE0_LRAM     (rwx) : ORIGIN = 0xFDC00000, LENGTH = 64K
-  PE1_LRAM     (rwx) : ORIGIN = 0xFDA00000, LENGTH = 64K
-  PE2_LRAM     (rwx) : ORIGIN = 0xFD800000, LENGTH = 64K
-  PE3_LRAM     (rwx) : ORIGIN = 0xFD600000, LENGTH = 64K
-  CLUSTER_RAM  (rwx) : ORIGIN = 0xFE000000, LENGTH = 384K
-  CLUSTER1_RAM (rwx) : ORIGIN = 0xFE100000, LENGTH = 384K
+  CFLASH         (rx)  : ORIGIN = 0x00000000, LENGTH = 6M
+  OPBT_AREA      (rx)  : ORIGIN = 0xFF320080, LENGTH = 32
+  LOCAL_RAM      (rwx) : ORIGIN = 0xFDE00000, LENGTH = 64K
+  PE0_LRAM       (rwx) : ORIGIN = 0xFDC00000, LENGTH = 64K
+  PE1_LRAM       (rwx) : ORIGIN = 0xFDA00000, LENGTH = 64K
+  PE2_LRAM       (rwx) : ORIGIN = 0xFD800000, LENGTH = 64K
+  PE3_LRAM       (rwx) : ORIGIN = 0xFD600000, LENGTH = 64K
+  CLUSTER_RAM    (rwx) : ORIGIN = 0xFE000000, LENGTH = 384K
+  CLUSTER1_RAM   (rwx) : ORIGIN = 0xFE100000, LENGTH = 384K
 }
 
 ENTRY(_start)

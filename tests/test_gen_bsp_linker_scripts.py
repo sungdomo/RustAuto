@@ -29,6 +29,10 @@ GENERATED_SCRIPTS = (
     "bsp/rh850-u2x/ram-hil-u2b-std.x",
     "bsp/tricore-tc4xx/ram-hil.x",
     "bsp/tricore-tc4xx/ram-hil-std.x",
+    "bsp/tricore-tc3xx/qemu-testboard.x",
+    "runtime/c/ld/tricore_default.ld",
+    "bsp/rh850-u2x/memory.x",
+    "runtime/c/ld/rh850_default.ld",
 )
 
 
@@ -45,7 +49,7 @@ class TestGenBspLinkerScripts(unittest.TestCase):
     def test_check_passes_on_clean_repo(self) -> None:
         proc = self._run_gen("--check")
         self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
-        self.assertIn("OK: all 8 generated BSP linker scripts match templates.", proc.stdout)
+        self.assertIn("OK: all 12 generated BSP linker scripts match templates.", proc.stdout)
 
     def test_generated_headers_present(self) -> None:
         for rel in GENERATED_SCRIPTS:
@@ -65,29 +69,35 @@ class TestGenBspLinkerScripts(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="rustauto-gen-ld-test-") as td:
             tmp_root = Path(td)
             shutil.copytree(ROOT / "bsp", tmp_root / "bsp")
+            shutil.copytree(ROOT / "runtime" / "c" / "ld", tmp_root / "runtime" / "c" / "ld")
 
             # Clean copy passes --check
             clean_proc = self._run_gen("--check", "--root", str(tmp_root))
             self.assertEqual(clean_proc.returncode, 0, msg=clean_proc.stderr + clean_proc.stdout)
 
-            # Manual edit triggers nonzero exit with template + regeneration command
-            target = tmp_root / "bsp/rh850-u2x/ram-hil-u2b-std.x"
-            orig = target.read_text(encoding="utf-8")
-            target.write_text(orig.replace("24K", "32K", 1), encoding="utf-8")
+            # Manual edits in both bsp/ and runtime/c/ld/ trigger nonzero exit with template + regeneration command
+            for rel, template_rel, old, new in (
+                ("bsp/rh850-u2x/ram-hil-u2b-std.x", "bsp/common/ld/rh850-ram-hil.x.in", "24K", "32K"),
+                ("runtime/c/ld/tricore_default.ld", "bsp/common/ld/tricore-qemu.x.in", "16K", "24K"),
+                ("runtime/c/ld/rh850_default.ld", "bsp/common/ld/rh850-flash.x.in", "64K", "80K"),
+            ):
+                target = tmp_root / rel
+                orig = target.read_text(encoding="utf-8")
+                target.write_text(orig.replace(old, new, 1), encoding="utf-8")
 
-            drift_proc = self._run_gen("--check", "--root", str(tmp_root))
-            self.assertNotEqual(drift_proc.returncode, 0)
-            self.assertIn("bsp/rh850-u2x/ram-hil-u2b-std.x", drift_proc.stderr)
-            self.assertIn("bsp/common/ld/rh850-ram-hil.x.in", drift_proc.stderr)
-            self.assertIn("python3 scripts/gen-bsp-linker-scripts.py", drift_proc.stderr)
+                drift_proc = self._run_gen("--check", "--root", str(tmp_root))
+                self.assertNotEqual(drift_proc.returncode, 0)
+                self.assertIn(rel, drift_proc.stderr)
+                self.assertIn(template_rel, drift_proc.stderr)
+                self.assertIn("python3 scripts/gen-bsp-linker-scripts.py", drift_proc.stderr)
 
-            # Write mode regenerates deterministically and restores exact match
-            write_proc = self._run_gen("--root", str(tmp_root))
-            self.assertEqual(write_proc.returncode, 0, msg=write_proc.stderr + write_proc.stdout)
-            self.assertEqual(target.read_text(encoding="utf-8"), orig)
+                # Write mode regenerates deterministically and restores exact match
+                write_proc = self._run_gen("--root", str(tmp_root))
+                self.assertEqual(write_proc.returncode, 0, msg=write_proc.stderr + write_proc.stdout)
+                self.assertEqual(target.read_text(encoding="utf-8"), orig)
 
-            recheck_proc = self._run_gen("--check", "--root", str(tmp_root))
-            self.assertEqual(recheck_proc.returncode, 0, msg=recheck_proc.stderr + recheck_proc.stdout)
+                recheck_proc = self._run_gen("--check", "--root", str(tmp_root))
+                self.assertEqual(recheck_proc.returncode, 0, msg=recheck_proc.stderr + recheck_proc.stdout)
 
     @staticmethod
     def _find_ld_lld() -> Path | None:

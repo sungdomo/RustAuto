@@ -1,10 +1,16 @@
+/* GENERATED FILE -- DO NOT EDIT DIRECTLY.
+ * Template:   bsp/common/ld/rh850-flash.x.in
+ * Parameters: bsp/common/ld/targets.json
+ * Regenerate: python3 scripts/gen-bsp-linker-scripts.py
+ */
+
 /* RustAuto Standalone C/C++17 Default Linker Script for Renesas RH850/U2B (PE0 self view) */
 
 MEMORY
 {
-  CFLASH      (rx)  : ORIGIN = 0x00000000, LENGTH = 6M
-  LOCAL_RAM   (rwx) : ORIGIN = 0xFDE00000, LENGTH = 64K
-  CLUSTER_RAM (rwx) : ORIGIN = 0xFE000000, LENGTH = 384K
+  CFLASH         (rx)  : ORIGIN = 0x00000000, LENGTH = 6M
+  LOCAL_RAM      (rwx) : ORIGIN = 0xFDE00000, LENGTH = 64K
+  CLUSTER_RAM    (rwx) : ORIGIN = 0xFE000000, LENGTH = 384K
 }
 
 ENTRY(_start)

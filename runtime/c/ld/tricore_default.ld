@@ -1,18 +1,24 @@
+/* GENERATED FILE -- DO NOT EDIT DIRECTLY.
+ * Template:   bsp/common/ld/tricore-qemu.x.in
+ * Parameters: bsp/common/ld/targets.json
+ * Regenerate: python3 scripts/gen-bsp-linker-scripts.py
+ */
+
 /* RustAuto Standalone C/C++17 Default Linker Script for TriCore (QEMU tc37x compatible) */
 
 MEMORY
 {
-  PFLASH0 (rx)  : ORIGIN = 0x80000000, LENGTH = 3M
-  PSPR0   (rwx) : ORIGIN = 0xC0000000, LENGTH = 48K
-  DSPR0   (rwx) : ORIGIN = 0xD0000000, LENGTH = 48K
+  PFLASH0        (rx)  : ORIGIN = 0x80000000, LENGTH = 3M
+  PSPR0          (rwx) : ORIGIN = 0xC0000000, LENGTH = 48K
+  DSPR0          (rwx) : ORIGIN = 0xD0000000, LENGTH = 48K
 }
 
 ENTRY(_start)
 EXTERN(_start)
 
-PROVIDE(__CSA_SIZE   = 8K);  /* Must be a multiple of 64 bytes */
-PROVIDE(__STACK_SIZE = 16K);
-PROVIDE(__HEAP_SIZE  = 16K);
+PROVIDE(__CSA_SIZE     = 8K);  /* Must be a multiple of 64 bytes */
+PROVIDE(__STACK_SIZE   = 16K);
+PROVIDE(__HEAP_SIZE    = 16K);
 
 SECTIONS
 {
