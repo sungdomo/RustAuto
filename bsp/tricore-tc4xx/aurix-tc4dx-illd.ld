@@ -1,5 +1,5 @@
 /* GENERATED FILE -- DO NOT EDIT DIRECTLY.
- * Template:   bsp/common/ld/tricore-illd.ld.in
+ * Template:   bsp/common/ld/tricore-flash.x.in
  * Parameters: bsp/common/ld/targets.json
  * Regenerate: python3 scripts/gen-bsp-linker-scripts.py
  */
