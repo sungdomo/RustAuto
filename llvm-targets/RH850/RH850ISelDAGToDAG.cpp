@@ -210,9 +210,28 @@ public:
     return SelectionDAGISel::runOnMachineFunction(MF);
   }
 
-  SDNode *emitIntCmp(const SDLoc &dl, SDValue LHS, SDValue RHS) {
+  SDNode *emitIntCmpZero(const SDLoc &dl, ISD::CondCode CC, SDValue LHS) {
+    if ((CC == ISD::SETEQ || CC == ISD::SETNE || CC == ISD::SETLT ||
+         CC == ISD::SETGE) &&
+        LHS.getOpcode() == ISD::AND && LHS.hasOneUse() &&
+        LHS.getValueType() == MVT::i32) {
+      SDValue And0 = LHS.getOperand(0);
+      SDValue And1 = LHS.getOperand(1);
+      if (!isa<ConstantSDNode>(And0) && !isa<ConstantSDNode>(And1))
+        return CurDAG->getMachineNode(RH850::TST16_rr, dl, MVT::Glue, And0,
+                                      And1);
+    }
+    return CurDAG->getMachineNode(
+        RH850::CMP16_ri, dl, MVT::Glue, LHS,
+        CurDAG->getTargetConstant(0, dl, MVT::i32));
+  }
+
+  SDNode *emitIntCmp(const SDLoc &dl, ISD::CondCode CC, SDValue LHS,
+                     SDValue RHS) {
     if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
       int64_t Imm = CN->getSExtValue();
+      if (Imm == 0)
+        return emitIntCmpZero(dl, CC, LHS);
       if (isInt<5>(Imm))
         return CurDAG->getMachineNode(
             RH850::CMP16_ri, dl, MVT::Glue, LHS,
@@ -572,9 +591,7 @@ public:
     }
     case ISD::SELECT: {
       EVT VT = N->getValueType(0);
-      SDNode *Cmp = CurDAG->getMachineNode(
-          RH850::CMP16_ri, dl, MVT::Glue, N->getOperand(0),
-          CurDAG->getTargetConstant(0, dl, MVT::i32));
+      SDNode *Cmp = emitIntCmpZero(dl, ISD::SETNE, N->getOperand(0));
       ReplaceNode(N, emitCMOV(dl, VT, 0xA, N->getOperand(1), N->getOperand(2),
                               SDValue(Cmp, 0)));
       return;
@@ -817,7 +834,7 @@ public:
       SDValue RHS = N->getOperand(3);
       SDValue Dest = N->getOperand(4);
 
-      SDNode *Cmp = emitIntCmp(dl, LHS, RHS);
+      SDNode *Cmp = emitIntCmp(dl, CC, LHS, RHS);
 
       unsigned Opc = 0;
       switch (CC) {
@@ -853,7 +870,7 @@ public:
       SDValue LHS = N->getOperand(1);
       SDValue RHS = N->getOperand(2);
 
-      SDNode *Cmp = emitIntCmp(dl, LHS, RHS);
+      SDNode *Cmp = emitIntCmp(dl, CC, LHS, RHS);
       SDValue CCImm =
           CurDAG->getTargetConstant(mapRH850IntCC(CC), dl, MVT::i32);
       ReplaceNode(N, CurDAG->getMachineNode(RH850::SETF32, dl, MVT::i32,
@@ -869,7 +886,7 @@ public:
       auto CC = static_cast<ISD::CondCode>(
           cast<ConstantSDNode>(N->getOperand(4))->getZExtValue());
 
-      SDNode *Cmp = emitIntCmp(dl, LHS, RHS);
+      SDNode *Cmp = emitIntCmp(dl, CC, LHS, RHS);
       ReplaceNode(N, emitCMOV(dl, VT, mapRH850IntCC(CC), TVal, FVal,
                               SDValue(Cmp, 0)));
       return;

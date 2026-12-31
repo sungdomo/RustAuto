@@ -58,6 +58,14 @@ public:
   bool reverseBranchCondition(
       SmallVectorImpl<MachineOperand> &Cond) const override;
 
+  bool analyzeCompare(const MachineInstr &MI, Register &SrcReg,
+                      Register &SrcReg2, int64_t &Mask,
+                      int64_t &Value) const override;
+
+  bool optimizeCompareInstr(MachineInstr &CmpInstr, Register SrcReg,
+                            Register SrcReg2, int64_t Mask, int64_t Value,
+                            const MachineRegisterInfo *MRI) const override;
+
   bool expandPostRAPseudo(MachineInstr &MI) const override;
 
   bool isTailCall(const MachineInstr &MI) const override;
