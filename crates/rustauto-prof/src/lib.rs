@@ -1,6 +1,8 @@
 use rustauto_elf::{STT_FUNC, parse_elf32, parse_elf32_sections, parse_elf32_symbols};
 use rustauto_targets::json::{JsonValue, escape_json_string, parse_json};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 /// 4-byte magic prefix for RustAuto binary timing trace streams (`"RAPR"`).
@@ -215,20 +217,49 @@ impl SymbolResolver {
         }
 
         ranges.sort_by_key(|(start, end, _)| (*start, *end));
-        Ok(Self { exact, ranges })
+        let mut normalized = Vec::with_capacity(ranges.len());
+        let mut covered_end = 0u32;
+        for (start, end, name) in ranges {
+            let effective_start = start.max(covered_end);
+            if effective_start < end {
+                normalized.push((effective_start, end, name));
+                covered_end = end;
+            }
+        }
+        Ok(Self {
+            exact,
+            ranges: normalized,
+        })
+    }
+
+    /// Resolve a 32-bit function address to a borrowed symbol name if present in the ELF.
+    fn resolve_symbol(&self, addr: u32) -> Option<&str> {
+        if let Some(name) = self.exact.get(&addr) {
+            return Some(name.as_str());
+        }
+        let idx = self.ranges.partition_point(|(start, _, _)| *start <= addr);
+        if idx > 0 {
+            let (_, end, name) = &self.ranges[idx - 1];
+            if addr < *end {
+                return Some(name.as_str());
+            }
+        }
+        None
     }
 
     /// Resolve a 32-bit function address to its symbol name, or `"0x<addr:08x>"` if unknown.
     pub fn resolve(&self, addr: u32) -> String {
-        if let Some(name) = self.exact.get(&addr) {
-            return name.clone();
+        match self.resolve_symbol(addr) {
+            Some(name) => name.to_string(),
+            None => format!("0x{addr:08x}"),
         }
-        for (start, end, name) in &self.ranges {
-            if addr >= *start && addr < *end {
-                return name.clone();
-            }
-        }
-        format!("0x{addr:08x}")
+    }
+}
+
+fn resolve_cow<'a>(resolver: Option<&'a SymbolResolver>, addr: u32) -> Cow<'a, str> {
+    match resolver.and_then(|r| r.resolve_symbol(addr)) {
+        Some(name) => Cow::Borrowed(name),
+        None => Cow::Owned(format!("0x{addr:08x}")),
     }
 }
 
@@ -318,7 +349,16 @@ pub fn analyze_trace(
     resolver: Option<&SymbolResolver>,
     sort: SortKey,
 ) -> ProfileReport {
+    struct AddrAcc {
+        first_seen: usize,
+        durations: Vec<u64>,
+        total_cycles: u64,
+        total_instructions: u64,
+        overflow_count: u64,
+    }
+
     struct Acc {
+        first_seen: usize,
         address: u32,
         durations: Vec<u64>,
         total_cycles: u64,
@@ -326,20 +366,16 @@ pub fn analyze_trace(
         overflow_count: u64,
     }
 
-    let mut groups: BTreeMap<String, Acc> = BTreeMap::new();
+    let mut by_addr: HashMap<u32, AddrAcc> = HashMap::new();
     let mut overflow_spans = 0u64;
 
-    for span in &trace.spans {
-        let name = match resolver {
-            Some(r) => r.resolve(span.func_addr),
-            None => format!("0x{:08x}", span.func_addr),
-        };
+    for (idx, span) in trace.spans.iter().enumerate() {
         if span.overflowed() {
             overflow_spans += 1;
         }
         let dur = span.duration_cycles();
-        let entry = groups.entry(name).or_insert_with(|| Acc {
-            address: span.func_addr,
+        let entry = by_addr.entry(span.func_addr).or_insert_with(|| AddrAcc {
+            first_seen: idx,
             durations: Vec::new(),
             total_cycles: 0,
             total_instructions: 0,
@@ -350,6 +386,36 @@ pub fn analyze_trace(
         entry.total_instructions = entry.total_instructions.saturating_add(span.instructions);
         if span.overflowed() {
             entry.overflow_count += 1;
+        }
+    }
+
+    let mut groups: HashMap<Cow<'_, str>, Acc> = HashMap::with_capacity(by_addr.len());
+    for (addr, mut addr_acc) in by_addr {
+        let name = resolve_cow(resolver, addr);
+        match groups.entry(name) {
+            Entry::Vacant(v) => {
+                v.insert(Acc {
+                    first_seen: addr_acc.first_seen,
+                    address: addr,
+                    durations: addr_acc.durations,
+                    total_cycles: addr_acc.total_cycles,
+                    total_instructions: addr_acc.total_instructions,
+                    overflow_count: addr_acc.overflow_count,
+                });
+            }
+            Entry::Occupied(mut o) => {
+                let acc = o.get_mut();
+                if addr_acc.first_seen < acc.first_seen {
+                    acc.first_seen = addr_acc.first_seen;
+                    acc.address = addr;
+                }
+                acc.durations.append(&mut addr_acc.durations);
+                acc.total_cycles = acc.total_cycles.saturating_add(addr_acc.total_cycles);
+                acc.total_instructions = acc
+                    .total_instructions
+                    .saturating_add(addr_acc.total_instructions);
+                acc.overflow_count += addr_acc.overflow_count;
+            }
         }
     }
 
@@ -372,7 +438,7 @@ pub fn analyze_trace(
                 None
             };
             FunctionStats {
-                name,
+                name: name.into_owned(),
                 address: acc.address,
                 calls,
                 total_cycles: acc.total_cycles,
@@ -713,7 +779,7 @@ pub fn format_chrome_trace(
         }
     };
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(128 + ordered.len().saturating_mul(224));
     out.push_str("{\n");
     out.push_str("  \"displayTimeUnit\": \"ns\",\n");
     let _ = writeln!(
@@ -724,19 +790,20 @@ pub fn format_chrome_trace(
         trace.header.dropped_count
     );
 
+    let mut escaped_names: HashMap<u32, String> = HashMap::new();
     for (idx, span) in ordered.iter().enumerate() {
         let comma = if idx + 1 < ordered.len() { "," } else { "" };
-        let name = match resolver {
-            Some(r) => r.resolve(span.func_addr),
-            None => format!("0x{:08x}", span.func_addr),
-        };
+        let escaped_name = escaped_names.entry(span.func_addr).or_insert_with(|| {
+            let name = resolve_cow(resolver, span.func_addr);
+            escape_json_string(name.as_ref())
+        });
         let dur_cyc = span.duration_cycles();
         let ts_us = cycles_to_us(span.start_cycles);
         let dur_us = cycles_to_us(dur_cyc);
         let _ = writeln!(
             out,
             "    {{\"name\": {}, \"cat\": \"function\", \"ph\": \"X\", \"ts\": {:.3}, \"dur\": {:.3}, \"pid\": 1, \"tid\": {}, \"args\": {{\"addr\": \"0x{:08x}\", \"cycles\": {}, \"instructions\": {}, \"depth\": {}, \"overflow\": {}}}}}{}",
-            escape_json_string(&name),
+            escaped_name,
             ts_us,
             dur_us,
             span.core_id,
@@ -762,25 +829,40 @@ pub fn format_folded_stacks(trace: &ParsedTrace, resolver: Option<&SymbolResolve
     }
 
     let mut folded: BTreeMap<String, u64> = BTreeMap::new();
+    let mut addr_to_idx: HashMap<u32, usize> = HashMap::new();
+    let mut names: Vec<Cow<'_, str>> = Vec::new();
+    let mut key_buf = String::new();
 
     struct ActiveFrame {
-        name: String,
+        name_idx: usize,
         end_cycles: u64,
         depth: u16,
         self_cycles: u64,
     }
 
-    let pop_frame = |stack: &mut Vec<ActiveFrame>, folded: &mut BTreeMap<String, u64>| {
+    fn pop_frame(
+        stack: &mut Vec<ActiveFrame>,
+        folded: &mut BTreeMap<String, u64>,
+        names: &[Cow<'_, str>],
+        key_buf: &mut String,
+    ) {
         if let Some(frame) = stack.pop() {
-            let mut key = String::new();
-            for ancestor in stack.iter() {
-                key.push_str(&ancestor.name);
-                key.push(';');
+            if frame.self_cycles == 0 {
+                return;
             }
-            key.push_str(&frame.name);
-            *folded.entry(key).or_insert(0) += frame.self_cycles;
+            key_buf.clear();
+            for ancestor in stack.iter() {
+                key_buf.push_str(names[ancestor.name_idx].as_ref());
+                key_buf.push(';');
+            }
+            key_buf.push_str(names[frame.name_idx].as_ref());
+            if let Some(cycles) = folded.get_mut(key_buf.as_str()) {
+                *cycles += frame.self_cycles;
+            } else {
+                folded.insert(key_buf.clone(), frame.self_cycles);
+            }
         }
-    };
+    }
 
     for spans in by_core.values_mut() {
         spans.sort_by_key(|s| (s.start_cycles, s.depth, std::cmp::Reverse(s.end_cycles)));
@@ -789,7 +871,7 @@ pub fn format_folded_stacks(trace: &ParsedTrace, resolver: Option<&SymbolResolve
         for span in spans.iter() {
             while let Some(top) = stack.last() {
                 if top.end_cycles <= span.start_cycles || top.depth >= span.depth {
-                    pop_frame(&mut stack, &mut folded);
+                    pop_frame(&mut stack, &mut folded, &names, &mut key_buf);
                 } else {
                     break;
                 }
@@ -800,12 +882,13 @@ pub fn format_folded_stacks(trace: &ParsedTrace, resolver: Option<&SymbolResolve
                 parent.self_cycles = parent.self_cycles.saturating_sub(dur);
             }
 
-            let name = match resolver {
-                Some(r) => r.resolve(span.func_addr),
-                None => format!("0x{:08x}", span.func_addr),
-            };
+            let name_idx = *addr_to_idx.entry(span.func_addr).or_insert_with(|| {
+                let idx = names.len();
+                names.push(resolve_cow(resolver, span.func_addr));
+                idx
+            });
             stack.push(ActiveFrame {
-                name,
+                name_idx,
                 end_cycles: span.end_cycles,
                 depth: span.depth,
                 self_cycles: dur,
@@ -813,7 +896,7 @@ pub fn format_folded_stacks(trace: &ParsedTrace, resolver: Option<&SymbolResolve
         }
 
         while !stack.is_empty() {
-            pop_frame(&mut stack, &mut folded);
+            pop_frame(&mut stack, &mut folded, &names, &mut key_buf);
         }
     }
 
@@ -964,5 +1047,183 @@ mod tests {
         assert_eq!(res_fail.violations[0].observed, 550);
         assert_eq!(res_fail.violations[1].target, "pid_step");
         assert_eq!(res_fail.violations[1].observed, 400);
+    }
+
+    #[test]
+    fn symbol_resolver_matches_linear_scan_for_overlaps_aliases_and_unknowns() {
+        use rustauto_elf::test_support::{STB_GLOBAL, SymbolSpec};
+
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        let text = b.add_text(0x8000_0000, SHF_EXECINSTR, &[0u8; 0x400]);
+        // Aliased symbols at identical range [0x8000_0100, 0x8000_0140)
+        b.add_func_symbol("alias_first", 0x8000_0100, 0x40, text)
+            .add_func_symbol("alias_second", 0x8000_0100, 0x40, text)
+            // Longer range sharing the same start [0x8000_0100, 0x8000_0180)
+            .add_func_symbol("alias_longer", 0x8000_0100, 0x80, text)
+            // Partially overlapping range [0x8000_0160, 0x8000_01c0)
+            .add_func_symbol("partial_overlap", 0x8000_0160, 0x60, text)
+            // Nested range completely inside partial_overlap [0x8000_0190, 0x8000_01a0)
+            .add_func_symbol("nested_inner", 0x8000_0190, 0x10, text)
+            // Disjoint function [0x8000_0200, 0x8000_0220)
+            .add_func_symbol("disjoint_fn", 0x8000_0200, 0x20, text)
+            // Non-FUNC symbol at an interior address and a standalone address
+            .add_symbol(SymbolSpec::typed(
+                "interior_label",
+                0x8000_0170,
+                0,
+                STB_GLOBAL << 4,
+                text,
+            ))
+            .add_symbol(SymbolSpec::typed(
+                "standalone_label",
+                0x8000_0300,
+                0,
+                STB_GLOBAL << 4,
+                text,
+            ));
+
+        let elf = b.build();
+        let resolver = SymbolResolver::from_elf32(&elf).unwrap();
+
+        // Build reference linear-scan model directly from ELF symbols.
+        let (hdr, _) = parse_elf32(&elf).unwrap();
+        let sections = parse_elf32_sections(&elf, &hdr).unwrap();
+        let syms = parse_elf32_symbols(&elf, &sections).unwrap();
+        let mut ref_exact = BTreeMap::new();
+        let mut ref_ranges = Vec::new();
+        for sym in &syms {
+            if sym.name.is_empty() || sym.st_shndx == 0 {
+                continue;
+            }
+            if sym.st_type() == STT_FUNC {
+                ref_exact
+                    .entry(sym.st_value)
+                    .or_insert_with(|| sym.name.clone());
+                if sym.st_size > 0 {
+                    ref_ranges.push((
+                        sym.st_value,
+                        sym.st_value.saturating_add(sym.st_size),
+                        sym.name.clone(),
+                    ));
+                }
+            }
+        }
+        for sym in &syms {
+            if sym.name.is_empty() || sym.st_shndx == 0 || sym.st_type() == STT_FUNC {
+                continue;
+            }
+            ref_exact
+                .entry(sym.st_value)
+                .or_insert_with(|| sym.name.clone());
+        }
+        ref_ranges.sort_by_key(|(s, e, _)| (*s, *e));
+
+        let ref_resolve = |addr: u32| -> String {
+            if let Some(name) = ref_exact.get(&addr) {
+                return name.clone();
+            }
+            for (s, e, name) in &ref_ranges {
+                if addr >= *s && addr < *e {
+                    return name.clone();
+                }
+            }
+            format!("0x{addr:08x}")
+        };
+
+        // Verify normalized ranges are strictly disjoint.
+        for win in resolver.ranges.windows(2) {
+            assert!(win[0].0 < win[0].1, "empty interval {:?}", win[0]);
+            assert!(win[1].0 < win[1].1, "empty interval {:?}", win[1]);
+            assert!(win[0].1 <= win[1].0, "overlapping intervals {:?}", win);
+        }
+
+        // Exhaustively check every address across the entire range plus boundaries and unknowns.
+        for addr in (0x8000_00f0..=0x8000_0310).chain([0x0000_0000, 0x7fff_ffff, u32::MAX]) {
+            assert_eq!(
+                resolver.resolve(addr),
+                ref_resolve(addr),
+                "mismatch at addr 0x{addr:08x}"
+            );
+        }
+
+        // Spot-check key precedence expectations.
+        assert_eq!(resolver.resolve(0x8000_0100), "alias_first");
+        assert_eq!(resolver.resolve(0x8000_0120), "alias_first");
+        assert_eq!(resolver.resolve(0x8000_0140), "alias_longer");
+        assert_eq!(resolver.resolve(0x8000_0160), "partial_overlap");
+        assert_eq!(resolver.resolve(0x8000_0164), "alias_longer");
+        assert_eq!(resolver.resolve(0x8000_0170), "interior_label");
+        assert_eq!(resolver.resolve(0x8000_0180), "partial_overlap");
+        assert_eq!(resolver.resolve(0x8000_0190), "nested_inner");
+        assert_eq!(resolver.resolve(0x8000_0194), "partial_overlap");
+        assert_eq!(resolver.resolve(0x8000_01c0), "0x800001c0");
+        assert_eq!(resolver.resolve(0x8000_0210), "disjoint_fn");
+        assert_eq!(resolver.resolve(0x8000_0300), "standalone_label");
+    }
+
+    #[test]
+    fn analyze_trace_merges_interior_addresses_and_preserves_first_seen_address() {
+        let elf = build_sample_elf();
+        let resolver = SymbolResolver::from_elf32(&elf).unwrap();
+
+        let trace = ParsedTrace {
+            header: TraceHeader {
+                version: TRACE_VERSION,
+                flags: HEADER_FLAG_HAS_INSTRUCTIONS,
+                arch: TraceArch::TriCore,
+                cpu_hz: 300_000_000,
+                record_count: 3,
+                dropped_count: 0,
+                record_size: SPAN_RECORD_SIZE as u32,
+            },
+            spans: vec![
+                // First seen span for control_loop is at interior offset +0x24
+                SpanEvent {
+                    func_addr: 0x8000_0124,
+                    caller_addr: 0,
+                    start_cycles: 100,
+                    end_cycles: 250,
+                    instructions: 100,
+                    core_id: 0,
+                    depth: 0,
+                    flags: 0,
+                },
+                // Second span for control_loop is at exact start +0x00
+                SpanEvent {
+                    func_addr: 0x8000_0100,
+                    caller_addr: 0,
+                    start_cycles: 300,
+                    end_cycles: 600,
+                    instructions: 200,
+                    core_id: 0,
+                    depth: 0,
+                    flags: SPAN_FLAG_OVERFLOW,
+                },
+                // Third span for control_loop is at interior offset +0x10
+                SpanEvent {
+                    func_addr: 0x8000_0110,
+                    caller_addr: 0,
+                    start_cycles: 700,
+                    end_cycles: 800,
+                    instructions: 50,
+                    core_id: 0,
+                    depth: 0,
+                    flags: 0,
+                },
+            ],
+        };
+
+        let report = analyze_trace(&trace, Some(&resolver), SortKey::Max);
+        assert_eq!(report.functions.len(), 1);
+        let f = &report.functions[0];
+        assert_eq!(f.name, "control_loop");
+        assert_eq!(f.address, 0x8000_0124);
+        assert_eq!(f.calls, 3);
+        assert_eq!(f.min_cycles, 100);
+        assert_eq!(f.max_cycles, 300);
+        assert_eq!(f.total_cycles, 550);
+        assert_eq!(f.total_instructions, 350);
+        assert_eq!(f.overflow_count, 1);
+        assert_eq!(report.overflow_spans, 1);
     }
 }

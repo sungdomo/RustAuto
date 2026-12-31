@@ -250,45 +250,60 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
         None => None,
     };
 
-    let mut report = analyze_trace(&parsed, resolver.as_ref(), cfg.sort);
+    let needs_report =
+        matches!(cfg.format, OutputFormat::Table | OutputFormat::Json) || cfg.budget_path.is_some();
+    let mut report = needs_report.then(|| analyze_trace(&parsed, resolver.as_ref(), cfg.sort));
 
     let mut budget_failed = false;
     if let Some(budget_path) = &cfg.budget_path {
         let budget_text = fs::read_to_string(budget_path)
             .map_err(|e| format!("failed to read budget '{}': {e}", budget_path.display()))?;
         let budget_cfg = parse_budget_json(&budget_text)?;
-        let budget_res = evaluate_budget(&report, &budget_cfg);
+        let report_mut = report
+            .as_mut()
+            .expect("report must be computed when --budget is set");
+        let budget_res = evaluate_budget(report_mut, &budget_cfg);
         budget_failed = !budget_res.passed;
-        report.budget = Some(budget_res);
+        report_mut.budget = Some(budget_res);
     }
 
+    let mut cached_chrome = None;
     if let Some(out_path) = &cfg.chrome_trace_out {
         let chrome = format_chrome_trace(&parsed, resolver.as_ref(), cfg.cpu_hz_override);
-        fs::write(out_path, chrome).map_err(|e| {
+        fs::write(out_path, &chrome).map_err(|e| {
             format!(
                 "failed to write Chrome Trace JSON '{}': {e}",
                 out_path.display()
             )
         })?;
+        if cfg.format == OutputFormat::ChromeTrace {
+            cached_chrome = Some(chrome);
+        }
     }
 
+    let mut cached_folded = None;
     if let Some(out_path) = &cfg.folded_out {
         let folded = format_folded_stacks(&parsed, resolver.as_ref());
-        fs::write(out_path, folded).map_err(|e| {
+        fs::write(out_path, &folded).map_err(|e| {
             format!(
                 "failed to write folded stacks '{}': {e}",
                 out_path.display()
             )
         })?;
+        if cfg.format == OutputFormat::Folded {
+            cached_folded = Some(folded);
+        }
     }
 
     let stdout_payload = match cfg.format {
-        OutputFormat::Table => format_table(&report),
-        OutputFormat::Json => format_json(&report),
-        OutputFormat::ChromeTrace => {
+        OutputFormat::Table => format_table(report.as_ref().expect("report computed for Table")),
+        OutputFormat::Json => format_json(report.as_ref().expect("report computed for Json")),
+        OutputFormat::ChromeTrace => cached_chrome.unwrap_or_else(|| {
             format_chrome_trace(&parsed, resolver.as_ref(), cfg.cpu_hz_override)
+        }),
+        OutputFormat::Folded => {
+            cached_folded.unwrap_or_else(|| format_folded_stacks(&parsed, resolver.as_ref()))
         }
-        OutputFormat::Folded => format_folded_stacks(&parsed, resolver.as_ref()),
     };
     print!("{stdout_payload}");
 
