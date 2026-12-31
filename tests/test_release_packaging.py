@@ -66,6 +66,7 @@ HELPER_SCRIPTS = [
     "cargo-stack-check.sh",
     "verify-tricore-flash-elf.py",
     "clang-tidy-report.py",
+    "clippy-report.py",
     "run-qkit.py",
 ]
 
@@ -97,6 +98,10 @@ def _create_synthetic_archive(archive_dir: Path) -> None:
     (tc_dir / "scripts" / "qemu_util.py").write_text("# qemu_util helper\n", encoding="utf-8")
     (archive_dir / "scripts" / "elf32_util.py").write_text("# elf32 helper\n", encoding="utf-8")
     (tc_dir / "scripts" / "elf32_util.py").write_text("# elf32 helper\n", encoding="utf-8")
+    for base in (archive_dir / "scripts", tc_dir / "scripts"):
+        (base / "rustauto_tools").mkdir(parents=True, exist_ok=True)
+        (base / "rustauto_tools" / "__init__.py").write_text("# rustauto_tools\n", encoding="utf-8")
+        (base / "rustauto_tools" / "compliance.py").write_text("# compliance helper\n", encoding="utf-8")
 
     metadata = "Product: RustAuto Compiler Distribution\nVersion: 0.4.0\n"
     (archive_dir / "BUILD_METADATA.txt").write_text(metadata, encoding="utf-8")
@@ -1271,8 +1276,16 @@ class TestReleasePackaging(unittest.TestCase):
                 p.write_text("// src\n", encoding="utf-8")
             for helper in HELPER_SCRIPTS:
                 _make_executable(staged_tc / "scripts" / helper)
-            for mod in ("cli_util.py", "qemu_util.py", "elf32_util.py"):
-                (staged_tc / "scripts" / mod).write_text("# mod\n", encoding="utf-8")
+            for mod in (
+                "cli_util.py",
+                "qemu_util.py",
+                "elf32_util.py",
+                "rustauto_tools/__init__.py",
+                "rustauto_tools/compliance.py",
+            ):
+                p = staged_tc / "scripts" / mod
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# mod\n", encoding="utf-8")
             for req_share in (
                 "bsp/common/tricore_startup.inc",
                 "bsp/common/rh850_startup.inc",

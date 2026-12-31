@@ -46,6 +46,7 @@ Tool Impact (**TI**) and Tool Error Detection (**TD**) follow ISO 26262-8:2018 T
 | `lsl-to-ld.py` | Translates TASKING `.lsl` scripts to LLD scripts | Misplaced memory region or broken copy/clear table | TI2 | TD3 | **TCL3** | Method 1c (Tool Validation) | `make test-illd-interop`, `scripts/lsl-to-ld.py --self-test` |
 | `rlink-to-ld.py` | Translates Renesas `.sub` link scripts to LLD scripts | Misplaced memory region or wrong ROM/RAM role mapping | TI2 | TD3 | **TCL3** | Method 1c (Tool Validation, v2 RH850) | `tests/test_rlink_to_ld.py`, `scripts/rlink-to-ld.py --self-test` |
 | `clang-tidy` + `clang-tidy-report.py` | Static analysis & compliance/deviation report export | Missed diagnostic or false `pass` in matrix | TI2 | TD2 | **TCL2** | Method 1c + external MISRA analyzer | `tests/test_clang_tidy_report.py` |
+| `clippy-driver` + `clippy-report.py` | Rust `#![no_std]` static analysis & compliance/deviation report export | Missed lint diagnostic, undocumented suppression, or false `pass` in matrix | TI2 | TD2 | **TCL2** | Method 1c + manual review / external verification | `tests/test_clippy_report.py`, `scripts/clippy-report.py --self-test` |
 | `rustauto-self-test` | Verifies installed archive checksums, SBOM, & smoke compile | Accepts tampered/incomplete toolchain prefix | TI2 | TD2 | **TCL2** | Method 1c (Negative tampering tests) | `tests/test_release_packaging.py`, `make test-qkit` |
 | `verify-tricore-flash-elf.py` | Validates TriCore Flash ELF/BMHD preconditions | Fails to catch invalid entry/PFLASH layout | TI2 | TD2 | **TCL2** | Method 1c (Self-test + malformed ELFs) | `scripts/verify-tricore-flash-elf.py --self-test` |
 | `scripts/run-qkit.py` | Runs Customer QKit & generates `TQR.json` / `TQR.md` | False `PASS` TQR on failed gate | TI2 | TD2 | **TCL2** | Method 1c (Mock fail-closed self-test) | `tests/test_run_qkit.py`, `make test-qkit` |
@@ -53,7 +54,7 @@ Tool Impact (**TI**) and Tool Error Detection (**TD**) follow ISO 26262-8:2018 T
 | `rustauto-runner` | Launches QEMU/GDB/external HIL runners | Misreports exit code or register readout | TI2 | TD2 | **TCL2** | Method 1b/1c (Verification environment) | `make qemu-smoke`, `cargo test -p rustauto-qemu-runner` |
 | `cargo-rustauto-new` | Scaffolds starter project templates | Generates wrong default flag (caught by `safety-check`) | TI2 | TD1 | **TCL1** | Downstream build & `rustauto-safety-check` | `cargo test -p cargo-rustauto-new` |
 | `rustauto-up` | Downloads/installs/activates toolchain archives | Corrupted install (caught by SHA-256 + `self-test`) | TI2 | TD1 | **TCL1** | Archive SHA-256 & `rustauto-self-test` | `tests/test_cli_contracts.py` |
-| `rustfmt`, `clippy-driver`, `clangd` | Developer formatting, linting, and IDE navigation | Cosmetic/advisory diagnostic error | TI1 | — | **TCL1** | No qualification required (not primary safety proof) | `make lint` |
+| `rustfmt`, `clangd` | Developer formatting and IDE navigation | Cosmetic/advisory diagnostic error | TI1 | — | **TCL1** | No qualification required (not primary safety proof) | `make lint` |
 
 ---
 

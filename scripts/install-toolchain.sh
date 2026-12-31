@@ -50,6 +50,7 @@ HELPER_SCRIPTS=(
   cargo-stack-check.sh
   verify-tricore-flash-elf.py
   clang-tidy-report.py
+  clippy-report.py
   run-qkit.py
 )
 
@@ -57,6 +58,8 @@ HELPER_MODULES=(
   cli_util.py
   qemu_util.py
   elf32_util.py
+  rustauto_tools/__init__.py
+  rustauto_tools/compliance.py
 )
 
 SHARE_ASSET_DIRS=(
@@ -823,6 +826,7 @@ stage_archive_extras() {
   done
   for helper_mod in "${HELPER_MODULES[@]}"; do
     if [[ ! -f "${dest_dir}/scripts/${helper_mod}" ]]; then
+      mkdir -p "$(dirname "${dest_dir}/scripts/${helper_mod}")"
       cp -pf "${ROOT_DIR}/scripts/${helper_mod}" "${dest_dir}/scripts/${helper_mod}"
     fi
   done
@@ -1151,6 +1155,9 @@ install_from_source_tree() {
   done
   if [[ -d "${ROOT_DIR}/cmake/clang-tidy" ]]; then
     sync_dir_incremental "${ROOT_DIR}/cmake/clang-tidy" "${PREFIX}/share/rustauto/clang-tidy"
+  fi
+  if [[ -d "${ROOT_DIR}/qualification/clippy" ]]; then
+    sync_dir_incremental "${ROOT_DIR}/qualification/clippy" "${PREFIX}/share/rustauto/clippy"
   fi
   local LLVM_MC="${LLVM_MC:-${ROOT_DIR}/build/llvm-rustc/bin/llvm-mc}"
   if [[ ! -x "${LLVM_MC}" ]]; then

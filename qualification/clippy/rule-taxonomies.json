@@ -1,0 +1,470 @@
+{
+  "schema_version": "1.0.0",
+  "description": "RustAuto Clippy and rustc rule-to-standard taxonomy catalog for ISO 26262-6:2018 Table 1, Safety-Critical Rust Coding Guidelines, and Ferrocene Language Specification (FLS) compliance reporting. Uncovered rules are explicitly marked external_analyzer_required or manual_review_required.",
+  "taxonomies": [
+    {
+      "name": "ISO-26262-6-2018",
+      "fullName": "ISO 26262-6:2018 Road vehicles — Functional safety — Part 6: Product development at the software level (Table 1)",
+      "version": "2018",
+      "organization": "ISO",
+      "informationUri": "https://www.iso.org/standard/68388.html",
+      "taxa": [
+        {
+          "id": "Table1-1a",
+          "name": "Enforcement of low complexity",
+          "category": "Required",
+          "coverage": "partial",
+          "clippy_lints": [
+            "clippy::cognitive_complexity",
+            "clippy::too_many_arguments"
+          ],
+          "notes": "Clippy enforces heuristic complexity thresholds; formal cyclomatic/nesting complexity bounds require project-level metric gates."
+        },
+        {
+          "id": "Table1-1b",
+          "name": "Use of language subsets",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::panic",
+            "clippy::unwrap_used",
+            "clippy::expect_used",
+            "clippy::indexing_slicing",
+            "clippy::unreachable",
+            "clippy::unimplemented",
+            "clippy::todo"
+          ],
+          "notes": "Restricts Rust firmware to a panic-free #![no_std] language subset on TriCore and RH850 targets."
+        },
+        {
+          "id": "Table1-1c",
+          "name": "Enforcement of strong typing",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::cast_possible_truncation",
+            "clippy::cast_sign_loss",
+            "clippy::cast_possible_wrap",
+            "clippy::cast_lossless",
+            "clippy::fn_to_numeric_cast_any",
+            "clippy::ptr_as_ptr",
+            "clippy::transmute_ptr_to_ptr"
+          ],
+          "notes": "Enforces explicit, loss-free numeric and pointer conversions across 32-bit TriCore and RH850 architectures."
+        },
+        {
+          "id": "Table1-1d",
+          "name": "Use of defensive implementation techniques",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::float_cmp",
+            "clippy::undocumented_unsafe_blocks",
+            "clippy::multiple_unsafe_ops_per_block",
+            "clippy::mem_forget",
+            "clippy::large_stack_arrays",
+            "unused_must_use"
+          ],
+          "notes": "Requires documented unsafe invariants, single-op unsafe blocks, bounded stack frames, and checked Result/Option return values."
+        },
+        {
+          "id": "Table1-1e",
+          "name": "Use of well-trusted design principles",
+          "category": "Required",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::empty_loop",
+            "dead_code",
+            "unreachable_code",
+            "unsafe_op_in_unsafe_fn"
+          ],
+          "notes": "Eliminates dead/unreachable code paths, unbounded empty spin loops, and implicit unsafe operations inside unsafe functions."
+        },
+        {
+          "id": "Table1-1f",
+          "name": "Use of unambiguous graphical representation",
+          "category": "Required",
+          "coverage": "manual_review_required",
+          "clippy_lints": [],
+          "notes": "Model-based and architectural diagram unambiguity cannot be verified by Clippy and requires manual review."
+        },
+        {
+          "id": "Table1-1g",
+          "name": "Use of style guides",
+          "category": "Required",
+          "coverage": "manual_review_required",
+          "clippy_lints": [],
+          "notes": "Formatting consistency is verified separately via rustfmt --check and peer code review."
+        },
+        {
+          "id": "Table1-1h",
+          "name": "Use of naming conventions",
+          "category": "Required",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "non_snake_case",
+            "non_camel_case_types",
+            "non_upper_case_globals"
+          ],
+          "notes": "Enforced by default rustc naming lints unless explicitly allowed with documented FFI rationale."
+        },
+        {
+          "id": "Table1-1i",
+          "name": "Concurrency and interrupt safety verification",
+          "category": "Mandatory",
+          "coverage": "external_analyzer_required",
+          "clippy_lints": [],
+          "notes": "Multi-core race freedom, ISR preemption priority ceilings, and memory-ordering proofs require external formal/static analysis and rustauto-stack-analyzer."
+        }
+      ]
+    },
+    {
+      "name": "SAFETY-CRITICAL-RUST",
+      "fullName": "Safety-Critical Rust Coding Guidelines (RustAuto Automotive Profile)",
+      "version": "1.0",
+      "organization": "RustAuto",
+      "informationUri": "https://rust-lang.github.io/rust-clippy/",
+      "taxa": [
+        {
+          "id": "SCR-PANIC-01",
+          "name": "Prohibit explicit and implicit panic paths in production #![no_std] firmware",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::panic",
+            "clippy::unwrap_used",
+            "clippy::expect_used",
+            "clippy::unreachable",
+            "clippy::unimplemented",
+            "clippy::todo"
+          ]
+        },
+        {
+          "id": "SCR-BOUNDS-01",
+          "name": "Prohibit unchecked slice and array indexing that may panic at runtime",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::indexing_slicing"
+          ]
+        },
+        {
+          "id": "SCR-ARITH-01",
+          "name": "Prevent silent integer truncation, sign loss, and wraparound in numeric casts",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::cast_possible_truncation",
+            "clippy::cast_sign_loss",
+            "clippy::cast_possible_wrap",
+            "clippy::cast_lossless"
+          ]
+        },
+        {
+          "id": "SCR-FLOAT-01",
+          "name": "Prohibit direct equality comparison on IEEE-754 floating-point values",
+          "category": "Required",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::float_cmp"
+          ]
+        },
+        {
+          "id": "SCR-UNSAFE-01",
+          "name": "Require documented SAFETY invariants and minimal single-operation unsafe blocks",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::undocumented_unsafe_blocks",
+            "clippy::multiple_unsafe_ops_per_block",
+            "unsafe_op_in_unsafe_fn"
+          ]
+        },
+        {
+          "id": "SCR-FFI-01",
+          "name": "Prohibit unchecked pointer-to-pointer transmutes and function-pointer integer casts",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::fn_to_numeric_cast_any",
+            "clippy::ptr_as_ptr",
+            "clippy::transmute_ptr_to_ptr"
+          ]
+        },
+        {
+          "id": "SCR-NOSTD-01",
+          "name": "Ensure deterministic resource lifetime, bounded stack arrays, and terminating loops",
+          "category": "Required",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::mem_forget",
+            "clippy::large_stack_arrays",
+            "clippy::empty_loop"
+          ]
+        },
+        {
+          "id": "SCR-ERR-01",
+          "name": "Handle all must-use error and status return values",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "unused_must_use"
+          ]
+        },
+        {
+          "id": "SCR-DEAD-01",
+          "name": "Eliminate dead and unreachable code from safety-critical builds",
+          "category": "Required",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "dead_code",
+            "unreachable_code"
+          ]
+        },
+        {
+          "id": "SCR-UNSAFE-02",
+          "name": "Verify soundness of all unsafe blocks, raw pointer aliasing, and MMIO volatility",
+          "category": "Mandatory",
+          "coverage": "manual_review_required",
+          "clippy_lints": [],
+          "notes": "Clippy verifies SAFETY comment presence, not semantic soundness of pointer aliasing or hardware MMIO register invariants; requires formal peer safety review and Miri/HIL verification."
+        },
+        {
+          "id": "SCR-WCET-01",
+          "name": "Verify worst-case stack usage, CSA depth, and WCET bounds",
+          "category": "Mandatory",
+          "coverage": "external_analyzer_required",
+          "clippy_lints": [],
+          "notes": "Must be verified with rustauto-stack-analyzer --strict and target-specific WCET tooling (rustauto-prof / HIL)."
+        }
+      ]
+    },
+    {
+      "name": "FLS",
+      "fullName": "Ferrocene Language Specification (FLS) Verification Categories",
+      "version": "1.0",
+      "organization": "Ferrous Systems",
+      "informationUri": "https://spec.ferrocene.dev/",
+      "taxa": [
+        {
+          "id": "FLS-Ch6",
+          "name": "Expressions, type cast expressions, and arithmetic evaluation",
+          "category": "Required",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::cast_possible_truncation",
+            "clippy::cast_sign_loss",
+            "clippy::cast_possible_wrap",
+            "clippy::cast_lossless",
+            "clippy::float_cmp"
+          ]
+        },
+        {
+          "id": "FLS-Ch8",
+          "name": "Control flow, divergence, and panic-free execution",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::panic",
+            "clippy::unwrap_used",
+            "clippy::expect_used",
+            "clippy::indexing_slicing",
+            "clippy::unreachable",
+            "clippy::unimplemented",
+            "clippy::todo",
+            "clippy::empty_loop",
+            "unreachable_code"
+          ]
+        },
+        {
+          "id": "FLS-Ch15",
+          "name": "Ownership, destruction, and deterministic stack/memory usage",
+          "category": "Required",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::mem_forget",
+            "clippy::large_stack_arrays"
+          ]
+        },
+        {
+          "id": "FLS-Ch17",
+          "name": "Concurrency, atomics, and memory ordering semantics",
+          "category": "Mandatory",
+          "coverage": "external_analyzer_required",
+          "clippy_lints": [],
+          "notes": "Hardware memory ordering (TriCore dsync/isync, RH850 syncm/syncp) and multi-core race freedom require target HIL and external concurrency analysis."
+        },
+        {
+          "id": "FLS-Ch19",
+          "name": "Unsafety, unsafe blocks, and unsafe function contracts",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::undocumented_unsafe_blocks",
+            "clippy::multiple_unsafe_ops_per_block",
+            "unsafe_op_in_unsafe_fn"
+          ]
+        },
+        {
+          "id": "FLS-Ch21",
+          "name": "Foreign Function Interface (FFI) and ABI representation",
+          "category": "Mandatory",
+          "coverage": "enforced",
+          "clippy_lints": [
+            "clippy::fn_to_numeric_cast_any",
+            "clippy::ptr_as_ptr",
+            "clippy::transmute_ptr_to_ptr"
+          ]
+        },
+        {
+          "id": "FLS-Ch22",
+          "name": "Inline assembly invariants and register clobber correctness",
+          "category": "Mandatory",
+          "coverage": "manual_review_required",
+          "clippy_lints": [],
+          "notes": "Inline assembly operands, clobbers, and target ISA side effects (mtcr/mfcr/stsr/ldsr) cannot be proven by Clippy and require manual review and ISA verification."
+        }
+      ]
+    }
+  ],
+  "checks": {
+    "clippy::panic": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1b", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-PANIC-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch8", "kinds": ["relevant"]}
+    ],
+    "clippy::unwrap_used": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1b", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-PANIC-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch8", "kinds": ["relevant"]}
+    ],
+    "clippy::expect_used": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1b", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-PANIC-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch8", "kinds": ["relevant"]}
+    ],
+    "clippy::indexing_slicing": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1b", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-BOUNDS-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch8", "kinds": ["relevant"]}
+    ],
+    "clippy::unreachable": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1b", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-PANIC-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch8", "kinds": ["relevant"]}
+    ],
+    "clippy::unimplemented": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1b", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-PANIC-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch8", "kinds": ["relevant"]}
+    ],
+    "clippy::todo": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1b", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-PANIC-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch8", "kinds": ["relevant"]}
+    ],
+    "clippy::cast_possible_truncation": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1c", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-ARITH-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch6", "kinds": ["relevant"]}
+    ],
+    "clippy::cast_sign_loss": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1c", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-ARITH-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch6", "kinds": ["relevant"]}
+    ],
+    "clippy::cast_possible_wrap": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1c", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-ARITH-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch6", "kinds": ["relevant"]}
+    ],
+    "clippy::cast_lossless": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1c", "kinds": ["relevant"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-ARITH-01", "kinds": ["relevant"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch6", "kinds": ["relevant"]}
+    ],
+    "clippy::float_cmp": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1d", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-FLOAT-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch6", "kinds": ["relevant"]}
+    ],
+    "clippy::undocumented_unsafe_blocks": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1d", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-UNSAFE-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch19", "kinds": ["superset"]}
+    ],
+    "clippy::multiple_unsafe_ops_per_block": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1d", "kinds": ["relevant"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-UNSAFE-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch19", "kinds": ["relevant"]}
+    ],
+    "clippy::fn_to_numeric_cast_any": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1c", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-FFI-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch21", "kinds": ["relevant"]}
+    ],
+    "clippy::ptr_as_ptr": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1c", "kinds": ["relevant"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-FFI-01", "kinds": ["relevant"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch21", "kinds": ["relevant"]}
+    ],
+    "clippy::transmute_ptr_to_ptr": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1c", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-FFI-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch21", "kinds": ["relevant"]}
+    ],
+    "clippy::mem_forget": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1d", "kinds": ["relevant"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-NOSTD-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch15", "kinds": ["relevant"]}
+    ],
+    "clippy::large_stack_arrays": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1d", "kinds": ["relevant"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-NOSTD-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch15", "kinds": ["relevant"]}
+    ],
+    "clippy::empty_loop": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1e", "kinds": ["relevant"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-NOSTD-01", "kinds": ["relevant"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch8", "kinds": ["relevant"]}
+    ],
+    "clippy::cognitive_complexity": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1a", "kinds": ["relevant"]}
+    ],
+    "clippy::too_many_arguments": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1a", "kinds": ["relevant"]}
+    ],
+    "unused_must_use": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1d", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-ERR-01", "kinds": ["superset"]}
+    ],
+    "dead_code": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1e", "kinds": ["relevant"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-DEAD-01", "kinds": ["superset"]}
+    ],
+    "unreachable_code": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1e", "kinds": ["relevant"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-DEAD-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch8", "kinds": ["relevant"]}
+    ],
+    "unsafe_op_in_unsafe_fn": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1e", "kinds": ["superset"]},
+      {"taxonomy": "SAFETY-CRITICAL-RUST", "rule_id": "SCR-UNSAFE-01", "kinds": ["superset"]},
+      {"taxonomy": "FLS", "rule_id": "FLS-Ch19", "kinds": ["superset"]}
+    ],
+    "non_snake_case": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1h", "kinds": ["relevant"]}
+    ],
+    "non_camel_case_types": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1h", "kinds": ["relevant"]}
+    ],
+    "non_upper_case_globals": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1h", "kinds": ["relevant"]}
+    ]
+  },
+  "family_fallbacks": {
+    "clippy::": [
+      {"taxonomy": "ISO-26262-6-2018", "rule_id": "Table1-1d", "kinds": ["relevant"]}
+    ]
+  }
+}

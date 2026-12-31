@@ -103,6 +103,10 @@ build_tarball() {
   if compgen -G "${ROOT_DIR}/qualification/*.json" >/dev/null; then
     cp "${ROOT_DIR}"/qualification/*.json "${pkg_dir}/qualification/"
   fi
+  if [[ -d "${ROOT_DIR}/qualification/clippy" ]]; then
+    mkdir -p "${pkg_dir}/qualification/clippy"
+    cp "${ROOT_DIR}"/qualification/clippy/*.json "${pkg_dir}/qualification/clippy/"
+  fi
 
   for bsp_dir in tricore-tc3xx tricore-tc4xx rh850-u2x; do
     for dbg_file in debug.cmm .gdbinit launch.json; do
@@ -192,6 +196,9 @@ build_tarball() {
           "${ROOT_DIR}/scripts/cargo-stack-check.sh" \
           "${ROOT_DIR}/scripts/verify-tricore-flash-elf.py" \
           "${ROOT_DIR}/scripts/clang-tidy-report.py" \
+          "${ROOT_DIR}/scripts/clippy-report.py" \
+          "${ROOT_DIR}/scripts/rustauto_tools/__init__.py" \
+          "${ROOT_DIR}/scripts/rustauto_tools/compliance.py" \
           "${ROOT_DIR}/scripts/run-qkit.py" \
           "${ROOT_DIR}/scripts/elf32_util.py" \
           "${ROOT_DIR}/scripts/cli_util.py" \
@@ -260,7 +267,8 @@ build_tarball() {
         echo "ERROR: missing required helper module ${ROOT_DIR}/scripts/${mod}." >&2
         exit 1
       fi
-      cp -p "${ROOT_DIR}/scripts/${mod}" "${pkg_dir}/scripts/"
+      mkdir -p "$(dirname "${pkg_dir}/scripts/${mod}")"
+      cp -p "${ROOT_DIR}/scripts/${mod}" "${pkg_dir}/scripts/${mod}"
     done
     verify_helper_scripts "${pkg_dir}/scripts" "release archive"
     verify_helper_scripts "${pkg_dir}/toolchain/scripts" "staged toolchain"

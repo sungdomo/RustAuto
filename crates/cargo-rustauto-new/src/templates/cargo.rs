@@ -71,6 +71,29 @@ pub fn sanitize_cmake_ident(name: &str) -> String {
     }
 }
 
+pub const AUTOMOTIVE_NOSTD_CLIPPY_LINTS: &str = r#"[lints.clippy]
+panic = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+unimplemented = "deny"
+todo = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+cast_lossless = "deny"
+float_cmp = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+fn_to_numeric_cast_any = "deny"
+ptr_as_ptr = "deny"
+transmute_ptr_to_ptr = "deny"
+mem_forget = "deny"
+large_stack_arrays = "deny"
+empty_loop = "deny"
+"#;
+
 pub fn render_cargo_toml(
     package_name: &str,
     template: TemplateKind,
@@ -121,7 +144,7 @@ pub fn render_cargo_toml(
             "\"z\""
         };
         out.push_str(&format!(
-            "\n[profile.dev]\npanic = \"abort\"\n\n[profile.release]\nopt-level = {opt}\npanic = \"abort\"\nlto = false\noverflow-checks = true\n\n[lints.clippy]\npanic = \"deny\"\nunwrap_used = \"deny\"\nexpect_used = \"deny\"\nindexing_slicing = \"deny\"\nundocumented_unsafe_blocks = \"deny\"\n"
+            "\n[profile.dev]\npanic = \"abort\"\n\n[profile.release]\nopt-level = {opt}\npanic = \"abort\"\nlto = false\noverflow-checks = true\n\n{AUTOMOTIVE_NOSTD_CLIPPY_LINTS}"
         ));
     }
 
@@ -244,13 +267,10 @@ panic = "abort"
 lto = false
 overflow-checks = true
 
-[workspace.lints.clippy]
-panic = "deny"
-unwrap_used = "deny"
-expect_used = "deny"
-indexing_slicing = "deny"
-undocumented_unsafe_blocks = "deny"
 "#,
+    );
+    out.push_str(
+        &AUTOMOTIVE_NOSTD_CLIPPY_LINTS.replace("[lints.clippy]", "[workspace.lints.clippy]"),
     );
 
     out

@@ -42,6 +42,11 @@ pub extern "C" fn rust_main() -> u32 {
     let q = (black_box(125u32) / black_box(5u32))
         .wrapping_add(prev)
         .wrapping_add(cur);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "constant positive in-range f32 result (16.0) fits in u32"
+    )]
     let fp = ((black_box(3.5f32) * black_box(4.0f32)) + black_box(2.0f32)) as u32;
     q.wrapping_add(fp) // 25 + 10 + 25 + 16 = 76
 }

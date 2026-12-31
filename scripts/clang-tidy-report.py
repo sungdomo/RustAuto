@@ -11,7 +11,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import csv
-import fnmatch
+import importlib
 import io
 import json
 import os
@@ -23,6 +23,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+_compliance = importlib.import_module("rustauto_tools.compliance")
 
 DIAG_RE = re.compile(
     r"^(?P<file>.+?):(?P<line>\d+):(?P<col>\d+):\s+"
@@ -359,19 +365,7 @@ def discover_suppressions_path(config_file: str | None = None) -> Path | None:
 
 def _load_json_dict(path: Path, label: str) -> dict[str, object]:
     """Read and validate a JSON object file, raising descriptive errors on failure."""
-    if not path.is_file():
-        raise FileNotFoundError(f"{label} not found: {path}")
-    try:
-        raw_text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ValueError(f"Failed to read {label} '{path}': {exc}") from exc
-    try:
-        data = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Failed to parse {label} '{path}': {exc}") from exc
-    if not isinstance(data, dict):
-        raise ValueError(f"Invalid {label} '{path}': expected a JSON object")
-    return data
+    return _compliance.load_json_dict(path, label)
 
 
 def load_taxonomy_catalog(
@@ -383,17 +377,11 @@ def load_taxonomy_catalog(
     Raises FileNotFoundError or ValueError when an explicit path is missing or invalid.
     Falls back to an empty schema only when path is omitted and auto-discovery finds nothing.
     """
-    if path is not None:
-        return _load_json_dict(Path(path), "taxonomy catalog")
-    resolved = discover_taxonomy_path(config_file)
-    if resolved is not None and resolved.is_file():
-        return _load_json_dict(resolved, "taxonomy catalog")
-    return {
-        "schema_version": "1.0.0",
-        "taxonomies": [],
-        "checks": {},
-        "family_fallbacks": {},
-    }
+    resolved = discover_taxonomy_path(config_file) if path is None else None
+    return _compliance.load_taxonomy_catalog(
+        path,
+        fallback_paths=[resolved] if resolved is not None else [],
+    )
 
 
 def load_suppression_manifest(
@@ -405,17 +393,11 @@ def load_suppression_manifest(
     Raises FileNotFoundError or ValueError when an explicit path is missing or invalid.
     Falls back to an empty schema only when path is omitted and auto-discovery finds nothing.
     """
-    if path is not None:
-        return _load_json_dict(Path(path), "suppression manifest")
-    resolved = discover_suppressions_path(config_file)
-    if resolved is not None and resolved.is_file():
-        return _load_json_dict(resolved, "suppression manifest")
-    return {
-        "schema_version": "1.0.0",
-        "preset": None,
-        "preset_file": None,
-        "suppressions": [],
-    }
+    resolved = discover_suppressions_path(config_file) if path is None else None
+    return _compliance.load_suppression_manifest(
+        path,
+        fallback_paths=[resolved] if resolved is not None else [],
+    )
 
 
 def resolve_check_mappings(
@@ -423,18 +405,7 @@ def resolve_check_mappings(
     catalog: dict[str, object],
 ) -> list[dict[str, object]]:
     """Map a clang-tidy check ID to standard taxonomy rules (exact or family fallback)."""
-    checks_map = catalog.get("checks", {})
-    if isinstance(checks_map, dict) and check_id in checks_map:
-        raw = checks_map[check_id]
-        if isinstance(raw, list):
-            return [dict(item) for item in raw if isinstance(item, dict)]
-
-    fallbacks = catalog.get("family_fallbacks", {})
-    if isinstance(fallbacks, dict):
-        for prefix, raw in fallbacks.items():
-            if check_id.startswith(str(prefix)) and isinstance(raw, list):
-                return [dict(item) for item in raw if isinstance(item, dict)]
-    return []
+    return _compliance.resolve_check_mappings(check_id, catalog)
 
 
 def _extract_comments_with_lines(source_text: str) -> list[tuple[int, str]]:
@@ -1057,54 +1028,10 @@ def _build_sarif_taxonomies(
     catalog: dict[str, object],
 ) -> tuple[list[dict[str, object]], list[dict[str, object]], dict[tuple[str, str], tuple[int, int, str]]]:
     """Build SARIF 2.1.0 taxonomies, supportedTaxonomies, and (taxonomy, rule_id) index map."""
-    sarif_taxonomies: list[dict[str, object]] = []
-    supported_taxonomies: list[dict[str, object]] = []
-    taxon_index_map: dict[tuple[str, str], tuple[int, int, str]] = {}
-
-    raw_taxonomies = catalog.get("taxonomies", [])
-    if not isinstance(raw_taxonomies, list):
-        return sarif_taxonomies, supported_taxonomies, taxon_index_map
-
-    for tax_idx, tax in enumerate(raw_taxonomies):
-        if not isinstance(tax, dict):
-            continue
-        tax_name = str(tax.get("name", f"taxonomy-{tax_idx}"))
-        sarif_taxa: list[dict[str, object]] = []
-        raw_taxa = tax.get("taxa", [])
-        if isinstance(raw_taxa, list):
-            for t_idx, taxon in enumerate(raw_taxa):
-                if not isinstance(taxon, dict):
-                    continue
-                t_id = str(taxon.get("id", ""))
-                t_name = str(taxon.get("name", t_id))
-                category = str(taxon.get("category", "Required"))
-                coverage = str(taxon.get("coverage", "enforced"))
-                taxon_obj: dict[str, object] = {
-                    "id": t_id,
-                    "name": t_id,
-                    "shortDescription": {"text": t_name},
-                    "properties": {
-                        "category": category,
-                        "coverage": coverage,
-                    },
-                }
-                if taxon.get("notes"):
-                    taxon_obj["fullDescription"] = {"text": str(taxon["notes"])}
-                sarif_taxa.append(taxon_obj)
-                taxon_index_map[(tax_name, t_id)] = (tax_idx, t_idx, category)
-
-        tax_component: dict[str, object] = {
-            "name": tax_name,
-            "fullName": str(tax.get("fullName", tax_name)),
-            "version": str(tax.get("version", "1.0")),
-            "organization": str(tax.get("organization", "RustAuto")),
-            "informationUri": str(tax.get("informationUri", "https://clang.llvm.org/extra/clang-tidy/")),
-            "taxa": sarif_taxa,
-        }
-        sarif_taxonomies.append(tax_component)
-        supported_taxonomies.append({"name": tax_name, "index": tax_idx})
-
-    return sarif_taxonomies, supported_taxonomies, taxon_index_map
+    return _compliance.build_sarif_taxonomies(
+        catalog,
+        default_info_uri="https://clang.llvm.org/extra/clang-tidy/",
+    )
 
 
 def build_sarif(
@@ -1115,143 +1042,27 @@ def build_sarif(
 ) -> dict[str, object]:
     """Build a SARIF 2.1.0 document enriched with taxonomies, relationships, and suppressions."""
     catalog = taxonomy_catalog if taxonomy_catalog is not None else load_taxonomy_catalog()
-    sarif_taxonomies, supported_taxonomies, taxon_index_map = _build_sarif_taxonomies(catalog)
-
-    nolint_list = list(nolint_entries) if nolint_entries else []
-
-    rule_id_set: set[str] = {str(r["rule_id"]) for r in records}
-    for entry in nolint_list:
-        checks = entry.get("checks", ["*"])
-        if isinstance(checks, list) and checks:
-            primary_check = str(checks[0])
-            rule_id_set.add("nolint-all" if primary_check == "*" else primary_check)
-    rule_ids = sorted(rule_id_set)
-
-    rules: list[dict[str, object]] = []
-    for rid in rule_ids:
-        rule_obj: dict[str, object] = {
-            "id": rid,
-            "name": rid,
-            "shortDescription": {"text": f"clang-tidy check {rid}"},
-        }
-        relationships: list[dict[str, object]] = []
-        for mapping in resolve_check_mappings(rid, catalog):
-            tax_name = str(mapping.get("taxonomy", ""))
-            std_rule_id = str(mapping.get("rule_id", ""))
-            key = (tax_name, std_rule_id)
-            if key not in taxon_index_map:
-                continue
-            tax_idx, t_idx, _category = taxon_index_map[key]
-            kinds = mapping.get("kinds", ["relevant"])
-            relationships.append(
-                {
-                    "target": {
-                        "id": std_rule_id,
-                        "index": t_idx,
-                        "toolComponent": {
-                            "name": tax_name,
-                            "index": tax_idx,
-                        },
-                    },
-                    "kinds": [str(k) for k in kinds] if isinstance(kinds, list) else ["relevant"],
-                }
-            )
-        if relationships:
-            rule_obj["relationships"] = relationships
-        rules.append(rule_obj)
-
-    results: list[dict[str, object]] = []
-    for r in records:
-        results.append(
-            {
-                "ruleId": str(r["rule_id"]),
-                "level": str(r["level"]),
-                "message": {"text": str(r["message"])},
-                "locations": [
-                    {
-                        "physicalLocation": {
-                            "artifactLocation": {"uri": str(r["file"])},
-                            "region": {
-                                "startLine": int(r["line"]),
-                                "startColumn": int(r["col"]),
-                            },
-                        }
-                    }
-                ],
-            }
-        )
-
-    for entry in nolint_list:
-        checks = entry.get("checks", ["*"])
-        check_list = [str(c) for c in checks] if isinstance(checks, list) and checks else ["*"]
-        primary_rule = "nolint-all" if check_list[0] == "*" else check_list[0]
-        directive = str(entry.get("directive", "NOLINT"))
-        rationale = str(entry.get("rationale", ""))
-        has_rationale = bool(entry.get("has_rationale", False))
-        region: dict[str, object] = {"startLine": int(entry["line"])}
-        if entry.get("end_line") is not None:
-            region["endLine"] = int(entry["end_line"])
-        results.append(
-            {
-                "ruleId": primary_rule,
-                "level": "note",
-                "kind": "informational",
-                "message": {
-                    "text": f"Inline {directive} suppression for {', '.join(check_list)}",
-                },
-                "locations": [
-                    {
-                        "physicalLocation": {
-                            "artifactLocation": {"uri": str(entry["file"])},
-                            "region": region,
-                        }
-                    }
-                ],
-                "suppressions": [
-                    {
-                        "kind": "inSource",
-                        "status": "accepted" if has_rationale else "underReview",
-                        "justification": rationale if has_rationale else "Missing rationale comment",
-                    }
-                ],
-            }
-        )
-
-    driver: dict[str, object] = {
-        "name": "clang-tidy",
-        "version": tool_version,
-        "informationUri": "https://clang.llvm.org/extra/clang-tidy/",
-        "rules": rules,
-    }
-    if supported_taxonomies:
-        driver["supportedTaxonomies"] = supported_taxonomies
-
-    run_obj: dict[str, object] = {
-        "tool": {"driver": driver},
-        "results": results,
-    }
-    if sarif_taxonomies:
-        run_obj["taxonomies"] = sarif_taxonomies
-
-    return {
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [run_obj],
-    }
+    return _compliance.build_sarif(
+        records,
+        tool_name="clang-tidy",
+        tool_version=tool_version,
+        tool_info_uri="https://clang.llvm.org/extra/clang-tidy/",
+        rule_desc_prefix="clang-tidy check",
+        taxonomy_catalog=catalog,
+        inline_suppressions=nolint_entries,
+        wildcard_rule_id="nolint-all",
+        default_directive="NOLINT",
+        missing_justification="Missing rationale comment",
+    )
 
 
 def _check_matches_pattern(check_id: str, pattern: str) -> bool:
-    if pattern == check_id:
-        return True
-    return fnmatch.fnmatchcase(check_id, pattern)
+    return _compliance.check_matches_pattern(check_id, pattern)
 
 
 def _has_parse_or_tool_error(records: list[dict[str, object]]) -> bool:
     """Return True if parsed diagnostics include a clang compiler/parse error."""
-    for rec in records:
-        if str(rec.get("level", "")) == "error" and str(rec.get("rule_id", "")).startswith("clang-diagnostic"):
-            return True
-    return False
+    return _compliance.has_parse_or_tool_error(records, error_rule_prefixes=("clang-diagnostic",))
 
 
 def build_compliance_matrix(
@@ -1265,252 +1076,41 @@ def build_compliance_matrix(
     analysis_error: bool = False,
 ) -> dict[str, object]:
     """Build a per-rule ISO 26262-6 compliance matrix across all cataloged standards."""
-    manifest = suppression_manifest or {}
-    preset_suppressions = manifest.get("suppressions", [])
-    if not isinstance(preset_suppressions, list):
-        preset_suppressions = []
-    nolint_list = list(nolint_entries) if nolint_entries else []
-    active_checks = set(enabled_checks) if enabled_checks is not None else set()
-    effective_analysis_error = bool(analysis_error or _has_parse_or_tool_error(records))
-
-    diag_counts_by_check: dict[str, int] = {}
-    for rec in records:
-        rid = str(rec["rule_id"])
-        diag_counts_by_check[rid] = diag_counts_by_check.get(rid, 0) + 1
-
-    preset_patterns = [
-        str(item["check_id"])
-        for item in preset_suppressions
-        if isinstance(item, dict) and item.get("check_id")
-    ]
-
-    rule_rows: list[dict[str, object]] = []
-    standards_summary: dict[str, dict[str, int]] = {}
-    overall_summary = {
-        "total_rules": 0,
-        "pass": 0,
-        "partially_checked": 0,
-        "fail": 0,
-        "suppressed": 0,
-        "not_checked": 0,
-        "analysis_error": 0,
-        "external_analyzer_required": 0,
-    }
-
-    raw_taxonomies = taxonomy_catalog.get("taxonomies", [])
-    if isinstance(raw_taxonomies, list):
-        for tax in raw_taxonomies:
-            if not isinstance(tax, dict):
-                continue
-            std_name = str(tax.get("name", ""))
-            std_counts = {
-                "total_rules": 0,
-                "pass": 0,
-                "partially_checked": 0,
-                "fail": 0,
-                "suppressed": 0,
-                "not_checked": 0,
-                "analysis_error": 0,
-                "external_analyzer_required": 0,
-            }
-            raw_taxa = tax.get("taxa", [])
-            if isinstance(raw_taxa, list):
-                for taxon in raw_taxa:
-                    if not isinstance(taxon, dict):
-                        continue
-                    rule_id = str(taxon.get("id", ""))
-                    title = str(taxon.get("name", rule_id))
-                    category = str(taxon.get("category", "Required"))
-                    coverage = str(taxon.get("coverage", "enforced"))
-                    mapped_checks = [
-                        str(c) for c in taxon.get("clang_tidy_checks", []) if isinstance(c, str)
-                    ]
-                    notes = str(taxon.get("notes", ""))
-
-                    if coverage == "external_analyzer_required" or not mapped_checks:
-                        status = "external_analyzer_required"
-                        enabled_mapped: list[str] = []
-                        diag_count = 0
-                        supp_count = 0
-                    else:
-                        enabled_mapped = [c for c in mapped_checks if c in active_checks]
-                        diag_count = sum(diag_counts_by_check.get(c, 0) for c in mapped_checks)
-                        preset_hits = sum(
-                            1
-                            for pat in preset_patterns
-                            if any(_check_matches_pattern(c, pat) for c in mapped_checks)
-                        )
-                        inline_hits = 0
-                        for entry in nolint_list:
-                            entry_checks = entry.get("checks", [])
-                            if isinstance(entry_checks, list) and any(
-                                any(_check_matches_pattern(c, str(ec)) for c in mapped_checks)
-                                for ec in entry_checks
-                            ):
-                                inline_hits += 1
-                        supp_count = preset_hits + (inline_hits if enabled_mapped else 0)
-                        if diag_count > 0:
-                            status = "fail"
-                        elif effective_analysis_error:
-                            status = "analysis_error"
-                        elif preset_hits > 0:
-                            status = "suppressed"
-                        elif not enabled_mapped:
-                            status = "not_checked"
-                        elif inline_hits > 0:
-                            status = "suppressed"
-                        elif len(enabled_mapped) < len(mapped_checks):
-                            status = "partially_checked"
-                        else:
-                            status = "pass"
-
-                    row: dict[str, object] = {
-                        "standard": std_name,
-                        "rule_id": rule_id,
-                        "title": title,
-                        "category": category,
-                        "coverage": coverage,
-                        "status": status,
-                        "mapped_checks": mapped_checks,
-                        "enabled_checks": enabled_mapped,
-                        "diagnostic_count": diag_count,
-                        "suppression_count": supp_count,
-                        "notes": notes,
-                    }
-                    rule_rows.append(row)
-                    std_counts["total_rules"] += 1
-                    std_counts[status] += 1
-                    overall_summary["total_rules"] += 1
-                    overall_summary[status] += 1
-
-            standards_summary[std_name] = std_counts
-
-    return {
-        "schema_version": "1.0.0",
-        "tool": "clang-tidy",
-        "config_file": config_file,
-        "preset": manifest.get("preset"),
-        "sources": list(sources) if sources else [],
-        "analysis_error": effective_analysis_error,
-        "enabled_checks_count": len(active_checks),
-        "misra_c_2012_boundary_notice": MISRA_BOUNDARY_NOTICE,
-        "summary": overall_summary,
-        "standards": standards_summary,
-        "rules": rule_rows,
-    }
+    return _compliance.build_compliance_matrix(
+        records,
+        taxonomy_catalog,
+        tool_name="clang-tidy",
+        checks_field="clang_tidy_checks",
+        boundary_notice_key="misra_c_2012_boundary_notice",
+        boundary_notice=MISRA_BOUNDARY_NOTICE,
+        suppression_manifest=suppression_manifest,
+        inline_suppressions=nolint_entries,
+        config_file=config_file,
+        sources=sources,
+        enabled_checks=enabled_checks,
+        analysis_error=analysis_error,
+        error_rule_prefixes=("clang-diagnostic",),
+        include_manual_review=False,
+    )
 
 
 def format_compliance_matrix_markdown(matrix: dict[str, object]) -> str:
     """Render a compliance matrix dictionary as a human-readable Markdown report."""
-    lines: list[str] = [
-        "# RustAuto ISO 26262-6 Static Analysis Compliance Matrix",
-        "",
-        f"- **Preset**: `{matrix.get('preset') or 'custom'}`",
-        f"- **Config File**: `{matrix.get('config_file') or 'default'}`",
-        f"- **Boundary Notice**: {matrix.get('misra_c_2012_boundary_notice', MISRA_BOUNDARY_NOTICE)}",
-        "",
-        "## Standard Summary",
-        "",
-        "| Standard | Total Rules | Pass | Partially Checked | Fail | Suppressed | Not Checked | Analysis Error | External Analyzer Required |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ]
-    standards = matrix.get("standards", {})
-    if isinstance(standards, dict):
-        for std_name, counts in standards.items():
-            if not isinstance(counts, dict):
-                continue
-            lines.append(
-                f"| `{std_name}` | {counts.get('total_rules', 0)} | {counts.get('pass', 0)} | "
-                f"{counts.get('partially_checked', 0)} | {counts.get('fail', 0)} | "
-                f"{counts.get('suppressed', 0)} | {counts.get('not_checked', 0)} | "
-                f"{counts.get('analysis_error', 0)} | {counts.get('external_analyzer_required', 0)} |"
-            )
-
-    summary = matrix.get("summary", {})
-    if isinstance(summary, dict):
-        lines.append(
-            f"| **Total** | **{summary.get('total_rules', 0)}** | **{summary.get('pass', 0)}** | "
-            f"**{summary.get('partially_checked', 0)}** | **{summary.get('fail', 0)}** | "
-            f"**{summary.get('suppressed', 0)}** | **{summary.get('not_checked', 0)}** | "
-            f"**{summary.get('analysis_error', 0)}** | **{summary.get('external_analyzer_required', 0)}** |"
-        )
-
-    lines.extend(
-        [
-            "",
-            "## Per-Rule Compliance Matrix",
-            "",
-            "| Standard | Rule ID | Category | Coverage | Status | Diagnostics | Suppressions | Mapped `clang-tidy` Checks |",
-            "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | :--- |",
-        ]
+    return _compliance.format_compliance_matrix_markdown(
+        matrix,
+        boundary_notice_key="misra_c_2012_boundary_notice",
+        default_boundary_notice=MISRA_BOUNDARY_NOTICE,
+        checks_column_label="Mapped `clang-tidy` Checks",
     )
-    rules = matrix.get("rules", [])
-    if isinstance(rules, list):
-        for row in rules:
-            if not isinstance(row, dict):
-                continue
-            checks = ", ".join(f"`{c}`" for c in row.get("mapped_checks", [])) or "*(external analyzer required)*"
-            lines.append(
-                f"| `{row['standard']}` | `{row['rule_id']}` | {row['category']} | {row['coverage']} | "
-                f"`{row['status']}` | {row['diagnostic_count']} | {row['suppression_count']} | {checks} |"
-            )
-    lines.append("")
-    return "\n".join(lines)
 
 
-_CSV_FORMULA_TRIGGERS = ("=", "+", "-", "@", "\t", "\r")
-
-
-def _csv_neutralize(value: object) -> object:
-    """Prefix spreadsheet formula trigger cells with a single quote (CWE-1236)."""
-    if not isinstance(value, str) or not value:
-        return value
-    stripped = value.lstrip()
-    if value[0] in _CSV_FORMULA_TRIGGERS or (stripped and stripped[0] in _CSV_FORMULA_TRIGGERS):
-        return "'" + value
-    return value
+_CSV_FORMULA_TRIGGERS = _compliance._CSV_FORMULA_TRIGGERS
+_csv_neutralize = _compliance._csv_neutralize
 
 
 def format_compliance_matrix_csv(matrix: dict[str, object]) -> str:
     """Render a compliance matrix dictionary as CSV."""
-    buf = io.StringIO()
-    writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(
-        [
-            "standard",
-            "rule_id",
-            "title",
-            "category",
-            "coverage",
-            "status",
-            "diagnostic_count",
-            "suppression_count",
-            "mapped_checks",
-            "enabled_checks",
-            "notes",
-        ]
-    )
-    rules = matrix.get("rules", [])
-    if isinstance(rules, list):
-        for row in rules:
-            if not isinstance(row, dict):
-                continue
-            writer.writerow(
-                [
-                    _csv_neutralize(row["standard"]),
-                    _csv_neutralize(row["rule_id"]),
-                    _csv_neutralize(row["title"]),
-                    _csv_neutralize(row["category"]),
-                    _csv_neutralize(row["coverage"]),
-                    _csv_neutralize(row["status"]),
-                    row["diagnostic_count"],
-                    row["suppression_count"],
-                    _csv_neutralize(";".join(str(c) for c in row.get("mapped_checks", []))),
-                    _csv_neutralize(";".join(str(c) for c in row.get("enabled_checks", []))),
-                    _csv_neutralize(row["notes"]),
-                ]
-            )
-    return buf.getvalue()
+    return _compliance.format_compliance_matrix_csv(matrix)
 
 
 def build_deviation_register(
@@ -1521,70 +1121,14 @@ def build_deviation_register(
     strict_mode: bool = False,
 ) -> dict[str, object]:
     """Build a combined ISO 26262-6 deviation register covering preset and inline suppressions."""
-    preset_entries: list[dict[str, object]] = []
-    raw_preset = suppression_manifest.get("suppressions", [])
-    if isinstance(raw_preset, list):
-        for item in raw_preset:
-            if not isinstance(item, dict):
-                continue
-            preset_entries.append(
-                {
-                    "source": "preset",
-                    "check_id": str(item.get("check_id", "")),
-                    "scope": str(item.get("scope", "global_preset")),
-                    "targets": list(item.get("targets", [])),
-                    "iso26262_reference": str(item.get("iso26262_reference", "")),
-                    "rationale": str(item.get("rationale", "")),
-                    "mapped_rules": list(item.get("mapped_rules", [])),
-                }
-            )
-
-    inline_entries: list[dict[str, object]] = []
-    missing_rationale: list[dict[str, object]] = []
-    for entry in nolint_entries:
-        checks = entry.get("checks", ["*"])
-        check_list = [str(c) for c in checks] if isinstance(checks, list) else ["*"]
-        mapped_rules: list[dict[str, str]] = []
-        seen_mapped: set[tuple[str, str]] = set()
-        for chk in check_list:
-            if chk == "*":
-                continue
-            for m in resolve_check_mappings(chk, taxonomy_catalog):
-                key = (str(m.get("taxonomy", "")), str(m.get("rule_id", "")))
-                if key not in seen_mapped:
-                    seen_mapped.add(key)
-                    mapped_rules.append({"standard": key[0], "rule_id": key[1]})
-
-        record: dict[str, object] = {
-            "source": "inline",
-            "file": str(entry["file"]),
-            "line": int(entry["line"]),
-            "end_line": entry.get("end_line"),
-            "directive": str(entry["directive"]),
-            "checks": check_list,
-            "rationale": str(entry.get("rationale", "")),
-            "has_rationale": bool(entry.get("has_rationale", False)),
-            "mapped_rules": mapped_rules,
-        }
-        inline_entries.append(record)
-        if not record["has_rationale"]:
-            missing_rationale.append(record)
-
-    return {
-        "schema_version": "1.0.0",
-        "config_file": config_file,
-        "preset": suppression_manifest.get("preset"),
-        "strict_mode": strict_mode,
-        "summary": {
-            "total_deviations": len(preset_entries) + len(inline_entries),
-            "preset_suppressions": len(preset_entries),
-            "inline_nolint": len(inline_entries),
-            "missing_rationale_count": len(missing_rationale),
-        },
-        "preset_suppressions": preset_entries,
-        "inline_suppressions": inline_entries,
-        "missing_rationale": missing_rationale,
-    }
+    return _compliance.build_deviation_register(
+        suppression_manifest,
+        nolint_entries,
+        taxonomy_catalog,
+        config_file=config_file,
+        strict_mode=strict_mode,
+        inline_count_key="inline_nolint",
+    )
 
 
 def _write_fake_clang_tidy(path: Path) -> None:

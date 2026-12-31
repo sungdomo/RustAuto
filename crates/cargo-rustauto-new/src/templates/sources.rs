@@ -70,6 +70,11 @@ pub extern "C" fn rust_main() -> u32 {
     let q = (black_box(125u32) / black_box(5u32))
         .wrapping_add(prev)
         .wrapping_add(cur);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "constant positive in-range f32 result (16.0) fits in u32"
+    )]
     let fp = ((black_box(3.5f32) * black_box(4.0f32)) + black_box(2.0f32)) as u32;
     q.wrapping_add(fp)
 }
@@ -124,7 +129,7 @@ impl ControlConfig {
 pub const fn step_core_workload(core_id: u32, sample: i32) -> u32 {
     let cfg = ControlConfig::default_ecu();
     let output = cfg.evaluate(sample);
-    let clamped = if output < 0 { 0 } else { output as u32 };
+    let clamped = if output < 0 { 0 } else { output.unsigned_abs() };
     clamped.wrapping_add(core_id.wrapping_mul(16))
 }
 
@@ -450,7 +455,7 @@ pub extern "C" fn rust_main() -> u32 {
     // SAFETY: `cpp_pid_eval` is a C ABI wrapper over stateless C++17 arithmetic
     // compiled into `libnative_drivers.a` with no pointer dereferences.
     let cpp_res = unsafe { cpp_pid_eval(black_box(4), black_box(6)) };
-    (c_res + bias + cpp_res) as u32
+    (c_res + bias + cpp_res).cast_unsigned()
 }
 "#
     }
@@ -1015,7 +1020,7 @@ pub struct RustDspInput {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dsp_mix(input: RustDspInput, extra: i32) -> u32 {
-    input.crc ^ (input.acc.wrapping_add(extra) as u32)
+    input.crc ^ input.acc.wrapping_add(extra).cast_unsigned()
 }
 
 #[panic_handler]
@@ -1451,7 +1456,22 @@ panic = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 indexing_slicing = "deny"
+unreachable = "deny"
+unimplemented = "deny"
+todo = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+cast_lossless = "deny"
+float_cmp = "deny"
 undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+fn_to_numeric_cast_any = "deny"
+ptr_as_ptr = "deny"
+transmute_ptr_to_ptr = "deny"
+mem_forget = "deny"
+large_stack_arrays = "deny"
+empty_loop = "deny"
 "#
 }
 

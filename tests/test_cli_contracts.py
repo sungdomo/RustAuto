@@ -907,6 +907,7 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
         "cargo-stack-check.sh",
         "verify-tricore-flash-elf.py",
         "clang-tidy-report.py",
+        "clippy-report.py",
         "run-qkit.py",
     )
 
@@ -931,6 +932,9 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
             (base / "cli_util.py").write_text(f"# cli_util {version}\n", encoding="utf-8")
             (base / "qemu_util.py").write_text(f"# qemu_util {version}\n", encoding="utf-8")
             (base / "elf32_util.py").write_text(f"# elf32_util {version}\n", encoding="utf-8")
+            (base / "rustauto_tools").mkdir(parents=True, exist_ok=True)
+            (base / "rustauto_tools" / "__init__.py").write_text(f"# rustauto_tools {version}\n", encoding="utf-8")
+            (base / "rustauto_tools" / "compliance.py").write_text(f"# compliance {version}\n", encoding="utf-8")
 
         for tool in self.REQUIRED_TOOLS:
             p = archive_dir / "toolchain" / "bin" / tool

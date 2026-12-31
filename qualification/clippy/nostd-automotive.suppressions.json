@@ -1,0 +1,98 @@
+{
+  "schema_version": "1.0.0",
+  "preset": "nostd-automotive",
+  "preset_file": "Cargo.toml",
+  "description": "Machine-readable ISO 26262-6 suppression manifest for Clippy lints intentionally omitted or suppressed in the RustAuto #![no_std] automotive safety preset for TriCore and RH850 targets.",
+  "suppressions": [
+    {
+      "check_id": "clippy::std_instead_of_core",
+      "scope": "global_preset",
+      "targets": [
+        "tricore-tc162-unknown-none-eabi",
+        "tricore-tc18-unknown-none-eabi",
+        "rh850-g3m-unknown-none-eabi",
+        "rh850-g4mh-unknown-none-eabi",
+        "rh850-g3m-unknown-none-ccrh",
+        "rh850-g4mh-unknown-none-ccrh"
+      ],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "All v1 safety targets compile with #![no_std] and have no std sysroot; host build.rs scripts legitimately use std for build-time BSP/FFI generation.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clippy::blanket_clippy_restriction_lints",
+      "scope": "global_preset",
+      "targets": [
+        "tricore-tc162-unknown-none-eabi",
+        "tricore-tc18-unknown-none-eabi",
+        "rh850-g3m-unknown-none-eabi",
+        "rh850-g4mh-unknown-none-eabi",
+        "rh850-g3m-unknown-none-ccrh",
+        "rh850-g4mh-unknown-none-ccrh"
+      ],
+      "iso26262_reference": "ISO 26262-6:2018 Table 1 (1b)",
+      "rationale": "The clippy::restriction group contains mutually contradictory stylistic lints; RustAuto explicitly enables only audited safety-relevant restriction lints individually.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clippy::implicit_return",
+      "scope": "global_preset",
+      "targets": [
+        "tricore-tc162-unknown-none-eabi",
+        "tricore-tc18-unknown-none-eabi",
+        "rh850-g3m-unknown-none-eabi",
+        "rh850-g4mh-unknown-none-eabi",
+        "rh850-g3m-unknown-none-ccrh",
+        "rh850-g4mh-unknown-none-ccrh"
+      ],
+      "iso26262_reference": "ISO 26262-6:2018 Table 1 (1g)",
+      "rationale": "Expression-oriented tail returns are idiomatic Rust and conflict with default rustc/clippy style lints without affecting safety semantics.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clippy::missing_inline_in_public_items",
+      "scope": "global_preset",
+      "targets": [
+        "tricore-tc162-unknown-none-eabi",
+        "tricore-tc18-unknown-none-eabi",
+        "rh850-g3m-unknown-none-eabi",
+        "rh850-g4mh-unknown-none-eabi",
+        "rh850-g3m-unknown-none-ccrh",
+        "rh850-g4mh-unknown-none-ccrh"
+      ],
+      "iso26262_reference": "ISO 26262-6:2018 Clause 8.4.4",
+      "rationale": "Forcing #[inline] on every public AUTOSAR SWC or HAL symbol conflicts with -Oz code-size optimization and deterministic linker section placement.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clippy::arbitrary_source_item_ordering",
+      "scope": "global_preset",
+      "targets": [
+        "tricore-tc162-unknown-none-eabi",
+        "tricore-tc18-unknown-none-eabi",
+        "rh850-g3m-unknown-none-eabi",
+        "rh850-g4mh-unknown-none-eabi",
+        "rh850-g3m-unknown-none-ccrh",
+        "rh850-g4mh-unknown-none-ccrh"
+      ],
+      "iso26262_reference": "ISO 26262-6:2018 Table 1 (1g)",
+      "rationale": "Purely stylistic item-ordering heuristic with no impact on memory safety, determinism, or TriCore/RH850 code generation.",
+      "mapped_rules": []
+    },
+    {
+      "check_id": "clippy::module_name_repetitions",
+      "scope": "global_preset",
+      "targets": [
+        "tricore-tc162-unknown-none-eabi",
+        "tricore-tc18-unknown-none-eabi",
+        "rh850-g3m-unknown-none-eabi",
+        "rh850-g4mh-unknown-none-eabi",
+        "rh850-g3m-unknown-none-ccrh",
+        "rh850-g4mh-unknown-none-ccrh"
+      ],
+      "iso26262_reference": "ISO 26262-6:2018 Table 1 (1h)",
+      "rationale": "AUTOSAR SWC and MCU peripheral drivers (e.g. Can_Frame, Stm_Timer) intentionally prefix public types with their module or subsystem name for traceability.",
+      "mapped_rules": []
+    }
+  ]
+}

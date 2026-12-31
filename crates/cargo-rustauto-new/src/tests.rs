@@ -2043,13 +2043,14 @@ fn generated_bsp_build_rs_uses_result_and_passes_clippy_lints() {
         let check_dir = root.join(format!("check_{name}"));
         fs::create_dir_all(check_dir.join("src")).unwrap();
         fs::write(
-                check_dir.join("Cargo.toml"),
-                format!(
-                    "[package]\nname = \"check_{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints.clippy]\npanic = \"deny\"\nunwrap_used = \"deny\"\nexpect_used = \"deny\"\nindexing_slicing = \"deny\"\nundocumented_unsafe_blocks = \"deny\"\n",
-                    name.replace('-', "_")
-                ),
-            )
-            .unwrap();
+            check_dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"check_{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n{}",
+                name.replace('-', "_"),
+                templates::AUTOMOTIVE_NOSTD_CLIPPY_LINTS
+            ),
+        )
+        .unwrap();
         fs::write(check_dir.join("src/main.rs"), &build_rs).unwrap();
 
         if clippy_available {
@@ -2656,9 +2657,10 @@ fn generated_c_ffi_build_rs_passes_clippy_lints() {
         fs::write(
                 check_dir.join("Cargo.toml"),
                 format!(
-                    "[package]\nname = \"check_{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nrustauto-cc = {{ path = \"{}\" }}\n\n[lints.clippy]\npanic = \"deny\"\nunwrap_used = \"deny\"\nexpect_used = \"deny\"\nindexing_slicing = \"deny\"\nundocumented_unsafe_blocks = \"deny\"\n",
+                    "[package]\nname = \"check_{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nrustauto-cc = {{ path = \"{}\" }}\n\n{}",
                     name.replace('-', "_"),
-                    templates::escape_quoted(&rustauto_cc_path.to_string_lossy())
+                    templates::escape_quoted(&rustauto_cc_path.to_string_lossy()),
+                    templates::AUTOMOTIVE_NOSTD_CLIPPY_LINTS
                 ),
             )
             .unwrap();

@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""Unit, integration, and negative tests for scripts/clippy-report.py."""
+
+from __future__ import annotations
+
+import csv
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+CLIPPY_SCRIPT = ROOT_DIR / "scripts" / "clippy-report.py"
+CLANG_TIDY_SCRIPT = ROOT_DIR / "scripts" / "clang-tidy-report.py"
+TAXONOMY_PATH = ROOT_DIR / "qualification" / "clippy" / "rule-taxonomies.json"
+SUPPRESSIONS_PATH = ROOT_DIR / "qualification" / "clippy" / "nostd-automotive.suppressions.json"
+NOSTD_DEMO_TOML = ROOT_DIR / "examples" / "cargo-nostd-demo" / "Cargo.toml"
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+CR = _load_module("clippy_report", CLIPPY_SCRIPT)
+CTR = _load_module("clang_tidy_report_for_parity", CLANG_TIDY_SCRIPT)
+
+
+def _write_mock_cargo(path: Path) -> None:
+    script = """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+log_path = os.environ.get("MOCK_CARGO_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(" ".join(args) + "\\n")
+
+mode = os.environ.get("MOCK_CARGO_MODE", "clean")
+if mode == "compile-error":
+    print(json.dumps({
+        "reason": "compiler-message",
+        "message": {
+            "rendered": "error[E0308]: mismatched types\\n",
+            "message": "mismatched types",
+            "code": {"code": "E0308"},
+            "level": "error",
+            "spans": [{"file_name": "src/main.rs", "line_start": 3, "column_start": 10, "is_primary": True}],
+        },
+    }))
+    sys.exit(101)
+
+if mode == "lint-fail":
+    print(json.dumps({
+        "reason": "compiler-message",
+        "message": {
+            "rendered": "error: used `unwrap()` on an `Option` value\\n",
+            "message": "used `unwrap()` on an `Option` value",
+            "code": {"code": "clippy::unwrap_used"},
+            "level": "error",
+            "spans": [{"file_name": "src/main.rs", "line_start": 14, "column_start": 9, "is_primary": True}],
+        },
+    }))
+    sys.exit(101)
+
+if mode == "tool-crash":
+    print("error: target spec not found", file=sys.stderr)
+    sys.exit(101)
+
+if mode == "warning":
+    print(json.dumps({
+        "reason": "compiler-message",
+        "message": {
+            "rendered": "warning: casting `f32` to `u32` may truncate\\n",
+            "message": "casting `f32` to `u32` may truncate",
+            "code": {"code": "clippy::cast_possible_truncation"},
+            "level": "warning",
+            "spans": [{"file_name": "src/main.rs", "line_start": 45, "column_start": 14, "is_primary": True}],
+        },
+    }))
+    sys.exit(0)
+
+print(json.dumps({"reason": "build-finished", "success": True}))
+sys.exit(0)
+"""
+    path.write_text(script, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+class TestClippyReport(unittest.TestCase):
+    def _run_cli(
+        self,
+        cli_args: list[str],
+        env_overrides: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        if env_overrides:
+            env.update(env_overrides)
+        return subprocess.run(
+            [sys.executable, str(CLIPPY_SCRIPT), *cli_args],
+            text=True,
+            capture_output=True,
+            check=False,
+            env=env,
+        )
+
+    def test_self_test_passes_offline(self) -> None:
+        res = self._run_cli(["--self-test"])
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("clippy-report.py self-test PASSED.", res.stdout)
+
+    def test_explicit_missing_and_invalid_catalogs_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_cargo = tmp / "mock-cargo"
+            _write_mock_cargo(mock_cargo)
+            bad_json = tmp / "bad.json"
+            bad_json.write_text("{invalid json", encoding="utf-8")
+            missing = tmp / "nonexistent.json"
+            mat_json = tmp / "matrix.json"
+            dev_json = tmp / "deviations.json"
+
+            with self.assertRaises(FileNotFoundError):
+                CR.load_taxonomy_catalog(missing)
+            with self.assertRaises(ValueError):
+                CR.load_taxonomy_catalog(bad_json)
+            with self.assertRaises(FileNotFoundError):
+                CR.load_suppression_manifest(missing)
+            with self.assertRaises(ValueError):
+                CR.load_suppression_manifest(bad_json)
+
+            res_tax = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(NOSTD_DEMO_TOML),
+                    "--taxonomy",
+                    str(missing),
+                    "--compliance-matrix",
+                    str(mat_json),
+                    "--deviation-register",
+                    str(dev_json),
+                ]
+            )
+            self.assertEqual(res_tax.returncode, 2)
+            self.assertFalse(mat_json.exists())
+            self.assertFalse(dev_json.exists())
+
+            res_supp = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(NOSTD_DEMO_TOML),
+                    "--suppressions",
+                    str(bad_json),
+                    "--compliance-matrix",
+                    str(mat_json),
+                ]
+            )
+            self.assertEqual(res_supp.returncode, 2)
+            self.assertFalse(mat_json.exists())
+
+    def test_fail_closed_matrix_zero_false_pass(self) -> None:
+        catalog = CR.load_taxonomy_catalog(TAXONOMY_PATH)
+        manifest = CR.load_suppression_manifest(SUPPRESSIONS_PATH)
+
+        # With zero enabled lints, NO rule may report pass.
+        matrix_empty = CR.build_compliance_matrix(
+            [],
+            catalog,
+            suppression_manifest=manifest,
+            enabled_checks=set(),
+        )
+        self.assertEqual(matrix_empty["summary"]["pass"], 0)
+        self.assertGreater(matrix_empty["summary"]["not_checked"], 0)
+        self.assertGreater(matrix_empty["summary"]["external_analyzer_required"], 0)
+        self.assertGreater(matrix_empty["summary"]["manual_review_required"], 0)
+
+        # Compiler error forces analysis_error on all enforced rules, zero pass.
+        err_records = [
+            {
+                "file": "src/main.rs",
+                "line": 5,
+                "col": 1,
+                "level": "error",
+                "message": "mismatched types",
+                "rule_id": "E0308",
+            }
+        ]
+        matrix_err = CR.build_compliance_matrix(
+            err_records,
+            catalog,
+            suppression_manifest=manifest,
+            enabled_checks={"clippy::panic", "unused_must_use"},
+        )
+        self.assertTrue(matrix_err["analysis_error"])
+        self.assertEqual(matrix_err["summary"]["pass"], 0)
+        self.assertGreater(matrix_err["summary"]["analysis_error"], 0)
+
+    def test_compiler_error_and_tool_crash_refuse_matrix_export(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_cargo = tmp / "mock-cargo"
+            _write_mock_cargo(mock_cargo)
+            for mode in ("compile-error", "tool-crash"):
+                mat_json = tmp / f"matrix-{mode}.json"
+                dev_json = tmp / f"dev-{mode}.json"
+                sarif_json = tmp / f"out-{mode}.sarif"
+                res = self._run_cli(
+                    [
+                        "--cargo",
+                        str(mock_cargo),
+                        "--manifest-path",
+                        str(NOSTD_DEMO_TOML),
+                        "--sarif",
+                        str(sarif_json),
+                        "--compliance-matrix",
+                        str(mat_json),
+                        "--deviation-register",
+                        str(dev_json),
+                    ],
+                    env_overrides={"MOCK_CARGO_MODE": mode},
+                )
+                self.assertEqual(res.returncode, 101)
+                self.assertTrue(sarif_json.is_file())
+                self.assertFalse(mat_json.exists())
+                self.assertFalse(dev_json.exists())
+
+    def test_rust_inline_suppression_scanner_edge_cases(self) -> None:
+        src = "\n".join(
+            [
+                'const A: &str = "#[allow(clippy::unwrap_used)]";',
+                'const B: &str = r##"#[expect(clippy::panic)]"##;',
+                "// #[allow(clippy::expect_used)]",
+                "/* nested /* #[allow(clippy::todo)] */ comment */",
+                "fn with_lifetime<'a>(x: &'a u8, c: char) -> &'a u8 { let _ = 'z'; let _ = '\\''; x }",
+                "#![allow(clippy::large_stack_arrays, reason = \"DMA buffer sized to 4 KiB\")]",
+                "#[expect(",
+                "    clippy::cast_possible_truncation,",
+                "    clippy::cast_sign_loss,",
+                ")] // bounded 0..=100 sensor value",
+                "fn sensor() {}",
+                "#[allow(clippy::unwrap_used)] // ---",
+                "fn punctuation_only_rationale() {}",
+                '#[allow(clippy::expect_used, reason = "")]',
+                "fn empty_reason() {}",
+                "#[cfg_attr(not(test), allow(clippy::indexing_slicing))] /* static table len verified */",
+                "fn cfg_attr_ok() {}",
+            ]
+        )
+        entries = CR.scan_rust_suppressions_text(src, "src/edge.rs")
+        self.assertEqual(len(entries), 5)
+
+        by_line = {e["line"]: e for e in entries}
+        self.assertEqual(by_line[6]["directive"], "#![allow]")
+        self.assertTrue(by_line[6]["has_rationale"])
+        self.assertIn("DMA buffer", str(by_line[6]["rationale"]))
+
+        self.assertEqual(by_line[7]["directive"], "#[expect]")
+        self.assertEqual(by_line[7]["end_line"], 10)
+        self.assertEqual(by_line[7]["checks"], ["clippy::cast_possible_truncation", "clippy::cast_sign_loss"])
+        self.assertTrue(by_line[7]["has_rationale"])
+
+        self.assertFalse(by_line[12]["has_rationale"])
+        self.assertFalse(by_line[14]["has_rationale"])
+
+        self.assertTrue(by_line[16]["has_rationale"])
+        self.assertEqual(by_line[16]["checks"], ["clippy::indexing_slicing"])
+
+    def test_strict_deviations_fail_then_pass_with_reason_or_comment(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_cargo = tmp / "mock-cargo"
+            _write_mock_cargo(mock_cargo)
+            crate_dir = tmp / "strict_crate"
+            (crate_dir / "src").mkdir(parents=True)
+            manifest = crate_dir / "Cargo.toml"
+            manifest.write_text(
+                '[package]\nname = "strict_crate"\nversion = "0.1.0"\nedition = "2024"\n\n'
+                '[lints.clippy]\nunwrap_used = "deny"\n',
+                encoding="utf-8",
+            )
+            src_rs = crate_dir / "src" / "lib.rs"
+
+            # 1. Undocumented #[allow(clippy::unwrap_used)] -> exit 1 with file:line.
+            src_rs.write_text("#[allow(clippy::unwrap_used)]\npub fn f(v: Option<u32>) -> u32 { v.unwrap() }\n", encoding="utf-8")
+            res_fail = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--strict-deviations",
+                ]
+            )
+            self.assertEqual(res_fail.returncode, 1)
+            self.assertIn("src/lib.rs:1:", res_fail.stderr)
+
+            # 2. Adding reason = "..." -> exit 0.
+            src_rs.write_text(
+                '#[allow(clippy::unwrap_used, reason = "precondition checked by caller")]\n'
+                "pub fn f(v: Option<u32>) -> u32 { v.unwrap() }\n",
+                encoding="utf-8",
+            )
+            res_reason = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--strict-deviations",
+                ]
+            )
+            self.assertEqual(res_reason.returncode, 0, msg=res_reason.stderr)
+
+            # 3. Adding trailing inline rationale comment -> exit 0.
+            src_rs.write_text(
+                "#[allow(clippy::unwrap_used)] // precondition checked by caller\n"
+                "pub fn f(v: Option<u32>) -> u32 { v.unwrap() }\n",
+                encoding="utf-8",
+            )
+            res_comment = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--strict-deviations",
+                ]
+            )
+            self.assertEqual(res_comment.returncode, 0, msg=res_comment.stderr)
+
+    def test_nostd_demo_tricore_and_rh850_reports_and_determinism(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_cargo = tmp / "mock-cargo"
+            _write_mock_cargo(mock_cargo)
+
+            for target in ("tricore-tc18-unknown-none-eabi", "rh850-g4mh-unknown-none-eabi"):
+                log_file = tmp / f"cargo-{target}.log"
+                sarif_a = tmp / f"{target}-a.sarif"
+                sarif_b = tmp / f"{target}-b.sarif"
+                mat_a = tmp / f"{target}-a.json"
+                mat_b = tmp / f"{target}-b.json"
+                md_out = tmp / f"{target}.md"
+                csv_out = tmp / f"{target}.csv"
+                dev_out = tmp / f"{target}-dev.json"
+                txt_out = tmp / f"{target}.txt"
+
+                for sarif_p, mat_p in ((sarif_a, mat_a), (sarif_b, mat_b)):
+                    res = self._run_cli(
+                        [
+                            "--cargo",
+                            str(mock_cargo),
+                            "--manifest-path",
+                            str(NOSTD_DEMO_TOML),
+                            "--target",
+                            target,
+                            "--offline",
+                            "--text",
+                            str(txt_out),
+                            "--sarif",
+                            str(sarif_p),
+                            "--compliance-matrix",
+                            str(mat_p),
+                            "--compliance-matrix-md",
+                            str(md_out),
+                            "--compliance-matrix-csv",
+                            str(csv_out),
+                            "--deviation-register",
+                            str(dev_out),
+                            "--strict-deviations",
+                        ],
+                        env_overrides={"MOCK_CARGO_MODE": "warning", "MOCK_CARGO_LOG": str(log_file)},
+                    )
+                    self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+                # Deterministic output across repeated runs.
+                self.assertEqual(sarif_a.read_text(encoding="utf-8"), sarif_b.read_text(encoding="utf-8"))
+                self.assertEqual(mat_a.read_text(encoding="utf-8"), mat_b.read_text(encoding="utf-8"))
+
+                # Verify cargo arguments included --target and --offline and --message-format=json.
+                logged = log_file.read_text(encoding="utf-8")
+                self.assertIn(f"--target {target}", logged)
+                self.assertIn("--offline", logged)
+                self.assertIn("--message-format=json", logged)
+
+                # Verify SARIF 2.1.0 structure.
+                sarif_doc = json.loads(sarif_a.read_text(encoding="utf-8"))
+                self.assertEqual(sarif_doc["version"], "2.1.0")
+                run = sarif_doc["runs"][0]
+                self.assertEqual(run["tool"]["driver"]["name"], "clippy")
+                tax_names = {t["name"] for t in run["taxonomies"]}
+                self.assertEqual(tax_names, {"ISO-26262-6-2018", "SAFETY-CRITICAL-RUST", "FLS"})
+                diagnostics = [r for r in run["results"] if "suppressions" not in r]
+                suppressed = [r for r in run["results"] if "suppressions" in r]
+                self.assertEqual(len(diagnostics), 1)
+                self.assertEqual(diagnostics[0]["ruleId"], "clippy::cast_possible_truncation")
+                self.assertEqual(len(suppressed), 1)
+                self.assertEqual(suppressed[0]["suppressions"][0]["status"], "accepted")
+                rules_by_id = {r["id"]: r for r in run["tool"]["driver"]["rules"]}
+                self.assertTrue(rules_by_id["clippy::cast_possible_truncation"].get("relationships"))
+
+                # Verify compliance matrix JSON, Markdown, CSV, and deviation register.
+                mat_doc = json.loads(mat_a.read_text(encoding="utf-8"))
+                self.assertEqual(mat_doc["schema_version"], "1.0.0")
+                self.assertEqual(mat_doc["tool"], "clippy")
+                self.assertEqual(mat_doc["preset"], "nostd-automotive")
+                self.assertGreater(mat_doc["summary"]["pass"], 0)
+                self.assertGreater(mat_doc["summary"]["fail"], 0)
+                self.assertGreater(mat_doc["summary"]["external_analyzer_required"], 0)
+                self.assertGreater(mat_doc["summary"]["manual_review_required"], 0)
+                self.assertIn("ISO-26262-6-2018", md_out.read_text(encoding="utf-8"))
+                csv_rows = list(csv.DictReader(io.StringIO(csv_out.read_text(encoding="utf-8"))))
+                self.assertEqual(len(csv_rows), mat_doc["summary"]["total_rules"])
+                dev_doc = json.loads(dev_out.read_text(encoding="utf-8"))
+                self.assertEqual(dev_doc["schema_version"], "1.0.0")
+                self.assertGreater(dev_doc["summary"]["preset_suppressions"], 0)
+
+    def test_schema_parity_with_clang_tidy_report(self) -> None:
+        clippy_cat = CR.load_taxonomy_catalog(TAXONOMY_PATH)
+        clippy_supp = CR.load_suppression_manifest(SUPPRESSIONS_PATH)
+        ct_cat = CTR.load_taxonomy_catalog()
+        ct_supp = CTR.load_suppression_manifest()
+
+        clippy_sarif = CR.build_sarif([], taxonomy_catalog=clippy_cat)
+        ct_sarif = CTR.build_sarif([], taxonomy_catalog=ct_cat)
+        self.assertEqual(set(clippy_sarif.keys()), set(ct_sarif.keys()))
+        self.assertEqual(set(clippy_sarif["runs"][0].keys()), set(ct_sarif["runs"][0].keys()))
+
+        clippy_dev = CR.build_deviation_register(clippy_supp, [], clippy_cat)
+        ct_dev = CTR.build_deviation_register(ct_supp, [], ct_cat)
+        self.assertEqual(set(clippy_dev.keys()), set(ct_dev.keys()))
+
+        clippy_mat = CR.build_compliance_matrix([], clippy_cat, clippy_supp, enabled_checks=set())
+        ct_mat = CTR.build_compliance_matrix([], ct_cat, ct_supp, enabled_checks=set())
+        # Shared core matrix keys (aside from tool-specific boundary notice key).
+        common_keys = {
+            "schema_version",
+            "tool",
+            "config_file",
+            "preset",
+            "sources",
+            "analysis_error",
+            "enabled_checks_count",
+            "summary",
+            "standards",
+            "rules",
+        }
+        self.assertTrue(common_keys.issubset(clippy_mat.keys()))
+        self.assertTrue(common_keys.issubset(ct_mat.keys()))
+        self.assertEqual(set(clippy_mat["rules"][0].keys()), set(ct_mat["rules"][0].keys()))
+
+    @unittest.skipUnless(shutil.which("cargo-clippy"), "cargo-clippy not installed")
+    def test_real_cargo_clippy_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            crate_dir = tmp / "real_crate"
+            (crate_dir / "src").mkdir(parents=True)
+            manifest = crate_dir / "Cargo.toml"
+            manifest.write_text(
+                '[package]\nname = "real_crate"\nversion = "0.1.0"\nedition = "2024"\n\n'
+                '[lints.clippy]\npanic = "deny"\nunwrap_used = "deny"\nexpect_used = "deny"\n'
+                'indexing_slicing = "deny"\nundocumented_unsafe_blocks = "deny"\n',
+                encoding="utf-8",
+            )
+            lib_rs = crate_dir / "src" / "lib.rs"
+            lib_rs.write_text(
+                '#[allow(clippy::unwrap_used, reason = "constant Some(1) cannot panic")]\n'
+                "pub fn safe_add(a: u32) -> u32 {\n"
+                "    a.wrapping_add(Some(1u32).unwrap())\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            sarif_p = tmp / "real.sarif"
+            mat_p = tmp / "real-matrix.json"
+            dev_p = tmp / "real-dev.json"
+            res = self._run_cli(
+                [
+                    "--manifest-path",
+                    str(manifest),
+                    "--offline",
+                    "--sarif",
+                    str(sarif_p),
+                    "--compliance-matrix",
+                    str(mat_p),
+                    "--deviation-register",
+                    str(dev_p),
+                    "--strict-deviations",
+                ]
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            sarif_doc = json.loads(sarif_p.read_text(encoding="utf-8"))
+            in_src = [r for r in sarif_doc["runs"][0]["results"] if "suppressions" in r]
+            self.assertEqual(len(in_src), 1)
+            self.assertEqual(in_src[0]["suppressions"][0]["status"], "accepted")
+            dev_doc = json.loads(dev_p.read_text(encoding="utf-8"))
+            self.assertEqual(dev_doc["summary"]["missing_rationale_count"], 0)
+            self.assertEqual(dev_doc["summary"]["inline_suppressions"], 1)
+
+    def test_compliance_matrix_csv_neutralizes_formula_prefixes(self) -> None:
+        matrix = {
+            "rules": [
+                {
+                    "standard": "=STD",
+                    "rule_id": "+RULE",
+                    "title": "-TITLE",
+                    "category": "@CAT",
+                    "coverage": "\tCOV",
+                    "status": "\rSTATUS",
+                    "diagnostic_count": 1,
+                    "suppression_count": 0,
+                    "mapped_checks": ["=clippy::foo"],
+                    "enabled_checks": ["+clippy::bar"],
+                    "notes": "  =note",
+                }
+            ]
+        }
+        csv_text = CR.format_compliance_matrix_csv(matrix)
+        self.assertIn("'=STD", csv_text)
+        self.assertIn("'+RULE", csv_text)
+        self.assertIn("'-TITLE", csv_text)
+        self.assertIn("'@CAT", csv_text)
+        self.assertIn("'\tCOV", csv_text)
+        self.assertIn("'\rSTATUS", csv_text)
+        self.assertIn("'=clippy::foo", csv_text)
+        self.assertIn("'+clippy::bar", csv_text)
+        self.assertIn("'  =note", csv_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
