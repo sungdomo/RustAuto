@@ -1,0 +1,661 @@
+#!/usr/bin/env python3
+"""End-to-end verification of multi-core linker layout, copy/clear tables,
+rustauto-size region reporting, MTU multi-core ECC, and HAL placement macros."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = str(ROOT / "scripts")
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+import elf32_util  # noqa: E402
+
+SHT_PROGBITS = 1
+SHT_NOBITS = 8
+SHF_WRITE = 0x1
+SHF_ALLOC = 0x2
+SHF_EXECINSTR = 0x4
+
+
+def _find_ld_lld() -> Path | None:
+    direct = shutil.which("ld.lld")
+    if direct:
+        return Path(direct)
+    rustc = shutil.which("rustc")
+    if rustc:
+        proc = subprocess.run(
+            [rustc, "--print", "sysroot"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            sysroot = Path(proc.stdout.strip())
+            for candidate in sysroot.glob("lib/rustlib/*/bin/gcc-ld/ld.lld"):
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
+def _build_elf32_relocatable(
+    sections: list[tuple[str, int, int, bytes, int]],
+    *,
+    entry_sec_index: int = 1,
+) -> bytes:
+    """Build a minimal 32-bit little-endian ELF relocatable object with custom sections."""
+    strtab = bytearray(b"\0")
+
+    def add_str(buf: bytearray, text: str) -> int:
+        off = len(buf)
+        buf.extend(text.encode("ascii") + b"\0")
+        return off
+
+    start_name = add_str(strtab, "_start")
+    symtab = bytearray()
+    symtab.extend(struct.pack("<IIIBBH", 0, 0, 0, 0, 0, 0))
+    symtab.extend(struct.pack("<IIIBBH", start_name, 0, 16, 0x12, 0, entry_sec_index))
+
+    shstrtab = bytearray(b"\0")
+    ehdr_size = 52
+    cur = ehdr_size
+    payloads = bytearray()
+    sh_entries: list[tuple[int, int, int, int, int, int, int, int, int, int]] = [
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    ]
+
+    for name, sh_type, sh_flags, data, align in sections:
+        name_off = add_str(shstrtab, name)
+        if sh_type == SHT_NOBITS:
+            sh_entries.append((name_off, sh_type, sh_flags, 0, cur, len(data), 0, 0, align, 0))
+        else:
+            off = cur
+            payloads.extend(data)
+            cur += len(data)
+            sh_entries.append((name_off, sh_type, sh_flags, 0, off, len(data), 0, 0, align, 0))
+
+    symtab_idx = len(sh_entries)
+    strtab_idx = symtab_idx + 1
+    shstrtab_idx = symtab_idx + 2
+
+    symtab_name = add_str(shstrtab, ".symtab")
+    strtab_name = add_str(shstrtab, ".strtab")
+    shstrtab_name = add_str(shstrtab, ".shstrtab")
+
+    sym_off = cur
+    payloads.extend(symtab)
+    cur += len(symtab)
+    sh_entries.append((symtab_name, 2, 0, 0, sym_off, len(symtab), strtab_idx, 1, 4, 16))
+
+    str_off = cur
+    payloads.extend(strtab)
+    cur += len(strtab)
+    sh_entries.append((strtab_name, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0))
+
+    shstr_off = cur
+    payloads.extend(shstrtab)
+    cur += len(shstrtab)
+    sh_entries.append((shstrtab_name, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0))
+
+    shoff = cur
+    shdrs = b"".join(struct.pack("<IIIIIIIIII", *entry) for entry in sh_entries)
+    ehdr = struct.pack(
+        "<16sHHIIIIIHHHHHH",
+        b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
+        1,  # ET_REL
+        3,  # EM_386 (host-independent 32-bit probe accepted by ld.lld)
+        1,
+        0,
+        0,
+        shoff,
+        0,
+        ehdr_size,
+        0,
+        0,
+        40,
+        len(sh_entries),
+        shstrtab_idx,
+    )
+    return ehdr + bytes(payloads) + shdrs
+
+
+def _get_section(elf: elf32_util.Elf32, name: str) -> elf32_util.SectionHeader | None:
+    for sec in elf.section_headers():
+        if sec.name == name:
+            return sec
+    return None
+
+
+def _section_lma(elf: elf32_util.Elf32, sec: elf32_util.SectionHeader) -> int:
+    for ph in elf.program_headers():
+        if ph.p_type == 1 and ph.p_vaddr <= sec.sh_addr < ph.p_vaddr + ph.p_memsz:
+            return ph.p_paddr + (sec.sh_addr - ph.p_vaddr)
+    raise AssertionError(f"Section {sec.name} (0x{sec.sh_addr:08x}) not covered by any PT_LOAD")
+
+
+def _parse_clear_table(elf: elf32_util.Elf32) -> list[tuple[int, int]]:
+    raw = elf.section_bytes(".clear_sec")
+    assert raw is not None, "missing .clear_sec"
+    entries: list[tuple[int, int]] = []
+    for off in range(0, len(raw), 8):
+        dst, size = struct.unpack_from("<II", raw, off)
+        if dst == 0xFFFFFFFF and size == 0xFFFFFFFF:
+            return entries
+        entries.append((dst, size))
+    raise AssertionError(".clear_sec missing (-1, -1) terminator")
+
+
+def _parse_copy_table(elf: elf32_util.Elf32) -> list[tuple[int, int, int]]:
+    raw = elf.section_bytes(".copy_sec")
+    assert raw is not None, "missing .copy_sec"
+    entries: list[tuple[int, int, int]] = []
+    for off in range(0, len(raw), 12):
+        src, dst, size = struct.unpack_from("<III", raw, off)
+        if src == 0xFFFFFFFF and dst == 0xFFFFFFFF and size == 0xFFFFFFFF:
+            return entries
+        entries.append((src, dst, size))
+    raise AssertionError(".copy_sec missing (-1, -1, -1) terminator")
+
+
+def _run_rustauto_size(elf_path: Path, script_path: Path, *, e_machine: int) -> dict[str, dict[str, int]]:
+    # Patch e_machine (offset 18 in ELF32 header) from EM_386 to EM_TRICORE (44) or EM_V800 (36)
+    # so rustauto-size inspects the linked ELF as a native automotive target binary.
+    raw = bytearray(elf_path.read_bytes())
+    struct.pack_into("<H", raw, 18, e_machine)
+    patched = elf_path.with_suffix(".target.elf")
+    patched.write_bytes(raw)
+    proc = subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--quiet",
+            "--manifest-path",
+            str(ROOT / "crates/rustauto-size/Cargo.toml"),
+            "--",
+            "--script",
+            str(script_path),
+            "--json",
+            str(patched),
+        ],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"rustauto-size failed:\n{proc.stderr}\n{proc.stdout}"
+    data = json.loads(proc.stdout)
+    return {r["name"]: r for r in data["regions"]}
+
+
+class TestMulticoreLinkerLayout(unittest.TestCase):
+    def test_tricore_multicore_sections_tables_and_size_reporting(self) -> None:
+        ld_lld = _find_ld_lld()
+        if ld_lld is None:
+            self.skipTest("ld.lld not available on host")
+
+        scripts = (
+            ("bsp/tricore-tc3xx/memory.x", 0x10000000, 0x10100000, 0x90110000, False),
+            ("bsp/tricore-tc4xx/memory.x", 0x20000000, 0x20100000, 0x90280000, True),
+            ("bsp/tricore-tc3xx/aurix-tc3xx-illd.ld", 0x10000000, 0x10100000, 0x90110000, False),
+            ("bsp/tricore-tc4xx/aurix-tc4dx-illd.ld", 0x20000000, 0x20100000, 0x90280000, True),
+        )
+
+        # Build a relocatable object populating every secondary DSPR, PSPR, DLMU, and overlay section.
+        sections: list[tuple[str, int, int, bytes, int]] = [
+            (".text._start", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x90" * 32, 4),
+            (".traptab_tc0", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x90" * 64, 256),
+            (".inttab_tc0", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x90" * 64, 8192),
+            (".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, b"\x11" * 16, 4),
+            (".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 16, 4),
+            (".shared_data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, b"\x22" * 24, 4),
+            (".shared_bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 32, 4),
+            (".shared_noinit", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 20, 4),
+            (".cal_overlay", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, b"\x55" * 48, 4),
+            (".dlmu_data_tc0", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, b"\x33" * 16, 4),
+            (".dlmu_bss_tc0", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 24, 4),
+            (".dlmu_noinit_tc0", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 12, 4),
+        ]
+        for core in range(1, 6):
+            sections.extend(
+                [
+                    (f".data_tc{core}", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, bytes([core]) * (16 + 4 * core), 4),
+                    (f".bss_tc{core}", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * (20 + 4 * core), 4),
+                    (f".noinit_tc{core}", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 12, 4),
+                    (f".pspr_code_tc{core}", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x90" * (32 + 4 * core), 4),
+                    (f".dlmu_data_tc{core}", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, bytes([0xA0 + core]) * 16, 4),
+                    (f".dlmu_bss_tc{core}", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 24, 4),
+                    (f".dlmu_noinit_tc{core}", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 12, 4),
+                ]
+            )
+
+        for rel, dspr5_base, pspr5_base, dlmu5_base, has_hvtab in scripts:
+            script_path = ROOT / rel
+            with tempfile.TemporaryDirectory(prefix="rustauto-mc-tricore-") as td:
+                td_path = Path(td)
+                obj_path = td_path / "mc.o"
+                elf_path = td_path / "mc.elf"
+                sec_list = list(sections)
+                if has_hvtab:
+                    sec_list.insert(3, (".hvtab_tc0", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x90" * 64, 256))
+                obj_path.write_bytes(_build_elf32_relocatable(sec_list))
+
+                link_script = script_path
+                raw_script = script_path.read_text(encoding="utf-8")
+                if 'OUTPUT_FORMAT("elf32-tricore")' in raw_script:
+                    probe_script = td_path / script_path.name
+                    probe_script.write_text(
+                        raw_script.replace('OUTPUT_FORMAT("elf32-tricore")\n', "").replace(
+                            "OUTPUT_ARCH(tricore)\n", ""
+                        ),
+                        encoding="utf-8",
+                    )
+                    link_script = probe_script
+
+                proc = subprocess.run(
+                    [str(ld_lld), "-T", str(link_script), "-o", str(elf_path), str(obj_path)],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=f"{rel}: ld.lld failed: {proc.stderr}")
+
+                elf = elf32_util.parse_elf32_bytes(elf_path.read_bytes(), path=str(elf_path))
+                clear_entries = set(_parse_clear_table(elf))
+                copy_entries = set(_parse_copy_table(elf))
+
+                # Verify DSPR5, PSPR5, DLMU5 addresses & Flash LMAs
+                dspr5_sec = _get_section(elf, ".data_tc5")
+                pspr5_sec = _get_section(elf, ".pspr_code_tc5")
+                dlmu5_sec = _get_section(elf, ".dlmu_data_tc5")
+                cal_sec = _get_section(elf, ".cal_overlay")
+                assert dspr5_sec and pspr5_sec and dlmu5_sec and cal_sec
+
+                self.assertGreaterEqual(dspr5_sec.sh_addr, dspr5_base)
+                self.assertGreaterEqual(pspr5_sec.sh_addr, pspr5_base)
+                self.assertGreaterEqual(dlmu5_sec.sh_addr, dlmu5_base)
+                self.assertGreaterEqual(cal_sec.sh_addr, 0x90000000)
+
+                # Every initialized section must be in __copy_table with Flash LMA (0x8000_0000..)
+                for init_name in (
+                    ".data_tc1",
+                    ".data_tc2",
+                    ".data_tc3",
+                    ".data_tc4",
+                    ".data_tc5",
+                    ".pspr_code_tc1",
+                    ".pspr_code_tc2",
+                    ".pspr_code_tc3",
+                    ".pspr_code_tc4",
+                    ".pspr_code_tc5",
+                    ".shared_data",
+                    ".dlmu_data_tc0",
+                    ".dlmu_data_tc1",
+                    ".dlmu_data_tc2",
+                    ".dlmu_data_tc3",
+                    ".dlmu_data_tc4",
+                    ".dlmu_data_tc5",
+                    ".cal_overlay",
+                ):
+                    sec = _get_section(elf, init_name)
+                    self.assertIsNotNone(sec, msg=f"{rel}: missing {init_name}")
+                    assert sec is not None
+                    lma = _section_lma(elf, sec)
+                    self.assertGreaterEqual(lma, 0x80000000, msg=f"{rel}: {init_name} LMA not in Flash")
+                    self.assertLess(lma, 0x80400000, msg=f"{rel}: {init_name} LMA out of Flash")
+                    self.assertIn(
+                        (lma, sec.sh_addr, sec.sh_size),
+                        copy_entries,
+                        msg=f"{rel}: __copy_table missing {init_name}",
+                    )
+
+                # Every zeroed section must be in __clear_table; noinit sections must NOT be cleared
+                for bss_name in (
+                    ".bss_tc1",
+                    ".bss_tc2",
+                    ".bss_tc3",
+                    ".bss_tc4",
+                    ".bss_tc5",
+                    ".shared_bss",
+                    ".dlmu_bss_tc0",
+                    ".dlmu_bss_tc1",
+                    ".dlmu_bss_tc2",
+                    ".dlmu_bss_tc3",
+                    ".dlmu_bss_tc4",
+                    ".dlmu_bss_tc5",
+                ):
+                    sec = _get_section(elf, bss_name)
+                    self.assertIsNotNone(sec, msg=f"{rel}: missing {bss_name}")
+                    assert sec is not None
+                    self.assertIn(
+                        (sec.sh_addr, sec.sh_size),
+                        clear_entries,
+                        msg=f"{rel}: __clear_table missing {bss_name}",
+                    )
+
+                for noinit_name in (
+                    ".noinit_tc1",
+                    ".noinit_tc5",
+                    ".shared_noinit",
+                    ".dlmu_noinit_tc0",
+                    ".dlmu_noinit_tc5",
+                ):
+                    sec = _get_section(elf, noinit_name)
+                    assert sec is not None
+                    self.assertNotIn(
+                        (sec.sh_addr, sec.sh_size),
+                        clear_entries,
+                        msg=f"{rel}: __clear_table must not clear {noinit_name}",
+                    )
+
+                # Verify rustauto-size reports non-zero utilization across all secondary regions
+                regions = _run_rustauto_size(elf_path, script_path, e_machine=44)
+                for reg_name in (
+                    "DSPR1",
+                    "DSPR2",
+                    "DSPR3",
+                    "DSPR4",
+                    "DSPR5",
+                    "PSPR1",
+                    "PSPR2",
+                    "PSPR3",
+                    "PSPR4",
+                    "PSPR5",
+                    "DLMU0",
+                    "DLMU1",
+                    "DLMU2",
+                    "DLMU3",
+                    "DLMU4",
+                    "DLMU5",
+                ):
+                    self.assertIn(reg_name, regions, msg=f"{rel}: rustauto-size missing {reg_name}")
+                    self.assertGreater(
+                        regions[reg_name]["used_bytes"],
+                        0,
+                        msg=f"{rel}: rustauto-size reported 0 bytes in {reg_name}",
+                    )
+
+    def test_tricore_empty_secondary_sections_consume_zero_bytes(self) -> None:
+        ld_lld = _find_ld_lld()
+        if ld_lld is None:
+            self.skipTest("ld.lld not available on host")
+
+        single_core_secs = [
+            (".text._start", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x90" * 32, 4),
+            (".traptab_tc0", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x90" * 64, 256),
+            (".inttab_tc0", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x90" * 64, 8192),
+            (".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x90" * 16, 4),
+        ]
+        script_path = ROOT / "bsp/tricore-tc3xx/memory.x"
+        with tempfile.TemporaryDirectory(prefix="rustauto-sc-tricore-") as td:
+            td_path = Path(td)
+            obj_path = td_path / "sc.o"
+            elf_path = td_path / "sc.elf"
+            obj_path.write_bytes(_build_elf32_relocatable(single_core_secs))
+            proc = subprocess.run(
+                [str(ld_lld), "-T", str(script_path), "-o", str(elf_path), str(obj_path)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            regions = _run_rustauto_size(elf_path, script_path, e_machine=44)
+            for reg_name in (
+                "PSPR1",
+                "PSPR2",
+                "PSPR3",
+                "PSPR4",
+                "PSPR5",
+                "DLMU0",
+                "DLMU1",
+                "DLMU2",
+                "DLMU3",
+                "DLMU4",
+                "DLMU5",
+            ):
+                self.assertEqual(
+                    regions[reg_name]["used_bytes"],
+                    0,
+                    msg=f"Single-core ELF should use 0 bytes in {reg_name}",
+                )
+
+    def test_rh850_multicore_sections_and_size_reporting(self) -> None:
+        ld_lld = _find_ld_lld()
+        if ld_lld is None:
+            self.skipTest("ld.lld not available on host")
+
+        script_path = ROOT / "bsp/rh850-u2x/memory.x"
+        sections: list[tuple[str, int, int, bytes, int]] = [
+            (".vectortable", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x00" * 64, 512),
+            (".text._start", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x90" * 32, 4),
+            (".cluster1_data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, b"\x77" * 32, 4),
+            (".cluster1_bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 48, 4),
+            (".cluster1_noinit", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 16, 4),
+        ]
+        for pe in range(4):
+            sections.extend(
+                [
+                    (f".data_pe{pe}", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, bytes([pe + 1]) * (16 + 4 * pe), 4),
+                    (f".bss_pe{pe}", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * (24 + 4 * pe), 4),
+                ]
+            )
+
+        with tempfile.TemporaryDirectory(prefix="rustauto-mc-rh850-") as td:
+            td_path = Path(td)
+            obj_path = td_path / "rh850_mc.o"
+            elf_path = td_path / "rh850_mc.elf"
+            obj_path.write_bytes(_build_elf32_relocatable(sections, entry_sec_index=2))
+            proc = subprocess.run(
+                [str(ld_lld), "-T", str(script_path), "-o", str(elf_path), str(obj_path)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"RH850 ld.lld failed: {proc.stderr}")
+
+            elf = elf32_util.parse_elf32_bytes(elf_path.read_bytes(), path=str(elf_path))
+            syms = elf.symbols()
+            self.assertEqual(syms["__CRAM1_BEGIN"], 0xFE100000)
+            self.assertEqual(syms["__CRAM1_END"], 0xFE160000)
+
+            expected_pe_bases = (0xFDC00000, 0xFDA00000, 0xFD800000, 0xFD600000)
+            local_ram_used = syms["__LOCAL_RAM_USED"]
+            self.assertGreaterEqual(
+                local_ram_used,
+                16384,
+                msg=f"__LOCAL_RAM_USED ({local_ram_used:#x}) must cover .stack",
+            )
+            for pe, base in enumerate(expected_pe_bases):
+                dsec = _get_section(elf, f".data_pe{pe}")
+                bsec = _get_section(elf, f".bss_pe{pe}")
+                assert dsec and bsec
+                self.assertEqual(dsec.sh_addr, base + local_ram_used)
+                self.assertGreaterEqual(bsec.sh_addr, dsec.sh_addr + dsec.sh_size)
+                self.assertLess(_section_lma(elf, dsec), 0x00600000)
+                self.assertEqual(syms[f"__DATA_PE{pe}_LMA"], _section_lma(elf, dsec))
+
+            c1_data = _get_section(elf, ".cluster1_data")
+            c1_bss = _get_section(elf, ".cluster1_bss")
+            c1_noinit = _get_section(elf, ".cluster1_noinit")
+            assert c1_data and c1_bss and c1_noinit
+            self.assertEqual(c1_data.sh_addr, 0xFE100000)
+            self.assertLess(_section_lma(elf, c1_data), 0x00600000)
+            self.assertGreater(c1_bss.sh_addr, c1_data.sh_addr)
+            self.assertGreater(c1_noinit.sh_addr, c1_bss.sh_addr)
+
+            regions = _run_rustauto_size(elf_path, script_path, e_machine=36)
+            for reg_name in ("PE0_LRAM", "PE1_LRAM", "PE2_LRAM", "PE3_LRAM", "CLUSTER1_RAM"):
+                self.assertIn(reg_name, regions)
+                self.assertGreater(
+                    regions[reg_name]["used_bytes"],
+                    0,
+                    msg=f"rustauto-size reported 0 bytes in {reg_name}",
+                )
+
+    def test_rh850_startup_initializes_cluster1_ecc_and_multicore_ram_before_release(self) -> None:
+        inc = (ROOT / "bsp/common/rh850_startup.inc").read_text(encoding="utf-8")
+        start = (ROOT / "bsp/rh850-u2x/start.s").read_text(encoding="utf-8")
+
+        for sym in (
+            ".macro rh850_zero_cluster1_ram_ecc",
+            "__CRAM1_BEGIN",
+            "__CRAM1_END",
+            ".macro rh850_init_pe_ram",
+            ".macro rh850_init_multicore_ram",
+            "__DATA_PE0_LMA",
+            "__CLUSTER1_DATA_LMA",
+            "__CLUSTER1_BSS_END",
+        ):
+            self.assertIn(sym, inc, msg=f"bsp/common/rh850_startup.inc missing {sym}")
+
+        init_mc = inc[inc.index(".macro rh850_init_multicore_ram") : inc.index(".macro rh850_run_init_array")]
+        for secondary in ("__DATA_PE1_LMA", "__DATA_PE2_LMA", "__DATA_PE3_LMA"):
+            self.assertNotIn(
+                secondary,
+                init_mc,
+                msg=f"PE0 must not initialize {secondary} before secondary PE ECC zeroing",
+            )
+
+        pe0 = start[start.index(".Lpe0:") : start.index(".Lpe1:")]
+        self.assertLess(
+            pe0.index("rh850_zero_cluster1_ram_ecc"),
+            pe0.index("rh850_init_multicore_ram"),
+        )
+        self.assertLess(
+            pe0.index("rh850_init_multicore_ram"),
+            pe0.index("jarl _rustauto_release_secondary_cores, r31"),
+        )
+        for pe, next_lbl in ((1, ".Lpe2:"), (2, ".Lpe3:"), (3, ".globl _halt")):
+            blk = start[start.index(f".Lpe{pe}:") : start.index(next_lbl)]
+            init_call = f"rh850_init_pe_ram __DATA_PE{pe}_LMA, __DATA_PE{pe}_BEGIN, __DATA_PE{pe}_END, __BSS_PE{pe}_BEGIN, __BSS_PE{pe}_END"
+            self.assertIn(init_call, blk, msg=f".Lpe{pe} missing {init_call}")
+            self.assertLess(blk.index("rh850_copy_data"), blk.index(init_call))
+
+    def test_hal_placement_macros_compile_clean_and_emit_expected_sections(self) -> None:
+        rustc = shutil.which("rustc")
+        if rustc is None:
+            self.skipTest("rustc not available on host")
+
+        tricore_placement = (ROOT / "crates/rustauto-tricore/src/placement.rs").read_text(encoding="utf-8")
+        rh850_placement = (ROOT / "crates/rustauto-rh850/src/placement.rs").read_text(encoding="utf-8")
+
+        with tempfile.TemporaryDirectory(prefix="rustauto-macro-test-") as td:
+            td_path = Path(td)
+            # Compile TriCore placement macros under #![deny(missing_docs)] and emit an object file.
+            tc_src = (
+                "#![no_std]\n#![deny(missing_docs)]\n//! TriCore placement macro probe.\n"
+                + tricore_placement
+                + """
+dspr_data!(tc1, /// probe
+    #[unsafe(no_mangle)] pub static TC1_DATA: u32 = 1;);
+dspr_bss!(tc2, /// probe
+    #[unsafe(no_mangle)] pub static TC2_BSS: u32 = 0;);
+dspr_noinit!(tc3, /// probe
+    #[unsafe(no_mangle)] pub static TC3_NOINIT: u32 = 0;);
+pspr_code!(tc4, /// probe
+    #[unsafe(no_mangle)] pub extern "C" fn tc4_fast() -> u32 { 4 });
+dlmu_data!(tc5, /// probe
+    #[unsafe(no_mangle)] pub static TC5_DLMU_DATA: u32 = 5;);
+dlmu_bss!(/// probe
+    #[unsafe(no_mangle)] pub static TC0_DLMU_BSS: u32 = 0;);
+dlmu_noinit!(tc1, /// probe
+    #[unsafe(no_mangle)] pub static TC1_DLMU_NOINIT: u32 = 0;);
+shared_data!(/// probe
+    #[unsafe(no_mangle)] pub static SHARED_D: u32 = 7;);
+shared_bss!(/// probe
+    #[unsafe(no_mangle)] pub static SHARED_B: u32 = 0;);
+shared_noinit!(/// probe
+    #[unsafe(no_mangle)] pub static SHARED_N: u32 = 0;);
+cal_overlay!(/// probe
+    #[unsafe(no_mangle)] pub static CAL_TABLE: [u32; 4] = [1, 2, 3, 4];);
+"""
+            )
+            tc_rs = td_path / "tc_probe.rs"
+            tc_obj = td_path / "tc_probe.o"
+            tc_rs.write_text(tc_src, encoding="utf-8")
+            proc = subprocess.run(
+                [rustc, "--edition", "2024", "--crate-type", "lib", "--emit=obj", "-D", "warnings", str(tc_rs), "-o", str(tc_obj)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"TriCore placement macros failed:\n{proc.stderr}")
+            obj_bytes = tc_obj.read_bytes()
+            for expected_sec in (
+                b".data_tc1\x00",
+                b".bss_tc2\x00",
+                b".noinit_tc3\x00",
+                b".pspr_code_tc4\x00",
+                b".dlmu_data_tc5\x00",
+                b".dlmu_bss_tc0\x00",
+                b".dlmu_noinit_tc1\x00",
+                b".shared_data\x00",
+                b".shared_bss\x00",
+                b".shared_noinit\x00",
+                b".cal_overlay\x00",
+            ):
+                self.assertIn(expected_sec, obj_bytes, msg=f"Missing section {expected_sec!r} in TriCore object")
+
+            # Compile RH850 placement macros under #![deny(missing_docs)] and emit an object file.
+            rh_src = (
+                "#![no_std]\n#![deny(missing_docs)]\n//! RH850 placement macro probe.\n"
+                + rh850_placement
+                + """
+pe_lram_data!(pe0, /// probe
+    #[unsafe(no_mangle)] pub static PE0_D: u32 = 1;);
+pe_lram_bss!(pe3, /// probe
+    #[unsafe(no_mangle)] pub static PE3_B: u32 = 0;);
+shared_data!(/// probe
+    #[unsafe(no_mangle)] pub static SH_D: u32 = 2;);
+shared_bss!(/// probe
+    #[unsafe(no_mangle)] pub static SH_B: u32 = 0;);
+shared_noinit!(/// probe
+    #[unsafe(no_mangle)] pub static SH_N: u32 = 0;);
+cluster1_data!(/// probe
+    #[unsafe(no_mangle)] pub static C1_D: u32 = 3;);
+cluster1_bss!(/// probe
+    #[unsafe(no_mangle)] pub static C1_B: u32 = 0;);
+cluster1_noinit!(/// probe
+    #[unsafe(no_mangle)] pub static C1_N: u32 = 0;);
+"""
+            )
+            rh_rs = td_path / "rh_probe.rs"
+            rh_obj = td_path / "rh_probe.o"
+            rh_rs.write_text(rh_src, encoding="utf-8")
+            proc = subprocess.run(
+                [rustc, "--edition", "2024", "--crate-type", "lib", "--emit=obj", "-D", "warnings", str(rh_rs), "-o", str(rh_obj)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"RH850 placement macros failed:\n{proc.stderr}")
+            rh_bytes = rh_obj.read_bytes()
+            for expected_sec in (
+                b".data_pe0\x00",
+                b".bss_pe3\x00",
+                b".shared_data\x00",
+                b".shared_bss\x00",
+                b".shared_noinit\x00",
+                b".cluster1_data\x00",
+                b".cluster1_bss\x00",
+                b".cluster1_noinit\x00",
+            ):
+                self.assertIn(expected_sec, rh_bytes, msg=f"Missing section {expected_sec!r} in RH850 object")
+
+    def test_multicore_demo_uses_hal_macros_without_manual_link_section(self) -> None:
+        demo = (ROOT / "examples/cargo-multicore-demo/src/main.rs").read_text(encoding="utf-8")
+        self.assertNotIn("link_section", demo, msg="multicore demo must not hand-write link_section")
+        self.assertIn("rustauto_tricore::dlmu_bss!", demo)
+        self.assertIn("rustauto_rh850::shared_bss!", demo)
+
+
+if __name__ == "__main__":
+    unittest.main()

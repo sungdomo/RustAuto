@@ -33,6 +33,8 @@ __LRAM_BEGIN = ORIGIN(LOCAL_RAM);
 __LRAM_END   = ORIGIN(LOCAL_RAM) + LENGTH(LOCAL_RAM);
 __CRAM_BEGIN = ORIGIN(CLUSTER_RAM);
 __CRAM_END   = ORIGIN(CLUSTER_RAM) + LENGTH(CLUSTER_RAM);
+__CRAM1_BEGIN = ORIGIN(CLUSTER1_RAM);
+__CRAM1_END   = ORIGIN(CLUSTER1_RAM) + LENGTH(CLUSTER1_RAM);
 
 /* Renesas CC-RH cstart.asm register base symbols:
  *   r4 (__gp): Small Data Area global pointer
@@ -233,6 +235,102 @@ SECTIONS
     __HEAP_END = .;
     PROVIDE(___HEAP_END = .);
   } > CLUSTER_RAM
+  __LOCAL_RAM_USED = ALIGN(__STACK_BEGIN - ORIGIN(LOCAL_RAM), 8);
+
+  /* Per-PE global Local RAM views (PE0_LRAM..PE3_LRAM) placed after self-mapped LOCAL_RAM usage */
+  .data_pe0 (ORIGIN(PE0_LRAM) + __LOCAL_RAM_USED) : ALIGN(4)
+  {
+    __DATA_PE0_BEGIN = .;
+    *(.data_pe0 .data_pe0.*)
+    . = ALIGN(4);
+    __DATA_PE0_END = .;
+  } > PE0_LRAM AT > CFLASH
+  __DATA_PE0_LMA = LOADADDR(.data_pe0);
+
+  .bss_pe0 (NOLOAD) : ALIGN(4)
+  {
+    __BSS_PE0_BEGIN = .;
+    *(.bss_pe0 .bss_pe0.*)
+    . = ALIGN(4);
+    __BSS_PE0_END = .;
+  } > PE0_LRAM
+
+  .data_pe1 (ORIGIN(PE1_LRAM) + __LOCAL_RAM_USED) : ALIGN(4)
+  {
+    __DATA_PE1_BEGIN = .;
+    *(.data_pe1 .data_pe1.*)
+    . = ALIGN(4);
+    __DATA_PE1_END = .;
+  } > PE1_LRAM AT > CFLASH
+  __DATA_PE1_LMA = LOADADDR(.data_pe1);
+
+  .bss_pe1 (NOLOAD) : ALIGN(4)
+  {
+    __BSS_PE1_BEGIN = .;
+    *(.bss_pe1 .bss_pe1.*)
+    . = ALIGN(4);
+    __BSS_PE1_END = .;
+  } > PE1_LRAM
+
+  .data_pe2 (ORIGIN(PE2_LRAM) + __LOCAL_RAM_USED) : ALIGN(4)
+  {
+    __DATA_PE2_BEGIN = .;
+    *(.data_pe2 .data_pe2.*)
+    . = ALIGN(4);
+    __DATA_PE2_END = .;
+  } > PE2_LRAM AT > CFLASH
+  __DATA_PE2_LMA = LOADADDR(.data_pe2);
+
+  .bss_pe2 (NOLOAD) : ALIGN(4)
+  {
+    __BSS_PE2_BEGIN = .;
+    *(.bss_pe2 .bss_pe2.*)
+    . = ALIGN(4);
+    __BSS_PE2_END = .;
+  } > PE2_LRAM
+
+  .data_pe3 (ORIGIN(PE3_LRAM) + __LOCAL_RAM_USED) : ALIGN(4)
+  {
+    __DATA_PE3_BEGIN = .;
+    *(.data_pe3 .data_pe3.*)
+    . = ALIGN(4);
+    __DATA_PE3_END = .;
+  } > PE3_LRAM AT > CFLASH
+  __DATA_PE3_LMA = LOADADDR(.data_pe3);
+
+  .bss_pe3 (NOLOAD) : ALIGN(4)
+  {
+    __BSS_PE3_BEGIN = .;
+    *(.bss_pe3 .bss_pe3.*)
+    . = ALIGN(4);
+    __BSS_PE3_END = .;
+  } > PE3_LRAM
+
+  /* Secondary shared Cluster RAM (CLUSTER1_RAM) sections */
+  .cluster1_data : ALIGN(4)
+  {
+    __CLUSTER1_DATA_BEGIN = .;
+    *(.cluster1_data .cluster1_data.*)
+    . = ALIGN(4);
+    __CLUSTER1_DATA_END = .;
+  } > CLUSTER1_RAM AT > CFLASH
+  __CLUSTER1_DATA_LMA = LOADADDR(.cluster1_data);
+
+  .cluster1_bss (NOLOAD) : ALIGN(4)
+  {
+    __CLUSTER1_BSS_BEGIN = .;
+    *(.cluster1_bss .cluster1_bss.*)
+    . = ALIGN(4);
+    __CLUSTER1_BSS_END = .;
+  } > CLUSTER1_RAM
+
+  .cluster1_noinit (NOLOAD) : ALIGN(4)
+  {
+    __CLUSTER1_NOINIT_BEGIN = .;
+    *(.cluster1_noinit .cluster1_noinit.*)
+    . = ALIGN(4);
+    __CLUSTER1_NOINIT_END = .;
+  } > CLUSTER1_RAM
 
   /DISCARD/ :
   {

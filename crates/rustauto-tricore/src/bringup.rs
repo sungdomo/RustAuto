@@ -465,10 +465,27 @@ pub unsafe extern "C" fn _rustauto_sram_ecc_init() {
 
     reset_sram_ecc_init_status();
 
+    #[cfg(feature = "bringup-release-all-cores")]
+    let core_mask = crate::smp::MASK_ALL_CORES;
+    #[cfg(all(
+        feature = "bringup-release-cpu1",
+        not(feature = "bringup-release-all-cores")
+    ))]
+    let core_mask = crate::smp::MASK_CPU0 | crate::smp::MASK_CPU1;
+    #[cfg(all(
+        not(feature = "bringup-release-cpu1"),
+        not(feature = "bringup-release-all-cores")
+    ))]
+    let core_mask = crate::smp::MASK_CPU0;
+
     #[cfg(target_feature = "tc18")]
-    let res = unsafe { crate::mtu::tc4xx::init_core0_srams_ecc(crate::mtu::DEFAULT_TIMEOUT_LOOPS) };
+    let res = unsafe {
+        crate::mtu::tc4xx::init_multicore_srams_ecc(core_mask, crate::mtu::DEFAULT_TIMEOUT_LOOPS)
+    };
     #[cfg(not(target_feature = "tc18"))]
-    let res = unsafe { crate::mtu::tc3xx::init_core0_srams_ecc(crate::mtu::DEFAULT_TIMEOUT_LOOPS) };
+    let res = unsafe {
+        crate::mtu::tc3xx::init_multicore_srams_ecc(core_mask, crate::mtu::DEFAULT_TIMEOUT_LOOPS)
+    };
     record_mtu_init_result(&SRAM_ECC_INIT_STATUS, res, _rustauto_safety_bringup_failed);
 }
 
