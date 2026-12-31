@@ -887,3 +887,267 @@ fn cli_end_to_end_rlink_to_ld_manifest_handoff() {
     let srec = fs::read_to_string(elf_path.with_extension("srec")).unwrap();
     assert!(srec.ends_with("S9030000FC\n"), "{srec}");
 }
+
+#[test]
+fn cli_end_to_end_transforms_hash_and_external_signer_stdin_and_file() {
+    use rustauto_image::{format_digest_hex, sha256};
+
+    let td = PrivateTempDir::new("rustauto-image-secure-boot").unwrap();
+
+    // Build an ELF with unaligned code at 0x8000_0010 and symbols for patch/hash/sign.
+    let code: Vec<u8> = (0x10u8..0x30).collect();
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x8000_0010)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0010, &code));
+    let idx = b.add_text_section(".text", 0x8000_0010, SHF_ALLOC | SHF_EXECINSTR, &code);
+    b.add_symbol(SymbolSpec {
+        name: "__fw_version".to_string(),
+        st_value: 0xA000_0000,
+        st_size: 4,
+        st_info: (STB_GLOBAL << 4) | 1,
+        st_other: 0,
+        st_shndx: idx,
+    });
+    b.add_symbol(SymbolSpec {
+        name: "__fw_sha256".to_string(),
+        st_value: 0xA000_00A0,
+        st_size: 32,
+        st_info: (STB_GLOBAL << 4) | 1,
+        st_other: 0,
+        st_shndx: idx,
+    });
+    b.add_symbol(SymbolSpec {
+        name: "__fw_sig".to_string(),
+        st_value: 0xA000_00C0,
+        st_size: 64,
+        st_info: (STB_GLOBAL << 4) | 1,
+        st_other: 0,
+        st_shndx: idx,
+    });
+    let elf_path = td.path().join("app.elf");
+    fs::write(&elf_path, b.build()).unwrap();
+
+    let hdr_file = td.path().join("hdr.bin");
+    fs::write(&hdr_file, [0xCA, 0xFE, 0xBA, 0xBE]).unwrap();
+
+    // Deterministic mock signer in Python supporting both stdin and file handoff.
+    let signer_script = td.path().join("mock_signer.py");
+    fs::write(
+        &signer_script,
+        r#"import hashlib, os, sys
+mode = sys.argv[1]
+if mode == "stdin":
+    data = sys.stdin.buffer.read()
+    sig = hashlib.sha256(b"KEY:" + data).digest() + hashlib.sha256(b"KEY2:" + data).digest()
+    sys.stdout.buffer.write(sig)
+elif mode == "file":
+    in_path = os.environ["RUSTAUTO_SIGN_INPUT"]
+    out_path = os.environ["RUSTAUTO_SIGN_OUTPUT"]
+    data = open(in_path, "rb").read()
+    sig = hashlib.sha256(b"KEY:" + data).digest() + hashlib.sha256(b"KEY2:" + data).digest()
+    open(out_path, "wb").write(sig)
+elif mode == "badlen":
+    sys.stdout.buffer.write(b"\x00" * 16)
+elif mode == "fail":
+    sys.stderr.write("HSM slot locked\n")
+    sys.exit(7)
+"#,
+    )
+    .unwrap();
+
+    let bin_stdin = td.path().join("out_stdin.bin");
+    let hash_sidecar = td.path().join("fw.sha256");
+
+    let out_stdin = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--remap",
+            "+0x20000000",
+            "--align",
+            "0x100",
+            "--fill-byte",
+            "0xFF",
+            "--patch",
+            "symbol=__fw_version,bytes=01020304",
+            "--patch",
+            &format!("addr=0xA0000004,file={}", hdr_file.display()),
+            "--crc",
+            "profile=ieee,range=0xA0000000..0xA000009C,addr=0xA000009C,endian=little",
+            "--hash",
+            &format!(
+                "algo=sha256,range=0xA0000000..0xA00000A0,symbol=__fw_sha256,out={}",
+                hash_sidecar.display()
+            ),
+            "--sign",
+            &format!(
+                "range=0xA0000000..0xA00000C0,symbol=__fw_sig,cmd=python3,arg={},arg=stdin,sig-len=64,input=digest,handoff=stdin",
+                signer_script.display()
+            ),
+            "--bin",
+            &bin_stdin.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_stdin.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_stdin.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&out_stdin.stdout);
+    assert!(
+        stdout.contains("\"remaps\":[{\"kind\":\"offset\""),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\"align\":{\"alignment\":256"), "{stdout}");
+    assert!(stdout.contains("\"patches\":[{"), "{stdout}");
+    assert!(
+        stdout.contains("\"hashes\":[{\"algo\":\"sha256\""),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\"signatures\":[{\"cmd\":\"python3\""),
+        "{stdout}"
+    );
+
+    let bin_bytes = fs::read(&bin_stdin).unwrap();
+    assert_eq!(bin_bytes.len(), 256);
+    // Patched header bytes
+    assert_eq!(&bin_bytes[0x00..0x04], &[0x01, 0x02, 0x03, 0x04]);
+    assert_eq!(&bin_bytes[0x04..0x08], &[0xCA, 0xFE, 0xBA, 0xBE]);
+    // Aligned gap filled with 0xFF before code at 0x10
+    assert!(bin_bytes[0x08..0x10].iter().all(|&b| b == 0xFF));
+    assert_eq!(&bin_bytes[0x10..0x30], &code[..]);
+
+    // Verify CRC-32 at 0x9C covers patched bytes
+    let expected_crc = ieee802_3_crc32(&bin_bytes[0x00..0x9C]);
+    assert_eq!(&bin_bytes[0x9C..0xA0], &expected_crc.to_le_bytes());
+
+    // Verify SHA-256 at 0xA0..0xC0 and sidecar file cover 0x00..0xA0 (including CRC)
+    let expected_hash = sha256(&bin_bytes[0x00..0xA0]);
+    assert_eq!(&bin_bytes[0xA0..0xC0], &expected_hash);
+    assert_eq!(fs::read(&hash_sidecar).unwrap(), expected_hash);
+    assert!(
+        stdout.contains(&format_digest_hex(&expected_hash)),
+        "{stdout}"
+    );
+
+    // Verify signature at 0xC0..0x100 matches mock signer over SHA-256(0x00..0xC0)
+    let sign_digest = sha256(&bin_bytes[0x00..0xC0]);
+    let mut k1 = b"KEY:".to_vec();
+    k1.extend_from_slice(&sign_digest);
+    let mut k2 = b"KEY2:".to_vec();
+    k2.extend_from_slice(&sign_digest);
+    let mut expected_sig = sha256(&k1).to_vec();
+    expected_sig.extend_from_slice(&sha256(&k2));
+    assert_eq!(&bin_bytes[0xC0..0x100], &expected_sig[..]);
+
+    // Run equivalent pipeline via JSON manifest with file handoff and verify byte-identical output!
+    let bin_manifest = td.path().join("out_manifest.bin");
+    let manifest_path = td.path().join("secure.json");
+    let manifest_json = format!(
+        r#"{{
+  "schema_version": 1,
+  "image": {{
+    "format": "bin",
+    "fill_byte": "0xFF",
+    "remaps": ["+0x20000000"],
+    "align": 256,
+    "patches": [
+      {{"symbol": "__fw_version", "bytes": "01020304"}},
+      {{"addr": "0xA0000004", "file": "{hdr}"}}
+    ],
+    "crcs": [
+      {{"profile": "ieee", "range": "0xA0000000..0xA000009C", "addr": "0xA000009C", "endian": "little"}}
+    ],
+    "hashes": [
+      {{"algo": "sha256", "range": "0xA0000000..0xA00000A0", "symbol": "__fw_sha256"}}
+    ],
+    "signatures": [
+      {{
+        "range": "0xA0000000..0xA00000C0",
+        "symbol": "__fw_sig",
+        "cmd": "python3",
+        "args": ["{signer}", "file"],
+        "sig_len": 64,
+        "input": "digest",
+        "handoff": "file"
+      }}
+    ]
+  }}
+}}"#,
+        hdr = hdr_file.display().to_string().replace('\\', "\\\\"),
+        signer = signer_script.display().to_string().replace('\\', "\\\\")
+    );
+    fs::write(&manifest_path, manifest_json).unwrap();
+
+    let out_manifest = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--manifest",
+            &manifest_path.display().to_string(),
+            "--bin",
+            &bin_manifest.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_manifest.status.success(),
+        "manifest stderr: {}",
+        String::from_utf8_lossy(&out_manifest.stderr)
+    );
+    assert_eq!(fs::read(&bin_manifest).unwrap(), bin_bytes);
+
+    // Verify signer error diagnostics: bad signature length and non-zero exit code.
+    let badlen = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--remap",
+            "+0x20000000",
+            "--sign",
+            &format!(
+                "range=0xA0000000..0xA00000C0,symbol=__fw_sig,cmd=python3,arg={},arg=badlen,sig-len=64",
+                signer_script.display()
+            ),
+            "--bin",
+            &td.path().join("badlen.bin").display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(badlen.status.code(), Some(1));
+    let badlen_err = String::from_utf8_lossy(&badlen.stderr);
+    assert!(
+        badlen_err.contains("returned 16 signature bytes, expected 64 bytes"),
+        "{badlen_err}"
+    );
+
+    let failed = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--remap",
+            "+0x20000000",
+            "--sign",
+            &format!(
+                "range=0xA0000000..0xA00000C0,symbol=__fw_sig,cmd=python3,arg={},arg=fail,sig-len=64",
+                signer_script.display()
+            ),
+            "--bin",
+            &td.path().join("fail.bin").display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    let failed_err = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        failed_err.contains("exit status 7") && failed_err.contains("HSM slot locked"),
+        "{failed_err}"
+    );
+
+    // Verify --help advertises all new flags.
+    let help = Command::new(BIN).arg("--help").output().unwrap();
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    for flag in ["--remap", "--align", "--patch", "--hash", "--sign"] {
+        assert!(help_text.contains(flag), "missing {flag} in --help");
+    }
+}

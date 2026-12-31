@@ -5,12 +5,13 @@
 //! Flash gap fill, and post-link application CRC-32 settings without duplicating CLI flags.
 
 use crate::{
-    AddressRange, Crc32Profile, CrcEndianness, SrecVariant, parse_u8_byte, parse_u32_addr,
+    AddressRange, Crc32Profile, CrcEndianness, CrcProfile, HashAlgo, RemapSpec, SignHandoff,
+    SignInputMode, SrecVariant, parse_hex_bytes, parse_i64_offset, parse_u8_byte, parse_u32_addr,
 };
 use rustauto_targets::json::{JsonValue, parse_json};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Target flash image output format declared in a manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +45,7 @@ impl ImageFormat {
     }
 }
 
-/// Post-link CRC-32 settings decoded from a manifest.
+/// Post-link CRC-32 settings decoded from a legacy manifest `image.crc` object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestCrc {
     pub range: AddressRange,
@@ -54,7 +55,58 @@ pub struct ManifestCrc {
     pub endianness: CrcEndianness,
 }
 
-/// Post-link flash image settings decoded from an `rlink-to-ld.py` JSON manifest.
+/// Post-link CRC-32 or CRC-16 block decoded from a manifest `image.crcs` array entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestCrcBlock {
+    pub range: AddressRange,
+    pub addr: Option<u32>,
+    pub symbol: Option<String>,
+    pub profile: CrcProfile,
+    pub endianness: CrcEndianness,
+    pub fill_byte: Option<u8>,
+}
+
+/// Constant/header patch payload declared in a manifest `image.patches` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestPatchData {
+    Bytes(Vec<u8>),
+    File(PathBuf),
+}
+
+/// Explicit constant/header patch decoded from a manifest `image.patches` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestPatch {
+    pub addr: Option<u32>,
+    pub symbol: Option<String>,
+    pub data: ManifestPatchData,
+}
+
+/// Cryptographic hash block decoded from a manifest `image.hashes` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestHash {
+    pub algo: HashAlgo,
+    pub range: AddressRange,
+    pub addr: Option<u32>,
+    pub symbol: Option<String>,
+    pub out_path: Option<PathBuf>,
+    pub fill_byte: Option<u8>,
+}
+
+/// External signer block decoded from a manifest `image.signatures` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestSignature {
+    pub range: AddressRange,
+    pub addr: Option<u32>,
+    pub symbol: Option<String>,
+    pub cmd: String,
+    pub args: Vec<String>,
+    pub sig_len: usize,
+    pub input_mode: SignInputMode,
+    pub handoff: SignHandoff,
+    pub fill_byte: Option<u8>,
+}
+
+/// Post-link flash image settings decoded from an `rlink-to-ld.py` or custom JSON manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImageManifest {
     pub format: Option<ImageFormat>,
@@ -62,6 +114,12 @@ pub struct ImageManifest {
     pub fill_byte: Option<u8>,
     pub gap_fills: Vec<AddressRange>,
     pub crc: Option<ManifestCrc>,
+    pub crcs: Vec<ManifestCrcBlock>,
+    pub remaps: Vec<RemapSpec>,
+    pub align: Option<u32>,
+    pub patches: Vec<ManifestPatch>,
+    pub hashes: Vec<ManifestHash>,
+    pub signatures: Vec<ManifestSignature>,
 }
 
 impl ImageManifest {
@@ -186,12 +244,151 @@ fn parse_image_section(image: &BTreeMap<String, JsonValue>) -> Result<ImageManif
         }
     };
 
+    let mut crcs = Vec::new();
+    match image.get("crcs") {
+        None | Some(JsonValue::Null) => {}
+        Some(val) => {
+            let arr = val.as_array().ok_or_else(|| {
+                format!(
+                    "manifest 'image.crcs' must be an array, found {}",
+                    val.type_name()
+                )
+            })?;
+            for (idx, item) in arr.iter().enumerate() {
+                let obj = item.as_object().ok_or_else(|| {
+                    format!(
+                        "manifest 'image.crcs[{idx}]' must be an object, found {}",
+                        item.type_name()
+                    )
+                })?;
+                crcs.push(parse_crc_block_section(obj, idx)?);
+            }
+        }
+    }
+
+    let mut remaps = Vec::new();
+    match image.get("remaps") {
+        None | Some(JsonValue::Null) => {}
+        Some(val) => {
+            let arr = val.as_array().ok_or_else(|| {
+                format!(
+                    "manifest 'image.remaps' must be an array, found {}",
+                    val.type_name()
+                )
+            })?;
+            for (idx, item) in arr.iter().enumerate() {
+                remaps.push(parse_remap_entry(item, idx)?);
+            }
+        }
+    }
+
+    let align = match image.get("align") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) => {
+            let v = parse_u32_addr(s)?;
+            if v == 0 || !v.is_power_of_two() {
+                return Err(format!(
+                    "manifest 'image.align' value {v} must be a non-zero power of two"
+                ));
+            }
+            Some(v)
+        }
+        Some(JsonValue::Number(n)) => {
+            let v = u32::try_from(*n)
+                .map_err(|_| format!("manifest 'image.align' integer {n} out of 32-bit range"))?;
+            if v == 0 || !v.is_power_of_two() {
+                return Err(format!(
+                    "manifest 'image.align' value {v} must be a non-zero power of two"
+                ));
+            }
+            Some(v)
+        }
+        Some(other) => {
+            return Err(format!(
+                "manifest 'image.align' must be an integer, hex string, or null, found {}",
+                other.type_name()
+            ));
+        }
+    };
+
+    let mut patches = Vec::new();
+    match image.get("patches") {
+        None | Some(JsonValue::Null) => {}
+        Some(val) => {
+            let arr = val.as_array().ok_or_else(|| {
+                format!(
+                    "manifest 'image.patches' must be an array, found {}",
+                    val.type_name()
+                )
+            })?;
+            for (idx, item) in arr.iter().enumerate() {
+                let obj = item.as_object().ok_or_else(|| {
+                    format!(
+                        "manifest 'image.patches[{idx}]' must be an object, found {}",
+                        item.type_name()
+                    )
+                })?;
+                patches.push(parse_patch_entry(obj, idx)?);
+            }
+        }
+    }
+
+    let mut hashes = Vec::new();
+    match image.get("hashes") {
+        None | Some(JsonValue::Null) => {}
+        Some(val) => {
+            let arr = val.as_array().ok_or_else(|| {
+                format!(
+                    "manifest 'image.hashes' must be an array, found {}",
+                    val.type_name()
+                )
+            })?;
+            for (idx, item) in arr.iter().enumerate() {
+                let obj = item.as_object().ok_or_else(|| {
+                    format!(
+                        "manifest 'image.hashes[{idx}]' must be an object, found {}",
+                        item.type_name()
+                    )
+                })?;
+                hashes.push(parse_hash_entry(obj, idx)?);
+            }
+        }
+    }
+
+    let mut signatures = Vec::new();
+    match image.get("signatures") {
+        None | Some(JsonValue::Null) => {}
+        Some(val) => {
+            let arr = val.as_array().ok_or_else(|| {
+                format!(
+                    "manifest 'image.signatures' must be an array, found {}",
+                    val.type_name()
+                )
+            })?;
+            for (idx, item) in arr.iter().enumerate() {
+                let obj = item.as_object().ok_or_else(|| {
+                    format!(
+                        "manifest 'image.signatures[{idx}]' must be an object, found {}",
+                        item.type_name()
+                    )
+                })?;
+                signatures.push(parse_signature_entry(obj, idx)?);
+            }
+        }
+    }
+
     Ok(ImageManifest {
         format,
         srec_variant,
         fill_byte,
         gap_fills,
         crc,
+        crcs,
+        remaps,
+        align,
+        patches,
+        hashes,
+        signatures,
     })
 }
 
@@ -282,6 +479,459 @@ fn parse_crc_section(crc: &BTreeMap<String, JsonValue>) -> Result<ManifestCrc, S
     })
 }
 
+fn parse_optional_addr(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    field_path: &str,
+) -> Result<Option<u32>, String> {
+    match obj.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(s)) => Ok(Some(parse_u32_addr(s)?)),
+        Some(JsonValue::Number(n)) => {
+            let a = u32::try_from(*n)
+                .map_err(|_| format!("manifest '{field_path}' integer {n} out of 32-bit range"))?;
+            Ok(Some(a))
+        }
+        Some(other) => Err(format!(
+            "manifest '{field_path}' must be a string, integer, or null, found {}",
+            other.type_name()
+        )),
+    }
+}
+
+fn parse_optional_symbol(
+    obj: &BTreeMap<String, JsonValue>,
+    field_path: &str,
+) -> Result<Option<String>, String> {
+    match obj.get("symbol") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(val) => {
+            let s = val.as_str().ok_or_else(|| {
+                format!(
+                    "manifest '{field_path}' must be a string or null, found {}",
+                    val.type_name()
+                )
+            })?;
+            if s.trim().is_empty() {
+                return Err(format!("manifest '{field_path}' must not be empty"));
+            }
+            Ok(Some(s.to_string()))
+        }
+    }
+}
+
+fn parse_optional_fill_byte(
+    obj: &BTreeMap<String, JsonValue>,
+    field_path: &str,
+) -> Result<Option<u8>, String> {
+    let val = obj.get("fill_byte").or_else(|| obj.get("fill"));
+    match val {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(s)) => Ok(Some(parse_u8_byte(s)?)),
+        Some(JsonValue::Number(n)) => {
+            let b = u8::try_from(*n).map_err(|_| {
+                format!("manifest '{field_path}' integer {n} out of range (expected 0..=255)")
+            })?;
+            Ok(Some(b))
+        }
+        Some(other) => Err(format!(
+            "manifest '{field_path}' must be a hex string, integer, or null, found {}",
+            other.type_name()
+        )),
+    }
+}
+
+fn parse_crc_block_section(
+    crc: &BTreeMap<String, JsonValue>,
+    idx: usize,
+) -> Result<ManifestCrcBlock, String> {
+    let prefix = format!("image.crcs[{idx}]");
+    let range_val = crc
+        .get("range")
+        .ok_or_else(|| format!("manifest '{prefix}' missing required 'range' field"))?;
+    let range_str = range_val.as_str().ok_or_else(|| {
+        format!(
+            "manifest '{prefix}.range' must be a string, found {}",
+            range_val.type_name()
+        )
+    })?;
+    let range = AddressRange::parse(range_str)?;
+
+    let addr = parse_optional_addr(crc, "addr", &format!("{prefix}.addr"))?;
+    let symbol = parse_optional_symbol(crc, &format!("{prefix}.symbol"))?;
+    if addr.is_some() && symbol.is_some() {
+        return Err(format!(
+            "manifest '{prefix}' cannot specify both 'addr' and 'symbol'"
+        ));
+    }
+    if addr.is_none() && symbol.is_none() {
+        return Err(format!(
+            "manifest '{prefix}' requires either 'addr' or 'symbol'"
+        ));
+    }
+
+    let profile_val = crc.get("profile").or_else(|| crc.get("algo"));
+    let profile = match profile_val {
+        None | Some(JsonValue::Null) => CrcProfile::default(),
+        Some(val) => {
+            let s = val.as_str().ok_or_else(|| {
+                format!(
+                    "manifest '{prefix}.profile' must be a string or null, found {}",
+                    val.type_name()
+                )
+            })?;
+            CrcProfile::parse(s)?
+        }
+    };
+
+    let endianness = match crc.get("endian").or_else(|| crc.get("endianness")) {
+        None | Some(JsonValue::Null) => CrcEndianness::Little,
+        Some(val) => {
+            let s = val.as_str().ok_or_else(|| {
+                format!(
+                    "manifest '{prefix}.endian' must be a string or null, found {}",
+                    val.type_name()
+                )
+            })?;
+            CrcEndianness::parse(s)?
+        }
+    };
+
+    let fill_byte = parse_optional_fill_byte(crc, &format!("{prefix}.fill_byte"))?;
+
+    Ok(ManifestCrcBlock {
+        range,
+        addr,
+        symbol,
+        profile,
+        endianness,
+        fill_byte,
+    })
+}
+
+fn parse_remap_entry(val: &JsonValue, idx: usize) -> Result<RemapSpec, String> {
+    let prefix = format!("image.remaps[{idx}]");
+    match val {
+        JsonValue::String(s) => RemapSpec::parse(s),
+        JsonValue::Object(obj) => {
+            let offset = match obj.get("offset").or_else(|| obj.get("delta")) {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::String(s)) => Some(parse_i64_offset(s)?),
+                Some(JsonValue::Number(n)) => Some(*n),
+                Some(other) => {
+                    return Err(format!(
+                        "manifest '{prefix}.offset' must be an integer or string, found {}",
+                        other.type_name()
+                    ));
+                }
+            };
+            let range = match obj.get("range").or_else(|| obj.get("source")) {
+                None | Some(JsonValue::Null) => None,
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| {
+                        format!(
+                            "manifest '{prefix}.range' must be a string, found {}",
+                            v.type_name()
+                        )
+                    })?;
+                    Some(AddressRange::parse(s)?)
+                }
+            };
+            let target = match obj.get("target").or_else(|| obj.get("target_base")) {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::String(s)) => Some(parse_u32_addr(s)?),
+                Some(JsonValue::Number(n)) => {
+                    let a = u32::try_from(*n).map_err(|_| {
+                        format!("manifest '{prefix}.target' integer {n} out of 32-bit range")
+                    })?;
+                    Some(a)
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "manifest '{prefix}.target' must be a string or integer, found {}",
+                        other.type_name()
+                    ));
+                }
+            };
+
+            if offset.is_some() && (range.is_some() || target.is_some()) {
+                return Err(format!(
+                    "manifest '{prefix}' cannot combine 'offset' with 'range'/'target'"
+                ));
+            }
+            if let Some(delta) = offset {
+                return Ok(RemapSpec::Offset { delta });
+            }
+            match (range, target) {
+                (Some(source), Some(target_base)) => Ok(RemapSpec::Range {
+                    source,
+                    target_base,
+                }),
+                _ => Err(format!(
+                    "manifest '{prefix}' requires either 'offset' or both 'range' and 'target'"
+                )),
+            }
+        }
+        other => Err(format!(
+            "manifest '{prefix}' must be a string or object, found {}",
+            other.type_name()
+        )),
+    }
+}
+
+fn parse_patch_entry(
+    obj: &BTreeMap<String, JsonValue>,
+    idx: usize,
+) -> Result<ManifestPatch, String> {
+    let prefix = format!("image.patches[{idx}]");
+    let addr = parse_optional_addr(obj, "addr", &format!("{prefix}.addr"))?;
+    let symbol = parse_optional_symbol(obj, &format!("{prefix}.symbol"))?;
+    if addr.is_some() && symbol.is_some() {
+        return Err(format!(
+            "manifest '{prefix}' cannot specify both 'addr' and 'symbol'"
+        ));
+    }
+    if addr.is_none() && symbol.is_none() {
+        return Err(format!(
+            "manifest '{prefix}' requires either 'addr' or 'symbol'"
+        ));
+    }
+
+    let bytes_val = obj.get("bytes").or_else(|| obj.get("hex"));
+    let file_val = obj.get("file");
+    let data = match (bytes_val, file_val) {
+        (Some(JsonValue::Null) | None, Some(JsonValue::Null) | None) => {
+            return Err(format!(
+                "manifest '{prefix}' requires either 'bytes' or 'file'"
+            ));
+        }
+        (Some(b), Some(f)) if !matches!(b, JsonValue::Null) && !matches!(f, JsonValue::Null) => {
+            return Err(format!(
+                "manifest '{prefix}' cannot specify both 'bytes' and 'file'"
+            ));
+        }
+        (Some(b), _) if !matches!(b, JsonValue::Null) => {
+            let s = b.as_str().ok_or_else(|| {
+                format!(
+                    "manifest '{prefix}.bytes' must be a hex string, found {}",
+                    b.type_name()
+                )
+            })?;
+            ManifestPatchData::Bytes(parse_hex_bytes(s)?)
+        }
+        (_, Some(f)) => {
+            let s = f.as_str().ok_or_else(|| {
+                format!(
+                    "manifest '{prefix}.file' must be a string path, found {}",
+                    f.type_name()
+                )
+            })?;
+            if s.trim().is_empty() {
+                return Err(format!("manifest '{prefix}.file' must not be empty"));
+            }
+            ManifestPatchData::File(PathBuf::from(s))
+        }
+        _ => unreachable!(),
+    };
+
+    Ok(ManifestPatch { addr, symbol, data })
+}
+
+fn parse_hash_entry(obj: &BTreeMap<String, JsonValue>, idx: usize) -> Result<ManifestHash, String> {
+    let prefix = format!("image.hashes[{idx}]");
+    let algo = match obj.get("algo") {
+        None | Some(JsonValue::Null) => HashAlgo::Sha256,
+        Some(val) => {
+            let s = val.as_str().ok_or_else(|| {
+                format!(
+                    "manifest '{prefix}.algo' must be a string or null, found {}",
+                    val.type_name()
+                )
+            })?;
+            HashAlgo::parse(s)?
+        }
+    };
+
+    let range_val = obj
+        .get("range")
+        .ok_or_else(|| format!("manifest '{prefix}' missing required 'range' field"))?;
+    let range_str = range_val.as_str().ok_or_else(|| {
+        format!(
+            "manifest '{prefix}.range' must be a string, found {}",
+            range_val.type_name()
+        )
+    })?;
+    let range = AddressRange::parse(range_str)?;
+
+    let addr = parse_optional_addr(obj, "addr", &format!("{prefix}.addr"))?;
+    let symbol = parse_optional_symbol(obj, &format!("{prefix}.symbol"))?;
+    if addr.is_some() && symbol.is_some() {
+        return Err(format!(
+            "manifest '{prefix}' cannot specify both 'addr' and 'symbol'"
+        ));
+    }
+
+    let out_path = match obj.get("out").or_else(|| obj.get("file")) {
+        None | Some(JsonValue::Null) => None,
+        Some(val) => {
+            let s = val.as_str().ok_or_else(|| {
+                format!(
+                    "manifest '{prefix}.out' must be a string or null, found {}",
+                    val.type_name()
+                )
+            })?;
+            if s.trim().is_empty() {
+                return Err(format!("manifest '{prefix}.out' must not be empty"));
+            }
+            Some(PathBuf::from(s))
+        }
+    };
+
+    if addr.is_none() && symbol.is_none() && out_path.is_none() {
+        return Err(format!(
+            "manifest '{prefix}' requires at least one of 'addr', 'symbol', or 'out'"
+        ));
+    }
+
+    let fill_byte = parse_optional_fill_byte(obj, &format!("{prefix}.fill_byte"))?;
+
+    Ok(ManifestHash {
+        algo,
+        range,
+        addr,
+        symbol,
+        out_path,
+        fill_byte,
+    })
+}
+
+fn parse_signature_entry(
+    obj: &BTreeMap<String, JsonValue>,
+    idx: usize,
+) -> Result<ManifestSignature, String> {
+    let prefix = format!("image.signatures[{idx}]");
+    let range_val = obj
+        .get("range")
+        .ok_or_else(|| format!("manifest '{prefix}' missing required 'range' field"))?;
+    let range_str = range_val.as_str().ok_or_else(|| {
+        format!(
+            "manifest '{prefix}.range' must be a string, found {}",
+            range_val.type_name()
+        )
+    })?;
+    let range = AddressRange::parse(range_str)?;
+
+    let addr = parse_optional_addr(obj, "addr", &format!("{prefix}.addr"))?;
+    let symbol = parse_optional_symbol(obj, &format!("{prefix}.symbol"))?;
+    if addr.is_some() && symbol.is_some() {
+        return Err(format!(
+            "manifest '{prefix}' cannot specify both 'addr' and 'symbol'"
+        ));
+    }
+    if addr.is_none() && symbol.is_none() {
+        return Err(format!(
+            "manifest '{prefix}' requires either 'addr' or 'symbol'"
+        ));
+    }
+
+    let cmd_val = obj
+        .get("cmd")
+        .ok_or_else(|| format!("manifest '{prefix}' missing required 'cmd' field"))?;
+    let cmd_str = cmd_val.as_str().ok_or_else(|| {
+        format!(
+            "manifest '{prefix}.cmd' must be a string, found {}",
+            cmd_val.type_name()
+        )
+    })?;
+    if cmd_str.trim().is_empty() {
+        return Err(format!("manifest '{prefix}.cmd' must not be empty"));
+    }
+
+    let mut args = Vec::new();
+    match obj.get("args") {
+        None | Some(JsonValue::Null) => {}
+        Some(val) => {
+            let arr = val.as_array().ok_or_else(|| {
+                format!(
+                    "manifest '{prefix}.args' must be an array of strings, found {}",
+                    val.type_name()
+                )
+            })?;
+            for (arg_idx, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    format!(
+                        "manifest '{prefix}.args[{arg_idx}]' must be a string, found {}",
+                        item.type_name()
+                    )
+                })?;
+                args.push(s.to_string());
+            }
+        }
+    }
+
+    let sig_len_val = obj
+        .get("sig_len")
+        .or_else(|| obj.get("sig-len"))
+        .or_else(|| obj.get("len"))
+        .ok_or_else(|| format!("manifest '{prefix}' missing required 'sig_len' field"))?;
+    let sig_len_u32 = match sig_len_val {
+        JsonValue::Number(n) => u32::try_from(*n)
+            .map_err(|_| format!("manifest '{prefix}.sig_len' integer {n} out of range"))?,
+        JsonValue::String(s) => parse_u32_addr(s)?,
+        other => {
+            return Err(format!(
+                "manifest '{prefix}.sig_len' must be an integer or hex string, found {}",
+                other.type_name()
+            ));
+        }
+    };
+    if sig_len_u32 == 0 {
+        return Err(format!("manifest '{prefix}.sig_len' must be > 0"));
+    }
+    let sig_len = usize::try_from(sig_len_u32)
+        .map_err(|_| format!("manifest '{prefix}.sig_len' exceeds host usize"))?;
+
+    let input_mode = match obj.get("input").or_else(|| obj.get("mode")) {
+        None | Some(JsonValue::Null) => SignInputMode::Digest,
+        Some(val) => {
+            let s = val.as_str().ok_or_else(|| {
+                format!(
+                    "manifest '{prefix}.input' must be a string or null, found {}",
+                    val.type_name()
+                )
+            })?;
+            SignInputMode::parse(s)?
+        }
+    };
+
+    let handoff = match obj.get("handoff") {
+        None | Some(JsonValue::Null) => SignHandoff::Stdin,
+        Some(val) => {
+            let s = val.as_str().ok_or_else(|| {
+                format!(
+                    "manifest '{prefix}.handoff' must be a string or null, found {}",
+                    val.type_name()
+                )
+            })?;
+            SignHandoff::parse(s)?
+        }
+    };
+
+    let fill_byte = parse_optional_fill_byte(obj, &format!("{prefix}.fill_byte"))?;
+
+    Ok(ManifestSignature {
+        range,
+        addr,
+        symbol,
+        cmd: cmd_str.to_string(),
+        args,
+        sig_len,
+        input_mode,
+        handoff,
+        fill_byte,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +997,114 @@ mod tests {
             ImageManifest::parse_json_str(r#"{"image": {"crc": {"range": "0x0..0x10"}}}"#)
                 .unwrap_err()
                 .contains("requires either 'addr' or 'symbol'")
+        );
+    }
+
+    #[test]
+    fn parses_extended_manifest_with_crcs_crc16_transforms_hashes_and_signatures() {
+        use crate::Crc16Profile;
+
+        let json = r#"{
+  "schema_version": 1,
+  "image": {
+    "format": "hex",
+    "fill_byte": "0xFF",
+    "remaps": [
+      "+0x20000000",
+      {"range": "0xA0010000..0xA0020000", "target": "0xA0030000"}
+    ],
+    "align": 256,
+    "patches": [
+      {"symbol": "__fw_version", "bytes": "01020304"},
+      {"addr": "0xA0000020", "file": "hdr.bin"}
+    ],
+    "crcs": [
+      {"range": "0xA0000000..0xA0000FFC", "addr": "0xA0000FFC", "profile": "autosar-p4", "endian": "little"},
+      {"range": "0xA0001000..0xA00010FE", "addr": "0xA00010FE", "profile": "crc16-ccitt", "endian": "big"},
+      {"range": "0xA0002000..0xA00020FE", "addr": "0xA00020FE", "algo": "crc16-xmodem"},
+      {"range": "0xA0003000..0xA00030FE", "symbol": "__cal_crc16", "profile": "crc16-modbus", "fill_byte": "0x00"}
+    ],
+    "hashes": [
+      {"algo": "sha256", "range": "0xA0000000..0xA0001000", "symbol": "__fw_sha256", "out": "fw.sha256"}
+    ],
+    "signatures": [
+      {
+        "range": "0xA0000000..0xA0001000",
+        "symbol": "__fw_sig",
+        "cmd": "python3",
+        "args": ["signer.py", "--slot", "0"],
+        "sig_len": 64,
+        "input": "digest",
+        "handoff": "file"
+      }
+    ]
+  }
+}"#;
+        let m = ImageManifest::parse_json_str(json).unwrap();
+        assert_eq!(m.remaps.len(), 2);
+        assert_eq!(m.remaps[0], RemapSpec::Offset { delta: 0x2000_0000 });
+        assert_eq!(
+            m.remaps[1],
+            RemapSpec::Range {
+                source: AddressRange::new(0xA001_0000, 0xA002_0000).unwrap(),
+                target_base: 0xA003_0000,
+            }
+        );
+        assert_eq!(m.align, Some(256));
+        assert_eq!(m.patches.len(), 2);
+        assert_eq!(
+            m.patches[0].data,
+            ManifestPatchData::Bytes(vec![0x01, 0x02, 0x03, 0x04])
+        );
+        assert_eq!(
+            m.patches[1].data,
+            ManifestPatchData::File(PathBuf::from("hdr.bin"))
+        );
+        assert_eq!(m.crcs.len(), 4);
+        assert_eq!(
+            m.crcs[0].profile,
+            CrcProfile::Crc32(Crc32Profile::AutosarP4)
+        );
+        assert_eq!(m.crcs[1].profile, CrcProfile::Crc16(Crc16Profile::Ccitt));
+        assert_eq!(m.crcs[2].profile, CrcProfile::Crc16(Crc16Profile::Xmodem));
+        assert_eq!(m.crcs[3].profile, CrcProfile::Crc16(Crc16Profile::Modbus));
+        assert_eq!(m.crcs[3].fill_byte, Some(0x00));
+        assert_eq!(m.hashes.len(), 1);
+        assert_eq!(m.hashes[0].algo, HashAlgo::Sha256);
+        assert_eq!(m.hashes[0].out_path, Some(PathBuf::from("fw.sha256")));
+        assert_eq!(m.signatures.len(), 1);
+        assert_eq!(m.signatures[0].cmd, "python3");
+        assert_eq!(m.signatures[0].args, vec!["signer.py", "--slot", "0"]);
+        assert_eq!(m.signatures[0].sig_len, 64);
+        assert_eq!(m.signatures[0].input_mode, SignInputMode::Digest);
+        assert_eq!(m.signatures[0].handoff, SignHandoff::File);
+    }
+
+    #[test]
+    fn rejects_invalid_extended_manifest_fields() {
+        assert!(
+            ImageManifest::parse_json_str(r#"{"image": {"align": 24}}"#)
+                .unwrap_err()
+                .contains("power of two")
+        );
+        assert!(
+            ImageManifest::parse_json_str(
+                r#"{"image": {"patches": [{"addr": "0x10", "bytes": "01", "file": "a.bin"}]}}"#
+            )
+            .unwrap_err()
+            .contains("cannot specify both")
+        );
+        assert!(
+            ImageManifest::parse_json_str(r#"{"image": {"hashes": [{"range": "0x0..0x10"}]}}"#)
+                .unwrap_err()
+                .contains("at least one of")
+        );
+        assert!(
+            ImageManifest::parse_json_str(
+                r#"{"image": {"signatures": [{"range": "0x0..0x10", "addr": "0x10", "cmd": "sign", "sig_len": 0}]}}"#
+            )
+            .unwrap_err()
+            .contains("sig_len")
         );
     }
 }

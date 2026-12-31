@@ -9,16 +9,24 @@ pub mod bin;
 pub mod crc;
 pub mod ihex;
 pub mod manifest;
+pub mod sha256;
+pub mod signer;
 pub mod srec;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use rustauto_elf::{EM_TRICORE, EM_V800, ET_EXEC, PT_LOAD, find_symbol_values_elf32, parse_elf32};
 
 pub use bin::{BinOptions, DEFAULT_MAX_BIN_BYTES, encode_bin};
 pub use crc::{Crc16Profile, Crc32Profile, CrcEndianness, CrcProfile};
 pub use ihex::{DEFAULT_IHEX_WIDTH, DecodedIhex, IhexOptions, decode_ihex, encode_ihex};
-pub use manifest::{ImageFormat, ImageManifest, ManifestCrc};
+pub use manifest::{
+    ImageFormat, ImageManifest, ManifestCrc, ManifestCrcBlock, ManifestHash, ManifestPatch,
+    ManifestPatchData, ManifestSignature,
+};
+pub use sha256::{SHA256_LEN, Sha256, format_digest_hex, sha256};
+pub use signer::{SignBlockConfig, SignBlockResult, SignHandoff, SignInputMode};
 pub use srec::{
     DEFAULT_SREC_WIDTH, DecodedSrec, SrecOptions, SrecVariant, decode_srec, encode_srec,
 };
@@ -142,6 +150,78 @@ pub fn parse_u8_byte(raw: &str) -> Result<u8, String> {
     }
 }
 
+/// Parse a signed 64-bit address delta (e.g. `+0x20000000`, `-0x1000`, `4096`).
+pub fn parse_i64_offset(raw: &str) -> Result<i64, String> {
+    let cleaned = raw.trim().replace('_', "");
+    if cleaned.is_empty() {
+        return Err("empty offset value".to_string());
+    }
+    let (negative, rest) = if let Some(r) = cleaned.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = cleaned.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, cleaned.as_str())
+    };
+    if rest.is_empty() {
+        return Err(format!("invalid offset '{raw}'"));
+    }
+    let magnitude = if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|_| format!("invalid hexadecimal offset '{raw}'"))?
+    } else {
+        rest.parse::<u64>()
+            .map_err(|_| format!("invalid decimal offset '{raw}'"))?
+    };
+    if negative {
+        if magnitude == (i64::MAX as u64) + 1 {
+            Ok(i64::MIN)
+        } else {
+            let signed = i64::try_from(magnitude)
+                .map_err(|_| format!("offset '{raw}' overflows signed 64-bit range"))?;
+            Ok(-signed)
+        }
+    } else {
+        i64::try_from(magnitude)
+            .map_err(|_| format!("offset '{raw}' overflows signed 64-bit range"))
+    }
+}
+
+/// Parse a non-empty hexadecimal byte string (optional `0x` prefix, `_` and whitespace ignored).
+pub fn parse_hex_bytes(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    let without_prefix = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let cleaned: String = without_prefix
+        .chars()
+        .filter(|c| *c != '_' && !c.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return Err("hex byte string must not be empty".to_string());
+    }
+    if !cleaned.len().is_multiple_of(2) {
+        return Err(format!(
+            "hex byte string '{raw}' must have an even number of hex digits"
+        ));
+    }
+    if !cleaned.is_ascii() {
+        return Err(format!(
+            "hex byte string '{raw}' contains non-ASCII characters"
+        ));
+    }
+    let bytes_in = cleaned.as_bytes();
+    let mut out = Vec::with_capacity(bytes_in.len() / 2);
+    for pair in bytes_in.as_chunks::<2>().0 {
+        let s =
+            std::str::from_utf8(pair).map_err(|_| format!("invalid hex byte string '{raw}'"))?;
+        let b =
+            u8::from_str_radix(s, 16).map_err(|_| format!("invalid hex byte '{s}' in '{raw}'"))?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
 /// Contiguous address-ordered byte region in a flash image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Region {
@@ -214,6 +294,191 @@ pub struct CrcBlockResult {
     pub range: AddressRange,
     pub target_addr: u32,
     pub checksum: u32,
+}
+
+/// Address remapping specification shifting all regions by a signed delta or
+/// moving a source range to a new target base address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemapSpec {
+    /// Shift every loaded region by `delta` bytes.
+    Offset { delta: i64 },
+    /// Move bytes inside `source` so `source.start` maps to `target_base`.
+    Range {
+        source: AddressRange,
+        target_base: u32,
+    },
+}
+
+impl RemapSpec {
+    /// Parse a remap specification from `<START..END>-><TARGET>`, signed delta
+    /// (`+0x20000000`, `-0x1000`), or key=value (`offset=...` / `range=...,target=...`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("--remap specification must not be empty".to_string());
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once("->") {
+            let source = AddressRange::parse(lhs)?;
+            let target_base = parse_u32_addr(rhs)?;
+            return Ok(Self::Range {
+                source,
+                target_base,
+            });
+        }
+        if trimmed.contains('=') {
+            let mut offset: Option<i64> = None;
+            let mut source: Option<AddressRange> = None;
+            let mut target_base: Option<u32> = None;
+            for part in trimmed.split(',') {
+                let entry = part.trim();
+                if entry.is_empty() {
+                    return Err(format!("empty field in --remap specification '{trimmed}'"));
+                }
+                let Some((k, v)) = entry.split_once('=') else {
+                    return Err(format!(
+                        "invalid --remap entry '{entry}' (expected key=value, <START..END>-><TARGET>, or +<DELTA>/-<DELTA>)"
+                    ));
+                };
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                if val.is_empty() {
+                    return Err(format!("empty value for '{key}' in --remap '{trimmed}'"));
+                }
+                match key.as_str() {
+                    "offset" | "delta" => {
+                        if offset.is_some() {
+                            return Err(format!("duplicate 'offset' key in --remap '{trimmed}'"));
+                        }
+                        offset = Some(parse_i64_offset(val)?);
+                    }
+                    "range" | "source" | "from" => {
+                        if source.is_some() {
+                            return Err(format!("duplicate 'range' key in --remap '{trimmed}'"));
+                        }
+                        source = Some(AddressRange::parse(val)?);
+                    }
+                    "target" | "to" | "target-base" | "target_base" => {
+                        if target_base.is_some() {
+                            return Err(format!("duplicate 'target' key in --remap '{trimmed}'"));
+                        }
+                        target_base = Some(parse_u32_addr(val)?);
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown key '{other}' in --remap '{trimmed}' (expected: offset, range, target)"
+                        ));
+                    }
+                }
+            }
+            if offset.is_some() && (source.is_some() || target_base.is_some()) {
+                return Err(format!(
+                    "--remap '{trimmed}' cannot combine 'offset' with 'range'/'target'"
+                ));
+            }
+            if let Some(delta) = offset {
+                return Ok(Self::Offset { delta });
+            }
+            return match (source, target_base) {
+                (Some(source), Some(target_base)) => Ok(Self::Range {
+                    source,
+                    target_base,
+                }),
+                _ => Err(format!(
+                    "--remap '{trimmed}' requires either 'offset=<DELTA>' or both 'range=<START..END>' and 'target=<ADDR>'"
+                )),
+            };
+        }
+        let delta = parse_i64_offset(trimmed)?;
+        Ok(Self::Offset { delta })
+    }
+}
+
+/// Result metadata produced when an address remap is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemapResult {
+    pub spec: RemapSpec,
+    pub moved_regions: usize,
+    pub moved_bytes: u64,
+}
+
+/// Result metadata produced when flash-page alignment is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlignResult {
+    pub alignment: u32,
+    pub fill_byte: u8,
+    pub regions_before: usize,
+    pub regions_after: usize,
+    pub padded_bytes: u64,
+}
+
+/// Configuration for an explicit constant or header patch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchBlockConfig {
+    pub target: CrcTarget,
+    pub bytes: Vec<u8>,
+}
+
+/// Result metadata produced when a constant or header patch is applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchBlockResult {
+    pub target_addr: u32,
+    pub bytes_len: usize,
+    pub sha256: [u8; SHA256_LEN],
+}
+
+/// Supported cryptographic hash algorithms for `--hash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HashAlgo {
+    #[default]
+    Sha256,
+}
+
+impl HashAlgo {
+    /// Parse a hash algorithm name (`sha256` / `sha-256`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sha256" | "sha-256" | "sha_256" => Ok(Self::Sha256),
+            other => Err(format!(
+                "unsupported hash algorithm '{other}' (expected: sha256)"
+            )),
+        }
+    }
+
+    /// Canonical lowercase algorithm name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+        }
+    }
+
+    /// Digest output length in bytes.
+    #[must_use]
+    pub const fn digest_len(self) -> usize {
+        match self {
+            Self::Sha256 => SHA256_LEN,
+        }
+    }
+}
+
+/// Configuration for a single cryptographic hash block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashBlockConfig {
+    pub algo: HashAlgo,
+    pub range: AddressRange,
+    pub target: Option<CrcTarget>,
+    pub out_path: Option<PathBuf>,
+    pub fill_byte: u8,
+}
+
+/// Result metadata produced when a cryptographic hash block is computed and written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashBlockResult {
+    pub algo: HashAlgo,
+    pub range: AddressRange,
+    pub target_addr: Option<u32>,
+    pub out_path: Option<PathBuf>,
+    pub digest: [u8; SHA256_LEN],
 }
 
 /// Named flash image paired with its input source label for overlap diagnostics.
@@ -702,7 +967,7 @@ impl FlashImage {
                 unique_symbols.push(sym.as_str());
             }
         }
-        let resolved_symbols = resolve_symbols_across_elfs(elf_sources, &unique_symbols)?;
+        let resolved_symbols = resolve_symbols_across_elfs(elf_sources, &unique_symbols, "CRC")?;
 
         let mut resolved_targets: Vec<(u32, AddressRange)> = Vec::with_capacity(blocks.len());
         let mut total_crc_bytes: u64 = 0;
@@ -865,6 +1130,588 @@ impl FlashImage {
         }
     }
 
+    /// Remap loaded regions by a signed delta or source-range to target-base mapping.
+    ///
+    /// Validates every remapped region against 32-bit underflow/overflow and rejects
+    /// remaps that create overlapping regions before mutating the image.
+    pub fn apply_remap(&mut self, spec: &RemapSpec) -> Result<RemapResult, String> {
+        let mut next_regions: Vec<Region> = Vec::with_capacity(self.regions.len());
+        let mut moved_regions: usize = 0;
+        let mut moved_bytes: u64 = 0;
+        let mut next_entry = self.entry;
+
+        match *spec {
+            RemapSpec::Offset { delta } => {
+                for region in &self.regions {
+                    let new_start = i64::from(region.start).checked_add(delta).ok_or_else(|| {
+                        format!(
+                            "remap offset {delta} overflows address calculation for region 0x{:08x}..0x{:08x}",
+                            region.start,
+                            region.end()
+                        )
+                    })?;
+                    let new_end = (region.end() as i64).checked_add(delta).ok_or_else(|| {
+                        format!(
+                            "remap offset {delta} overflows address calculation for region 0x{:08x}..0x{:08x}",
+                            region.start,
+                            region.end()
+                        )
+                    })?;
+                    if new_start < 0 || new_end > 0x1_0000_0000 {
+                        return Err(format!(
+                            "remap offset {delta} moves region 0x{:08x}..0x{:08x} outside 32-bit address space",
+                            region.start,
+                            region.end()
+                        ));
+                    }
+                    moved_regions += 1;
+                    moved_bytes += region.data.len() as u64;
+                    next_regions.push(Region {
+                        start: new_start as u32,
+                        data: region.data.clone(),
+                    });
+                }
+                if next_entry != 0
+                    && let Some(shifted) = i64::from(next_entry).checked_add(delta)
+                    && (0..=i64::from(u32::MAX)).contains(&shifted)
+                {
+                    next_entry = shifted as u32;
+                }
+            }
+            RemapSpec::Range {
+                source,
+                target_base,
+            } => {
+                let target_range_end = u64::from(target_base) + source.len();
+                if target_range_end > 0x1_0000_0000 {
+                    return Err(format!(
+                        "remap 0x{:08x}..0x{:08x} -> 0x{target_base:08x} overflows 32-bit address space (end 0x{target_range_end:x})",
+                        source.start, source.end
+                    ));
+                }
+                let src_start = u64::from(source.start);
+                let src_end = source.end;
+                for region in &self.regions {
+                    let r_start = u64::from(region.start);
+                    let r_end = region.end();
+                    if r_end <= src_start || r_start >= src_end {
+                        next_regions.push(region.clone());
+                        continue;
+                    }
+                    if r_start < src_start {
+                        let prefix_len = (src_start - r_start) as usize;
+                        next_regions.push(Region {
+                            start: region.start,
+                            data: region.data[..prefix_len].to_vec(),
+                        });
+                    }
+                    let lo = r_start.max(src_start);
+                    let hi = r_end.min(src_end);
+                    let slice_start = (lo - r_start) as usize;
+                    let slice_end = (hi - r_start) as usize;
+                    let new_start = u64::from(target_base) + (lo - src_start);
+                    let new_end = new_start + (hi - lo);
+                    if new_end > 0x1_0000_0000 {
+                        return Err(format!(
+                            "remap 0x{:08x}..0x{:08x} -> 0x{target_base:08x} overflows 32-bit address space",
+                            source.start, source.end
+                        ));
+                    }
+                    moved_regions += 1;
+                    moved_bytes += hi - lo;
+                    next_regions.push(Region {
+                        start: new_start as u32,
+                        data: region.data[slice_start..slice_end].to_vec(),
+                    });
+                    if r_end > src_end {
+                        let suffix_off = (src_end - r_start) as usize;
+                        next_regions.push(Region {
+                            start: src_end as u32,
+                            data: region.data[suffix_off..].to_vec(),
+                        });
+                    }
+                }
+                if next_entry != 0 {
+                    let e = u64::from(next_entry);
+                    if e >= src_start && e < src_end {
+                        next_entry = (u64::from(target_base) + (e - src_start)) as u32;
+                    }
+                }
+            }
+        }
+
+        let merged = merge_regions(next_regions)
+            .map_err(|e| format!("remap produced invalid memory layout: {e}"))?;
+        self.regions = merged;
+        self.entry = next_entry;
+        Ok(RemapResult {
+            spec: *spec,
+            moved_regions,
+            moved_bytes,
+        })
+    }
+
+    /// Pad each loaded region start down and end up to a power-of-two `alignment`
+    /// boundary using `fill_byte`, coalescing regions that fall into the same page.
+    pub fn apply_align(&mut self, alignment: u32, fill_byte: u8) -> Result<AlignResult, String> {
+        if alignment == 0 || !alignment.is_power_of_two() {
+            return Err(format!(
+                "alignment {alignment} must be a non-zero power of two"
+            ));
+        }
+        let regions_before = self.regions.len();
+        if alignment == 1 || self.regions.is_empty() {
+            return Ok(AlignResult {
+                alignment,
+                fill_byte,
+                regions_before,
+                regions_after: regions_before,
+                padded_bytes: 0,
+            });
+        }
+
+        let align_u64 = u64::from(alignment);
+        let mask = align_u64 - 1;
+        let mut spans: Vec<(u32, u64)> = Vec::with_capacity(self.regions.len());
+
+        for region in &self.regions {
+            let aligned_start = (u64::from(region.start) & !mask) as u32;
+            let aligned_end = region
+                .end()
+                .checked_add(mask)
+                .map(|v| v & !mask)
+                .ok_or_else(|| {
+                    format!(
+                        "aligning region 0x{:08x}..0x{:08x} to {alignment} bytes overflows u64",
+                        region.start,
+                        region.end()
+                    )
+                })?;
+            if aligned_end > 0x1_0000_0000 {
+                return Err(format!(
+                    "aligning region 0x{:08x}..0x{:08x} to {alignment} bytes overflows 32-bit address space (end 0x{aligned_end:x})",
+                    region.start,
+                    region.end()
+                ));
+            }
+            if let Some(last) = spans.last_mut()
+                && u64::from(aligned_start) <= last.1
+            {
+                last.1 = last.1.max(aligned_end);
+                continue;
+            }
+            spans.push((aligned_start, aligned_end));
+        }
+
+        let total_aligned: u64 = spans
+            .iter()
+            .try_fold(0u64, |acc, &(s, e)| acc.checked_add(e - u64::from(s)))
+            .ok_or_else(|| {
+                format!("aligned image size overflows u64 (limit: {DEFAULT_MAX_BIN_BYTES} bytes)")
+            })?;
+        if total_aligned > DEFAULT_MAX_BIN_BYTES {
+            return Err(format!(
+                "aligned image size ({total_aligned} bytes) exceeds limit: {DEFAULT_MAX_BIN_BYTES} bytes"
+            ));
+        }
+
+        let bytes_before = self.total_bytes();
+        for (start, end) in spans {
+            let range = AddressRange::new(start, end)?;
+            self.apply_gap_fill(range, fill_byte)?;
+        }
+        let bytes_after = self.total_bytes();
+        Ok(AlignResult {
+            alignment,
+            fill_byte,
+            regions_before,
+            regions_after: self.regions.len(),
+            padded_bytes: bytes_after.saturating_sub(bytes_before),
+        })
+    }
+
+    /// Validate and apply one or more explicit constant/header patches in order.
+    ///
+    /// Resolves any symbol-based targets against `elf_sources` and validates every
+    /// patch target against empty payloads, 32-bit overflow, overlapping patch
+    /// targets, and `output_window` before mutating the image.
+    pub fn apply_patches(
+        &mut self,
+        elf_sources: &[ElfSource<'_>],
+        patches: &[PatchBlockConfig],
+        output_window: Option<AddressRange>,
+    ) -> Result<Vec<PatchBlockResult>, String> {
+        if patches.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut unique_symbols: Vec<&str> = Vec::new();
+        let mut seen_symbols: HashSet<&str> = HashSet::new();
+        for patch in patches {
+            if let CrcTarget::Symbol(sym) = &patch.target
+                && seen_symbols.insert(sym.as_str())
+            {
+                unique_symbols.push(sym.as_str());
+            }
+        }
+        let resolved_symbols = resolve_symbols_across_elfs(elf_sources, &unique_symbols, "patch")?;
+
+        let mut resolved_targets: Vec<(u32, AddressRange)> = Vec::with_capacity(patches.len());
+        for patch in patches {
+            if patch.bytes.is_empty() {
+                return Err("patch payload must not be empty".to_string());
+            }
+            let target_addr = match &patch.target {
+                CrcTarget::Address(addr) => *addr,
+                CrcTarget::Symbol(sym) => {
+                    resolved_symbols.get(sym.as_str()).copied().ok_or_else(|| {
+                        format!("patch target symbol '{sym}' not found in ELF32 symbol table")
+                    })?
+                }
+            };
+            let target_end = u64::from(target_addr) + patch.bytes.len() as u64;
+            if target_end > 0x1_0000_0000 {
+                return Err(format!(
+                    "patch target 0x{target_addr:08x} ({} bytes) overflows 32-bit address space",
+                    patch.bytes.len()
+                ));
+            }
+            let target_range = AddressRange::new(target_addr, target_end)?;
+            if let Some(window) = output_window
+                && (u64::from(target_range.start) < u64::from(window.start)
+                    || target_range.end > window.end)
+            {
+                return Err(format!(
+                    "patch target 0x{target_addr:08x}..0x{target_end:08x} falls outside output --range 0x{:08x}..0x{:08x}",
+                    window.start, window.end
+                ));
+            }
+            for &(_, prev_target) in &resolved_targets {
+                if prev_target.overlaps(target_range) {
+                    return Err(format!(
+                        "patch target 0x{target_addr:08x}..0x{target_end:08x} overlaps another patch target 0x{:08x}..0x{:08x}",
+                        prev_target.start, prev_target.end
+                    ));
+                }
+            }
+            resolved_targets.push((target_addr, target_range));
+        }
+
+        let mut results = Vec::with_capacity(patches.len());
+        for (patch, (target_addr, _)) in patches.iter().zip(resolved_targets) {
+            self.write_bytes(target_addr, &patch.bytes)?;
+            results.push(PatchBlockResult {
+                target_addr,
+                bytes_len: patch.bytes.len(),
+                sha256: sha256(&patch.bytes),
+            });
+        }
+        Ok(results)
+    }
+
+    /// Compute the FIPS 180-4 SHA-256 digest over `range`, substituting `fill_byte`
+    /// for any unpopulated addresses without allocating the full range.
+    #[must_use]
+    pub fn compute_sha256_range(&self, range: AddressRange, fill_byte: u8) -> [u8; SHA256_LEN] {
+        let fill_chunk = [fill_byte; 4096];
+        let mut hasher = Sha256::new();
+        let mut cursor = u64::from(range.start);
+        let win_end = range.end;
+        for region in &self.regions {
+            let r_start = u64::from(region.start);
+            let r_end = region.end();
+            if r_end <= cursor {
+                continue;
+            }
+            if r_start >= win_end {
+                break;
+            }
+            let lo = r_start.max(cursor);
+            let hi = r_end.min(win_end);
+            if lo > cursor {
+                let mut rem = lo - cursor;
+                while rem > 0 {
+                    let n = rem.min(fill_chunk.len() as u64) as usize;
+                    hasher.update(&fill_chunk[..n]);
+                    rem -= n as u64;
+                }
+            }
+            let src_start = (lo - r_start) as usize;
+            let src_end = (hi - r_start) as usize;
+            hasher.update(&region.data[src_start..src_end]);
+            cursor = hi;
+        }
+        if cursor < win_end {
+            let mut rem = win_end - cursor;
+            while rem > 0 {
+                let n = rem.min(fill_chunk.len() as u64) as usize;
+                hasher.update(&fill_chunk[..n]);
+                rem -= n as u64;
+            }
+        }
+        hasher.finalize()
+    }
+
+    /// Validate and compute one or more cryptographic hash blocks in order, writing
+    /// each 32-byte digest into the image at its target address/symbol when configured.
+    ///
+    /// Sidecar output paths (`out_path`) are returned in [`HashBlockResult`] for the
+    /// caller to persist, or written by callers after validation succeeds.
+    pub fn apply_hash_blocks(
+        &mut self,
+        elf_sources: &[ElfSource<'_>],
+        blocks: &[HashBlockConfig],
+        reserved_targets: &[AddressRange],
+        output_window: Option<AddressRange>,
+    ) -> Result<Vec<HashBlockResult>, String> {
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut unique_symbols: Vec<&str> = Vec::new();
+        let mut seen_symbols: HashSet<&str> = HashSet::new();
+        for block in blocks {
+            if let Some(CrcTarget::Symbol(sym)) = &block.target
+                && seen_symbols.insert(sym.as_str())
+            {
+                unique_symbols.push(sym.as_str());
+            }
+        }
+        let resolved_symbols = resolve_symbols_across_elfs(elf_sources, &unique_symbols, "hash")?;
+
+        let mut resolved_targets: Vec<Option<(u32, AddressRange)>> =
+            Vec::with_capacity(blocks.len());
+        let mut total_hash_bytes: u64 = 0;
+        for block in blocks {
+            let range_len = block.range.len();
+            if range_len > DEFAULT_MAX_BIN_BYTES {
+                return Err(format!(
+                    "hash range size {range_len} bytes exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)"
+                ));
+            }
+            total_hash_bytes = total_hash_bytes
+                .checked_add(range_len)
+                .ok_or_else(|| "cumulative hash range size overflows u64".to_string())?;
+            if total_hash_bytes > DEFAULT_MAX_BIN_BYTES {
+                return Err(format!(
+                    "cumulative hash range size {total_hash_bytes} bytes exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)"
+                ));
+            }
+            if block.target.is_none() && block.out_path.is_none() {
+                return Err(
+                    "hash block requires at least one output target (addr, symbol, or out)"
+                        .to_string(),
+                );
+            }
+            if let Some(target) = &block.target {
+                let target_addr = match target {
+                    CrcTarget::Address(addr) => *addr,
+                    CrcTarget::Symbol(sym) => {
+                        resolved_symbols.get(sym.as_str()).copied().ok_or_else(|| {
+                            format!("hash target symbol '{sym}' not found in ELF32 symbol table")
+                        })?
+                    }
+                };
+                let width = block.algo.digest_len() as u64;
+                let target_end = u64::from(target_addr) + width;
+                if target_end > 0x1_0000_0000 {
+                    return Err(format!(
+                        "hash target address 0x{target_addr:08x} ({width} bytes) overflows 32-bit address space"
+                    ));
+                }
+                let target_range = AddressRange::new(target_addr, target_end)?;
+                if block.range.overlaps(target_range) {
+                    return Err(format!(
+                        "hash target 0x{target_addr:08x}..0x{target_end:08x} overlaps hash input range 0x{:08x}..0x{:08x}",
+                        block.range.start, block.range.end
+                    ));
+                }
+                if let Some(window) = output_window
+                    && (u64::from(target_range.start) < u64::from(window.start)
+                        || target_range.end > window.end)
+                {
+                    return Err(format!(
+                        "hash target 0x{target_addr:08x}..0x{target_end:08x} falls outside output --range 0x{:08x}..0x{:08x}",
+                        window.start, window.end
+                    ));
+                }
+                for &reserved in reserved_targets {
+                    if reserved.overlaps(target_range) {
+                        return Err(format!(
+                            "hash target 0x{target_addr:08x}..0x{target_end:08x} overlaps existing target 0x{:08x}..0x{:08x}",
+                            reserved.start, reserved.end
+                        ));
+                    }
+                }
+                for prev in resolved_targets.iter().flatten() {
+                    if prev.1.overlaps(target_range) {
+                        return Err(format!(
+                            "hash target 0x{target_addr:08x}..0x{target_end:08x} overlaps another hash target 0x{:08x}..0x{:08x}",
+                            prev.1.start, prev.1.end
+                        ));
+                    }
+                }
+                resolved_targets.push(Some((target_addr, target_range)));
+            } else {
+                resolved_targets.push(None);
+            }
+        }
+
+        let mut results = Vec::with_capacity(blocks.len());
+        for (block, resolved) in blocks.iter().zip(resolved_targets) {
+            let digest = match block.algo {
+                HashAlgo::Sha256 => self.compute_sha256_range(block.range, block.fill_byte),
+            };
+            let target_addr = if let Some((addr, _)) = resolved {
+                self.write_bytes(addr, &digest)?;
+                Some(addr)
+            } else {
+                None
+            };
+            results.push(HashBlockResult {
+                algo: block.algo,
+                range: block.range,
+                target_addr,
+                out_path: block.out_path.clone(),
+                digest,
+            });
+        }
+        Ok(results)
+    }
+
+    /// Validate all signature targets, invoke each configured external signer
+    /// directly without a shell, verify the returned signature length, and patch
+    /// the signature bytes into the image.
+    pub fn apply_sign_blocks(
+        &mut self,
+        elf_sources: &[ElfSource<'_>],
+        blocks: &[SignBlockConfig],
+        reserved_targets: &[AddressRange],
+        output_window: Option<AddressRange>,
+    ) -> Result<Vec<SignBlockResult>, String> {
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut unique_symbols: Vec<&str> = Vec::new();
+        let mut seen_symbols: HashSet<&str> = HashSet::new();
+        for block in blocks {
+            if let CrcTarget::Symbol(sym) = &block.target
+                && seen_symbols.insert(sym.as_str())
+            {
+                unique_symbols.push(sym.as_str());
+            }
+        }
+        let resolved_symbols =
+            resolve_symbols_across_elfs(elf_sources, &unique_symbols, "signature")?;
+
+        let mut resolved_targets: Vec<(u32, AddressRange)> = Vec::with_capacity(blocks.len());
+        let mut total_sign_bytes: u64 = 0;
+        for block in blocks {
+            let range_len = block.range.len();
+            if range_len > DEFAULT_MAX_BIN_BYTES {
+                return Err(format!(
+                    "signature range size {range_len} bytes exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)"
+                ));
+            }
+            total_sign_bytes = total_sign_bytes
+                .checked_add(range_len)
+                .ok_or_else(|| "cumulative signature range size overflows u64".to_string())?;
+            if total_sign_bytes > DEFAULT_MAX_BIN_BYTES {
+                return Err(format!(
+                    "cumulative signature range size {total_sign_bytes} bytes exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)"
+                ));
+            }
+            if block.cmd.trim().is_empty() {
+                return Err("signature block command must not be empty".to_string());
+            }
+            if block.sig_len == 0 {
+                return Err("signature block expected length (sig_len) must be > 0".to_string());
+            }
+            if block.sig_len as u64 > DEFAULT_MAX_BIN_BYTES {
+                return Err(format!(
+                    "signature length {} exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)",
+                    block.sig_len
+                ));
+            }
+            let target_addr = match &block.target {
+                CrcTarget::Address(addr) => *addr,
+                CrcTarget::Symbol(sym) => {
+                    resolved_symbols.get(sym.as_str()).copied().ok_or_else(|| {
+                        format!("signature target symbol '{sym}' not found in ELF32 symbol table")
+                    })?
+                }
+            };
+            let target_end = u64::from(target_addr) + block.sig_len as u64;
+            if target_end > 0x1_0000_0000 {
+                return Err(format!(
+                    "signature target 0x{target_addr:08x} ({} bytes) overflows 32-bit address space",
+                    block.sig_len
+                ));
+            }
+            let target_range = AddressRange::new(target_addr, target_end)?;
+            if block.range.overlaps(target_range) {
+                return Err(format!(
+                    "signature target 0x{target_addr:08x}..0x{target_end:08x} overlaps signed input range 0x{:08x}..0x{:08x}",
+                    block.range.start, block.range.end
+                ));
+            }
+            if let Some(window) = output_window
+                && (u64::from(target_range.start) < u64::from(window.start)
+                    || target_range.end > window.end)
+            {
+                return Err(format!(
+                    "signature target 0x{target_addr:08x}..0x{target_end:08x} falls outside output --range 0x{:08x}..0x{:08x}",
+                    window.start, window.end
+                ));
+            }
+            for &reserved in reserved_targets {
+                if reserved.overlaps(target_range) {
+                    return Err(format!(
+                        "signature target 0x{target_addr:08x}..0x{target_end:08x} overlaps existing target 0x{:08x}..0x{:08x}",
+                        reserved.start, reserved.end
+                    ));
+                }
+            }
+            for &(_, prev_target) in &resolved_targets {
+                if prev_target.overlaps(target_range) {
+                    return Err(format!(
+                        "signature target 0x{target_addr:08x}..0x{target_end:08x} overlaps another signature target 0x{:08x}..0x{:08x}",
+                        prev_target.start, prev_target.end
+                    ));
+                }
+            }
+            resolved_targets.push((target_addr, target_range));
+        }
+
+        let mut results = Vec::with_capacity(blocks.len());
+        for (block, (target_addr, _)) in blocks.iter().zip(resolved_targets) {
+            let digest = self.compute_sha256_range(block.range, block.fill_byte);
+            let raw_buf: Vec<u8>;
+            let payload: &[u8] = match block.input_mode {
+                SignInputMode::Digest => &digest,
+                SignInputMode::Raw => {
+                    raw_buf = self.read_range(block.range, block.fill_byte)?;
+                    &raw_buf
+                }
+            };
+            let sig_bytes = signer::invoke_external_signer(block, target_addr, &digest, payload)?;
+            let signature_sha256 = sha256(&sig_bytes);
+            self.write_bytes(target_addr, &sig_bytes)?;
+            results.push(SignBlockResult {
+                cmd: block.cmd.clone(),
+                input_mode: block.input_mode,
+                handoff: block.handoff,
+                range: block.range,
+                target_addr,
+                sig_len: sig_bytes.len(),
+                digest,
+                signature_sha256,
+            });
+        }
+        Ok(results)
+    }
+
     /// Encode this image to Intel HEX (I32HEX).
     pub fn to_ihex(&self, opts: &IhexOptions) -> Result<String, String> {
         encode_ihex(self, opts)
@@ -884,13 +1731,14 @@ impl FlashImage {
 fn resolve_symbols_across_elfs<'a>(
     elf_sources: &[ElfSource<'_>],
     sym_names: &[&'a str],
+    kind: &str,
 ) -> Result<HashMap<&'a str, u32>, String> {
     if sym_names.is_empty() {
         return Ok(HashMap::new());
     }
     if elf_sources.is_empty() {
         return Err(format!(
-            "CRC target symbol '{}' cannot be resolved because no ELF32 input was loaded",
+            "{kind} target symbol '{}' cannot be resolved because no ELF32 input was loaded",
             sym_names[0]
         ));
     }
@@ -910,7 +1758,7 @@ fn resolve_symbols_across_elfs<'a>(
         match matches.as_slice() {
             [] => {
                 return Err(format!(
-                    "CRC target symbol '{sym}' not found in ELF32 symbol table"
+                    "{kind} target symbol '{sym}' not found in ELF32 symbol table"
                 ));
             }
             [(_, addr)] => {
@@ -923,7 +1771,7 @@ fn resolve_symbols_across_elfs<'a>(
                     .map(|(src, addr)| format!("'{src}' (0x{addr:08x})"))
                     .collect();
                 return Err(format!(
-                    "CRC target symbol '{sym}' is ambiguous across multiple ELF32 inputs: {}",
+                    "{kind} target symbol '{sym}' is ambiguous across multiple ELF32 inputs: {}",
                     details.join(", ")
                 ));
             }
@@ -2112,5 +2960,348 @@ mod tests {
                 .unwrap(),
             results[0].checksum.to_le_bytes()
         );
+    }
+    #[test]
+    fn remap_shifts_offset_and_range_and_rejects_overflow_and_overlap() {
+        let mut img = FlashImage::from_regions(
+            EM_TRICORE,
+            0x8000_0000,
+            vec![
+                Region {
+                    start: 0x8000_0000,
+                    data: vec![0x11, 0x22, 0x33, 0x44],
+                },
+                Region {
+                    start: 0x8001_0000,
+                    data: vec![0xAA, 0xBB],
+                },
+            ],
+        )
+        .unwrap();
+
+        // Signed offset remap (+0x20000000) shifts both regions and entry.
+        let res = img
+            .apply_remap(&RemapSpec::parse("+0x20000000").unwrap())
+            .unwrap();
+        assert_eq!(res.moved_regions, 2);
+        assert_eq!(res.moved_bytes, 6);
+        assert_eq!(img.entry(), 0xA000_0000);
+        assert_eq!(img.regions()[0].start, 0xA000_0000);
+        assert_eq!(img.regions()[1].start, 0xA001_0000);
+
+        // Range remap moves only the selected range.
+        let res2 = img
+            .apply_remap(&RemapSpec::parse("0xA0010000..0xA0010002->0xA0020000").unwrap())
+            .unwrap();
+        assert_eq!(res2.moved_regions, 1);
+        assert_eq!(res2.moved_bytes, 2);
+        assert_eq!(img.regions()[0].start, 0xA000_0000);
+        assert_eq!(img.regions()[1].start, 0xA002_0000);
+
+        // Reject 32-bit overflow without mutating image.
+        let snapshot = img.clone();
+        let err = img
+            .apply_remap(&RemapSpec::parse("+0x60000000").unwrap())
+            .unwrap_err();
+        assert!(err.contains("outside 32-bit address space"), "{err}");
+        assert_eq!(img, snapshot);
+
+        // Reject underflow without mutating image.
+        let err_under = img
+            .apply_remap(&RemapSpec::parse("-0xB0000000").unwrap())
+            .unwrap_err();
+        assert!(
+            err_under.contains("outside 32-bit address space"),
+            "{err_under}"
+        );
+        assert_eq!(img, snapshot);
+
+        // Reject overlap created by range remap without mutating image.
+        let err_overlap = img
+            .apply_remap(&RemapSpec::parse("0xA0020000..0xA0020002->0xA0000000").unwrap())
+            .unwrap_err();
+        assert!(err_overlap.contains("overlapping"), "{err_overlap}");
+        assert_eq!(img, snapshot);
+    }
+
+    #[test]
+    fn align_pads_region_boundaries_to_power_of_two_and_coalesces_shared_pages() {
+        let mut img = FlashImage::from_regions(
+            EM_TRICORE,
+            0x8000_0010,
+            vec![
+                Region {
+                    start: 0x8000_0010,
+                    data: vec![0xDE, 0xAD],
+                },
+                Region {
+                    start: 0x8000_0040,
+                    data: vec![0xBE, 0xEF],
+                },
+                Region {
+                    start: 0x8000_0204,
+                    data: vec![0xCA, 0xFE],
+                },
+            ],
+        )
+        .unwrap();
+
+        // Reject non-power-of-two alignments.
+        assert!(img.apply_align(0, 0xFF).is_err());
+        assert!(img.apply_align(24, 0xFF).is_err());
+
+        // Align to 256-byte (0x100) flash pages with 0xFF fill.
+        let res = img.apply_align(256, 0xFF).unwrap();
+        assert_eq!(res.alignment, 256);
+        assert_eq!(res.fill_byte, 0xFF);
+        assert_eq!(res.regions_before, 3);
+        assert_eq!(res.regions_after, 2);
+        assert_eq!(res.padded_bytes, 512 - 6);
+        assert_eq!(img.regions().len(), 2);
+        assert_eq!(img.regions()[0].start, 0x8000_0000);
+        assert_eq!(img.regions()[0].data.len(), 256);
+        assert!(img.regions()[0].data[0..0x10].iter().all(|&b| b == 0xFF));
+        assert_eq!(&img.regions()[0].data[0x10..0x12], &[0xDE, 0xAD]);
+        assert_eq!(&img.regions()[0].data[0x40..0x42], &[0xBE, 0xEF]);
+        assert_eq!(img.regions()[1].start, 0x8000_0200);
+        assert_eq!(img.regions()[1].data.len(), 256);
+        assert_eq!(&img.regions()[1].data[0x04..0x06], &[0xCA, 0xFE]);
+
+        // Reject 32-bit overflow during align.
+        let mut high = FlashImage::from_regions(
+            EM_TRICORE,
+            0,
+            vec![Region {
+                start: 0xFFFF_FFF0,
+                data: vec![0x01; 16],
+            }],
+        )
+        .unwrap();
+        assert!(high.apply_align(256, 0xFF).is_ok()); // 0xFFFF_FF00..0x1_0000_0000 fits exactly!
+        assert_eq!(high.regions()[0].start, 0xFFFF_FF00);
+        assert_eq!(high.regions()[0].end(), 0x1_0000_0000);
+    }
+
+    #[test]
+    fn patch_and_hash_validate_targets_symbols_overlaps_and_windows() {
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        let code = [0x10u8; 32];
+        b.entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+        let idx = b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+        b.add_symbol(SymbolSpec {
+            name: "__fw_version".to_string(),
+            st_value: 0x8000_0008,
+            st_size: 4,
+            st_info: (STB_GLOBAL << 4) | 1,
+            st_other: 0,
+            st_shndx: idx,
+        });
+        b.add_symbol(SymbolSpec {
+            name: "__fw_sha256".to_string(),
+            st_value: 0x8000_0040,
+            st_size: 32,
+            st_info: (STB_GLOBAL << 4) | 1,
+            st_other: 0,
+            st_shndx: idx,
+        });
+        let elf = b.build();
+        let elf_sources = [ElfSource {
+            source: "app.elf",
+            bytes: &elf,
+        }];
+
+        let mut img = FlashImage::from_elf32(&elf).unwrap();
+
+        // Overlapping patches are rejected before mutating image.
+        let snap = img.clone();
+        let err = img
+            .apply_patches(
+                &elf_sources,
+                &[
+                    PatchBlockConfig {
+                        target: CrcTarget::Symbol("__fw_version".to_string()),
+                        bytes: vec![1, 2, 3, 4],
+                    },
+                    PatchBlockConfig {
+                        target: CrcTarget::Address(0x8000_000A),
+                        bytes: vec![9, 9],
+                    },
+                ],
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("overlaps"), "{err}");
+        assert_eq!(img, snap);
+
+        // Apply valid symbol-targeted patch.
+        let patched = img
+            .apply_patches(
+                &elf_sources,
+                &[PatchBlockConfig {
+                    target: CrcTarget::Symbol("__fw_version".to_string()),
+                    bytes: vec![0x01, 0x02, 0x03, 0x04],
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(patched.len(), 1);
+        assert_eq!(patched[0].target_addr, 0x8000_0008);
+        assert_eq!(
+            img.read_range(AddressRange::parse("0x80000008..0x8000000C").unwrap(), 0)
+                .unwrap(),
+            vec![0x01, 0x02, 0x03, 0x04]
+        );
+
+        // Hash target overlapping its own input range is rejected.
+        let err_self = img
+            .apply_hash_blocks(
+                &elf_sources,
+                &[HashBlockConfig {
+                    algo: HashAlgo::Sha256,
+                    range: AddressRange::parse("0x80000000..0x80000060").unwrap(),
+                    target: Some(CrcTarget::Symbol("__fw_sha256".to_string())),
+                    out_path: None,
+                    fill_byte: 0xFF,
+                }],
+                &[],
+                None,
+            )
+            .unwrap_err();
+        assert!(err_self.contains("overlaps hash input range"), "{err_self}");
+
+        // Valid SHA-256 hash written to ELF symbol.
+        let range = AddressRange::parse("0x80000000..0x80000040").unwrap();
+        let expected_digest = sha256(&img.read_range(range, 0xFF).unwrap());
+        let hashes = img
+            .apply_hash_blocks(
+                &elf_sources,
+                &[HashBlockConfig {
+                    algo: HashAlgo::Sha256,
+                    range,
+                    target: Some(CrcTarget::Symbol("__fw_sha256".to_string())),
+                    out_path: None,
+                    fill_byte: 0xFF,
+                }],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(hashes.len(), 1);
+        assert_eq!(hashes[0].target_addr, Some(0x8000_0040));
+        assert_eq!(hashes[0].digest, expected_digest);
+        assert_eq!(
+            img.read_range(AddressRange::parse("0x80000040..0x80000060").unwrap(), 0)
+                .unwrap(),
+            expected_digest
+        );
+    }
+
+    #[test]
+    fn apply_hash_and_sign_blocks_enforce_byte_budget() {
+        let mut img = FlashImage::from_regions(
+            EM_TRICORE,
+            0x8000_0000,
+            vec![Region {
+                start: 0x8000_0000,
+                data: vec![0xAA; 16],
+            }],
+        )
+        .unwrap();
+        let half_plus_one = DEFAULT_MAX_BIN_BYTES / 2 + 1;
+        let big_r1 = AddressRange::new(0x8000_0000, 0x8000_0000 + half_plus_one).unwrap();
+        let big_r2 = AddressRange::new(0x9000_0000, 0x9000_0000 + half_plus_one).unwrap();
+        let huge = AddressRange::new(0x8000_0000, 0x8000_0000 + DEFAULT_MAX_BIN_BYTES + 1).unwrap();
+
+        let err = img
+            .apply_hash_blocks(
+                &[],
+                &[HashBlockConfig {
+                    algo: HashAlgo::Sha256,
+                    range: huge,
+                    target: None,
+                    out_path: Some(std::path::PathBuf::from("out.sha256")),
+                    fill_byte: 0xFF,
+                }],
+                &[],
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("hash range size"), "{err}");
+
+        let err = img
+            .apply_hash_blocks(
+                &[],
+                &[
+                    HashBlockConfig {
+                        algo: HashAlgo::Sha256,
+                        range: big_r1,
+                        target: None,
+                        out_path: Some(std::path::PathBuf::from("a.sha256")),
+                        fill_byte: 0xFF,
+                    },
+                    HashBlockConfig {
+                        algo: HashAlgo::Sha256,
+                        range: big_r2,
+                        target: None,
+                        out_path: Some(std::path::PathBuf::from("b.sha256")),
+                        fill_byte: 0xFF,
+                    },
+                ],
+                &[],
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("cumulative hash range size"), "{err}");
+
+        let err = img
+            .apply_sign_blocks(
+                &[],
+                &[SignBlockConfig {
+                    range: huge,
+                    target: CrcTarget::Address(0xA000_0000),
+                    cmd: "false".to_string(),
+                    args: Vec::new(),
+                    sig_len: 64,
+                    input_mode: SignInputMode::Digest,
+                    handoff: SignHandoff::Stdin,
+                    fill_byte: 0xFF,
+                }],
+                &[],
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("signature range size"), "{err}");
+
+        let err = img
+            .apply_sign_blocks(
+                &[],
+                &[
+                    SignBlockConfig {
+                        range: big_r1,
+                        target: CrcTarget::Address(0xA000_0000),
+                        cmd: "false".to_string(),
+                        args: Vec::new(),
+                        sig_len: 64,
+                        input_mode: SignInputMode::Digest,
+                        handoff: SignHandoff::Stdin,
+                        fill_byte: 0xFF,
+                    },
+                    SignBlockConfig {
+                        range: big_r2,
+                        target: CrcTarget::Address(0xA000_0100),
+                        cmd: "false".to_string(),
+                        args: Vec::new(),
+                        sig_len: 64,
+                        input_mode: SignInputMode::Digest,
+                        handoff: SignHandoff::Stdin,
+                        fill_byte: 0xFF,
+                    },
+                ],
+                &[],
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("cumulative signature range size"), "{err}");
     }
 }
