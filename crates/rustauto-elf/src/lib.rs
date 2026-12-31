@@ -433,60 +433,18 @@ where
 
 pub fn parse_elf32_symbols(bytes: &[u8], sections: &[Elf32Shdr]) -> Result<Vec<Elf32Sym>, String> {
     let mut syms = Vec::new();
-    for sh in sections {
-        if sh.sh_type != SHT_SYMTAB || sh.sh_entsize < 16 {
-            continue;
-        }
-        let link_idx = sh.sh_link as usize;
-        if link_idx >= sections.len() || sections[link_idx].sh_type != SHT_STRTAB {
-            continue;
-        }
-        let str_off = sections[link_idx].sh_offset as usize;
-        let str_sz = sections[link_idx].sh_size as usize;
-        let strtab = str_off
-            .checked_add(str_sz)
-            .and_then(|end| bytes.get(str_off..end))
-            .ok_or_else(|| "symtab strtab out of bounds".to_string())?;
-
-        let sym_off = sh.sh_offset as usize;
-        let sym_end = sym_off
-            .checked_add(sh.sh_size as usize)
-            .ok_or_else(|| "symbol table offset overflow".to_string())?;
-        if sym_end > bytes.len() {
-            return Err("symbol table out of bounds".to_string());
-        }
-        let sym_entsz = sh.sh_entsize as usize;
-        let count = (sh.sh_size / sh.sh_entsize) as usize;
-        syms.reserve(count);
-        for idx in 0..count {
-            let entry = idx
-                .checked_mul(sym_entsz)
-                .and_then(|rel| sym_off.checked_add(rel))
-                .ok_or_else(|| format!("symbol table entry {idx} offset overflow"))?;
-            let end = entry
-                .checked_add(16)
-                .ok_or_else(|| format!("symbol table entry {idx} out of bounds"))?;
-            if end > bytes.len() {
-                return Err(format!("symbol table entry {idx} out of bounds"));
-            }
-            let st_name = read_u32_le(bytes, entry)?;
-            let st_value = read_u32_le(bytes, entry + 4)?;
-            let st_size = read_u32_le(bytes, entry + 8)?;
-            let st_info = bytes[entry + 12];
-            let st_other = bytes[entry + 13];
-            let st_shndx = read_u16_le(bytes, entry + 14)?;
-            syms.push(Elf32Sym {
-                name: read_cstr(strtab, st_name as usize),
-                st_name,
-                st_value,
-                st_size,
-                st_info,
-                st_other,
-                st_shndx,
-            });
-        }
-        break;
-    }
+    visit_elf32_symbols(bytes, sections, |sym| {
+        syms.push(Elf32Sym {
+            name: String::from_utf8_lossy(sym.name).into_owned(),
+            st_name: sym.st_name,
+            st_value: sym.st_value,
+            st_size: sym.st_size,
+            st_info: sym.st_info,
+            st_other: sym.st_other,
+            st_shndx: sym.st_shndx,
+        });
+        ControlFlow::Continue(())
+    })?;
     Ok(syms)
 }
 
@@ -1040,6 +998,44 @@ mod tests {
         trunc_str[str_shdr_off + 20..str_shdr_off + 24]
             .copy_from_slice(&0x0010_0000u32.to_le_bytes());
         let err_str = find_symbol_values_elf32(&trunc_str, &[]).unwrap_err();
+        assert!(err_str.contains("symtab strtab out of bounds"), "{err_str}");
+    }
+
+    #[test]
+    fn parse_elf32_symbols_handles_oob_st_name_and_rejects_truncated_strtab() {
+        // 1. Out-of-bounds st_name offset is treated as an empty string while preserving indexing.
+        let mut elf = build_test_rel_elf32(None);
+        let (hdr, _) = parse_elf32(&elf).unwrap();
+        let sections = parse_elf32_sections(&elf, &hdr).unwrap();
+        let symtab = sections.iter().find(|s| s.sh_type == SHT_SYMTAB).unwrap();
+        let sym1_off = symtab.sh_offset as usize + symtab.sh_entsize as usize;
+        // Overwrite sym[1] ("foo") st_name with an out-of-bounds offset.
+        elf[sym1_off..sym1_off + 4].copy_from_slice(&0xFFFF_0000u32.to_le_bytes());
+
+        let syms = parse_elf32_symbols(&elf, &sections).unwrap();
+        assert_eq!(syms.len(), 3);
+        assert_eq!(syms[0].name, "");
+        assert_eq!(syms[0].st_shndx, 0);
+        assert_eq!(syms[1].name, "");
+        assert_eq!(syms[1].st_name, 0xFFFF_0000);
+        assert_eq!(syms[1].st_value, 0x0);
+        assert_eq!(syms[2].name, "bar");
+        assert_eq!(syms[2].st_value, 0x10);
+
+        // 2. Truncated .strtab must fail with "symtab strtab out of bounds".
+        let mut trunc_str = build_test_rel_elf32(None);
+        let (hdr, _) = parse_elf32(&trunc_str).unwrap();
+        let mut sections = parse_elf32_sections(&trunc_str, &hdr).unwrap();
+        let strtab_idx = sections
+            .iter()
+            .find(|s| s.sh_type == SHT_SYMTAB)
+            .unwrap()
+            .sh_link as usize;
+        let str_shdr_off = hdr.e_shoff as usize + strtab_idx * hdr.e_shentsize as usize;
+        trunc_str[str_shdr_off + 20..str_shdr_off + 24]
+            .copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        sections = parse_elf32_sections(&trunc_str, &hdr).unwrap();
+        let err_str = parse_elf32_symbols(&trunc_str, &sections).unwrap_err();
         assert!(err_str.contains("symtab strtab out of bounds"), "{err_str}");
     }
 }
