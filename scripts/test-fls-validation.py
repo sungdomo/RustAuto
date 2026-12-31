@@ -11,7 +11,6 @@ Compiles and executes FLS-tagged validation tests across -O0, -O2, and -Oz:
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 import json
@@ -100,6 +99,29 @@ class FlsCaseResult:
     detail: str
 
 
+@dataclass(frozen=True)
+class _FlsCaseSpec:
+    case_id: str
+    fls_clause: str
+    target: str
+    opt: str
+    sysroot: Path
+    src: Path
+    ld_script: Path
+    start_obj: Path
+    work_name: str
+    elf_name: str
+    extra_args: tuple[str, ...] = ()
+    verify_dwarf: bool = False
+    expected_eflags: int | None = None
+    check_canary_symbols: bool = False
+    qemu_mode: str | None = None
+    halt_symbol: str | None = None
+    expected_value: int | None = None
+    reg_label: str = "d2"
+    catch_qemu_error: bool = False
+
+
 
 
 def _build_report(cases: list[FlsCaseResult], opt_levels: list[str]) -> dict:
@@ -129,6 +151,8 @@ def _check_differential_result(
     opt_level: str,
     got: int,
     expected: int,
+    *,
+    reg: str = "d2",
 ) -> FlsCaseResult:
     if got != expected:
         return FlsCaseResult(
@@ -137,7 +161,7 @@ def _check_differential_result(
             target=target,
             opt_level=opt_level,
             passed=False,
-            detail=f"d2=0x{got:08x} != expected=0x{expected:08x}",
+            detail=f"{reg}=0x{got:08x} != expected=0x{expected:08x}",
         )
     return FlsCaseResult(
         case_id=case_id,
@@ -145,7 +169,7 @@ def _check_differential_result(
         target=target,
         opt_level=opt_level,
         passed=True,
-        detail=f"d2=0x{got:08x} == expected=0x{expected:08x}",
+        detail=f"{reg}=0x{got:08x} == expected=0x{expected:08x}",
     )
 
 
@@ -340,158 +364,179 @@ def run_suite(
             )
         )
 
-        # 2. TriCore TC1.6.2 differential QEMU across opt levels
-        def run_tc162_opt(opt: str) -> FlsCaseResult:
-            work = tmp / f"tc162_O{opt}"
+        qemu_rh = find_qemu_rh850()
+
+        def run_case(spec: _FlsCaseSpec) -> FlsCaseResult:
+            work = tmp / spec.work_name
             work.mkdir()
-            elf = tmp / f"val_fls_tc162_O{opt}.elf"
+            elf = tmp / spec.elf_name
             comp = _compile_tricore_elf(
                 rustc=rustc,
-                sysroot=tc162_sys,
+                sysroot=spec.sysroot,
+                target=spec.target,
+                opt=spec.opt,
+                src=spec.src,
+                out_elf=elf,
+                ld_script=spec.ld_script,
+                start_obj=spec.start_obj,
+                work_dir=work,
+                extra_args=list(spec.extra_args) if spec.extra_args else None,
+            )
+            if comp.returncode != 0:
+                return FlsCaseResult(
+                    spec.case_id,
+                    spec.fls_clause,
+                    spec.target,
+                    spec.opt,
+                    False,
+                    f"compile failed: {comp.stderr.strip()[:200]}",
+                )
+
+            if spec.expected_eflags is not None:
+                eflags = read_elf32_flags(str(elf))
+                dw = _run_cmd([dwarfdump, "--verify", str(elf)])
+                eflags_ok = eflags == spec.expected_eflags and dw.returncode == 0
+                if spec.qemu_mode is None:
+                    detail = (
+                        f"e_flags=0x{eflags:x}, DWARF verified"
+                        if eflags_ok
+                        else f"e_flags=0x{eflags:x} (exp 0x{spec.expected_eflags:x}), dw_rc={dw.returncode}"
+                    )
+                    return FlsCaseResult(
+                        spec.case_id,
+                        spec.fls_clause,
+                        spec.target,
+                        spec.opt,
+                        eflags_ok,
+                        detail,
+                    )
+                if not eflags_ok:
+                    return FlsCaseResult(
+                        spec.case_id,
+                        spec.fls_clause,
+                        spec.target,
+                        spec.opt,
+                        False,
+                        f"e_flags=0x{eflags:x} dw_rc={dw.returncode}",
+                    )
+            elif spec.verify_dwarf:
+                dw = _run_cmd([dwarfdump, "--verify", str(elf)])
+                if dw.returncode != 0:
+                    return FlsCaseResult(
+                        spec.case_id,
+                        spec.fls_clause,
+                        spec.target,
+                        spec.opt,
+                        False,
+                        f"DWARF verify failed: {(dw.stdout + dw.stderr).strip()[:200]}",
+                    )
+
+            if spec.check_canary_symbols:
+                nm_out = _run_cmd([llvm_nm, str(elf)]).stdout
+                has_guard = "__stack_chk_guard" in nm_out
+                has_fail = "__stack_chk_fail" in nm_out
+                if not (has_guard and has_fail):
+                    return FlsCaseResult(
+                        spec.case_id,
+                        spec.fls_clause,
+                        spec.target,
+                        spec.opt,
+                        False,
+                        f"missing canary symbols (guard={has_guard}, fail={has_fail})",
+                    )
+
+            assert spec.halt_symbol is not None and spec.expected_value is not None
+            halt_pc = find_symbol(str(elf), spec.halt_symbol)
+            try:
+                if spec.qemu_mode == "rh850":
+                    got = run_qemu_rh850(str(elf), halt_pc, timeout_s=15.0, qemu_bin=qemu_rh)
+                else:
+                    got = run_qemu_tricore(str(elf), halt_pc, timeout_s=15.0)
+            except RuntimeError as exc:
+                if spec.catch_qemu_error:
+                    return FlsCaseResult(
+                        spec.case_id,
+                        spec.fls_clause,
+                        spec.target,
+                        spec.opt,
+                        False,
+                        str(exc),
+                    )
+                raise
+            return _check_differential_result(
+                spec.case_id,
+                spec.fls_clause,
+                spec.target,
+                spec.opt,
+                got,
+                spec.expected_value,
+                reg=spec.reg_label,
+            )
+
+        # 2. TriCore TC1.6.2 differential QEMU across opt levels
+        specs: list[_FlsCaseSpec] = [
+            _FlsCaseSpec(
+                case_id=f"FLS-TC162-O{opt}",
+                fls_clause="FLS-04.02..FLS-15.16",
                 target=TC162_TARGET,
                 opt=opt,
+                sysroot=tc162_sys,
                 src=suite_rs,
-                out_elf=elf,
                 ld_script=tc3_ld,
                 start_obj=tc3_start,
-                work_dir=work,
+                work_name=f"tc162_O{opt}",
+                elf_name=f"val_fls_tc162_O{opt}.elf",
+                verify_dwarf=True,
+                qemu_mode="tricore",
+                halt_symbol="_halt",
+                expected_value=host_expected,
             )
-            if comp.returncode != 0:
-                return FlsCaseResult(
-                    f"FLS-TC162-O{opt}",
-                    "FLS-04.02..FLS-15.16",
-                    TC162_TARGET,
-                    opt,
-                    False,
-                    f"compile failed: {comp.stderr.strip()[:200]}",
-                )
-            dw = _run_cmd([dwarfdump, "--verify", str(elf)])
-            if dw.returncode != 0:
-                return FlsCaseResult(
-                    f"FLS-TC162-O{opt}",
-                    "FLS-04.02..FLS-15.16",
-                    TC162_TARGET,
-                    opt,
-                    False,
-                    f"DWARF verify failed: {(dw.stdout + dw.stderr).strip()[:200]}",
-                )
-            halt_pc = find_symbol(str(elf), "_halt")
-            got = run_qemu_tricore(str(elf), halt_pc, timeout_s=15.0)
-            return _check_differential_result(
-                f"FLS-TC162-O{opt}",
-                "FLS-04.02..FLS-15.16",
-                TC162_TARGET,
-                opt,
-                got,
-                host_expected,
-            )
+            for opt in opt_levels
+        ]
 
         # 3. TriCore TC1.8 ELF32 + e_flags + DWARF verification
-        def run_tc18_opt(opt: str) -> FlsCaseResult:
-            work = tmp / f"tc18_O{opt}"
-            work.mkdir()
-            elf = tmp / f"val_fls_tc18_O{opt}.elf"
-            comp = _compile_tricore_elf(
-                rustc=rustc,
-                sysroot=tc18_sys,
+        specs.extend(
+            _FlsCaseSpec(
+                case_id=f"FLS-TC18-O{opt}",
+                fls_clause="FLS-04.02..FLS-15.16",
                 target=TC18_TARGET,
                 opt=opt,
+                sysroot=tc18_sys,
                 src=suite_rs,
-                out_elf=elf,
                 ld_script=tc4_ld,
                 start_obj=tc4_start,
-                work_dir=work,
+                work_name=f"tc18_O{opt}",
+                elf_name=f"val_fls_tc18_O{opt}.elf",
+                expected_eflags=TC18_EFLAGS,
             )
-            if comp.returncode != 0:
-                return FlsCaseResult(
-                    f"FLS-TC18-O{opt}",
-                    "FLS-04.02..FLS-15.16",
-                    TC18_TARGET,
-                    opt,
-                    False,
-                    f"compile failed: {comp.stderr.strip()[:200]}",
-                )
-            eflags = read_elf32_flags(str(elf))
-            dw = _run_cmd([dwarfdump, "--verify", str(elf)])
-            ok = eflags == TC18_EFLAGS and dw.returncode == 0
-            detail = (
-                f"e_flags=0x{eflags:x}, DWARF verified"
-                if ok
-                else f"e_flags=0x{eflags:x} (exp 0x{TC18_EFLAGS:x}), dw_rc={dw.returncode}"
-            )
-            return FlsCaseResult(
-                f"FLS-TC18-O{opt}",
-                "FLS-04.02..FLS-15.16",
-                TC18_TARGET,
-                opt,
-                ok,
-                detail,
-            )
-
-        tasks: list[Callable[[], FlsCaseResult]] = [
-            (lambda o=opt: run_tc162_opt(o)) for opt in opt_levels
-        ]
-        tasks.extend((lambda o=opt: run_tc18_opt(o)) for opt in opt_levels)
+            for opt in opt_levels
+        )
 
         # 3b. Optional RH850 G4MH live QEMU verification across opt levels
-        qemu_rh = find_qemu_rh850()
         rh_start = ROOT_DIR / "build" / "bsp" / "rh850_start.o"
         rh_ld = ROOT_DIR / "bsp" / "rh850-u2x" / "memory.x"
         if qemu_rh is not None and rh_start.is_file() and rh_ld.is_file():
             rh_sys = cli_util.find_sysroot(ROOT_DIR, RH850_TARGET, prefix)
-
-            def run_rh850_opt(opt: str) -> FlsCaseResult:
-                work = tmp / f"rh850_O{opt}"
-                work.mkdir()
-                elf = tmp / f"val_fls_rh850_O{opt}.elf"
-                comp = _compile_tricore_elf(
-                    rustc=rustc,
-                    sysroot=rh_sys,
+            specs.extend(
+                _FlsCaseSpec(
+                    case_id=f"FLS-RH850-O{opt}",
+                    fls_clause="FLS-04.02..FLS-15.16",
                     target=RH850_TARGET,
                     opt=opt,
+                    sysroot=rh_sys,
                     src=suite_rs,
-                    out_elf=elf,
                     ld_script=rh_ld,
                     start_obj=rh_start,
-                    work_dir=work,
+                    work_name=f"rh850_O{opt}",
+                    elf_name=f"val_fls_rh850_O{opt}.elf",
+                    expected_eflags=RH850_EFLAGS,
+                    qemu_mode="rh850",
+                    halt_symbol="_halt",
+                    expected_value=host_expected,
+                    reg_label="r10",
                 )
-                if comp.returncode != 0:
-                    return FlsCaseResult(
-                        f"FLS-RH850-O{opt}",
-                        "FLS-04.02..FLS-15.16",
-                        RH850_TARGET,
-                        opt,
-                        False,
-                        f"compile failed: {comp.stderr.strip()[:200]}",
-                    )
-                eflags = read_elf32_flags(str(elf))
-                dw = _run_cmd([dwarfdump, "--verify", str(elf)])
-                if eflags != RH850_EFLAGS or dw.returncode != 0:
-                    return FlsCaseResult(
-                        f"FLS-RH850-O{opt}",
-                        "FLS-04.02..FLS-15.16",
-                        RH850_TARGET,
-                        opt,
-                        False,
-                        f"e_flags=0x{eflags:x} dw_rc={dw.returncode}",
-                    )
-                halt_pc = find_symbol(str(elf), "_halt")
-                got = run_qemu_rh850(str(elf), halt_pc, timeout_s=15.0, qemu_bin=qemu_rh)
-                res = _check_differential_result(
-                    f"FLS-RH850-O{opt}",
-                    "FLS-04.02..FLS-15.16",
-                    RH850_TARGET,
-                    opt,
-                    got,
-                    host_expected,
-                )
-                if res.passed:
-                    res.detail = f"r10=0x{got:08x} == expected=0x{host_expected:08x}"
-                else:
-                    res.detail = f"r10=0x{got:08x} != expected=0x{host_expected:08x}"
-                return res
-
-            tasks.extend((lambda o=opt: run_rh850_opt(o)) for opt in opt_levels)
+                for opt in opt_levels
+            )
 
         # 4. Active panic=abort trap verification (overflow & bounds)
         panic_specs = (
@@ -499,113 +544,54 @@ def run_suite(
             ("FLS-PANIC-OVERFLOW-O2", "overflow", "2", 0xDEAD_AB01),
             ("FLS-PANIC-BOUNDS-O2", "bounds", "2", 0xDEAD_AB02),
         )
-
-        def run_panic_case(cid: str, mode: str, opt: str, sentinel: int) -> FlsCaseResult:
-            work = tmp / f"panic_{mode}_O{opt}"
-            work.mkdir()
-            elf = tmp / f"val_panic_{mode}_O{opt}.elf"
-            comp = _compile_tricore_elf(
-                rustc=rustc,
-                sysroot=tc162_sys,
+        specs.extend(
+            _FlsCaseSpec(
+                case_id=cid,
+                fls_clause="FLS-15.14",
                 target=TC162_TARGET,
                 opt=opt,
+                sysroot=tc162_sys,
                 src=panic_rs,
-                out_elf=elf,
                 ld_script=tc3_ld,
                 start_obj=tc3_start,
-                work_dir=work,
-                extra_args=[
-                    "-C",
-                    "overflow-checks=yes",
-                    "--cfg",
-                    f'panic_case="{mode}"',
-                ],
+                work_name=f"panic_{mode}_O{opt}",
+                elf_name=f"val_panic_{mode}_O{opt}.elf",
+                extra_args=("-C", "overflow-checks=yes", "--cfg", f'panic_case="{mode}"'),
+                qemu_mode="tricore",
+                halt_symbol="_panic_halt",
+                expected_value=sentinel,
             )
-            if comp.returncode != 0:
-                return FlsCaseResult(
-                    cid,
-                    "FLS-15.14",
-                    TC162_TARGET,
-                    opt,
-                    False,
-                    f"compile failed: {comp.stderr.strip()[:200]}",
-                )
-            trap_pc = find_symbol(str(elf), "_panic_halt")
-            got = run_qemu_tricore(str(elf), trap_pc, timeout_s=15.0)
-            return _check_differential_result(cid, "FLS-15.14", TC162_TARGET, opt, got, sentinel)
-
-        tasks.extend(
-            (lambda c=cid, m=mode, o=opt, s=sentinel: run_panic_case(c, m, o, s))
             for cid, mode, opt, sentinel in panic_specs
         )
 
         # 5. Stack-protector (__stack_chk_guard / __stack_chk_fail) trip
-        def run_canary_case() -> FlsCaseResult:
-            canary_work = tmp / "canary_O2"
-            canary_work.mkdir()
-            canary_elf = tmp / "val_canary_O2.elf"
-            canary_comp = _compile_tricore_elf(
-                rustc=rustc,
-                sysroot=tc162_sys,
+        specs.append(
+            _FlsCaseSpec(
+                case_id="FLS-CANARY-STRONG-O2",
+                fls_clause="FLS-21.03",
                 target=TC162_TARGET,
                 opt="2",
+                sysroot=tc162_sys,
                 src=canary_rs,
-                out_elf=canary_elf,
                 ld_script=tc3_ld,
                 start_obj=tc3_start,
-                work_dir=canary_work,
-                extra_args=["-Z", "stack-protector=strong"],
+                work_name="canary_O2",
+                elf_name="val_canary_O2.elf",
+                extra_args=("-Z", "stack-protector=strong"),
+                check_canary_symbols=True,
+                qemu_mode="tricore",
+                halt_symbol="_canary_tripped",
+                expected_value=0xCAFE_5599,
+                catch_qemu_error=True,
             )
-            if canary_comp.returncode != 0:
-                return FlsCaseResult(
-                    "FLS-CANARY-STRONG-O2",
-                    "FLS-21.03",
-                    TC162_TARGET,
-                    "2",
-                    False,
-                    f"compile failed: {canary_comp.stderr.strip()[:200]}",
-                )
-            nm_out = _run_cmd([llvm_nm, str(canary_elf)]).stdout
-            has_guard = "__stack_chk_guard" in nm_out
-            has_fail = "__stack_chk_fail" in nm_out
-            if not (has_guard and has_fail):
-                return FlsCaseResult(
-                    "FLS-CANARY-STRONG-O2",
-                    "FLS-21.03",
-                    TC162_TARGET,
-                    "2",
-                    False,
-                    f"missing canary symbols (guard={has_guard}, fail={has_fail})",
-                )
-            trip_pc = find_symbol(str(canary_elf), "_canary_tripped")
-            try:
-                got = run_qemu_tricore(str(canary_elf), trip_pc, timeout_s=15.0)
-                return _check_differential_result(
-                    "FLS-CANARY-STRONG-O2",
-                    "FLS-21.03",
-                    TC162_TARGET,
-                    "2",
-                    got,
-                    0xCAFE_5599,
-                )
-            except RuntimeError as exc:
-                return FlsCaseResult(
-                    "FLS-CANARY-STRONG-O2",
-                    "FLS-21.03",
-                    TC162_TARGET,
-                    "2",
-                    False,
-                    str(exc),
-                )
+        )
 
-        tasks.append(run_canary_case)
-
-        if worker_jobs == 1 or len(tasks) <= 1:
-            for task in tasks:
-                cases.append(task())
+        if worker_jobs == 1 or len(specs) <= 1:
+            for spec in specs:
+                cases.append(run_case(spec))
         else:
-            with ThreadPoolExecutor(max_workers=min(worker_jobs, len(tasks))) as pool:
-                futs = [pool.submit(task) for task in tasks]
+            with ThreadPoolExecutor(max_workers=min(worker_jobs, len(specs))) as pool:
+                futs = [pool.submit(run_case, spec) for spec in specs]
                 for fut in futs:
                     cases.append(fut.result())
 
