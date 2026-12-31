@@ -601,6 +601,7 @@ def prepare_variant(
         "crt_start.c",
         "stack_protector.c",
         "string.c",
+        "twoway.c",
         "decimal_float.c",
         "stdlib.c",
         "stdio.c",

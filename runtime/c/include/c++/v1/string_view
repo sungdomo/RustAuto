@@ -4,101 +4,9 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <rustauto_twoway.h>
 
 namespace std {
-
-namespace __sv_detail {
-
-inline size_t __twoway_max_suffix(const unsigned char *n, size_t l, bool rev,
-                                  size_t &out_p) noexcept {
-  size_t ms = static_cast<size_t>(-1);
-  size_t j = 0u;
-  size_t k = 1u;
-  size_t p = 1u;
-  while (j + k < l) {
-    unsigned char a = n[j + k];
-    unsigned char b = n[ms + k];
-    int cmp = rev ? (static_cast<int>(b) - static_cast<int>(a))
-                  : (static_cast<int>(a) - static_cast<int>(b));
-    if (cmp < 0) {
-      j += k;
-      k = 1u;
-      p = j - ms;
-    } else if (cmp == 0) {
-      if (k != p) {
-        ++k;
-      } else {
-        j += p;
-        k = 1u;
-      }
-    } else {
-      ms = j;
-      j = ms + 1u;
-      k = 1u;
-      p = 1u;
-    }
-  }
-  out_p = p;
-  return ms + 1u;
-}
-
-inline size_t __twoway_find_bytes(const unsigned char *haystack, size_t hlen,
-                                  const unsigned char *needle,
-                                  size_t nlen) noexcept {
-  size_t p1 = 0u;
-  size_t p2 = 0u;
-  size_t ip1 = __twoway_max_suffix(needle, nlen, false, p1);
-  size_t ip2 = __twoway_max_suffix(needle, nlen, true, p2);
-  size_t ip = ip1;
-  size_t p = p1;
-  if (ip2 > ip1) {
-    ip = ip2;
-    p = p2;
-  }
-
-  bool periodic = (ip == 0u || std::memcmp(needle, needle + p, ip) == 0);
-  if (!periodic) {
-    size_t right = nlen - ip;
-    p = (ip > right ? ip : right) + 1u;
-  }
-
-  size_t max_pos = hlen - nlen;
-  size_t pos = 0u;
-  size_t mem = 0u;
-  while (pos <= max_pos) {
-    if (mem == 0u && haystack[pos] != needle[0]) {
-      size_t rem = max_pos - pos;
-      if (rem == 0u)
-        return static_cast<size_t>(-1);
-      const void *next = std::memchr(haystack + pos + 1u, needle[0], rem);
-      if (!next)
-        return static_cast<size_t>(-1);
-      pos = static_cast<size_t>(
-          static_cast<const unsigned char *>(next) - haystack);
-    }
-
-    size_t k = ip > mem ? ip : mem;
-    while (k < nlen && needle[k] == haystack[pos + k])
-      ++k;
-    if (k < nlen) {
-      pos += k - ip + 1u;
-      mem = 0u;
-      continue;
-    }
-
-    k = ip;
-    while (k > mem && needle[k - 1u] == haystack[pos + k - 1u])
-      --k;
-    if (k <= mem)
-      return pos;
-
-    pos += p;
-    mem = periodic ? (nlen - p) : 0u;
-  }
-  return static_cast<size_t>(-1);
-}
-
-} // namespace __sv_detail
 
 template <typename CharT>
 class basic_string_view {
@@ -180,7 +88,7 @@ public:
       if (!__builtin_is_constant_evaluated()) {
         if (needle.len_ == 1u)
           return find(needle.ptr_[0], pos);
-        size_t off = __sv_detail::__twoway_find_bytes(
+        size_t off = ::__rustauto_twoway_find_bytes(
             reinterpret_cast<const unsigned char *>(ptr_ + pos), len_ - pos,
             reinterpret_cast<const unsigned char *>(needle.ptr_), needle.len_);
         return off == npos ? npos : pos + off;

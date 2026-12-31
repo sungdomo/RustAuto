@@ -363,6 +363,32 @@ int main(void) {
     const char *unk2 = strerror(9999);
     if (!unk1 || !unk2 || strcmp(unk1, unk2) != 0 || unk1[0] == '\0')
       return fail(58);
+
+    /* strstr: empty, single-byte, periodic, non-periodic, long lazy-scan */
+    const char *s_base = "abacabacabacabd";
+    if (strstr(s_base, "") != s_base ||
+        strstr(s_base, "d") != &s_base[14] ||
+        strstr(s_base, "z") != NULL ||
+        strstr(s_base, "abacabd") != &s_base[8] ||
+        strstr(s_base, "abacabe") != NULL)
+      return fail(61);
+
+    const char *s_per = "abababababababc";
+    if (strstr(s_per, "abababc") != &s_per[8] ||
+        strstr(s_per, "abababd") != NULL)
+      return fail(62);
+
+    char long_hay[600];
+    memset(long_hay, 'a', 598u);
+    long_hay[598] = 'b';
+    long_hay[599] = '\0';
+    char rep_needle[18];
+    memset(rep_needle, 'a', 16u);
+    rep_needle[16] = 'b';
+    rep_needle[17] = '\0';
+    if (strstr(long_hay, rep_needle) != &long_hay[582] ||
+        strstr(long_hay, "aaaaaaaaaaaaaaaaac") != NULL)
+      return fail(63);
   }
 
   /* <math.h> fpclassify */
