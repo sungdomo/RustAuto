@@ -11,7 +11,9 @@ pub mod ihex;
 pub mod manifest;
 pub mod srec;
 
-use rustauto_elf::{EM_TRICORE, EM_V800, ET_EXEC, PT_LOAD, find_symbol_value_elf32, parse_elf32};
+use std::collections::{HashMap, HashSet};
+
+use rustauto_elf::{EM_TRICORE, EM_V800, ET_EXEC, PT_LOAD, find_symbol_values_elf32, parse_elf32};
 
 pub use bin::{BinOptions, DEFAULT_MAX_BIN_BYTES, encode_bin};
 pub use crc::{Crc16Profile, Crc32Profile, CrcEndianness, CrcProfile};
@@ -607,6 +609,16 @@ impl FlashImage {
             ));
         }
 
+        let idx = self.regions.partition_point(|r| r.start <= addr);
+        if idx > 0 {
+            let region = &mut self.regions[idx - 1];
+            if w_end <= region.end() {
+                let offset = (w_start - u64::from(region.start)) as usize;
+                region.data[offset..offset + bytes.len()].copy_from_slice(bytes);
+                return Ok(());
+            }
+        }
+
         let mut next = Vec::with_capacity(self.regions.len() + 2);
         for region in self.regions.drain(..) {
             let r_start = u64::from(region.start);
@@ -680,11 +692,26 @@ impl FlashImage {
             return Ok(Vec::new());
         }
 
+        let mut unique_symbols: Vec<&str> = Vec::new();
+        let mut seen_symbols: HashSet<&str> = HashSet::new();
+        for block in blocks {
+            if let CrcTarget::Symbol(sym) = &block.target
+                && seen_symbols.insert(sym.as_str())
+            {
+                unique_symbols.push(sym.as_str());
+            }
+        }
+        let resolved_symbols = resolve_symbols_across_elfs(elf_sources, &unique_symbols)?;
+
         let mut resolved_targets: Vec<(u32, AddressRange)> = Vec::with_capacity(blocks.len());
         for block in blocks {
             let target_addr = match &block.target {
                 CrcTarget::Address(addr) => *addr,
-                CrcTarget::Symbol(sym) => resolve_symbol_across_elfs(elf_sources, sym)?,
+                CrcTarget::Symbol(sym) => {
+                    resolved_symbols.get(sym.as_str()).copied().ok_or_else(|| {
+                        format!("CRC target symbol '{sym}' not found in ELF32 symbol table")
+                    })?
+                }
             };
 
             let width = block.profile.width_bytes() as u64;
@@ -835,35 +862,55 @@ impl FlashImage {
     }
 }
 
-fn resolve_symbol_across_elfs(elf_sources: &[ElfSource<'_>], sym: &str) -> Result<u32, String> {
+fn resolve_symbols_across_elfs<'a>(
+    elf_sources: &[ElfSource<'_>],
+    sym_names: &[&'a str],
+) -> Result<HashMap<&'a str, u32>, String> {
+    if sym_names.is_empty() {
+        return Ok(HashMap::new());
+    }
     if elf_sources.is_empty() {
         return Err(format!(
-            "CRC target symbol '{sym}' cannot be resolved because no ELF32 input was loaded"
+            "CRC target symbol '{}' cannot be resolved because no ELF32 input was loaded",
+            sym_names[0]
         ));
     }
-    let mut matches: Vec<(&str, u32)> = Vec::new();
+
+    let mut matches_per_sym: Vec<Vec<(&str, u32)>> = vec![Vec::new(); sym_names.len()];
     for elf in elf_sources {
-        if let Some(addr) = find_symbol_value_elf32(elf.bytes, sym)? {
-            matches.push((elf.source, addr));
+        let values = find_symbol_values_elf32(elf.bytes, sym_names)?;
+        for (matches, value) in matches_per_sym.iter_mut().zip(values) {
+            if let Some(addr) = value {
+                matches.push((elf.source, addr));
+            }
         }
     }
-    match matches.as_slice() {
-        [] => Err(format!(
-            "CRC target symbol '{sym}' not found in ELF32 symbol table"
-        )),
-        [(_, addr)] => Ok(*addr),
-        _ => {
-            matches.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
-            let details: Vec<String> = matches
-                .iter()
-                .map(|(src, addr)| format!("'{src}' (0x{addr:08x})"))
-                .collect();
-            Err(format!(
-                "CRC target symbol '{sym}' is ambiguous across multiple ELF32 inputs: {}",
-                details.join(", ")
-            ))
+
+    let mut resolved = HashMap::with_capacity(sym_names.len());
+    for (&sym, matches) in sym_names.iter().zip(matches_per_sym.iter_mut()) {
+        match matches.as_slice() {
+            [] => {
+                return Err(format!(
+                    "CRC target symbol '{sym}' not found in ELF32 symbol table"
+                ));
+            }
+            [(_, addr)] => {
+                resolved.insert(sym, *addr);
+            }
+            _ => {
+                matches.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+                let details: Vec<String> = matches
+                    .iter()
+                    .map(|(src, addr)| format!("'{src}' (0x{addr:08x})"))
+                    .collect();
+                return Err(format!(
+                    "CRC target symbol '{sym}' is ambiguous across multiple ELF32 inputs: {}",
+                    details.join(", ")
+                ));
+            }
         }
     }
+    Ok(resolved)
 }
 
 /// Sort regions by start address, merge adjacent regions, and reject conflicting overlaps.
@@ -1594,6 +1641,344 @@ mod tests {
         );
         assert_eq!(
             img.read_range(AddressRange::parse("0x80010020..0x80010022").unwrap(), 0)
+                .unwrap(),
+            0x29B1u16.to_be_bytes()
+        );
+    }
+
+    #[test]
+    fn write_bytes_overwrites_in_region_in_place_without_reallocation() {
+        let mut img = FlashImage::from_regions(
+            EM_TRICORE,
+            0x8000_0000,
+            vec![
+                Region {
+                    start: 0x8000_0000,
+                    data: vec![0xAA; 64],
+                },
+                Region {
+                    start: 0xFFFF_FFF0,
+                    data: vec![0xBB; 16],
+                },
+            ],
+        )
+        .unwrap();
+
+        let ptr0 = img.regions()[0].data.as_ptr();
+        let cap0 = img.regions()[0].data.capacity();
+        let ptr1 = img.regions()[1].data.as_ptr();
+        let cap1 = img.regions()[1].data.capacity();
+
+        // Start, middle, and end of first region.
+        img.write_bytes(0x8000_0000, &[0x11, 0x22, 0x33, 0x44])
+            .unwrap();
+        img.write_bytes(0x8000_0010, &[0x55, 0x66, 0x77, 0x88])
+            .unwrap();
+        img.write_bytes(0x8000_003C, &[0x99, 0xAB, 0xCD, 0xEF])
+            .unwrap();
+        // End of 32-bit address space (0xFFFF_FFFC..0x1_0000_0000).
+        img.write_bytes(0xFFFF_FFFC, &[0xDE, 0xAD, 0xBE, 0xEF])
+            .unwrap();
+
+        assert_eq!(img.regions().len(), 2);
+        assert_eq!(img.regions()[0].data.as_ptr(), ptr0);
+        assert_eq!(img.regions()[0].data.capacity(), cap0);
+        assert_eq!(img.regions()[1].data.as_ptr(), ptr1);
+        assert_eq!(img.regions()[1].data.capacity(), cap1);
+        assert_eq!(&img.regions()[0].data[0..4], &[0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(&img.regions()[0].data[16..20], &[0x55, 0x66, 0x77, 0x88]);
+        assert_eq!(&img.regions()[0].data[60..64], &[0x99, 0xAB, 0xCD, 0xEF]);
+        assert_eq!(&img.regions()[1].data[12..16], &[0xDE, 0xAD, 0xBE, 0xEF]);
+    }
+
+    #[test]
+    fn write_bytes_falls_back_to_merge_for_gaps_and_boundary_spanning_writes() {
+        let mut img = FlashImage::from_regions(
+            EM_TRICORE,
+            0x8000_0000,
+            vec![
+                Region {
+                    start: 0x8000_0010,
+                    data: vec![0x11; 8],
+                },
+                Region {
+                    start: 0x8000_0020,
+                    data: vec![0x22; 8],
+                },
+            ],
+        )
+        .unwrap();
+
+        // Write completely inside an unmapped gap before the first region.
+        img.write_bytes(0x8000_0000, &[0x01, 0x02, 0x03, 0x04])
+            .unwrap();
+        assert_eq!(img.regions().len(), 3);
+        assert_eq!(img.regions()[0].start, 0x8000_0000);
+        assert_eq!(img.regions()[0].data, vec![0x01, 0x02, 0x03, 0x04]);
+
+        // Write spanning the boundary from region[1] across the gap into region[2].
+        img.write_bytes(0x8000_0016, &[0xAA; 12]).unwrap();
+        assert_eq!(img.regions().len(), 2);
+        assert_eq!(img.regions()[1].start, 0x8000_0010);
+        assert_eq!(img.regions()[1].data.len(), 0x18);
+        assert_eq!(&img.regions()[1].data[0..6], &[0x11; 6]);
+        assert_eq!(&img.regions()[1].data[6..18], &[0xAA; 12]);
+        assert_eq!(&img.regions()[1].data[18..24], &[0x22; 6]);
+
+        // 32-bit overflow error is preserved.
+        let overflow_err = img
+            .write_bytes(0xFFFF_FFFE, &[0x00, 0x01, 0x02])
+            .unwrap_err();
+        assert!(
+            overflow_err.contains("overflows 32-bit address space"),
+            "{overflow_err}"
+        );
+    }
+
+    #[test]
+    fn apply_crc_blocks_supports_chained_hierarchical_crc_blocks() {
+        let mut img = FlashImage::from_regions(
+            EM_TRICORE,
+            0x8000_0000,
+            vec![Region {
+                start: 0x8000_0000,
+                data: vec![0x00; 32],
+            }],
+        )
+        .unwrap();
+        img.write_bytes(0x8000_0000, b"123456789").unwrap();
+
+        let results = img
+            .apply_crc_blocks(
+                &[],
+                &[
+                    // Partition CRC covers 0x8000_0000..0x8000_0009, writes to 0x8000_0010..0x8000_0014.
+                    CrcBlockConfig {
+                        range: AddressRange::parse("0x80000000..0x80000009").unwrap(),
+                        target: CrcTarget::Address(0x8000_0010),
+                        profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                        endianness: CrcEndianness::Little,
+                        fill_byte: 0xFF,
+                    },
+                    // Master CRC covers 0x8000_0000..0x8000_0014 (including the partition CRC slot),
+                    // writes to 0x8000_0018..0x8000_001C.
+                    CrcBlockConfig {
+                        range: AddressRange::parse("0x80000000..0x80000014").unwrap(),
+                        target: CrcTarget::Address(0x8000_0018),
+                        profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                        endianness: CrcEndianness::Little,
+                        fill_byte: 0xFF,
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].checksum, 0xCBF4_3926);
+
+        let mut expected_master_input = vec![0x00; 20];
+        expected_master_input[0..9].copy_from_slice(b"123456789");
+        expected_master_input[16..20].copy_from_slice(&0xCBF4_3926u32.to_le_bytes());
+        let expected_master = Crc32Profile::Ieee.compute(&expected_master_input);
+        assert_eq!(results[1].checksum, expected_master);
+        assert_eq!(
+            img.read_range(AddressRange::parse("0x80000018..0x8000001C").unwrap(), 0)
+                .unwrap(),
+            expected_master.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn apply_crc_blocks_batch_resolves_multi_elf_symbols_and_validates_before_mutating() {
+        let build_elf = |addr: u32, payload: &[u8], syms: &[(&str, u32)]| -> Vec<u8> {
+            let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+            b.entry(addr)
+                .add_phdr(ProgramHeaderSpec::load_bytes(addr, payload));
+            let idx = b.add_text_section(".text", addr, SHF_ALLOC | SHF_EXECINSTR, payload);
+            for &(name, val) in syms {
+                b.add_symbol(SymbolSpec {
+                    name: name.to_string(),
+                    st_value: val,
+                    st_size: 4,
+                    st_info: (STB_GLOBAL << 4) | 1,
+                    st_other: 0,
+                    st_shndx: idx,
+                });
+            }
+            b.build()
+        };
+
+        let mut p1 = vec![0x00u8; 32];
+        p1[0..9].copy_from_slice(b"123456789");
+        let mut p2 = vec![0x00u8; 32];
+        p2[0..9].copy_from_slice(b"123456789");
+
+        let elf1 = build_elf(
+            0x8000_0000,
+            &p1,
+            &[("__crc_boot", 0x8000_0010), ("__ambig", 0x8000_0014)],
+        );
+        let elf2 = build_elf(
+            0x8001_0000,
+            &p2,
+            &[("__crc_app", 0x8001_0010), ("__ambig", 0x8001_0014)],
+        );
+
+        let base_img = FlashImage::merge_named(vec![
+            NamedImage {
+                source: "boot.elf".to_string(),
+                image: FlashImage::from_elf32(&elf1).unwrap(),
+            },
+            NamedImage {
+                source: "app.elf".to_string(),
+                image: FlashImage::from_elf32(&elf2).unwrap(),
+            },
+        ])
+        .unwrap();
+
+        let elf_sources = [
+            ElfSource {
+                source: "boot.elf",
+                bytes: &elf1,
+            },
+            ElfSource {
+                source: "app.elf",
+                bytes: &elf2,
+            },
+        ];
+
+        // 1. Missing ELF input error.
+        let mut img = base_img.clone();
+        let no_elf_err = img
+            .apply_crc_blocks(
+                &[],
+                &[CrcBlockConfig {
+                    range: AddressRange::parse("0x80000000..0x80000009").unwrap(),
+                    target: CrcTarget::Symbol("__crc_boot".to_string()),
+                    profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                    endianness: CrcEndianness::Little,
+                    fill_byte: 0xFF,
+                }],
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            no_elf_err,
+            "CRC target symbol '__crc_boot' cannot be resolved because no ELF32 input was loaded"
+        );
+        assert_eq!(img, base_img);
+
+        // 2. Missing symbol error (no mutation of earlier valid block).
+        let missing_err = img
+            .apply_crc_blocks(
+                &elf_sources,
+                &[
+                    CrcBlockConfig {
+                        range: AddressRange::parse("0x80000000..0x80000009").unwrap(),
+                        target: CrcTarget::Symbol("__crc_boot".to_string()),
+                        profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                        endianness: CrcEndianness::Little,
+                        fill_byte: 0xFF,
+                    },
+                    CrcBlockConfig {
+                        range: AddressRange::parse("0x80010000..0x80010009").unwrap(),
+                        target: CrcTarget::Symbol("__does_not_exist".to_string()),
+                        profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                        endianness: CrcEndianness::Little,
+                        fill_byte: 0xFF,
+                    },
+                ],
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            missing_err,
+            "CRC target symbol '__does_not_exist' not found in ELF32 symbol table"
+        );
+        assert_eq!(img, base_img);
+
+        // 3. Sorted multi-ELF ambiguity error (no mutation).
+        let ambig_err = img
+            .apply_crc_blocks(
+                &elf_sources,
+                &[CrcBlockConfig {
+                    range: AddressRange::parse("0x80000000..0x80000009").unwrap(),
+                    target: CrcTarget::Symbol("__ambig".to_string()),
+                    profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                    endianness: CrcEndianness::Little,
+                    fill_byte: 0xFF,
+                }],
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            ambig_err,
+            "CRC target symbol '__ambig' is ambiguous across multiple ELF32 inputs: 'app.elf' (0x80010014), 'boot.elf' (0x80000014)"
+        );
+        assert_eq!(img, base_img);
+
+        // 4. Duplicate symbol name across two blocks triggers cross-target overlap without mutating.
+        let dup_err = img
+            .apply_crc_blocks(
+                &elf_sources,
+                &[
+                    CrcBlockConfig {
+                        range: AddressRange::parse("0x80000000..0x80000009").unwrap(),
+                        target: CrcTarget::Symbol("__crc_boot".to_string()),
+                        profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                        endianness: CrcEndianness::Little,
+                        fill_byte: 0xFF,
+                    },
+                    CrcBlockConfig {
+                        range: AddressRange::parse("0x80010000..0x80010009").unwrap(),
+                        target: CrcTarget::Symbol("__crc_boot".to_string()),
+                        profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                        endianness: CrcEndianness::Little,
+                        fill_byte: 0xFF,
+                    },
+                ],
+                None,
+            )
+            .unwrap_err();
+        assert!(dup_err.contains("overlaps another CRC target"), "{dup_err}");
+        assert_eq!(img, base_img);
+
+        // 5. Valid multi-ELF batch symbol resolution writes both CRCs in place.
+        let results = img
+            .apply_crc_blocks(
+                &elf_sources,
+                &[
+                    CrcBlockConfig {
+                        range: AddressRange::parse("0x80000000..0x80000009").unwrap(),
+                        target: CrcTarget::Symbol("__crc_boot".to_string()),
+                        profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                        endianness: CrcEndianness::Little,
+                        fill_byte: 0xFF,
+                    },
+                    CrcBlockConfig {
+                        range: AddressRange::parse("0x80010000..0x80010009").unwrap(),
+                        target: CrcTarget::Symbol("__crc_app".to_string()),
+                        profile: CrcProfile::Crc16(Crc16Profile::Ccitt),
+                        endianness: CrcEndianness::Big,
+                        fill_byte: 0xFF,
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].target_addr, 0x8000_0010);
+        assert_eq!(results[0].checksum, 0xCBF4_3926);
+        assert_eq!(results[1].target_addr, 0x8001_0010);
+        assert_eq!(results[1].checksum, 0x29B1);
+        assert_eq!(
+            img.read_range(AddressRange::parse("0x80000010..0x80000014").unwrap(), 0)
+                .unwrap(),
+            0xCBF4_3926u32.to_le_bytes()
+        );
+        assert_eq!(
+            img.read_range(AddressRange::parse("0x80010010..0x80010012").unwrap(), 0)
                 .unwrap(),
             0x29B1u16.to_be_bytes()
         );
