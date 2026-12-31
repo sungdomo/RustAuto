@@ -338,7 +338,8 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::SETCC, MVT::f64, Custom);
     setOperationAction(ISD::BR_CC, MVT::f64, Custom);
     setOperationAction(ISD::SELECT_CC, MVT::f64, Custom);
-    setOperationAction(ISD::BITCAST, MVT::f64, Expand);
+    setOperationAction(ISD::BITCAST, MVT::f64, Custom);
+    setOperationAction(ISD::BITCAST, MVT::i64, Custom);
 
     static constexpr unsigned FPExpandOps[] = {
         ISD::FCOPYSIGN,      ISD::FREM,           ISD::FSIN,
@@ -491,6 +492,10 @@ const char *RH850TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "RH850ISD::LDV_W_LANE";
   case RH850ISD::STV_W:
     return "RH850ISD::STV_W";
+  case RH850ISD::BUILD_F64:
+    return "RH850ISD::BUILD_F64";
+  case RH850ISD::SPLIT_F64:
+    return "RH850ISD::SPLIT_F64";
   }
   return nullptr;
 }
@@ -530,9 +535,42 @@ SDValue RH850TargetLowering::LowerOperation(SDValue Op,
     return LowerINSERT_VECTOR_ELT(Op, DAG);
   case ISD::EXTRACT_VECTOR_ELT:
     return LowerEXTRACT_VECTOR_ELT(Op, DAG);
+  case ISD::BITCAST:
+    return LowerBITCAST(Op, DAG);
   default:
     llvm_unreachable("Unhandled custom lowering operation in RH850");
   }
+}
+
+SDValue RH850TargetLowering::LowerBITCAST(SDValue Op, SelectionDAG &DAG) const {
+  if (!Subtarget.hasFPU() || Op.getValueType() != MVT::f64 ||
+      Op.getOperand(0).getValueType() != MVT::i64)
+    return SDValue();
+
+  SDLoc dl(Op);
+  SDValue Src = Op.getOperand(0);
+  SDValue Zero = DAG.getIntPtrConstant(0, dl);
+  SDValue One = DAG.getIntPtrConstant(1, dl);
+  SDValue Lo = DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, Src, Zero);
+  SDValue Hi = DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, Src, One);
+  return DAG.getNode(RH850ISD::BUILD_F64, dl, MVT::f64, Lo, Hi);
+}
+
+void RH850TargetLowering::ReplaceNodeResults(
+    SDNode *N, SmallVectorImpl<SDValue> &Results, SelectionDAG &DAG) const {
+  if (N->getOpcode() == ISD::BITCAST) {
+    if (!Subtarget.hasFPU() || N->getValueType(0) != MVT::i64 ||
+        N->getOperand(0).getValueType() != MVT::f64)
+      return;
+    SDLoc dl(N);
+    SDValue Split = DAG.getNode(RH850ISD::SPLIT_F64, dl,
+                                DAG.getVTList(MVT::i32, MVT::i32),
+                                N->getOperand(0));
+    Results.push_back(DAG.getNode(ISD::BUILD_PAIR, dl, MVT::i64,
+                                  Split.getValue(0), Split.getValue(1)));
+    return;
+  }
+  llvm_unreachable("Unhandled ReplaceNodeResults in RH850");
 }
 
 SDValue RH850TargetLowering::LowerBUILD_VECTOR(SDValue Op,
