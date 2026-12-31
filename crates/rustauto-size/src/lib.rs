@@ -669,10 +669,22 @@ pub fn render_json(
 }
 
 fn csv_escape(field: &str) -> String {
-    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
-        format!("\"{}\"", field.replace('"', "\"\""))
+    let is_formula_trigger = |c: char| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r');
+    let needs_formula_prefix = field.chars().next().is_some_and(is_formula_trigger)
+        || field
+            .trim_start()
+            .chars()
+            .next()
+            .is_some_and(is_formula_trigger);
+    let neutralized: std::borrow::Cow<'_, str> = if needs_formula_prefix {
+        std::borrow::Cow::Owned(format!("'{field}"))
     } else {
-        field.to_string()
+        std::borrow::Cow::Borrowed(field)
+    };
+    if neutralized.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
+    } else {
+        neutralized.into_owned()
     }
 }
 
@@ -794,5 +806,94 @@ mod tests {
         let (name_rh, r_rh) = load_profile_regions(None, Architecture::Rh850, None).unwrap();
         assert_eq!(name_rh, "rh850-u2x");
         assert!(r_rh.iter().any(|r| r.name == "CFLASH"));
+    }
+
+    #[test]
+    fn csv_escape_neutralizes_formula_prefixes_and_preserves_quoting() {
+        // Normal strings and RFC 4180 delimiters without formula triggers.
+        assert_eq!(csv_escape(""), "");
+        assert_eq!(csv_escape(".text"), ".text");
+        assert_eq!(csv_escape("PFLASH0"), "PFLASH0");
+        assert_eq!(csv_escape("  normal_indented"), "  normal_indented");
+        assert_eq!(csv_escape("a,b"), "\"a,b\"");
+        assert_eq!(csv_escape("a\"b"), "\"a\"\"b\"");
+
+        // Direct formula trigger characters.
+        assert_eq!(csv_escape("=1+1"), "'=1+1");
+        assert_eq!(csv_escape("+1+1"), "'+1+1");
+        assert_eq!(csv_escape("-1+1"), "'-1+1");
+        assert_eq!(csv_escape("@SUM"), "'@SUM");
+        assert_eq!(csv_escape("\t=1+1"), "'\t=1+1");
+        assert_eq!(csv_escape("\tfoo"), "'\tfoo");
+        assert_eq!(csv_escape("\r=1+1"), "\"'\r=1+1\"");
+        assert_eq!(csv_escape("\rfoo"), "\"'\rfoo\"");
+
+        // Whitespace-prefixed formula triggers.
+        assert_eq!(csv_escape("  =1+1"), "'  =1+1");
+        assert_eq!(csv_escape(" +cmd"), "' +cmd");
+        assert_eq!(csv_escape("\n=1+1"), "\"'\n=1+1\"");
+
+        // Formula triggers combined with RFC 4180 quoting characters.
+        assert_eq!(csv_escape("@SUM(1,1)"), "\"'@SUM(1,1)\"");
+        assert_eq!(csv_escape("=a,\"b\""), "\"'=a,\"\"b\"\"\"");
+    }
+
+    #[test]
+    fn render_csv_neutralizes_string_fields_and_preserves_numeric_columns() {
+        use rustauto_elf::{PlacementKind, RegionUsage, SectionPlacement, UnmappedSection};
+
+        let report = MemoryUsageReport {
+            arch: Architecture::TriCore,
+            entry: 0x8000_0000,
+            regions: vec![RegionUsage {
+                region: MemoryRegion {
+                    name: "+FLASH".to_string(),
+                    attributes: "  =rx".to_string(),
+                    origin: 0x8000_0000,
+                    length: 1024,
+                },
+                used_bytes: 16,
+                free_bytes: 1008,
+                overflow_bytes: 0,
+                used_percent: 1.5625,
+                sections: vec![SectionPlacement {
+                    name: "=1+1".to_string(),
+                    sh_type: 1,
+                    sh_flags: 2,
+                    vma: 0x8000_0000,
+                    lma: 0x8000_0000,
+                    size: 16,
+                    placement: PlacementKind::Vma,
+                }],
+            }],
+            unmapped_sections: vec![UnmappedSection {
+                name: "@UNMAPPED,\"x\"".to_string(),
+                vma: 0x9000_0000,
+                lma: 0x9000_0000,
+                size: 32,
+                placement: PlacementKind::Vma,
+            }],
+            total_flash_used: 16,
+            total_ram_used: 0,
+        };
+
+        let sections_csv = render_csv(&report, true);
+        assert_eq!(
+            sections_csv,
+            concat!(
+                "region,section,placement,vma,lma,size_bytes\n",
+                "'+FLASH,'=1+1,VMA,0x80000000,0x80000000,16\n",
+                "UNMAPPED,\"'@UNMAPPED,\"\"x\"\"\",VMA,0x90000000,0x90000000,32\n",
+            )
+        );
+
+        let regions_csv = render_csv(&report, false);
+        assert_eq!(
+            regions_csv,
+            concat!(
+                "region,attributes,origin,used_bytes,total_bytes,free_bytes,used_percent\n",
+                "'+FLASH,'  =rx,0x80000000,16,1024,1008,1.56\n",
+            )
+        );
     }
 }

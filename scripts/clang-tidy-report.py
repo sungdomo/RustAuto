@@ -1458,6 +1458,19 @@ def format_compliance_matrix_markdown(matrix: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+_CSV_FORMULA_TRIGGERS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_neutralize(value: object) -> object:
+    """Prefix spreadsheet formula trigger cells with a single quote (CWE-1236)."""
+    if not isinstance(value, str) or not value:
+        return value
+    stripped = value.lstrip()
+    if value[0] in _CSV_FORMULA_TRIGGERS or (stripped and stripped[0] in _CSV_FORMULA_TRIGGERS):
+        return "'" + value
+    return value
+
+
 def format_compliance_matrix_csv(matrix: dict[str, object]) -> str:
     """Render a compliance matrix dictionary as CSV."""
     buf = io.StringIO()
@@ -1484,17 +1497,17 @@ def format_compliance_matrix_csv(matrix: dict[str, object]) -> str:
                 continue
             writer.writerow(
                 [
-                    row["standard"],
-                    row["rule_id"],
-                    row["title"],
-                    row["category"],
-                    row["coverage"],
-                    row["status"],
+                    _csv_neutralize(row["standard"]),
+                    _csv_neutralize(row["rule_id"]),
+                    _csv_neutralize(row["title"]),
+                    _csv_neutralize(row["category"]),
+                    _csv_neutralize(row["coverage"]),
+                    _csv_neutralize(row["status"]),
                     row["diagnostic_count"],
                     row["suppression_count"],
-                    ";".join(str(c) for c in row.get("mapped_checks", [])),
-                    ";".join(str(c) for c in row.get("enabled_checks", [])),
-                    row["notes"],
+                    _csv_neutralize(";".join(str(c) for c in row.get("mapped_checks", []))),
+                    _csv_neutralize(";".join(str(c) for c in row.get("enabled_checks", []))),
+                    _csv_neutralize(row["notes"]),
                 ]
             )
     return buf.getvalue()
@@ -1769,6 +1782,77 @@ def run_self_test() -> int:
                 if dev_reg["summary"]["preset_suppressions"] != expected_count or dev_reg["summary"]["missing_rationale_count"] != 1:
                     print(f"ERROR: unexpected deviation register summary: {dev_reg['summary']}", file=sys.stderr)
                     return 1
+
+    # Verify CSV formula prefix neutralization (CWE-1236).
+    csv_cases = [
+        ("", ""),
+        ("MISRA-C-2012", "MISRA-C-2012"),
+        ("  normal", "  normal"),
+        ("=1+1", "'=1+1"),
+        ("+1+1", "'+1+1"),
+        ("-1+1", "'-1+1"),
+        ("@SUM(1,1)", "'@SUM(1,1)"),
+        ("\t=1+1", "'\t=1+1"),
+        ("\tfoo", "'\tfoo"),
+        ("\r=1+1", "'\r=1+1"),
+        ("\rfoo", "'\rfoo"),
+        ("  =1+1", "'  =1+1"),
+        (" +cmd", "' +cmd"),
+        ("\n=1+1", "'\n=1+1"),
+        ('=a,"b"', '\'=a,"b"'),
+        (42, 42),
+    ]
+    for raw_val, expected_val in csv_cases:
+        actual_val = _csv_neutralize(raw_val)
+        if actual_val != expected_val:
+            print(
+                f"ERROR: _csv_neutralize({raw_val!r}) returned {actual_val!r}, expected {expected_val!r}",
+                file=sys.stderr,
+            )
+            return 1
+
+    formula_matrix: dict[str, object] = {
+        "rules": [
+            {
+                "standard": "=STD",
+                "rule_id": "-R1",
+                "title": "=1+1",
+                "category": "@Required",
+                "coverage": "\tfull",
+                "status": "\rpass",
+                "diagnostic_count": 3,
+                "suppression_count": 1,
+                "mapped_checks": ["  =chk1"],
+                "enabled_checks": ['=a,"b"'],
+                "notes": "+1+1",
+            }
+        ]
+    }
+    formula_csv = format_compliance_matrix_csv(formula_matrix)
+    if "\"'=a,\"\"b\"\"\"" not in formula_csv:
+        print(f"ERROR: expected RFC 4180 quoted neutralized cell in CSV:\n{formula_csv}", file=sys.stderr)
+        return 1
+    parsed_formula_rows = list(csv.DictReader(io.StringIO(formula_csv)))
+    if len(parsed_formula_rows) != 1:
+        print(f"ERROR: expected 1 CSV row for formula matrix, got {len(parsed_formula_rows)}", file=sys.stderr)
+        return 1
+    frow = parsed_formula_rows[0]
+    expected_row = {
+        "standard": "'=STD",
+        "rule_id": "'-R1",
+        "title": "'=1+1",
+        "category": "'@Required",
+        "coverage": "'\tfull",
+        "status": "'\rpass",
+        "diagnostic_count": "3",
+        "suppression_count": "1",
+        "mapped_checks": "'  =chk1",
+        "enabled_checks": '\'=a,"b"',
+        "notes": "'+1+1",
+    }
+    if frow != expected_row:
+        print(f"ERROR: formula CSV row mismatch: got {frow!r}, expected {expected_row!r}", file=sys.stderr)
+        return 1
 
     # Verify serial fallback detection for fix/export flags.
     for flag in ("--fix", "-fix", "--fix-errors", "--fix-notes", "--export-fixes", "--export-fixes=/tmp/a.yaml"):

@@ -838,6 +838,82 @@ class TestClangTidyReportFailClosed(unittest.TestCase):
                 CTR._resolve_trusted_compiler(src_c, compiler=str(tmp / "nonexistent-clang")),
             )
 
+    def test_compliance_matrix_csv_neutralizes_formula_prefixes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_tidy = tmp / "mock-clang-tidy"
+            _write_mock_clang_tidy(mock_tidy)
+
+            src = tmp / "sample.c"
+            src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+
+            taxonomy = {
+                "schema_version": "1.0.0",
+                "taxonomies": [
+                    {
+                        "name": "MISRA-C-2012",
+                        "taxa": [
+                            {
+                                "id": "Rule 1.1",
+                                "name": "=1+1",
+                                "category": "Required",
+                                "coverage": "partial",
+                                "mapped_checks": ["cert-err33-c"],
+                                "notes": "+1+1",
+                            },
+                            {
+                                "id": "Rule 1.2",
+                                "name": "  =SUM(A1:A2)",
+                                "category": "-Advisory",
+                                "coverage": "partial",
+                                "mapped_checks": ["cert-err33-c"],
+                                "notes": '=a,"b"',
+                            },
+                        ],
+                    }
+                ],
+                "checks": {},
+                "family_fallbacks": {},
+            }
+            taxonomy_path = tmp / "taxonomy.json"
+            taxonomy_path.write_text(json.dumps(taxonomy), encoding="utf-8")
+
+            suppressions_path = tmp / "suppressions.json"
+            suppressions_path.write_text(
+                json.dumps({"schema_version": "1.0.0", "suppressions": []}),
+                encoding="utf-8",
+            )
+            csv_path = tmp / "matrix.csv"
+
+            res = self._run_cli(
+                [
+                    "--clang-tidy",
+                    str(mock_tidy),
+                    "-j",
+                    "1",
+                    "--taxonomy",
+                    str(taxonomy_path),
+                    "--suppressions",
+                    str(suppressions_path),
+                    "--compliance-matrix-csv",
+                    str(csv_path),
+                    str(src),
+                    "--compiler-arg=-std=c11",
+                ]
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            raw_csv = csv_path.read_text(encoding="utf-8")
+            self.assertIn("\"'=a,\"\"b\"\"\"", raw_csv)
+            rows = list(csv.DictReader(io.StringIO(raw_csv)))
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["title"], "'=1+1")
+            self.assertEqual(rows[0]["notes"], "'+1+1")
+            self.assertEqual(rows[0]["diagnostic_count"], "0")
+            self.assertEqual(rows[0]["suppression_count"], "0")
+            self.assertEqual(rows[1]["title"], "'  =SUM(A1:A2)")
+            self.assertEqual(rows[1]["category"], "'-Advisory")
+            self.assertEqual(rows[1]["notes"], '\'=a,"b"')
+
 
 if __name__ == "__main__":
     unittest.main()
