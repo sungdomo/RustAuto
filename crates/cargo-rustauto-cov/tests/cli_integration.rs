@@ -1233,6 +1233,187 @@ esac
 }
 
 #[test]
+fn cli_validates_object_elfs_once_and_does_not_reread_during_pipeline_export_or_audit() {
+    use cargo_rustauto_cov::encode_rsp_packet;
+    use rustauto_elf::test_support::{Elf32Builder, SectionSpec};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    fn read_pkt(r: &mut BufReader<std::net::TcpStream>) -> Option<String> {
+        loop {
+            let buf = r.fill_buf().ok()?;
+            if buf.is_empty() {
+                return None;
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'$') {
+                r.consume(pos + 1);
+                break;
+            }
+            let len = buf.len();
+            r.consume(len);
+        }
+        let mut payload = Vec::new();
+        loop {
+            let buf = r.fill_buf().ok()?;
+            if buf.is_empty() {
+                return None;
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'#') {
+                payload.extend_from_slice(&buf[..pos]);
+                r.consume(pos + 1);
+                break;
+            }
+            payload.extend_from_slice(buf);
+            let len = buf.len();
+            r.consume(len);
+        }
+        let mut csum = [0u8; 2];
+        r.read_exact(&mut csum).ok()?;
+        let _ = r.get_mut().write_all(b"+");
+        Some(String::from_utf8_lossy(&payload).into_owned())
+    }
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    let tmp = env::temp_dir().join(format!(
+        "rustauto_cov_cli_object_once_regression_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let tc_dir = create_mock_toolchain(&tmp.join("toolchain"), "100.00");
+    let halt_addr = 0xFE00_0020u32;
+    let buf_addr = 0xFDE0_0400u32;
+    let len_addr = 0xFDE0_0100u32;
+    let primary_bytes = make_minimal_elf32_with_sections_and_symbols(
+        rustauto_elf::EM_V800,
+        &[
+            "__llvm_prf_names",
+            "__llvm_prf_data",
+            "__llvm_prf_cnts",
+            "__llvm_prf_bits",
+        ],
+        &[
+            ("_halt", halt_addr),
+            ("g_prof_buf", buf_addr),
+            ("g_prof_len", len_addr),
+        ],
+    );
+    let primary_elf = tmp.join("primary.elf");
+    fs::write(&primary_elf, &primary_bytes).unwrap();
+
+    // Secondary --object ELF32 with a C translation unit in .debug_str and non-empty __llvm_covmap.
+    let mut obj_builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_V800);
+    obj_builder.add_section(SectionSpec::progbits("__llvm_covmap", &[1, 2, 3, 4]));
+    obj_builder.add_section(SectionSpec::progbits(".debug_str", b"sensor_driver.c\0"));
+    let obj_elf = tmp.join("core1_object.elf");
+    fs::write(&obj_elf, obj_builder.build()).unwrap();
+
+    let profraw = make_valid_profraw();
+    let srv_profraw = profraw.clone();
+    let obj_to_corrupt = obj_elf.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut r = BufReader::new(stream);
+        while let Some(pkt) = read_pkt(&mut r) {
+            if pkt == format!("Z0,{halt_addr:x},2") {
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+            } else if pkt == "c" {
+                r.get_mut().write_all(&encode_rsp_packet("T05")).unwrap();
+            } else if pkt == format!("z0,{halt_addr:x},2") {
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+            } else if let Some(rest) = pkt.strip_prefix('m') {
+                let (addr_hex, len_hex) = rest.split_once(',').unwrap();
+                let req_addr = u32::from_str_radix(addr_hex, 16).unwrap();
+                let req_len = usize::from_str_radix(len_hex, 16).unwrap();
+                if req_addr == len_addr && req_len == 4 {
+                    let reply = hex_lower(&(srv_profraw.len() as u32).to_le_bytes());
+                    r.get_mut().write_all(&encode_rsp_packet(&reply)).unwrap();
+                } else {
+                    let off = (req_addr - buf_addr) as usize;
+                    let reply = hex_lower(&srv_profraw[off..off + req_len]);
+                    r.get_mut().write_all(&encode_rsp_packet(&reply)).unwrap();
+                }
+            } else if pkt == "D" {
+                // Initial --object validation has already completed before GDB capture started.
+                // Overwrite the --object file with invalid non-ELF bytes so any subsequent
+                // re-read during pipeline, export, or C/C++ audit fails immediately.
+                fs::write(&obj_to_corrupt, b"CORRUPTED_AFTER_INITIAL_VALIDATION").unwrap();
+                r.get_mut().write_all(&encode_rsp_packet("OK")).unwrap();
+                break;
+            }
+        }
+    });
+
+    let bundle_dir = tmp.join("bundle");
+    let out = Command::new(bin_path())
+        .env("RUSTAUTO_GDB_TARGET", addr.to_string())
+        .args([
+            "--target",
+            "rh850-g4mh-unknown-none-eabi",
+            "--elf",
+            primary_elf.to_str().unwrap(),
+            "--object",
+            obj_elf.to_str().unwrap(),
+            "--runner",
+            "gdb",
+            "--gdb-no-load",
+            "--toolchain-dir",
+            tc_dir.to_str().unwrap(),
+            "--out-dir",
+            tmp.join("out").to_str().unwrap(),
+            "--audit-bundle",
+            bundle_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    srv.join().unwrap();
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "CLI must not re-read --object after initial validation.\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Verify audit-manifest.json preserved the C/C++ unit extracted during the single initial read.
+    let manifest_txt = fs::read_to_string(bundle_dir.join("audit-manifest.json")).unwrap();
+    let manifest_val = parse_json(&manifest_txt).unwrap();
+    let detected: Vec<&str> = manifest_val
+        .as_object()
+        .unwrap()
+        .get("c_cpp_instrumentation")
+        .and_then(JsonValue::as_object)
+        .and_then(|c| c.get("c_cpp_units_detected"))
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(detected, vec!["sensor_driver.c"]);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn max_profraw_bytes_cli_validation_rejects_out_of_range_with_exit_two() {
     for args in [
         &["--max-profraw-bytes", "127"][..],

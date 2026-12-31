@@ -346,6 +346,52 @@ pub fn validate_profraw_files(files: &[PathBuf]) -> Result<Vec<ProfRawHeaderInfo
     Ok(infos)
 }
 
+/// Pre-extracted C/C++ instrumentation audit metadata for a validated ELF32 binary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Elf32CCppAuditMetadata {
+    pub c_cpp_units: Vec<String>,
+    pub has_covmap_section: bool,
+}
+
+/// Validate every `--object` path once in a streaming loop, reading one file at a time,
+/// validating its ELF32 header and section table, optionally extracting C/C++ audit metadata,
+/// and dropping each raw byte buffer before reading the next object.
+pub fn validate_object_elf32_files_streaming(
+    objects: &[PathBuf],
+    collect_audit_metadata: bool,
+) -> Result<Vec<Elf32CCppAuditMetadata>, String> {
+    let mut metadata = if collect_audit_metadata {
+        Vec::with_capacity(objects.len())
+    } else {
+        Vec::new()
+    };
+    for path in objects {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("failed to read --object '{}': {e}", path.display()))?;
+        let (hdr, _) = rustauto_elf::parse_elf32(&bytes)
+            .map_err(|e| format!("invalid ELF32 --object '{}': {e}", path.display()))?;
+        let obj_meta = if hdr.e_shnum > 0 {
+            let sections = rustauto_elf::parse_elf32_sections(&bytes, &hdr).map_err(|e| {
+                format!(
+                    "invalid ELF32 sections in --object '{}': {e}",
+                    path.display()
+                )
+            })?;
+            if collect_audit_metadata {
+                extract_elf32_c_cpp_audit_metadata_from_sections(&bytes, &sections)
+            } else {
+                Elf32CCppAuditMetadata::default()
+            }
+        } else {
+            Elf32CCppAuditMetadata::default()
+        };
+        if collect_audit_metadata {
+            metadata.push(obj_meta);
+        }
+    }
+    Ok(metadata)
+}
+
 /// Validate that every `--object` path exists and is a structurally valid ELF32 binary
 /// before invoking `llvm-cov`. Returns the loaded ELF byte buffers for reuse.
 pub fn validate_object_elf32_files(objects: &[PathBuf]) -> Result<Vec<Vec<u8>>, String> {
@@ -368,7 +414,9 @@ pub fn validate_object_elf32_files(objects: &[PathBuf]) -> Result<Vec<Vec<u8>>, 
     Ok(loaded)
 }
 
-pub fn run_llvm_coverage_pipeline_multi_with_objects(
+/// Run the `llvm-profdata` merge and `llvm-cov report` pipeline assuming `objects`
+/// have already been validated by the caller.
+pub fn run_llvm_coverage_pipeline_multi_with_validated_objects(
     elf: &Path,
     objects: &[PathBuf],
     profraws: &[PathBuf],
@@ -376,7 +424,6 @@ pub fn run_llvm_coverage_pipeline_multi_with_objects(
     ignore_filename_regex: &[String],
     tc: &ToolchainPaths,
 ) -> Result<(CoverageSummary, String), String> {
-    validate_object_elf32_files(objects)?;
     validate_profraw_files(profraws)?;
     if let Some(parent) = profdata.parent()
         && !parent.as_os_str().is_empty()
@@ -424,6 +471,25 @@ pub fn run_llvm_coverage_pipeline_multi_with_objects(
     let report_text = String::from_utf8_lossy(&rep.stdout).into_owned();
     let summary = parse_llvm_cov_report(&report_text)?;
     Ok((summary, report_text))
+}
+
+pub fn run_llvm_coverage_pipeline_multi_with_objects(
+    elf: &Path,
+    objects: &[PathBuf],
+    profraws: &[PathBuf],
+    profdata: &Path,
+    ignore_filename_regex: &[String],
+    tc: &ToolchainPaths,
+) -> Result<(CoverageSummary, String), String> {
+    validate_object_elf32_files_streaming(objects, false)?;
+    run_llvm_coverage_pipeline_multi_with_validated_objects(
+        elf,
+        objects,
+        profraws,
+        profdata,
+        ignore_filename_regex,
+        tc,
+    )
 }
 
 pub fn run_llvm_coverage_pipeline_multi(
@@ -498,8 +564,8 @@ pub(super) fn run_llvm_cov_export(
 }
 
 /// Generate requested coverage report exports (`html`, `lcov`, `llvm-json`, `cobertura`)
-/// into `artifact_dir`, aggregating across `elf` and any additional `objects`.
-pub fn generate_coverage_exports_with_objects(
+/// into `artifact_dir`, aggregating across `elf` and pre-validated `objects`.
+pub fn generate_coverage_exports_with_validated_objects(
     elf: &Path,
     objects: &[PathBuf],
     profdata: &Path,
@@ -508,7 +574,6 @@ pub fn generate_coverage_exports_with_objects(
     ignore_filename_regex: &[String],
     tc: &ToolchainPaths,
 ) -> Result<GeneratedArtifacts, String> {
-    validate_object_elf32_files(objects)?;
     if formats.is_empty() {
         return Ok(GeneratedArtifacts::default());
     }
@@ -635,6 +700,32 @@ pub fn generate_coverage_exports_with_objects(
     }
 
     Ok(artifacts)
+}
+
+/// Generate requested coverage report exports (`html`, `lcov`, `llvm-json`, `cobertura`)
+/// into `artifact_dir`, aggregating across `elf` and any additional `objects`.
+pub fn generate_coverage_exports_with_objects(
+    elf: &Path,
+    objects: &[PathBuf],
+    profdata: &Path,
+    artifact_dir: &Path,
+    formats: &[ReportFormat],
+    ignore_filename_regex: &[String],
+    tc: &ToolchainPaths,
+) -> Result<GeneratedArtifacts, String> {
+    if formats.is_empty() {
+        return Ok(GeneratedArtifacts::default());
+    }
+    validate_object_elf32_files_streaming(objects, false)?;
+    generate_coverage_exports_with_validated_objects(
+        elf,
+        objects,
+        profdata,
+        artifact_dir,
+        formats,
+        ignore_filename_regex,
+        tc,
+    )
 }
 
 /// Generate requested coverage report exports (`html`, `lcov`, `llvm-json`, `cobertura`)
@@ -1059,33 +1150,41 @@ impl Default for CCppInstrumentationStatus {
     }
 }
 
-/// Audit whether any C/C++ debug units across all supplied ELF32 binaries are
-/// missing LLVM coverage mapping records.
-pub fn inspect_c_cpp_instrumentation_multi(
-    elf_slices: &[&[u8]],
+fn extract_elf32_c_cpp_audit_metadata_from_sections(
+    bytes: &[u8],
+    sections: &[rustauto_elf::Elf32Shdr],
+) -> Elf32CCppAuditMetadata {
+    let c_cpp_units = detect_elf32_c_cpp_units_from_sections(bytes, sections);
+    let has_covmap_section = sections
+        .iter()
+        .any(|sh| sh.name == "__llvm_covmap" && sh.sh_size > 0);
+    Elf32CCppAuditMetadata {
+        c_cpp_units,
+        has_covmap_section,
+    }
+}
+
+fn extract_elf32_c_cpp_audit_metadata(elf_bytes: &[u8]) -> Elf32CCppAuditMetadata {
+    rustauto_elf::parse_elf32(elf_bytes)
+        .ok()
+        .and_then(|(hdr, _)| rustauto_elf::parse_elf32_sections(elf_bytes, &hdr).ok())
+        .map(|secs| extract_elf32_c_cpp_audit_metadata_from_sections(elf_bytes, &secs))
+        .unwrap_or_default()
+}
+
+fn build_c_cpp_instrumentation_status<'a>(
+    metadata: impl IntoIterator<Item = &'a Elf32CCppAuditMetadata>,
     raw_report: Option<&str>,
     mode: &str,
 ) -> CCppInstrumentationStatus {
     let mut c_cpp_units_detected = Vec::new();
     let mut any_elf_missing_covmap = false;
 
-    for &elf_bytes in elf_slices {
-        let sections = rustauto_elf::parse_elf32(elf_bytes)
-            .ok()
-            .and_then(|(hdr, _)| rustauto_elf::parse_elf32_sections(elf_bytes, &hdr).ok());
-
-        let units = sections
-            .as_deref()
-            .map(|secs| detect_elf32_c_cpp_units_from_sections(elf_bytes, secs))
-            .unwrap_or_default();
-        let has_covmap_section = sections.as_deref().is_some_and(|secs| {
-            secs.iter()
-                .any(|sh| sh.name == "__llvm_covmap" && sh.sh_size > 0)
-        });
-        if !units.is_empty() && !has_covmap_section {
+    for meta in metadata {
+        if !meta.c_cpp_units.is_empty() && !meta.has_covmap_section {
             any_elf_missing_covmap = true;
         }
-        c_cpp_units_detected.extend(units);
+        c_cpp_units_detected.extend(meta.c_cpp_units.iter().cloned());
     }
 
     c_cpp_units_detected.sort();
@@ -1115,6 +1214,36 @@ pub fn inspect_c_cpp_instrumentation_multi(
         missing_c_cpp_coverage,
         warning,
     }
+}
+
+/// Audit whether any C/C++ debug units across the primary ELF32 binary and pre-extracted
+/// `--object` audit metadata are missing LLVM coverage mapping records.
+pub fn inspect_c_cpp_instrumentation_with_object_metadata(
+    primary_elf_bytes: &[u8],
+    object_metadata: &[Elf32CCppAuditMetadata],
+    raw_report: Option<&str>,
+    mode: &str,
+) -> CCppInstrumentationStatus {
+    let primary_meta = extract_elf32_c_cpp_audit_metadata(primary_elf_bytes);
+    build_c_cpp_instrumentation_status(
+        std::iter::once(&primary_meta).chain(object_metadata.iter()),
+        raw_report,
+        mode,
+    )
+}
+
+/// Audit whether any C/C++ debug units across all supplied ELF32 binaries are
+/// missing LLVM coverage mapping records.
+pub fn inspect_c_cpp_instrumentation_multi(
+    elf_slices: &[&[u8]],
+    raw_report: Option<&str>,
+    mode: &str,
+) -> CCppInstrumentationStatus {
+    let all_meta: Vec<Elf32CCppAuditMetadata> = elf_slices
+        .iter()
+        .map(|&elf_bytes| extract_elf32_c_cpp_audit_metadata(elf_bytes))
+        .collect();
+    build_c_cpp_instrumentation_status(&all_meta, raw_report, mode)
 }
 
 /// Audit whether any C/C++ debug units in `elf_bytes` are missing LLVM coverage
