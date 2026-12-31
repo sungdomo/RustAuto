@@ -4,7 +4,7 @@ use crate::cli::{
 };
 use crate::templates;
 use rustauto_targets::Architecture;
-use rustauto_targets::catalog::lookup_target;
+use rustauto_targets::catalog::{CatalogTarget, lookup_target};
 use rustauto_targets::cli::discover_repo_root;
 use rustauto_targets::toolchain::{
     TOOLCHAIN_ENV_VARS, ToolchainDiscoveryContext, ToolchainDiscoveryError, ToolchainSource,
@@ -298,6 +298,50 @@ pub(super) fn write_project_file(
     Ok(())
 }
 
+fn write_cargo_project_files(
+    project_dir: &Path,
+    cargo_toml: &str,
+    rust_toolchain_toml: &str,
+    cargo_config: &str,
+    build_rs: Option<&str>,
+    main_rs: &str,
+    written: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    write_project_file(project_dir, "Cargo.toml", cargo_toml, written)?;
+    write_project_file(
+        project_dir,
+        "rust-toolchain.toml",
+        rust_toolchain_toml,
+        written,
+    )?;
+    write_project_file(project_dir, ".cargo/config.toml", cargo_config, written)?;
+    if let Some(build_rs) = build_rs {
+        write_project_file(project_dir, "build.rs", build_rs, written)?;
+    }
+    write_project_file(project_dir, "src/main.rs", main_rs, written)
+}
+
+fn write_clang_config_files(
+    project_dir: &Path,
+    target: &CatalogTarget,
+    cpu: &str,
+    template: TemplateKind,
+    written: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    write_project_file(
+        project_dir,
+        ".clangd",
+        &templates::render_clangd(target, cpu, template),
+        written,
+    )?;
+    write_project_file(
+        project_dir,
+        ".clang-tidy",
+        templates::render_clang_tidy(),
+        written,
+    )
+}
+
 pub(super) fn copy_dir_excluding_target(
     src: &Path,
     dst: &Path,
@@ -546,43 +590,26 @@ where
 
     match cfg.template {
         TemplateKind::NoStd => {
-            write_project_file(
+            let cargo_toml = templates::render_cargo_toml(
+                &package_name,
+                cfg.template,
+                target,
+                None,
+                rustauto_bmhd_dep.as_deref(),
+                None,
+            );
+            let cargo_config = templates::render_cargo_config(target, cpu, board, &assets);
+            let build_rs = bsp
+                .needs_custom_link
+                .then(|| templates::render_bsp_build_rs(target, cpu, board, &assets));
+            let main_rs = templates::render_nostd_main_rs_for(target, board);
+            write_cargo_project_files(
                 &cfg.project_dir,
-                "Cargo.toml",
-                &templates::render_cargo_toml(
-                    &package_name,
-                    cfg.template,
-                    target,
-                    None,
-                    rustauto_bmhd_dep.as_deref(),
-                    None,
-                ),
-                &mut written,
-            )?;
-            write_project_file(
-                &cfg.project_dir,
-                "rust-toolchain.toml",
+                &cargo_toml,
                 &rust_toolchain_toml,
-                &mut written,
-            )?;
-            write_project_file(
-                &cfg.project_dir,
-                ".cargo/config.toml",
-                &templates::render_cargo_config(target, cpu, board, &assets),
-                &mut written,
-            )?;
-            if bsp.needs_custom_link {
-                write_project_file(
-                    &cfg.project_dir,
-                    "build.rs",
-                    &templates::render_bsp_build_rs(target, cpu, board, &assets),
-                    &mut written,
-                )?;
-            }
-            write_project_file(
-                &cfg.project_dir,
-                "src/main.rs",
-                &templates::render_nostd_main_rs_for(target, board),
+                &cargo_config,
+                build_rs.as_deref(),
+                &main_rs,
                 &mut written,
             )?;
         }
@@ -590,76 +617,47 @@ where
             let hal_dep_ref = rustauto_hal_dep
                 .as_ref()
                 .map(|(name, path)| (*name, path.as_path()));
-            write_project_file(
+            let cargo_toml = templates::render_cargo_toml(
+                &package_name,
+                cfg.template,
+                target,
+                None,
+                rustauto_bmhd_dep.as_deref(),
+                hal_dep_ref,
+            );
+            let cargo_config = templates::render_cargo_config(target, cpu, board, &assets);
+            let build_rs = bsp
+                .needs_custom_link
+                .then(|| templates::render_bsp_build_rs(target, cpu, board, &assets));
+            let main_rs = templates::render_multicore_main_rs_for(target, board);
+            write_cargo_project_files(
                 &cfg.project_dir,
-                "Cargo.toml",
-                &templates::render_cargo_toml(
-                    &package_name,
-                    cfg.template,
-                    target,
-                    None,
-                    rustauto_bmhd_dep.as_deref(),
-                    hal_dep_ref,
-                ),
-                &mut written,
-            )?;
-            write_project_file(
-                &cfg.project_dir,
-                "rust-toolchain.toml",
+                &cargo_toml,
                 &rust_toolchain_toml,
-                &mut written,
-            )?;
-            write_project_file(
-                &cfg.project_dir,
-                ".cargo/config.toml",
-                &templates::render_cargo_config(target, cpu, board, &assets),
-                &mut written,
-            )?;
-            if bsp.needs_custom_link {
-                write_project_file(
-                    &cfg.project_dir,
-                    "build.rs",
-                    &templates::render_bsp_build_rs(target, cpu, board, &assets),
-                    &mut written,
-                )?;
-            }
-            write_project_file(
-                &cfg.project_dir,
-                "src/main.rs",
-                &templates::render_multicore_main_rs_for(target, board),
+                &cargo_config,
+                build_rs.as_deref(),
+                &main_rs,
                 &mut written,
             )?;
         }
         TemplateKind::Std => {
-            write_project_file(
+            let cargo_toml = templates::render_cargo_toml(
+                &package_name,
+                cfg.template,
+                target,
+                None,
+                rustauto_bmhd_dep.as_deref(),
+                None,
+            );
+            let cargo_config = templates::render_cargo_config(target, cpu, board, &assets);
+            let main_rs = templates::render_std_main_rs_for(target, board);
+            write_cargo_project_files(
                 &cfg.project_dir,
-                "Cargo.toml",
-                &templates::render_cargo_toml(
-                    &package_name,
-                    cfg.template,
-                    target,
-                    None,
-                    rustauto_bmhd_dep.as_deref(),
-                    None,
-                ),
-                &mut written,
-            )?;
-            write_project_file(
-                &cfg.project_dir,
-                "rust-toolchain.toml",
+                &cargo_toml,
                 &rust_toolchain_toml,
-                &mut written,
-            )?;
-            write_project_file(
-                &cfg.project_dir,
-                ".cargo/config.toml",
-                &templates::render_cargo_config(target, cpu, board, &assets),
-                &mut written,
-            )?;
-            write_project_file(
-                &cfg.project_dir,
-                "src/main.rs",
-                &templates::render_std_main_rs_for(target, board),
+                &cargo_config,
+                None,
+                &main_rs,
                 &mut written,
             )?;
         }
@@ -669,41 +667,24 @@ where
                 let dst_cc = cfg.project_dir.join("vendor").join("rustauto-cc");
                 copy_dir_excluding_target(&src_cc, &dst_cc, &mut written)?;
             }
-            write_project_file(
+            let cargo_toml = templates::render_cargo_toml(
+                &package_name,
+                cfg.template,
+                target,
+                rustauto_cc_dep.as_deref(),
+                rustauto_bmhd_dep.as_deref(),
+                None,
+            );
+            let cargo_config = templates::render_cargo_config(target, cpu, board, &assets);
+            let build_rs = templates::render_c_ffi_build_rs(target, cpu, board, &assets);
+            let main_rs = templates::render_c_ffi_main_rs_for(target, board);
+            write_cargo_project_files(
                 &cfg.project_dir,
-                "Cargo.toml",
-                &templates::render_cargo_toml(
-                    &package_name,
-                    cfg.template,
-                    target,
-                    rustauto_cc_dep.as_deref(),
-                    rustauto_bmhd_dep.as_deref(),
-                    None,
-                ),
-                &mut written,
-            )?;
-            write_project_file(
-                &cfg.project_dir,
-                "rust-toolchain.toml",
+                &cargo_toml,
                 &rust_toolchain_toml,
-                &mut written,
-            )?;
-            write_project_file(
-                &cfg.project_dir,
-                ".cargo/config.toml",
-                &templates::render_cargo_config(target, cpu, board, &assets),
-                &mut written,
-            )?;
-            write_project_file(
-                &cfg.project_dir,
-                "build.rs",
-                &templates::render_c_ffi_build_rs(target, cpu, board, &assets),
-                &mut written,
-            )?;
-            write_project_file(
-                &cfg.project_dir,
-                "src/main.rs",
-                &templates::render_c_ffi_main_rs_for(target, board),
+                &cargo_config,
+                Some(&build_rs),
+                &main_rs,
                 &mut written,
             )?;
             write_project_file(
@@ -724,18 +705,7 @@ where
                 templates::render_c_ffi_cpp(),
                 &mut written,
             )?;
-            write_project_file(
-                &cfg.project_dir,
-                ".clangd",
-                &templates::render_clangd(target, cpu, cfg.template),
-                &mut written,
-            )?;
-            write_project_file(
-                &cfg.project_dir,
-                ".clang-tidy",
-                templates::render_clang_tidy(),
-                &mut written,
-            )?;
+            write_clang_config_files(&cfg.project_dir, target, cpu, cfg.template, &mut written)?;
         }
         TemplateKind::CmakeCpp => {
             write_project_file(
@@ -792,18 +762,7 @@ where
                 templates::render_rust_dsp_lib_rs(),
                 &mut written,
             )?;
-            write_project_file(
-                &cfg.project_dir,
-                ".clangd",
-                &templates::render_clangd(target, cpu, cfg.template),
-                &mut written,
-            )?;
-            write_project_file(
-                &cfg.project_dir,
-                ".clang-tidy",
-                templates::render_clang_tidy(),
-                &mut written,
-            )?;
+            write_clang_config_files(&cfg.project_dir, target, cpu, cfg.template, &mut written)?;
         }
         TemplateKind::AutosarSwc => {
             write_project_file(
@@ -890,18 +849,7 @@ where
                 templates::render_rust_swc_lib_rs(),
                 &mut written,
             )?;
-            write_project_file(
-                &cfg.project_dir,
-                ".clangd",
-                &templates::render_clangd(target, cpu, cfg.template),
-                &mut written,
-            )?;
-            write_project_file(
-                &cfg.project_dir,
-                ".clang-tidy",
-                templates::render_clang_tidy(),
-                &mut written,
-            )?;
+            write_clang_config_files(&cfg.project_dir, target, cpu, cfg.template, &mut written)?;
         }
     }
 

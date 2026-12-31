@@ -5049,3 +5049,300 @@ fn scaffolds_smp_multicore_tricore_and_rh850_and_validates_cores_limits() {
         "expected core limit error for g3m, got: {too_many_g3m}"
     );
 }
+
+#[test]
+fn vscode_settings_and_written_files_match_exact_snapshots_across_all_templates() {
+    let root_guard =
+        PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "all_template_snapshots")
+            .unwrap();
+    let root = root_guard.path().to_path_buf();
+    let prefix = make_mock_prefix(&root);
+    let prefix_str = prefix.display().to_string().replace('\\', "/");
+    let svd_tc37x = format!("{prefix_str}/share/rustauto/bsp/tricore-tc3xx/tricore-tc3xx.svd");
+    let clangd_path = format!("{prefix_str}/bin/clangd");
+    let clang_glob = format!("{prefix_str}/bin/clang*");
+
+    let expected_rust_only_settings = |triple: &str| {
+        format!(
+            r#"{{
+  "rust-analyzer.cargo.target": "{triple}",
+  "rust-analyzer.cargo.allTargets": false,
+  "rust-analyzer.cargo.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "rustauto-0.4.0"
+  }},
+  "rust-analyzer.server.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "rustauto-0.4.0"
+  }},
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.check.allTargets": false,
+  "rust-analyzer.check.extraArgs": [
+    "--offline"
+  ],
+  "rust-analyzer.procMacro.enable": true,
+  "rustauto.svdFile": "{svd_tc37x}"
+}}
+"#
+        )
+    };
+
+    let expected_c_ffi_settings = format!(
+        r#"{{
+  "rust-analyzer.cargo.target": "tricore-tc162-unknown-none-eabi",
+  "rust-analyzer.cargo.allTargets": false,
+  "rust-analyzer.cargo.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "rustauto-0.4.0"
+  }},
+  "rust-analyzer.server.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "rustauto-0.4.0"
+  }},
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.check.allTargets": false,
+  "rust-analyzer.check.extraArgs": [
+    "--offline"
+  ],
+  "rust-analyzer.procMacro.enable": true,
+  "clangd.path": "{clangd_path}",
+  "clangd.arguments": [
+    "--background-index",
+    "--compile-commands-dir=${{workspaceFolder}}/target/rustauto",
+    "--query-driver={clang_glob}"
+  ],
+  "rustauto.svdFile": "{svd_tc37x}"
+}}
+"#
+    );
+
+    let expected_cmake_settings = |linked_crate: &str| {
+        format!(
+            r#"{{
+  "rust-analyzer.linkedProjects": [
+    "{linked_crate}"
+  ],
+  "rust-analyzer.cargo.target": "tricore-tc162-unknown-none-eabi",
+  "rust-analyzer.cargo.allTargets": false,
+  "rust-analyzer.cargo.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "rustauto-0.4.0"
+  }},
+  "rust-analyzer.server.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "rustauto-0.4.0"
+  }},
+  "clangd.path": "{clangd_path}",
+  "clangd.arguments": [
+    "--background-index",
+    "--compile-commands-dir=${{workspaceFolder}}/build",
+    "--query-driver={clang_glob}"
+  ],
+  "rustauto.svdFile": "{svd_tc37x}"
+}}
+"#
+        )
+    };
+
+    let cases = [
+        (
+            "nostd-qemu",
+            TemplateKind::NoStd,
+            "tricore-tc162-unknown-none-eabi",
+            BoardMode::Qemu,
+            false,
+            expected_rust_only_settings("tricore-tc162-unknown-none-eabi"),
+            vec![
+                "Cargo.toml",
+                "rust-toolchain.toml",
+                ".cargo/config.toml",
+                "src/main.rs",
+                ".vscode/settings.json",
+                ".vscode/extensions.json",
+                ".vscode/tasks.json",
+                ".vscode/launch.json",
+                ".gitignore",
+            ],
+        ),
+        (
+            "nostd-silicon",
+            TemplateKind::NoStd,
+            "tricore-tc162-unknown-none-eabi",
+            BoardMode::Silicon,
+            false,
+            expected_rust_only_settings("tricore-tc162-unknown-none-eabi"),
+            vec![
+                "Cargo.toml",
+                "rust-toolchain.toml",
+                ".cargo/config.toml",
+                "build.rs",
+                "src/main.rs",
+                ".vscode/settings.json",
+                ".vscode/extensions.json",
+                ".vscode/tasks.json",
+                ".vscode/launch.json",
+                ".gitignore",
+            ],
+        ),
+        (
+            "multicore-silicon",
+            TemplateKind::MultiCore,
+            "tricore-tc162-unknown-none-eabi",
+            BoardMode::Silicon,
+            false,
+            expected_rust_only_settings("tricore-tc162-unknown-none-eabi"),
+            vec![
+                "Cargo.toml",
+                "rust-toolchain.toml",
+                ".cargo/config.toml",
+                "build.rs",
+                "src/main.rs",
+                ".vscode/settings.json",
+                ".vscode/extensions.json",
+                ".vscode/tasks.json",
+                ".vscode/launch.json",
+                ".gitignore",
+            ],
+        ),
+        (
+            "std-qemu",
+            TemplateKind::Std,
+            "tricore-tc162-unknown-rustauto-eabi",
+            BoardMode::Qemu,
+            false,
+            expected_rust_only_settings("tricore-tc162-unknown-rustauto-eabi"),
+            vec![
+                "Cargo.toml",
+                "rust-toolchain.toml",
+                ".cargo/config.toml",
+                "src/main.rs",
+                ".vscode/settings.json",
+                ".vscode/extensions.json",
+                ".vscode/tasks.json",
+                ".vscode/launch.json",
+                ".gitignore",
+            ],
+        ),
+        (
+            "c-ffi-vendored",
+            TemplateKind::CFfi,
+            "tricore-tc162-unknown-none-eabi",
+            BoardMode::Qemu,
+            true,
+            expected_c_ffi_settings,
+            vec![
+                "vendor/rustauto-cc/Cargo.toml",
+                "vendor/rustauto-cc/src/lib.rs",
+                "Cargo.toml",
+                "rust-toolchain.toml",
+                ".cargo/config.toml",
+                "build.rs",
+                "src/main.rs",
+                "csrc/native.h",
+                "csrc/native_c.c",
+                "csrc/native_cpp.cpp",
+                ".clangd",
+                ".clang-tidy",
+                ".vscode/settings.json",
+                ".vscode/extensions.json",
+                ".vscode/tasks.json",
+                ".vscode/launch.json",
+                ".gitignore",
+            ],
+        ),
+        (
+            "cmake-cpp",
+            TemplateKind::CmakeCpp,
+            "tricore-tc162-unknown-none-eabi",
+            BoardMode::Qemu,
+            false,
+            expected_cmake_settings("rust_dsp/Cargo.toml"),
+            vec![
+                "CMakeLists.txt",
+                "CMakePresets.json",
+                "src/dsp_c.h",
+                "src/dsp_c.c",
+                "src/main.cpp",
+                "rust_dsp/Cargo.toml",
+                "rust_dsp/rust-toolchain.toml",
+                "rust_dsp/cbindgen.toml",
+                "rust_dsp/src/lib.rs",
+                ".clangd",
+                ".clang-tidy",
+                ".vscode/settings.json",
+                ".vscode/extensions.json",
+                ".vscode/tasks.json",
+                ".vscode/launch.json",
+                ".gitignore",
+            ],
+        ),
+        (
+            "autosar-swc",
+            TemplateKind::AutosarSwc,
+            "tricore-tc162-unknown-none-eabi",
+            BoardMode::Qemu,
+            false,
+            expected_cmake_settings("rust_swc/Cargo.toml"),
+            vec![
+                "CMakeLists.txt",
+                "CMakePresets.json",
+                "include/Compiler_Cfg.h",
+                "include/MemMap.h",
+                "include/Swc_MemMap.h",
+                "include/Rte_Swc.h",
+                "include/bsw_stub.h",
+                "src/bsw_stub.c",
+                "src/main.c",
+                "rust_swc/Cargo.toml",
+                "rust_swc/rust-toolchain.toml",
+                "include/rust_swc.h",
+                "rust_swc/cbindgen.toml",
+                "rust_swc/src/lib.rs",
+                ".clangd",
+                ".clang-tidy",
+                ".vscode/settings.json",
+                ".vscode/extensions.json",
+                ".vscode/tasks.json",
+                ".vscode/launch.json",
+                ".gitignore",
+            ],
+        ),
+    ];
+
+    for (dir_name, template, target, board, vendor_crates, expected_settings, expected_files) in
+        cases
+    {
+        let dest = root.join(dir_name);
+        let summary = scaffold_project(&CliConfig {
+            project_dir: dest.clone(),
+            package_name: Some("ecu-app".to_string()),
+            target: Some(target.to_string()),
+            template,
+            board: Some(board),
+            cpu: Some("tc37x".to_string()),
+            cores: None,
+            prefix: Some(prefix.clone()),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto-0.4.0".to_string()),
+            debuggers: DebuggerSelection::none(),
+            vendor_crates,
+            force: false,
+        })
+        .unwrap_or_else(|e| panic!("{dir_name}: scaffold failed: {e}"));
+
+        let actual_files: Vec<String> = summary
+            .written_files
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&dest)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            actual_files, expected_files,
+            "{dir_name}: written_files order mismatch"
+        );
+
+        let actual_settings = fs::read_to_string(dest.join(".vscode/settings.json")).unwrap();
+        assert_eq!(
+            actual_settings, expected_settings,
+            "{dir_name}: .vscode/settings.json byte-identical mismatch"
+        );
+    }
+}

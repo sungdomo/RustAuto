@@ -3,13 +3,17 @@ use crate::ResolvedAssets;
 use rustauto_targets::Architecture;
 use rustauto_targets::catalog::CatalogTarget;
 
-pub fn render_clangd(_target: &CatalogTarget, _cpu: &str, template: TemplateKind) -> String {
-    let db_dir = match template {
+fn compilation_database_dir(template: TemplateKind) -> &'static str {
+    match template {
         TemplateKind::CmakeCpp | TemplateKind::AutosarSwc => "build",
         TemplateKind::CFfi | TemplateKind::NoStd | TemplateKind::Std | TemplateKind::MultiCore => {
             "target/rustauto"
         }
-    };
+    }
+}
+
+pub fn render_clangd(_target: &CatalogTarget, _cpu: &str, template: TemplateKind) -> String {
+    let db_dir = compilation_database_dir(template);
     format!("CompileFlags:\n  CompilationDatabase: {db_dir}\n")
 }
 
@@ -19,92 +23,67 @@ pub fn render_vscode_settings(
     rustup_toolchain: &str,
     assets: &ResolvedAssets,
 ) -> String {
-    let clangd_path = escape_quoted(&path_str(&assets.prefix_dir.join("bin").join("clangd")));
-    let clang_glob = escape_quoted(&path_str(&assets.prefix_dir.join("bin").join("clang*")));
     let svd_path = escape_quoted(&resolved_svd_path(target, assets));
     let tc = escape_quoted(rustup_toolchain);
+    let mut entries = Vec::new();
 
-    match template {
-        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::MultiCore => format!(
-            r#"{{
-  "rust-analyzer.cargo.target": "{triple}",
-  "rust-analyzer.cargo.allTargets": false,
-  "rust-analyzer.cargo.extraEnv": {{
-    "RUSTUP_TOOLCHAIN": "{tc}"
-  }},
-  "rust-analyzer.server.extraEnv": {{
-    "RUSTUP_TOOLCHAIN": "{tc}"
-  }},
-  "rust-analyzer.check.command": "clippy",
-  "rust-analyzer.check.allTargets": false,
-  "rust-analyzer.check.extraArgs": [
-    "--offline"
-  ],
-  "rust-analyzer.procMacro.enable": true,
-  "rustauto.svdFile": "{svd_path}"
-}}
-"#,
-            triple = target.triple,
-        ),
-        TemplateKind::CFfi => format!(
-            r#"{{
-  "rust-analyzer.cargo.target": "{triple}",
-  "rust-analyzer.cargo.allTargets": false,
-  "rust-analyzer.cargo.extraEnv": {{
-    "RUSTUP_TOOLCHAIN": "{tc}"
-  }},
-  "rust-analyzer.server.extraEnv": {{
-    "RUSTUP_TOOLCHAIN": "{tc}"
-  }},
-  "rust-analyzer.check.command": "clippy",
-  "rust-analyzer.check.allTargets": false,
-  "rust-analyzer.check.extraArgs": [
-    "--offline"
-  ],
-  "rust-analyzer.procMacro.enable": true,
-  "clangd.path": "{clangd_path}",
-  "clangd.arguments": [
-    "--background-index",
-    "--compile-commands-dir=${{workspaceFolder}}/target/rustauto",
-    "--query-driver={clang_glob}"
-  ],
-  "rustauto.svdFile": "{svd_path}"
-}}
-"#,
-            triple = target.triple,
-        ),
-        TemplateKind::CmakeCpp | TemplateKind::AutosarSwc => {
-            let linked_crate = if template == TemplateKind::AutosarSwc {
-                "rust_swc/Cargo.toml"
-            } else {
-                "rust_dsp/Cargo.toml"
-            };
-            format!(
-                r#"{{
-  "rust-analyzer.linkedProjects": [
-    "{linked_crate}"
-  ],
-  "rust-analyzer.cargo.target": "{triple}",
-  "rust-analyzer.cargo.allTargets": false,
-  "rust-analyzer.cargo.extraEnv": {{
-    "RUSTUP_TOOLCHAIN": "{tc}"
-  }},
-  "rust-analyzer.server.extraEnv": {{
-    "RUSTUP_TOOLCHAIN": "{tc}"
-  }},
-  "clangd.path": "{clangd_path}",
-  "clangd.arguments": [
-    "--background-index",
-    "--compile-commands-dir=${{workspaceFolder}}/build",
-    "--query-driver={clang_glob}"
-  ],
-  "rustauto.svdFile": "{svd_path}"
-}}
-"#,
-                triple = target.triple,
-            )
+    let linked_crate = match template {
+        TemplateKind::AutosarSwc => Some("rust_swc/Cargo.toml"),
+        TemplateKind::CmakeCpp => Some("rust_dsp/Cargo.toml"),
+        TemplateKind::NoStd | TemplateKind::Std | TemplateKind::MultiCore | TemplateKind::CFfi => {
+            None
         }
+    };
+    if let Some(linked_crate) = linked_crate {
+        entries.push(format!(
+            "  \"rust-analyzer.linkedProjects\": [\n    \"{linked_crate}\"\n  ]"
+        ));
     }
+
+    entries.push(format!(
+        r#"  "rust-analyzer.cargo.target": "{triple}",
+  "rust-analyzer.cargo.allTargets": false,
+  "rust-analyzer.cargo.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "{tc}"
+  }},
+  "rust-analyzer.server.extraEnv": {{
+    "RUSTUP_TOOLCHAIN": "{tc}"
+  }}"#,
+        triple = target.triple,
+    ));
+
+    if !template.is_cmake() {
+        entries.push(
+            r#"  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.check.allTargets": false,
+  "rust-analyzer.check.extraArgs": [
+    "--offline"
+  ],
+  "rust-analyzer.procMacro.enable": true"#
+                .to_string(),
+        );
+    }
+
+    if matches!(
+        template,
+        TemplateKind::CFfi | TemplateKind::CmakeCpp | TemplateKind::AutosarSwc
+    ) {
+        let clangd_path = escape_quoted(&path_str(&assets.prefix_dir.join("bin").join("clangd")));
+        let clang_glob = escape_quoted(&path_str(&assets.prefix_dir.join("bin").join("clang*")));
+        let db_dir = compilation_database_dir(template);
+        entries.push(format!(
+            r#"  "clangd.path": "{clangd_path}",
+  "clangd.arguments": [
+    "--background-index",
+    "--compile-commands-dir=${{workspaceFolder}}/{db_dir}",
+    "--query-driver={clang_glob}"
+  ]"#
+        ));
+    }
+
+    entries.push(format!("  \"rustauto.svdFile\": \"{svd_path}\""));
+
+    format!("{{\n{}\n}}\n", entries.join(",\n"))
 }
 
 pub fn render_vscode_extensions(template: TemplateKind) -> String {
