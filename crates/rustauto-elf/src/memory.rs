@@ -1,8 +1,11 @@
 use crate::{
     Architecture, EM_TRICORE, EM_V800, ET_EXEC, ET_REL, Elf32Phdr, Elf32Shdr, PT_LOAD, SHF_ALLOC,
-    SHT_NOBITS, parse_elf32, parse_elf32_sections, validate_for_arch,
+    SHN_LORESERVE, SHN_UNDEF, SHT_NOBITS, SHT_STRTAB, SHT_SYMTAB, STB_GLOBAL, STB_LOCAL, STB_WEAK,
+    STT_FILE, STT_FUNC, STT_OBJECT, parse_elf32, parse_elf32_sections, validate_for_arch,
+    visit_elf32_symbols,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::ops::ControlFlow;
 
 const ADDR_SPACE_LIMIT_32: u64 = 1u64 << 32;
 
@@ -102,6 +105,36 @@ impl SectionPlacement {
     }
 }
 
+/// Kind of ELF32 symbol attributed to a section and memory region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SymbolKind {
+    Func,
+    Object,
+}
+
+impl SymbolKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SymbolKind::Func => "FUNC",
+            SymbolKind::Object => "OBJECT",
+        }
+    }
+}
+
+/// A single deduplicated ELF32 `.symtab` symbol (`STT_FUNC` or `STT_OBJECT`)
+/// attributed to an enclosing `SHF_ALLOC` section and memory region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolPlacement {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub section: String,
+    pub placement: PlacementKind,
+    pub addr: u64,
+    pub size: u64,
+    pub file: Option<String>,
+    pub aliases: Vec<String>,
+}
+
 /// Computed utilization for a single declared [`MemoryRegion`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegionUsage {
@@ -111,6 +144,7 @@ pub struct RegionUsage {
     pub overflow_bytes: u64,
     pub used_percent: f64,
     pub sections: Vec<SectionPlacement>,
+    pub symbols: Vec<SymbolPlacement>,
 }
 
 /// An `SHF_ALLOC` section placement whose VMA or LMA did not match any declared region.
@@ -128,8 +162,10 @@ pub struct UnmappedSection {
 pub struct MemoryUsageReport {
     pub arch: Architecture,
     pub entry: u32,
+    pub has_symtab: bool,
     pub regions: Vec<RegionUsage>,
     pub unmapped_sections: Vec<UnmappedSection>,
+    pub unmapped_symbols: Vec<SymbolPlacement>,
     pub total_flash_used: u64,
     pub total_ram_used: u64,
 }
@@ -617,9 +653,21 @@ pub fn analyze_elf32_memory(
     let sections = parse_elf32_sections(bytes, &hdr)?;
 
     let mut region_sections: Vec<Vec<SectionPlacement>> = vec![Vec::new(); regions.len()];
+    let mut region_symbols: Vec<Vec<SymbolPlacement>> = vec![Vec::new(); regions.len()];
     let mut unmapped_sections: Vec<UnmappedSection> = Vec::new();
+    let mut unmapped_symbols: Vec<SymbolPlacement> = Vec::new();
 
-    for sh in &sections {
+    #[derive(Clone, Copy)]
+    struct SectionMapping {
+        vma: u64,
+        lma: u64,
+        vma_region: Option<usize>,
+        lma_region: Option<usize>,
+        has_distinct_lma: bool,
+    }
+    let mut section_mappings: Vec<Option<SectionMapping>> = vec![None; sections.len()];
+
+    for (sec_idx, sh) in sections.iter().enumerate() {
         if (sh.sh_flags & SHF_ALLOC) == 0 || sh.sh_size == 0 {
             continue;
         }
@@ -653,10 +701,14 @@ pub fn analyze_elf32_memory(
         //    load address differs from their runtime VMA (e.g., `.data` stored in Flash
         //    and copied to RAM at startup). Avoid double-counting if LMA maps to the
         //    same region as VMA.
+        let mut distinct_lma_region = None;
+        let mut has_distinct_lma = false;
         if sh.sh_type != SHT_NOBITS && lma != vma {
             let lma_region = find_owning_region(regions, lma, size);
             match lma_region {
                 Some(idx) if Some(idx) != vma_region => {
+                    distinct_lma_region = Some(idx);
+                    has_distinct_lma = true;
                     region_sections[idx].push(SectionPlacement {
                         name: sh.name.clone(),
                         sh_type: sh.sh_type,
@@ -671,6 +723,7 @@ pub fn analyze_elf32_memory(
                     // LMA and VMA landed in the same region; do not double-count.
                 }
                 None => {
+                    has_distinct_lma = true;
                     unmapped_sections.push(UnmappedSection {
                         name: sh.name.clone(),
                         vma,
@@ -681,19 +734,182 @@ pub fn analyze_elf32_memory(
                 }
             }
         }
+
+        section_mappings[sec_idx] = Some(SectionMapping {
+            vma,
+            lma,
+            vma_region,
+            lma_region: distinct_lma_region,
+            has_distinct_lma,
+        });
     }
+
+    // 3. Attribute `.symtab` symbols (`STT_FUNC` and `STT_OBJECT` with non-zero size)
+    //    using zero-allocation `visit_elf32_symbols`, deduplicating aliased symbols
+    //    that share `(st_shndx, st_value, st_size)`.
+    let has_symtab = sections.iter().any(|sh| {
+        sh.sh_type == SHT_SYMTAB
+            && sh.sh_entsize >= 16
+            && (sh.sh_link as usize) < sections.len()
+            && sections[sh.sh_link as usize].sh_type == SHT_STRTAB
+    });
+
+    if has_symtab {
+        struct SymCandidate {
+            bind_rank: u8,
+            name: String,
+            kind: SymbolKind,
+            file: Option<String>,
+        }
+
+        let mut grouped: BTreeMap<(usize, u64, u64), Vec<SymCandidate>> = BTreeMap::new();
+        let mut current_file: Option<String> = None;
+
+        visit_elf32_symbols(bytes, &sections, |sym| {
+            let st_type = sym.st_type();
+            if st_type == STT_FILE {
+                let fname = String::from_utf8_lossy(sym.name);
+                current_file = if fname.is_empty() {
+                    None
+                } else {
+                    Some(fname.into_owned())
+                };
+                return ControlFlow::Continue(());
+            }
+
+            let kind = match st_type {
+                STT_FUNC => SymbolKind::Func,
+                STT_OBJECT => SymbolKind::Object,
+                _ => return ControlFlow::Continue(()),
+            };
+            if sym.st_size == 0 || sym.name.is_empty() {
+                return ControlFlow::Continue(());
+            }
+            if sym.st_shndx == SHN_UNDEF || sym.st_shndx >= SHN_LORESERVE {
+                return ControlFlow::Continue(());
+            }
+            let sec_idx = sym.st_shndx as usize;
+            let Some(mapping) = section_mappings.get(sec_idx).and_then(|m| *m) else {
+                return ControlFlow::Continue(());
+            };
+
+            let sym_vma = if hdr.e_type == ET_REL {
+                mapping.vma.saturating_add(u64::from(sym.st_value))
+            } else {
+                u64::from(sym.st_value)
+            };
+            let sym_size = u64::from(sym.st_size);
+            let bind = sym.st_bind();
+            let bind_rank = match bind {
+                STB_GLOBAL => 0,
+                STB_WEAK => 1,
+                STB_LOCAL => 2,
+                _ => 3,
+            };
+            let file = if bind == STB_LOCAL {
+                current_file.clone()
+            } else {
+                None
+            };
+            let name = String::from_utf8_lossy(sym.name).into_owned();
+
+            grouped
+                .entry((sec_idx, sym_vma, sym_size))
+                .or_default()
+                .push(SymCandidate {
+                    bind_rank,
+                    name,
+                    kind,
+                    file,
+                });
+
+            ControlFlow::Continue(())
+        })?;
+
+        for ((sec_idx, sym_vma, sym_size), mut candidates) in grouped {
+            candidates.sort_by(|a, b| {
+                a.bind_rank
+                    .cmp(&b.bind_rank)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            let primary = candidates.remove(0);
+            let mut file = primary.file;
+            let mut aliases = Vec::new();
+            for cand in candidates {
+                if file.is_none() && cand.file.is_some() {
+                    file = cand.file;
+                }
+                if cand.name != primary.name && !aliases.contains(&cand.name) {
+                    aliases.push(cand.name);
+                }
+            }
+            aliases.sort();
+
+            let sh = &sections[sec_idx];
+            let mapping = section_mappings[sec_idx].expect("validated above");
+
+            let vma_sym = SymbolPlacement {
+                name: primary.name.clone(),
+                kind: primary.kind,
+                section: sh.name.clone(),
+                placement: PlacementKind::Vma,
+                addr: sym_vma,
+                size: sym_size,
+                file: file.clone(),
+                aliases: aliases.clone(),
+            };
+            if let Some(idx) = mapping.vma_region {
+                region_symbols[idx].push(vma_sym);
+            } else {
+                unmapped_symbols.push(vma_sym);
+            }
+
+            if mapping.has_distinct_lma {
+                let sym_lma = mapping
+                    .lma
+                    .saturating_add(sym_vma.saturating_sub(mapping.vma));
+                let lma_sym = SymbolPlacement {
+                    name: primary.name,
+                    kind: primary.kind,
+                    section: sh.name.clone(),
+                    placement: PlacementKind::Lma,
+                    addr: sym_lma,
+                    size: sym_size,
+                    file,
+                    aliases,
+                };
+                if let Some(idx) = mapping.lma_region {
+                    region_symbols[idx].push(lma_sym);
+                } else {
+                    unmapped_symbols.push(lma_sym);
+                }
+            }
+        }
+    }
+
+    let sort_symbols = |syms: &mut Vec<SymbolPlacement>| {
+        syms.sort_by(|a, b| {
+            b.size
+                .cmp(&a.size)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.section.cmp(&b.section))
+                .then_with(|| a.addr.cmp(&b.addr))
+        });
+    };
 
     let mut region_usages = Vec::with_capacity(regions.len());
     let mut total_flash_used = 0u64;
     let mut total_ram_used = 0u64;
 
-    for (region, mut placed) in regions.iter().zip(region_sections) {
+    for ((region, mut placed), mut syms) in regions.iter().zip(region_sections).zip(region_symbols)
+    {
         placed.sort_by(|a, b| {
             a.effective_addr()
                 .cmp(&b.effective_addr())
                 .then_with(|| a.name.cmp(&b.name))
                 .then_with(|| a.placement.cmp(&b.placement))
         });
+        sort_symbols(&mut syms);
 
         let used_bytes: u64 = placed
             .iter()
@@ -719,6 +935,7 @@ pub fn analyze_elf32_memory(
             overflow_bytes,
             used_percent,
             sections: placed,
+            symbols: syms,
         });
     }
 
@@ -729,12 +946,15 @@ pub fn analyze_elf32_memory(
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.placement.cmp(&b.placement))
     });
+    sort_symbols(&mut unmapped_symbols);
 
     Ok(MemoryUsageReport {
         arch: validation.arch,
         entry: validation.entry,
+        has_symtab,
         regions: region_usages,
         unmapped_sections,
+        unmapped_symbols,
         total_flash_used,
         total_ram_used,
     })
@@ -1080,5 +1300,153 @@ SECTIONS {
         assert!(!regions[0].is_ram_like());
         assert!(!regions[1].is_flash_like());
         assert!(regions[1].is_ram_like());
+    }
+
+    #[test]
+    fn attributes_symbols_captures_stt_file_and_deduplicates_aliases() {
+        use crate::test_support::{SHN_ABS, SymbolSpec};
+
+        let regions = parse_linker_script_memory(TC3XX_SCRIPT).unwrap();
+        let text_bytes = vec![0x00u8; 2048];
+        let data_bytes = vec![0xAAu8; 256];
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder.entry(0x8000_0000);
+        builder.add_phdr(make_load_phdr(
+            0x8000_0000,
+            0x8000_0000,
+            &text_bytes,
+            2048,
+            PF_R | PF_X,
+        ));
+        builder.add_phdr(make_load_phdr(
+            0x7000_0000,
+            0x8000_0800,
+            &data_bytes,
+            256,
+            PF_R | PF_W,
+        ));
+
+        let text_shndx = builder.add_text(0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &text_bytes);
+        // With symtab emitted: 0=NULL, 1=.text, 2=.symtab, 3=.strtab, 4=.shstrtab, 5=.data, 6=.bss
+        let mut data_sec = SectionSpec::progbits(".data", &data_bytes);
+        data_sec.sh_flags = SHF_ALLOC | SHF_WRITE;
+        data_sec.sh_addr = 0x7000_0000;
+        builder.add_section(data_sec);
+        builder.add_section(SectionSpec::nobits(
+            ".bss",
+            SHF_ALLOC | SHF_WRITE,
+            0x7000_0100,
+            512,
+        ));
+        let data_shndx: u16 = 5;
+        let bss_shndx: u16 = 6;
+
+        // STT_FILE followed by local function & local object
+        builder.add_symbol(SymbolSpec::typed(
+            "control.c",
+            0,
+            0,
+            (STB_LOCAL << 4) | STT_FILE,
+            SHN_ABS,
+        ));
+        builder.add_symbol(SymbolSpec::typed(
+            "pid_step",
+            0x8000_0000,
+            128,
+            (STB_LOCAL << 4) | STT_FUNC,
+            text_shndx,
+        ));
+        builder.add_symbol(SymbolSpec::typed(
+            "s_ring_buf",
+            0x7000_0100,
+            512,
+            (STB_LOCAL << 4) | STT_OBJECT,
+            bss_shndx,
+        ));
+        // Global function + weak alias at the exact same address & size
+        builder.add_func_symbol("main_loop", 0x8000_0100, 256, text_shndx);
+        builder.add_symbol(SymbolSpec::typed(
+            "main_loop_alias",
+            0x8000_0100,
+            256,
+            (STB_WEAK << 4) | STT_FUNC,
+            text_shndx,
+        ));
+        // Zero-size symbol (must be ignored)
+        builder.add_func_symbol("zero_marker", 0x8000_0200, 0, text_shndx);
+        // Global initialized data object in .data (VMA in DSPR0, LMA in PFLASH0)
+        builder.add_symbol(SymbolSpec::typed(
+            "g_cal_table",
+            0x7000_0000,
+            256,
+            (STB_GLOBAL << 4) | STT_OBJECT,
+            data_shndx,
+        ));
+
+        let elf = builder.build();
+        let report = analyze_elf32_memory(&elf, &regions).unwrap();
+        assert!(report.has_symtab);
+
+        let pflash0 = report
+            .regions
+            .iter()
+            .find(|r| r.region.name == "PFLASH0")
+            .unwrap();
+        // Expect 3 symbols in PFLASH0: g_cal_table (LMA 256), main_loop (VMA 256, aliased), pid_step (VMA 128)
+        assert_eq!(pflash0.symbols.len(), 3, "{:?}", pflash0.symbols);
+        assert_eq!(pflash0.symbols[0].name, "g_cal_table");
+        assert_eq!(pflash0.symbols[0].placement, PlacementKind::Lma);
+        assert_eq!(pflash0.symbols[0].addr, 0x8000_0800);
+        assert_eq!(pflash0.symbols[0].size, 256);
+
+        assert_eq!(pflash0.symbols[1].name, "main_loop");
+        assert_eq!(pflash0.symbols[1].size, 256);
+        assert_eq!(pflash0.symbols[1].aliases, vec!["main_loop_alias"]);
+        assert_eq!(pflash0.symbols[1].file, None);
+
+        assert_eq!(pflash0.symbols[2].name, "pid_step");
+        assert_eq!(pflash0.symbols[2].size, 128);
+        assert_eq!(pflash0.symbols[2].file.as_deref(), Some("control.c"));
+
+        let dspr0 = report
+            .regions
+            .iter()
+            .find(|r| r.region.name == "DSPR0")
+            .unwrap();
+        assert_eq!(dspr0.symbols.len(), 2, "{:?}", dspr0.symbols);
+        assert_eq!(dspr0.symbols[0].name, "s_ring_buf");
+        assert_eq!(dspr0.symbols[0].size, 512);
+        assert_eq!(dspr0.symbols[0].file.as_deref(), Some("control.c"));
+        assert_eq!(dspr0.symbols[1].name, "g_cal_table");
+        assert_eq!(dspr0.symbols[1].placement, PlacementKind::Vma);
+        assert_eq!(dspr0.symbols[1].addr, 0x7000_0000);
+    }
+
+    #[test]
+    fn stripped_elf_reports_has_symtab_false_without_error() {
+        let regions = parse_linker_script_memory(RH850_SCRIPT).unwrap();
+        let text = vec![0x00u8; 512];
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_V800);
+        builder.entry(0x0000_0000);
+        builder.add_phdr(make_load_phdr(
+            0x0000_0000,
+            0x0000_0000,
+            &text,
+            512,
+            PF_R | PF_X,
+        ));
+        builder.add_text(0x0000_0000, SHF_ALLOC | SHF_EXECINSTR, &text);
+        let elf = builder.build();
+
+        let report = analyze_elf32_memory(&elf, &regions).unwrap();
+        assert!(!report.has_symtab);
+        let cflash = report
+            .regions
+            .iter()
+            .find(|r| r.region.name == "CFLASH")
+            .unwrap();
+        assert_eq!(cflash.used_bytes, 512);
+        assert!(cflash.symbols.is_empty());
     }
 }

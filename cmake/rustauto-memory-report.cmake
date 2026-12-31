@@ -5,10 +5,14 @@
 #   rustauto_add_memory_report(my_firmware.elf
 #     SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/memory.x"
 #     BUDGET "${CMAKE_CURRENT_SOURCE_DIR}/memory_budget.json"
+#     BASELINE "${CMAKE_CURRENT_SOURCE_DIR}/baseline.size.json"
 #     MAX_USAGE "PFLASH0:80%" "DSPR0:75%"
+#     MAX_DELTA "PFLASH0:4K" "DSPR0:5%"
+#     TOP 20
 #     JSON "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.size.json"
 #     CSV "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.size.csv"
 #     SECTIONS
+#     SYMBOLS
 #   )
 
 include("${CMAKE_CURRENT_LIST_DIR}/rustauto-common.cmake")
@@ -27,9 +31,9 @@ _rustauto_find_tool(_ra_size
 unset(_ra_size)
 
 function(rustauto_add_memory_report TARGET_NAME)
-  set(options SECTIONS)
-  set(oneValueArgs SCRIPT PROFILE BUDGET JSON CSV)
-  set(multiValueArgs MAX_USAGE EXTRA_ARGS)
+  set(options SECTIONS SYMBOLS)
+  set(oneValueArgs SCRIPT PROFILE BUDGET BASELINE TOP JSON CSV)
+  set(multiValueArgs MAX_USAGE MAX_DELTA REGION EXTRA_ARGS)
   cmake_parse_arguments(RAMR "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
   if(RAMR_UNPARSED_ARGUMENTS)
@@ -60,8 +64,17 @@ function(rustauto_add_memory_report TARGET_NAME)
   if(RAMR_BUDGET)
     list(APPEND _cmd "--budget" "${RAMR_BUDGET}")
   endif()
+  if(RAMR_BASELINE)
+    list(APPEND _cmd "--baseline" "${RAMR_BASELINE}")
+  endif()
   if(RAMR_SECTIONS)
     list(APPEND _cmd "--sections")
+  endif()
+  if(RAMR_SYMBOLS)
+    list(APPEND _cmd "--symbols")
+  endif()
+  if(RAMR_TOP)
+    list(APPEND _cmd "--top" "${RAMR_TOP}")
   endif()
   if(RAMR_JSON)
     list(APPEND _cmd "--json-out" "${RAMR_JSON}")
@@ -71,6 +84,12 @@ function(rustauto_add_memory_report TARGET_NAME)
   endif()
   foreach(_limit IN LISTS RAMR_MAX_USAGE)
     list(APPEND _cmd "--max-usage" "${_limit}")
+  endforeach()
+  foreach(_delta IN LISTS RAMR_MAX_DELTA)
+    list(APPEND _cmd "--max-delta" "${_delta}")
+  endforeach()
+  foreach(_region IN LISTS RAMR_REGION)
+    list(APPEND _cmd "--region" "${_region}")
   endforeach()
   if(RAMR_EXTRA_ARGS)
     list(APPEND _cmd ${RAMR_EXTRA_ARGS})

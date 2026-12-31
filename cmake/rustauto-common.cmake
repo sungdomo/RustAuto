@@ -118,6 +118,11 @@ function(rustauto_init_toolchain)
     "Add opt-in RustAuto AUTOSAR Classic headers (include/autosar) to C/C++ compiler include paths"
     OFF
   )
+  option(
+    RUSTAUTO_PRINT_MEMORY_USAGE
+    "Pass -Wl,--print-memory-usage to ld.lld for link-time Flash and RAM utilization summaries"
+    ON
+  )
 
   list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES
     RUSTAUTO_TOOLCHAIN_DIR
@@ -125,6 +130,7 @@ function(rustauto_init_toolchain)
     RUSTAUTO_SAFETY_CHECK
     RUSTAUTO_ABI
     RUSTAUTO_ENABLE_AUTOSAR_HEADERS
+    RUSTAUTO_PRINT_MEMORY_USAGE
     RUSTAUTO_STACK_ANALYZER
     RUSTAUTO_IMAGE
     RUSTAUTO_CLANG_TIDY
@@ -206,10 +212,15 @@ function(rustauto_init_toolchain)
     set(RUSTAUTO_AUTOSAR_INCLUDE_DIR "" PARENT_SCOPE)
   endif()
 
+  set(_ra_print_memory_usage_flag "")
+  if(RUSTAUTO_PRINT_MEMORY_USAGE)
+    set(_ra_print_memory_usage_flag " -Wl,--print-memory-usage")
+  endif()
+
   set(CMAKE_C_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -ffunction-sections -fdata-sections -fstack-size-section${_ra_prefix_map}${_ra_autosar_flag}" PARENT_SCOPE)
   set(CMAKE_CXX_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -fstack-size-section${_ra_prefix_map}${_ra_autosar_flag}" PARENT_SCOPE)
   set(CMAKE_ASM_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag}" PARENT_SCOPE)
-  set(CMAKE_EXE_LINKER_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -Wl,--gc-sections" PARENT_SCOPE)
+  set(CMAKE_EXE_LINKER_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -Wl,--gc-sections${_ra_print_memory_usage_flag}" PARENT_SCOPE)
 
   set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG" CACHE STRING "Flags used by the C compiler during RELEASE builds.")
   set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG -fno-exceptions -fno-rtti" CACHE STRING "Flags used by the CXX compiler during RELEASE builds.")

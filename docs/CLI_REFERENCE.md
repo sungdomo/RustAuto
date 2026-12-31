@@ -761,12 +761,13 @@ rustauto-image \
 
 ## 10. `rustauto-size`
 
-Zero-dependency per-region Flash and RAM utilization reporter and CI budget gate for TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) ELF32 binaries. Parses GNU linker-script `MEMORY` blocks (or falls back to board profiles in `bsp/common/ld/targets.json`), accounts for both runtime VMA and Flash LMA placements (such as `.data` and `.pspr_code`), prevents double-counting overlapping alias regions, and emits deterministic table, JSON, and CSV reports.
+Zero-dependency per-region Flash and RAM utilization reporter, ELF32 `.symtab` symbol attribution and cross-build diffing tool, and CI budget gate for TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) ELF32 binaries. Parses GNU linker-script `MEMORY` blocks (or falls back to board profiles in `bsp/common/ld/targets.json`), accounts for both runtime VMA and Flash LMA placements (such as `.data` and `.pspr_code`), deduplicates aliased symbols and overlapping memory alias regions, handles stripped binaries gracefully with a non-fatal warning, and emits deterministic table, JSON, and CSV reports.
 
 ### Usage
 
 ```bash
 rustauto-size <elf32> [OPTIONS]
+rustauto-size diff <old> <new> [OPTIONS]
 ```
 
 ### Flags
@@ -774,12 +775,18 @@ rustauto-size <elf32> [OPTIONS]
 | Flag | Description |
 | :--- | :--- |
 | `<elf32>` | Path to ELF32 executable or object (use `--` before paths starting with `-`) |
+| `diff <old> <new>` | Compare baseline `<old>` (ELF32 binary or prior `rustauto-size --json` snapshot) against `<new>` ELF32 (enables section and symbol deltas by default) |
 | `--script <path>` | GNU linker script (`.x` / `.ld`) defining `MEMORY` regions |
 | `--profile <name>` | Board profile fallback from `bsp/common/ld/targets.json` (`tricore-tc3xx`, `tricore-tc4xx`, `tricore-tc3xx-illd`, `tricore-tc4xx-illd`, `tricore-tc4xx-ram-hil`, `tricore-tc4xx-ram-hil-std`, `rh850-u2x`) |
 | `--targets-json <path>` | Override path to `bsp/common/ld/targets.json` for profile fallback |
-| `--sections` | Include per-section VMA and LMA breakdown grouped under each memory region |
-| `--max-usage <REGION>:<LIMIT>` | Fail if region usage exceeds `<BYTES>` (supports `K`/`M` suffixes) or `<PCT>%` (repeatable) |
-| `--budget <file.json>` | Load JSON region budget manifest |
+| `--baseline <path>` | Compare `<elf32>` against a baseline ELF32 binary or prior `rustauto-size` JSON report |
+| `--sections` | Include per-section VMA and LMA breakdown grouped under each memory region (or section deltas in diff mode) |
+| `--symbols` | Include per-symbol (`.symtab` `STT_FUNC` / `STT_OBJECT` + `STT_FILE` unit names) attribution grouped by region, or symbol deltas (`added`, `removed`, `grown`, `shrunk`) in diff mode |
+| `--top <N>` | Limit displayed symbols to the top `<N>` entries (per region in single-ELF mode, or overall in diff mode) |
+| `--region <NAME>` | Filter output to one or more specific memory regions (repeatable) |
+| `--max-usage <REGION>:<LIMIT>` | Fail if region usage exceeds `<BYTES>` (supports `K`/`M`/`G` suffixes) or `<PCT>%` (repeatable) |
+| `--max-delta <REGION>:<LIMIT>` | Fail if region grows more than `<BYTES>` (e.g. `4K`, `+4096`) or `<PCT>%` relative to `--baseline` / `diff` (repeatable) |
+| `--budget <file.json>` | Load JSON region budget manifest (supports both static limits and delta growth limits) |
 | `--json` | Emit deterministic JSON report to stdout |
 | `--csv` | Emit deterministic CSV report to stdout |
 | `--json-out <path>` | Write deterministic JSON report to `<path>` |
@@ -792,7 +799,12 @@ rustauto-size <elf32> [OPTIONS]
 ```json
 {
   "regions": {
-    "PFLASH0": { "max_bytes": 2097152, "max_percent": 80.0 },
+    "PFLASH0": {
+      "max_bytes": 2097152,
+      "max_percent": 80.0,
+      "max_delta_bytes": "4K",
+      "max_delta_percent": 2.0
+    },
     "DSPR0": "75%",
     "PSPR0": 32768
   },
@@ -805,20 +817,30 @@ rustauto-size <elf32> [OPTIONS]
 | Code | Meaning |
 | :---: | :--- |
 | `0` | Report succeeded and all configured region budgets passed (or `--help` / `--version` displayed) |
-| `1` | Budget breach, file I/O error, ELF validation error, linker-script or JSON parse error |
+| `1` | Budget or delta breach, file I/O error, ELF validation error, linker-script or JSON parse error |
 | `2` | Invalid command-line arguments |
 
 ### Offline Examples
 
 ```bash
-# Print per-region Flash and RAM usage for an AURIX TC3xx binary with section breakdown
-rustauto-size firmware.elf --script bsp/tricore-tc3xx/memory.x --sections
+# Print per-region Flash and RAM usage with top 20 symbols for an AURIX TC3xx binary
+rustauto-size firmware.elf --script bsp/tricore-tc3xx/memory.x --sections --symbols --top 20
 
-# Enforce CI budgets on RH850/U2x and archive deterministic JSON + CSV artifacts
+# Compare two ELF32 builds (or a saved JSON snapshot vs new ELF32) and show top symbol deltas
+rustauto-size diff main_branch.elf pr_branch.elf \
+  --script bsp/tricore-tc3xx/memory.x \
+  --top 25 \
+  --max-delta PFLASH0:4K \
+  --max-delta DSPR0:5%
+
+# Enforce CI static + delta budgets on RH850/U2x against a saved JSON baseline and archive artifacts
 rustauto-size rh850_app.elf \
   --script bsp/rh850-u2x/memory.x \
+  --baseline baseline/memory.json \
+  --symbols \
   --max-usage CFLASH:80% \
   --max-usage LOCAL_RAM:75% \
+  --max-delta CFLASH:8K \
   --json-out build/memory.json \
   --csv-out build/memory.csv
 ```

@@ -157,20 +157,20 @@ fn render_cargo_config_target_section(
         if bsp.needs_custom_link {
             let ld_path = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.linker_script);
             out.push_str(&format!(
-                "# Custom {} linker script override (sysroot crt0/libc/libunwind linked automatically)\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n]\n",
+                "# Custom {} linker script override (sysroot crt0/libc/libunwind linked automatically)\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n  \"-C\", \"link-arg=--print-memory-usage\",\n]\n",
                 board.as_str(),
                 escape_quoted(&path_str(&ld_path))
             ));
         } else {
             out.push_str(
-                "# *-unknown-rustauto-eabi links sysroot crt0.o, libc/libm/libunwind, and default.ld automatically.\n",
+                "# *-unknown-rustauto-eabi links sysroot crt0.o, libc/libm/libunwind, and default.ld automatically.\nrustflags = [\n  \"-C\", \"link-arg=--print-memory-usage\",\n]\n",
             );
         }
     } else if bsp.needs_custom_link {
         let ld_path = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.linker_script);
         let start_path = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.start_asm);
         out.push_str(&format!(
-            "# {} board mode: links {} and startup assembled from {} via build.rs\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n  \"-Z\", \"emit-stack-sizes\",\n  \"--remap-path-prefix=.=/src\",\n]\n",
+            "# {} board mode: links {} and startup assembled from {} via build.rs\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n  \"-C\", \"link-arg=--print-memory-usage\",\n  \"-Z\", \"emit-stack-sizes\",\n  \"--remap-path-prefix=.=/src\",\n]\n",
             board.as_str(),
             bsp.linker_script,
             sanitize_comment(&path_str(&start_path)),
@@ -178,7 +178,7 @@ fn render_cargo_config_target_section(
         ));
     } else {
         out.push_str(
-            "rustflags = [\n  \"-C\", \"link-arg=-Tdefault.ld\",\n  \"-C\", \"link-arg=-l:start.o\",\n  \"-Z\", \"emit-stack-sizes\",\n  \"--remap-path-prefix=.=/src\",\n]\n",
+            "rustflags = [\n  \"-C\", \"link-arg=-Tdefault.ld\",\n  \"-C\", \"link-arg=-l:start.o\",\n  \"-C\", \"link-arg=--print-memory-usage\",\n  \"-Z\", \"emit-stack-sizes\",\n  \"--remap-path-prefix=.=/src\",\n]\n",
         );
     }
 

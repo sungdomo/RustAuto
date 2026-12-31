@@ -5680,3 +5680,68 @@ fn workspace_scaffold_runs_host_cargo_test_without_target_flag() {
         );
     }
 }
+
+#[test]
+fn scaffolded_cargo_configs_enable_print_memory_usage_by_default() {
+    let root_guard =
+        PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "print_memory_usage").unwrap();
+    let root = root_guard.path().to_path_buf();
+    let prefix = make_mock_prefix(&root);
+
+    for (label, target, template, board) in [
+        (
+            "nostd_qemu",
+            "tricore-tc162-unknown-none-eabi",
+            TemplateKind::NoStd,
+            BoardMode::Qemu,
+        ),
+        (
+            "nostd_silicon",
+            "tricore-tc162-unknown-none-eabi",
+            TemplateKind::NoStd,
+            BoardMode::Silicon,
+        ),
+        (
+            "std_qemu",
+            "tricore-tc162-unknown-rustauto-eabi",
+            TemplateKind::Std,
+            BoardMode::Qemu,
+        ),
+        (
+            "std_ram_hil",
+            "tricore-tc18-unknown-rustauto-eabi",
+            TemplateKind::Std,
+            BoardMode::RamHil,
+        ),
+        (
+            "rh850_silicon",
+            "rh850-g4mh-unknown-none-eabi",
+            TemplateKind::CFfi,
+            BoardMode::Silicon,
+        ),
+    ] {
+        let dest = root.join(label);
+        scaffold_project(&CliConfig {
+            project_dir: dest.clone(),
+            package_name: Some("mem-app".to_string()),
+            target: Some(target.to_string()),
+            template,
+            board: Some(board),
+            cpu: None,
+            cores: None,
+            prefix: Some(prefix.clone()),
+            allow_missing_prefix: false,
+            rustup_toolchain: Some("rustauto".to_string()),
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: false,
+            force: false,
+        })
+        .unwrap();
+
+        let cfg_toml = fs::read_to_string(dest.join(".cargo/config.toml")).unwrap();
+        assert!(
+            cfg_toml.contains("\"-C\", \"link-arg=--print-memory-usage\""),
+            "missing --print-memory-usage in {label} .cargo/config.toml:\n{cfg_toml}"
+        );
+    }
+}

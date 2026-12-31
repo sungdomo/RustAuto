@@ -147,7 +147,7 @@ test-cmake-validation-toolchain:
 		grep -q "^CFLAGS=-mcpu=$$cpu -mabi=ccrh -ffunction-sections -fdata-sections -fstack-size-section" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
 		grep -q "^CXXFLAGS=-mcpu=$$cpu -mabi=ccrh -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -fstack-size-section" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
 		grep -qx "ASMFLAGS=-mcpu=$$cpu -mabi=ccrh" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
-		grep -qx "LDFLAGS=-mcpu=$$cpu -mabi=ccrh -Wl,--gc-sections" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
+		grep -qx "LDFLAGS=-mcpu=$$cpu -mabi=ccrh -Wl,--gc-sections -Wl,--print-memory-usage" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
 		! grep -q "include/autosar" "$$root/ok-ccrh-$$cpu/tc_vars.txt"; \
 	done; \
 	for spec in \
@@ -291,7 +291,7 @@ test-cmake-validation-memory-report:
 	printf 'int main(void) { return 0; }\n' > "$$root/probe-mem/main.c"; \
 	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_SIZE_LOG:-}" ]; then printf "%%s\\n" "$$*" >> "$$RUSTAUTO_SIZE_LOG"; fi\n' > "$$root/custom-size"; \
 	chmod +x "$$root/custom-size"; \
-	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_mem LANGUAGES C)\ninclude("$${MEM_REPORT_MODULE}")\nadd_executable(probe_app main.c)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_memory_report(probe_app MAX_USAGES PFLASH0:80%%)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_VAL")\n  rustauto_add_memory_report(probe_app SCRIPT)\nelse()\n  rustauto_add_memory_report(probe_app SCRIPT memory.x MAX_USAGE PFLASH0:80%% DSPR0:64K JSON out.json CSV out.csv SECTIONS)\nendif()\n' > "$$root/probe-mem/CMakeLists.txt"; \
+	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_mem LANGUAGES C)\ninclude("$${MEM_REPORT_MODULE}")\nadd_executable(probe_app main.c)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_memory_report(probe_app MAX_USAGES PFLASH0:80%%)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_VAL")\n  rustauto_add_memory_report(probe_app SCRIPT)\nelse()\n  rustauto_add_memory_report(probe_app SCRIPT memory.x BASELINE old.json MAX_USAGE PFLASH0:80%% DSPR0:64K MAX_DELTA PFLASH0:4K DSPR0:5%% TOP 15 JSON out.json CSV out.csv SECTIONS SYMBOLS)\nendif()\n' > "$$root/probe-mem/CMakeLists.txt"; \
 	RUSTAUTO_SIZE="$$root/custom-size" cmake -S "$$root/probe-mem" -B "$$root/mem-inrepo" \
 		-DMEM_REPORT_MODULE="$(CURDIR)/cmake/rustauto-memory-report.cmake" >/dev/null; \
 	grep -qx "RUSTAUTO_SIZE:FILEPATH=$$root/custom-size" "$$root/mem-inrepo/CMakeCache.txt"; \
@@ -309,13 +309,20 @@ test-cmake-validation-memory-report:
 	grep -q "SCRIPT" "$$root/mem-missing-val.log"; \
 	RUSTAUTO_SIZE_LOG="$$root/mem-post-build.log" cmake --build "$$root/mem-inrepo" >/dev/null; \
 	grep -q -- "--script memory.x" "$$root/mem-post-build.log"; \
+	grep -q -- "--baseline old.json" "$$root/mem-post-build.log"; \
 	grep -q -- "--max-usage PFLASH0:80%" "$$root/mem-post-build.log"; \
 	grep -q -- "--max-usage DSPR0:64K" "$$root/mem-post-build.log"; \
+	grep -q -- "--max-delta PFLASH0:4K" "$$root/mem-post-build.log"; \
+	grep -q -- "--max-delta DSPR0:5%" "$$root/mem-post-build.log"; \
+	grep -q -- "--top 15" "$$root/mem-post-build.log"; \
 	grep -q -- "--json-out out.json" "$$root/mem-post-build.log"; \
 	grep -q -- "--csv-out out.csv" "$$root/mem-post-build.log"; \
 	grep -q -- "--sections" "$$root/mem-post-build.log"; \
+	grep -q -- "--symbols" "$$root/mem-post-build.log"; \
 	RUSTAUTO_SIZE_LOG="$$root/mem-target.log" cmake --build "$$root/mem-inrepo" --target probe_app_memory_report >/dev/null; \
 	grep -q -- "--script memory.x" "$$root/mem-target.log"; \
+	grep -q -- "--baseline old.json" "$$root/mem-target.log"; \
+	grep -q -- "--symbols" "$$root/mem-target.log"; \
 	grep -q -- "--sections" "$$root/mem-target.log"
 
 test-cmake-validation-staticlib-mock:

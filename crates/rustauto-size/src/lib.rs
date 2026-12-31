@@ -1,17 +1,22 @@
-use rustauto_elf::memory::parse_ld_size_literal;
-use rustauto_elf::{Architecture, MemoryRegion, MemoryUsageReport, parse_linker_script_memory};
+use rustauto_elf::memory::{SectionPlacement, SymbolKind, SymbolPlacement, parse_ld_size_literal};
+use rustauto_elf::{
+    Architecture, MemoryRegion, MemoryUsageReport, PlacementKind, RegionUsage, UnmappedSection,
+    parse_linker_script_memory,
+};
 use rustauto_targets::json::{JsonValue, parse_json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 const EMBEDDED_TARGETS_JSON: &str = include_str!("../../../bsp/common/ld/targets.json");
 const EMBEDDED_RH850_MEMORY_X: &str = include_str!("../../../bsp/rh850-u2x/memory.x");
 
-/// Maximum usage constraint for a single memory region.
-#[derive(Debug, Clone, PartialEq)]
+/// Maximum usage and growth constraints for a single memory region.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RegionBudget {
     pub max_bytes: Option<u64>,
     pub max_percent: Option<f64>,
+    pub max_delta_bytes: Option<u64>,
+    pub max_delta_percent: Option<f64>,
 }
 
 /// Complete budget policy loaded from `--budget` JSON and/or `--max-usage` CLI flags.
@@ -76,6 +81,8 @@ fn parse_limit_str(raw: &str, context: &str) -> Result<RegionBudget, String> {
         Ok(RegionBudget {
             max_bytes: None,
             max_percent: Some(pct),
+            max_delta_bytes: None,
+            max_delta_percent: None,
         })
     } else {
         let bytes = parse_ld_size_literal(raw)
@@ -83,21 +90,85 @@ fn parse_limit_str(raw: &str, context: &str) -> Result<RegionBudget, String> {
         Ok(RegionBudget {
             max_bytes: Some(bytes),
             max_percent: None,
+            max_delta_bytes: None,
+            max_delta_percent: None,
         })
+    }
+}
+
+/// Parse a CLI `--max-delta <REGION>:<BYTES|PCT>` specification.
+///
+/// Examples:
+/// - `PFLASH0:4K`
+/// - `PFLASH0:+4096`
+/// - `DSPR0:5%`
+/// - `DSPR0:+2.5%`
+pub fn parse_max_delta_spec(spec: &str) -> Result<(String, RegionBudget), String> {
+    let Some((raw_region, raw_limit)) = spec.split_once(':') else {
+        return Err(format!(
+            "invalid --max-delta value '{spec}': expected '<REGION>:<BYTES|PCT>'"
+        ));
+    };
+    let region = raw_region.trim();
+    if region.is_empty() {
+        return Err(format!(
+            "invalid --max-delta value '{spec}': region name cannot be empty"
+        ));
+    }
+    let trimmed = raw_limit.trim();
+    let trimmed = trimmed.strip_prefix('+').unwrap_or(trimmed).trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "invalid --max-delta value '{spec}': delta limit cannot be empty"
+        ));
+    }
+    if let Some(pct_str) = trimmed.strip_suffix('%') {
+        let pct: f64 = pct_str.trim().parse().map_err(|_| {
+            format!("invalid delta percentage '{raw_limit}' in '{spec}': expected finite number")
+        })?;
+        if !pct.is_finite() || pct < 0.0 {
+            return Err(format!(
+                "invalid delta percentage '{raw_limit}' in '{spec}': expected non-negative finite number"
+            ));
+        }
+        Ok((
+            region.to_string(),
+            RegionBudget {
+                max_bytes: None,
+                max_percent: None,
+                max_delta_bytes: None,
+                max_delta_percent: Some(pct),
+            },
+        ))
+    } else {
+        let bytes = parse_ld_size_literal(trimmed)
+            .map_err(|e| format!("invalid delta byte limit '{raw_limit}' in '{spec}': {e}"))?;
+        Ok((
+            region.to_string(),
+            RegionBudget {
+                max_bytes: None,
+                max_percent: None,
+                max_delta_bytes: Some(bytes),
+                max_delta_percent: None,
+            },
+        ))
     }
 }
 
 /// Merge a [`RegionBudget`] override into `config` for `region`.
 pub fn merge_region_budget(config: &mut BudgetConfig, region: String, incoming: RegionBudget) {
-    let entry = config.regions.entry(region).or_insert(RegionBudget {
-        max_bytes: None,
-        max_percent: None,
-    });
+    let entry = config.regions.entry(region).or_default();
     if incoming.max_bytes.is_some() {
         entry.max_bytes = incoming.max_bytes;
     }
     if incoming.max_percent.is_some() {
         entry.max_percent = incoming.max_percent;
+    }
+    if incoming.max_delta_bytes.is_some() {
+        entry.max_delta_bytes = incoming.max_delta_bytes;
+    }
+    if incoming.max_delta_percent.is_some() {
+        entry.max_delta_percent = incoming.max_delta_percent;
     }
 }
 
@@ -171,12 +242,16 @@ fn parse_json_region_budget(region: &str, val: &JsonValue) -> Result<RegionBudge
             Ok(RegionBudget {
                 max_bytes: Some(bytes),
                 max_percent: None,
+                max_delta_bytes: None,
+                max_delta_percent: None,
             })
         }
         JsonValue::String(s) => parse_limit_str(s.trim(), region),
         JsonValue::Object(map) => {
             let mut max_bytes: Option<u64> = None;
             let mut max_percent: Option<f64> = None;
+            let mut max_delta_bytes: Option<u64> = None;
+            let mut max_delta_percent: Option<f64> = None;
             for (k, v) in map {
                 match k.as_str() {
                     "max_bytes" => match v {
@@ -217,21 +292,69 @@ fn parse_json_region_budget(region: &str, val: &JsonValue) -> Result<RegionBudge
                             max_percent = Some(pct);
                         }
                     },
+                    "max_delta_bytes" => match v {
+                        JsonValue::Null => max_delta_bytes = None,
+                        JsonValue::Number(n) => {
+                            let b = u64::try_from(*n).map_err(|_| {
+                                format!(
+                                    "region '{region}'.max_delta_bytes must be non-negative, got {n}"
+                                )
+                            })?;
+                            max_delta_bytes = Some(b);
+                        }
+                        JsonValue::String(s) => {
+                            let trimmed = s.trim();
+                            let trimmed = trimmed.strip_prefix('+').unwrap_or(trimmed).trim();
+                            let b = parse_ld_size_literal(trimmed).map_err(|e| {
+                                format!("region '{region}'.max_delta_bytes invalid '{s}': {e}")
+                            })?;
+                            max_delta_bytes = Some(b);
+                        }
+                        other => {
+                            return Err(format!(
+                                "region '{region}'.max_delta_bytes must be an integer or size string, got {}",
+                                other.type_name()
+                            ));
+                        }
+                    },
+                    "max_delta_percent" => match v {
+                        JsonValue::Null => max_delta_percent = None,
+                        _ => {
+                            let Some(pct) = v.as_f64() else {
+                                return Err(format!(
+                                    "region '{region}'.max_delta_percent must be a number, got {}",
+                                    v.type_name()
+                                ));
+                            };
+                            if !pct.is_finite() || pct < 0.0 {
+                                return Err(format!(
+                                    "region '{region}'.max_delta_percent must be a non-negative finite number, got {pct}"
+                                ));
+                            }
+                            max_delta_percent = Some(pct);
+                        }
+                    },
                     other => {
                         return Err(format!(
-                            "unknown key '{other}' for region '{region}' (expected 'max_bytes' or 'max_percent')"
+                            "unknown key '{other}' for region '{region}' (expected 'max_bytes', 'max_percent', 'max_delta_bytes', or 'max_delta_percent')"
                         ));
                     }
                 }
             }
-            if max_bytes.is_none() && max_percent.is_none() {
+            if max_bytes.is_none()
+                && max_percent.is_none()
+                && max_delta_bytes.is_none()
+                && max_delta_percent.is_none()
+            {
                 return Err(format!(
-                    "region '{region}' budget object must specify 'max_bytes' and/or 'max_percent'"
+                    "region '{region}' budget object must specify at least one of 'max_bytes', 'max_percent', 'max_delta_bytes', or 'max_delta_percent'"
                 ));
             }
             Ok(RegionBudget {
                 max_bytes,
                 max_percent,
+                max_delta_bytes,
+                max_delta_percent,
             })
         }
         other => Err(format!(
@@ -427,11 +550,743 @@ fn round_pct_2(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
 }
 
+fn format_signed_bytes(delta: i64) -> String {
+    if delta > 0 {
+        format!("+{delta}")
+    } else {
+        format!("{delta}")
+    }
+}
+
+fn format_signed_pct(delta: f64) -> String {
+    if delta > 0.0 {
+        format!("+{delta:.2}%")
+    } else {
+        format!("{delta:.2}%")
+    }
+}
+
+/// Rendering options shared by single-ELF and diff reporters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenderOptions {
+    pub show_sections: bool,
+    pub show_symbols: bool,
+    pub top: Option<usize>,
+    pub regions: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl RenderOptions {
+    fn matches_region(&self, region_name: &str) -> bool {
+        self.regions.is_empty() || self.regions.iter().any(|r| r == region_name)
+    }
+}
+
+fn parse_hex_or_u64(val: &JsonValue, field: &str) -> Result<u64, String> {
+    match val {
+        JsonValue::Number(n) => {
+            u64::try_from(*n).map_err(|_| format!("'{field}' must be non-negative, got {n}"))
+        }
+        JsonValue::String(s) => parse_ld_size_literal(s)
+            .map_err(|e| format!("invalid address/size '{s}' for '{field}': {e}")),
+        other => Err(format!(
+            "'{field}' must be a hex string or integer, got {}",
+            other.type_name()
+        )),
+    }
+}
+
+fn parse_placement_kind(s: &str) -> Result<PlacementKind, String> {
+    match s.to_ascii_uppercase().as_str() {
+        "VMA" => Ok(PlacementKind::Vma),
+        "LMA" => Ok(PlacementKind::Lma),
+        other => Err(format!(
+            "invalid placement '{other}' (expected 'VMA' or 'LMA')"
+        )),
+    }
+}
+
+fn parse_symbol_kind(s: &str) -> Result<SymbolKind, String> {
+    match s.to_ascii_uppercase().as_str() {
+        "FUNC" => Ok(SymbolKind::Func),
+        "OBJECT" => Ok(SymbolKind::Object),
+        other => Err(format!(
+            "invalid symbol kind '{other}' (expected 'FUNC' or 'OBJECT')"
+        )),
+    }
+}
+
+/// Parse a prior `rustauto-size --json` report snapshot into a [`MemoryUsageReport`]
+/// for baseline diffing.
+pub fn parse_size_report_json(raw: &str) -> Result<MemoryUsageReport, String> {
+    let root = parse_json(raw)?;
+    let Some(obj) = root.as_object() else {
+        return Err(format!(
+            "baseline JSON root must be an object, got {}",
+            root.type_name()
+        ));
+    };
+
+    if let Some(tool) = obj.get("tool").and_then(JsonValue::as_str)
+        && tool != "rustauto-size"
+    {
+        return Err(format!(
+            "baseline JSON has unexpected tool '{tool}' (expected 'rustauto-size')"
+        ));
+    }
+
+    let arch_s = obj
+        .get("arch")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "baseline JSON missing string field 'arch'".to_string())?;
+    let arch = match arch_s {
+        "tricore" => Architecture::TriCore,
+        "rh850" => Architecture::Rh850,
+        other => {
+            return Err(format!(
+                "baseline JSON has unsupported arch '{other}' (expected 'tricore' or 'rh850')"
+            ));
+        }
+    };
+
+    let entry = match obj.get("entry") {
+        Some(v) => u32::try_from(parse_hex_or_u64(v, "entry")?)
+            .map_err(|_| "baseline JSON 'entry' exceeds 32-bit range".to_string())?,
+        None => 0,
+    };
+
+    let regions_arr = obj
+        .get("regions")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "baseline JSON missing array field 'regions'".to_string())?;
+
+    let mut saw_symbols_field = false;
+    let mut regions = Vec::with_capacity(regions_arr.len());
+    for entry_val in regions_arr {
+        let Some(ro) = entry_val.as_object() else {
+            return Err("baseline JSON 'regions' entry must be an object".to_string());
+        };
+        let name = ro
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| "baseline JSON region missing 'name'".to_string())?
+            .to_string();
+        let attributes = ro
+            .get("attributes")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let origin = match ro.get("origin") {
+            Some(v) => parse_hex_or_u64(v, "origin")?,
+            None => 0,
+        };
+        let total_bytes = ro
+            .get("total_bytes")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| format!("baseline JSON region '{name}' missing 'total_bytes'"))?;
+        let used_bytes = ro
+            .get("used_bytes")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| format!("baseline JSON region '{name}' missing 'used_bytes'"))?;
+        let free_bytes = ro
+            .get("free_bytes")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or_else(|| total_bytes.saturating_sub(used_bytes));
+        let overflow_bytes = ro
+            .get("overflow_bytes")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or_else(|| used_bytes.saturating_sub(total_bytes));
+        let used_percent = ro
+            .get("used_percent")
+            .and_then(JsonValue::as_f64)
+            .unwrap_or(if total_bytes > 0 {
+                (used_bytes as f64 / total_bytes as f64) * 100.0
+            } else {
+                0.0
+            });
+
+        let mut sections = Vec::new();
+        if let Some(secs_arr) = ro.get("sections").and_then(JsonValue::as_array) {
+            for sv in secs_arr {
+                let Some(so) = sv.as_object() else {
+                    return Err(format!(
+                        "baseline JSON region '{name}' section entry must be an object"
+                    ));
+                };
+                let sec_name = so
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| format!("baseline JSON section in '{name}' missing 'name'"))?
+                    .to_string();
+                let placement = match so.get("placement").and_then(JsonValue::as_str) {
+                    Some(p) => parse_placement_kind(p)?,
+                    None => PlacementKind::Vma,
+                };
+                let size = so
+                    .get("size_bytes")
+                    .and_then(JsonValue::as_u64)
+                    .ok_or_else(|| {
+                        format!("baseline JSON section '{sec_name}' missing 'size_bytes'")
+                    })?;
+                let vma = match so.get("vma") {
+                    Some(v) => parse_hex_or_u64(v, "vma")?,
+                    None => 0,
+                };
+                let lma = match so.get("lma") {
+                    Some(v) => parse_hex_or_u64(v, "lma")?,
+                    None => vma,
+                };
+                sections.push(SectionPlacement {
+                    name: sec_name,
+                    sh_type: 0,
+                    sh_flags: 0,
+                    vma,
+                    lma,
+                    size,
+                    placement,
+                });
+            }
+        }
+
+        let mut symbols = Vec::new();
+        if let Some(syms_arr) = ro.get("symbols").and_then(JsonValue::as_array) {
+            saw_symbols_field = true;
+            for sv in syms_arr {
+                let Some(so) = sv.as_object() else {
+                    return Err(format!(
+                        "baseline JSON region '{name}' symbol entry must be an object"
+                    ));
+                };
+                let sym_name = so
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| format!("baseline JSON symbol in '{name}' missing 'name'"))?
+                    .to_string();
+                let kind = match so.get("kind").and_then(JsonValue::as_str) {
+                    Some(k) => parse_symbol_kind(k)?,
+                    None => SymbolKind::Func,
+                };
+                let section = so
+                    .get("section")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let placement = match so.get("placement").and_then(JsonValue::as_str) {
+                    Some(p) => parse_placement_kind(p)?,
+                    None => PlacementKind::Vma,
+                };
+                let addr = match so.get("addr") {
+                    Some(v) => parse_hex_or_u64(v, "addr")?,
+                    None => 0,
+                };
+                let size = so
+                    .get("size_bytes")
+                    .and_then(JsonValue::as_u64)
+                    .ok_or_else(|| {
+                        format!("baseline JSON symbol '{sym_name}' missing 'size_bytes'")
+                    })?;
+                let file = so
+                    .get("file")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string);
+                let aliases = so
+                    .get("aliases")
+                    .and_then(JsonValue::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                symbols.push(SymbolPlacement {
+                    name: sym_name,
+                    kind,
+                    section,
+                    placement,
+                    addr,
+                    size,
+                    file,
+                    aliases,
+                });
+            }
+        }
+
+        regions.push(RegionUsage {
+            region: MemoryRegion {
+                name,
+                origin,
+                length: total_bytes,
+                attributes,
+            },
+            used_bytes,
+            free_bytes,
+            overflow_bytes,
+            used_percent,
+            sections,
+            symbols,
+        });
+    }
+
+    let mut unmapped_sections = Vec::new();
+    if let Some(unmapped_arr) = obj.get("unmapped_sections").and_then(JsonValue::as_array) {
+        for uv in unmapped_arr {
+            let Some(uo) = uv.as_object() else {
+                continue;
+            };
+            let name = uo
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string();
+            let placement = match uo.get("placement").and_then(JsonValue::as_str) {
+                Some(p) => parse_placement_kind(p)?,
+                None => PlacementKind::Vma,
+            };
+            let size = uo
+                .get("size_bytes")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            let vma = match uo.get("vma") {
+                Some(v) => parse_hex_or_u64(v, "vma")?,
+                None => 0,
+            };
+            let lma = match uo.get("lma") {
+                Some(v) => parse_hex_or_u64(v, "lma")?,
+                None => vma,
+            };
+            unmapped_sections.push(UnmappedSection {
+                name,
+                vma,
+                lma,
+                size,
+                placement,
+            });
+        }
+    }
+
+    let total_flash_used = obj
+        .get("total_flash_used_bytes")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or_else(|| {
+            regions
+                .iter()
+                .filter(|r| r.region.is_flash_like())
+                .fold(0u64, |acc, r| acc.saturating_add(r.used_bytes))
+        });
+    let total_ram_used = obj
+        .get("total_ram_used_bytes")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or_else(|| {
+            regions
+                .iter()
+                .filter(|r| !r.region.is_flash_like() && r.region.is_ram_like())
+                .fold(0u64, |acc, r| acc.saturating_add(r.used_bytes))
+        });
+
+    let has_symtab = obj
+        .get("has_symtab")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(saw_symbols_field);
+
+    Ok(MemoryUsageReport {
+        arch,
+        entry,
+        has_symtab,
+        regions,
+        unmapped_sections,
+        unmapped_symbols: Vec::new(),
+        total_flash_used,
+        total_ram_used,
+    })
+}
+
+/// Classification of a section or symbol size change between baseline and current builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiffStatus {
+    Added,
+    Removed,
+    Grown,
+    Shrunk,
+    Unchanged,
+}
+
+impl DiffStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DiffStatus::Added => "added",
+            DiffStatus::Removed => "removed",
+            DiffStatus::Grown => "grown",
+            DiffStatus::Shrunk => "shrunk",
+            DiffStatus::Unchanged => "unchanged",
+        }
+    }
+}
+
+/// Per-region delta between baseline and current builds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegionDiff {
+    pub name: String,
+    pub total_bytes: u64,
+    pub old_used_bytes: u64,
+    pub new_used_bytes: u64,
+    pub delta_bytes: i64,
+    pub old_percent: f64,
+    pub new_percent: f64,
+    pub delta_percent: f64,
+    pub growth_percent: Option<f64>,
+}
+
+/// Per-section delta between baseline and current builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionDiff {
+    pub region: String,
+    pub section: String,
+    pub placement: PlacementKind,
+    pub old_size: u64,
+    pub new_size: u64,
+    pub delta_bytes: i64,
+    pub status: DiffStatus,
+}
+
+/// Per-symbol delta between baseline and current builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolDiff {
+    pub region: String,
+    pub section: String,
+    pub placement: PlacementKind,
+    pub kind: SymbolKind,
+    pub name: String,
+    pub file: Option<String>,
+    pub old_size: u64,
+    pub new_size: u64,
+    pub delta_bytes: i64,
+    pub status: DiffStatus,
+}
+
+/// Full region, section, and symbol diff between a baseline and current report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiffReport {
+    pub arch: Architecture,
+    pub has_symbol_diff: bool,
+    pub regions: Vec<RegionDiff>,
+    pub sections: Vec<SectionDiff>,
+    pub symbols: Vec<SymbolDiff>,
+    pub total_flash_old: u64,
+    pub total_flash_new: u64,
+    pub total_flash_delta: i64,
+    pub total_ram_old: u64,
+    pub total_ram_new: u64,
+    pub total_ram_delta: i64,
+}
+
+fn classify_delta(old_size: u64, new_size: u64) -> DiffStatus {
+    match (old_size, new_size) {
+        (0, n) if n > 0 => DiffStatus::Added,
+        (o, 0) if o > 0 => DiffStatus::Removed,
+        (o, n) if n > o => DiffStatus::Grown,
+        (o, n) if n < o => DiffStatus::Shrunk,
+        _ => DiffStatus::Unchanged,
+    }
+}
+
+/// Compute deterministic region, section, and symbol deltas between `baseline` and `current`.
+pub fn compute_diff(baseline: &MemoryUsageReport, current: &MemoryUsageReport) -> DiffReport {
+    let old_regions: BTreeMap<&str, &RegionUsage> = baseline
+        .regions
+        .iter()
+        .map(|r| (r.region.name.as_str(), r))
+        .collect();
+    let new_regions: BTreeMap<&str, &RegionUsage> = current
+        .regions
+        .iter()
+        .map(|r| (r.region.name.as_str(), r))
+        .collect();
+
+    let mut region_order: Vec<&str> = current
+        .regions
+        .iter()
+        .map(|r| r.region.name.as_str())
+        .collect();
+    for r in &baseline.regions {
+        if !new_regions.contains_key(r.region.name.as_str()) {
+            region_order.push(r.region.name.as_str());
+        }
+    }
+
+    let mut region_diffs = Vec::with_capacity(region_order.len());
+    for name in region_order {
+        let old_r = old_regions.get(name).copied();
+        let new_r = new_regions.get(name).copied();
+        let total_bytes = new_r
+            .map(|r| r.region.length)
+            .or_else(|| old_r.map(|r| r.region.length))
+            .unwrap_or(0);
+        let old_used_bytes = old_r.map(|r| r.used_bytes).unwrap_or(0);
+        let new_used_bytes = new_r.map(|r| r.used_bytes).unwrap_or(0);
+        let delta_bytes = new_used_bytes as i64 - old_used_bytes as i64;
+        let old_percent = old_r.map(|r| r.used_percent).unwrap_or(0.0);
+        let new_percent = new_r.map(|r| r.used_percent).unwrap_or(0.0);
+        let delta_percent = new_percent - old_percent;
+        let growth_percent = if old_used_bytes > 0 {
+            Some((delta_bytes as f64 / old_used_bytes as f64) * 100.0)
+        } else if delta_bytes == 0 {
+            Some(0.0)
+        } else {
+            None
+        };
+
+        region_diffs.push(RegionDiff {
+            name: name.to_string(),
+            total_bytes,
+            old_used_bytes,
+            new_used_bytes,
+            delta_bytes,
+            old_percent,
+            new_percent,
+            delta_percent,
+            growth_percent,
+        });
+    }
+
+    // Section deltas keyed by (region, section, placement).
+    let mut old_secs: BTreeMap<(String, String, PlacementKind), u64> = BTreeMap::new();
+    for r in &baseline.regions {
+        for s in &r.sections {
+            *old_secs
+                .entry((r.region.name.clone(), s.name.clone(), s.placement))
+                .or_insert(0) += s.size;
+        }
+    }
+    let mut new_secs: BTreeMap<(String, String, PlacementKind), u64> = BTreeMap::new();
+    for r in &current.regions {
+        for s in &r.sections {
+            *new_secs
+                .entry((r.region.name.clone(), s.name.clone(), s.placement))
+                .or_insert(0) += s.size;
+        }
+    }
+    let sec_keys: BTreeSet<(String, String, PlacementKind)> =
+        old_secs.keys().chain(new_secs.keys()).cloned().collect();
+    let mut section_diffs = Vec::new();
+    for key in sec_keys {
+        let old_size = old_secs.get(&key).copied().unwrap_or(0);
+        let new_size = new_secs.get(&key).copied().unwrap_or(0);
+        let delta_bytes = new_size as i64 - old_size as i64;
+        if delta_bytes == 0 {
+            continue;
+        }
+        let status = classify_delta(old_size, new_size);
+        section_diffs.push(SectionDiff {
+            region: key.0,
+            section: key.1,
+            placement: key.2,
+            old_size,
+            new_size,
+            delta_bytes,
+            status,
+        });
+    }
+    section_diffs.sort_by(|a, b| {
+        b.delta_bytes
+            .unsigned_abs()
+            .cmp(&a.delta_bytes.unsigned_abs())
+            .then_with(|| b.delta_bytes.cmp(&a.delta_bytes))
+            .then_with(|| a.section.cmp(&b.section))
+            .then_with(|| a.region.cmp(&b.region))
+            .then_with(|| a.placement.cmp(&b.placement))
+    });
+
+    // Symbol deltas when both baseline and current carry symbol tables.
+    let has_symbol_diff = baseline.has_symtab && current.has_symtab;
+    let mut symbol_diffs = Vec::new();
+    if has_symbol_diff {
+        struct SymAgg {
+            size: u64,
+            kind: SymbolKind,
+            file: Option<String>,
+        }
+        let mut old_syms: BTreeMap<(String, String, PlacementKind, String), SymAgg> =
+            BTreeMap::new();
+        for r in &baseline.regions {
+            for sym in &r.symbols {
+                let entry = old_syms
+                    .entry((
+                        r.region.name.clone(),
+                        sym.section.clone(),
+                        sym.placement,
+                        sym.name.clone(),
+                    ))
+                    .or_insert_with(|| SymAgg {
+                        size: 0,
+                        kind: sym.kind,
+                        file: sym.file.clone(),
+                    });
+                entry.size = entry.size.saturating_add(sym.size);
+                if entry.file.is_none() && sym.file.is_some() {
+                    entry.file = sym.file.clone();
+                }
+            }
+        }
+
+        let mut new_syms: BTreeMap<(String, String, PlacementKind, String), SymAgg> =
+            BTreeMap::new();
+        for r in &current.regions {
+            for sym in &r.symbols {
+                let entry = new_syms
+                    .entry((
+                        r.region.name.clone(),
+                        sym.section.clone(),
+                        sym.placement,
+                        sym.name.clone(),
+                    ))
+                    .or_insert_with(|| SymAgg {
+                        size: 0,
+                        kind: sym.kind,
+                        file: sym.file.clone(),
+                    });
+                entry.size = entry.size.saturating_add(sym.size);
+                if entry.file.is_none() && sym.file.is_some() {
+                    entry.file = sym.file.clone();
+                }
+            }
+        }
+
+        let sym_keys: BTreeSet<(String, String, PlacementKind, String)> =
+            old_syms.keys().chain(new_syms.keys()).cloned().collect();
+        for key in sym_keys {
+            let old_entry = old_syms.get(&key);
+            let new_entry = new_syms.get(&key);
+            let old_size = old_entry.map(|e| e.size).unwrap_or(0);
+            let new_size = new_entry.map(|e| e.size).unwrap_or(0);
+            let delta_bytes = new_size as i64 - old_size as i64;
+            if delta_bytes == 0 {
+                continue;
+            }
+            let kind = new_entry
+                .map(|e| e.kind)
+                .or_else(|| old_entry.map(|e| e.kind))
+                .unwrap_or(SymbolKind::Func);
+            let file = new_entry
+                .and_then(|e| e.file.clone())
+                .or_else(|| old_entry.and_then(|e| e.file.clone()));
+            let status = classify_delta(old_size, new_size);
+            symbol_diffs.push(SymbolDiff {
+                region: key.0,
+                section: key.1,
+                placement: key.2,
+                kind,
+                name: key.3,
+                file,
+                old_size,
+                new_size,
+                delta_bytes,
+                status,
+            });
+        }
+        symbol_diffs.sort_by(|a, b| {
+            b.delta_bytes
+                .unsigned_abs()
+                .cmp(&a.delta_bytes.unsigned_abs())
+                .then_with(|| b.delta_bytes.cmp(&a.delta_bytes))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.section.cmp(&b.section))
+                .then_with(|| a.region.cmp(&b.region))
+                .then_with(|| a.placement.cmp(&b.placement))
+        });
+    }
+
+    DiffReport {
+        arch: current.arch,
+        has_symbol_diff,
+        regions: region_diffs,
+        sections: section_diffs,
+        symbols: symbol_diffs,
+        total_flash_old: baseline.total_flash_used,
+        total_flash_new: current.total_flash_used,
+        total_flash_delta: current.total_flash_used as i64 - baseline.total_flash_used as i64,
+        total_ram_old: baseline.total_ram_used,
+        total_ram_new: current.total_ram_used,
+        total_ram_delta: current.total_ram_used as i64 - baseline.total_ram_used as i64,
+    }
+}
+
+/// Evaluate both static budgets (against `current`) and delta budgets (against `diff`).
+pub fn evaluate_diff_budgets(
+    current: &MemoryUsageReport,
+    diff: &DiffReport,
+    budget: &BudgetConfig,
+) -> BudgetEvaluation {
+    let mut eval = evaluate_budgets(current, budget);
+
+    for (region_name, limit) in &budget.regions {
+        let Some(rd) = diff.regions.iter().find(|r| r.name == *region_name) else {
+            // Unknown region already reported by evaluate_budgets above.
+            continue;
+        };
+
+        if let Some(max_delta_bytes) = limit.max_delta_bytes
+            && rd.delta_bytes > 0
+            && (rd.delta_bytes as u64) > max_delta_bytes
+        {
+            eval.violations.push(BudgetViolation {
+                region: region_name.clone(),
+                message: format!(
+                    "region '{region_name}' exceeds byte delta budget: +{} B > +{} B ({} B -> {} B)",
+                    rd.delta_bytes, max_delta_bytes, rd.old_used_bytes, rd.new_used_bytes
+                ),
+            });
+        }
+
+        if let Some(max_delta_pct) = limit.max_delta_percent
+            && rd.delta_bytes > 0
+        {
+            match rd.growth_percent {
+                Some(growth_pct) if growth_pct > max_delta_pct + 1e-9 => {
+                    eval.violations.push(BudgetViolation {
+                        region: region_name.clone(),
+                        message: format!(
+                            "region '{region_name}' exceeds percentage delta budget: +{:.2}% > +{:.2}% ({} B -> {} B)",
+                            growth_pct, max_delta_pct, rd.old_used_bytes, rd.new_used_bytes
+                        ),
+                    });
+                }
+                None => {
+                    eval.violations.push(BudgetViolation {
+                        region: region_name.clone(),
+                        message: format!(
+                            "region '{region_name}' grew from 0 B to {} B (exceeds percentage delta budget +{:.2}%)",
+                            rd.new_used_bytes, max_delta_pct
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    eval.passed = eval.violations.is_empty();
+    eval
+}
+
 /// Render a human-readable per-region memory utilization table.
 pub fn render_table(
     report: &MemoryUsageReport,
     source_label: &str,
     show_sections: bool,
+    eval: Option<&BudgetEvaluation>,
+) -> String {
+    let opts = RenderOptions {
+        show_sections,
+        ..RenderOptions::default()
+    };
+    render_table_with_options(report, source_label, &opts, eval)
+}
+
+/// Render a human-readable per-region memory utilization table with full display options.
+pub fn render_table_with_options(
+    report: &MemoryUsageReport,
+    source_label: &str,
+    opts: &RenderOptions,
     eval: Option<&BudgetEvaluation>,
 ) -> String {
     let mut out = String::new();
@@ -442,8 +1297,13 @@ pub fn render_table(
         source_label
     );
 
-    let name_w = report
+    let filtered_regions: Vec<&RegionUsage> = report
         .regions
+        .iter()
+        .filter(|r| opts.matches_region(&r.region.name))
+        .collect();
+
+    let name_w = filtered_regions
         .iter()
         .map(|r| r.region.name.len())
         .max()
@@ -461,13 +1321,13 @@ pub fn render_table(
         "", "", "", "", ""
     );
 
-    for r in &report.regions {
+    for r in &filtered_regions {
         let _ = writeln!(
             out,
             "{:<name_w$}  {:>10}  {:>10}  {:>10}  {:>6.2}%",
             r.region.name, r.used_bytes, r.region.length, r.free_bytes, r.used_percent
         );
-        if show_sections {
+        if opts.show_sections {
             for s in &r.sections {
                 let _ = writeln!(
                     out,
@@ -487,6 +1347,60 @@ pub fn render_table(
         "Totals: flash={} B, ram={} B",
         report.total_flash_used, report.total_ram_used
     );
+
+    if opts.show_symbols {
+        let any_syms = filtered_regions.iter().any(|r| !r.symbols.is_empty());
+        if any_syms {
+            let _ = writeln!(out, "Symbols (grouped by region):");
+            for r in &filtered_regions {
+                if r.symbols.is_empty() {
+                    continue;
+                }
+                let total = r.symbols.len();
+                let limit = opts.top.unwrap_or(total).min(total);
+                if limit < total {
+                    let _ = writeln!(
+                        out,
+                        "  {} (showing top {} of {} symbol(s)):",
+                        r.region.name, limit, total
+                    );
+                } else {
+                    let _ = writeln!(out, "  {} ({} symbol(s)):", r.region.name, total);
+                }
+                for sym in r.symbols.iter().take(limit) {
+                    let file_suffix = sym
+                        .file
+                        .as_deref()
+                        .map(|f| format!("  ({f})"))
+                        .unwrap_or_default();
+                    let alias_suffix = if sym.aliases.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  [aliases: {}]", sym.aliases.join(", "))
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    {:<6} [{:<3}] {:<20} {:<28} {:>8} B  0x{:08x}{}{}",
+                        sym.kind.as_str(),
+                        sym.placement.as_str(),
+                        sym.section,
+                        sym.name,
+                        sym.size,
+                        sym.addr,
+                        file_suffix,
+                        alias_suffix
+                    );
+                }
+            }
+        } else if !report.has_symtab {
+            let _ = writeln!(
+                out,
+                "Symbols: unavailable (binary has no .symtab; stripped)"
+            );
+        } else {
+            let _ = writeln!(out, "Symbols: none");
+        }
+    }
 
     if !report.unmapped_sections.is_empty() {
         let _ = writeln!(
@@ -532,6 +1446,20 @@ pub fn render_json(
     show_sections: bool,
     eval: &BudgetEvaluation,
 ) -> String {
+    let opts = RenderOptions {
+        show_sections,
+        ..RenderOptions::default()
+    };
+    render_json_with_options(report, source_label, &opts, eval)
+}
+
+/// Render a deterministic, byte-identical JSON report with full display options.
+pub fn render_json_with_options(
+    report: &MemoryUsageReport,
+    source_label: &str,
+    opts: &RenderOptions,
+    eval: &BudgetEvaluation,
+) -> String {
     let mut root = BTreeMap::new();
     root.insert(
         "tool".to_string(),
@@ -558,6 +1486,20 @@ pub fn render_json(
         JsonValue::Number(report.total_ram_used as i64),
     );
     root.insert("budget_passed".to_string(), JsonValue::Bool(eval.passed));
+    if opts.show_symbols {
+        root.insert("has_symtab".to_string(), JsonValue::Bool(report.has_symtab));
+    }
+    if !opts.warnings.is_empty() {
+        root.insert(
+            "warnings".to_string(),
+            JsonValue::Array(
+                opts.warnings
+                    .iter()
+                    .map(|w| JsonValue::String(w.clone()))
+                    .collect(),
+            ),
+        );
+    }
 
     let violations_json: Vec<JsonValue> = eval
         .violations
@@ -577,6 +1519,7 @@ pub fn render_json(
     let regions_json: Vec<JsonValue> = report
         .regions
         .iter()
+        .filter(|r| opts.matches_region(&r.region.name))
         .map(|r| {
             let mut m = BTreeMap::new();
             m.insert("name".to_string(), JsonValue::String(r.region.name.clone()));
@@ -608,7 +1551,7 @@ pub fn render_json(
                 "used_percent".to_string(),
                 JsonValue::Float(round_pct_2(r.used_percent)),
             );
-            if show_sections {
+            if opts.show_sections {
                 let secs: Vec<JsonValue> = r
                     .sections
                     .iter()
@@ -632,6 +1575,51 @@ pub fn render_json(
                     })
                     .collect();
                 m.insert("sections".to_string(), JsonValue::Array(secs));
+            }
+            if opts.show_symbols {
+                let limit = opts.top.unwrap_or(r.symbols.len()).min(r.symbols.len());
+                let syms: Vec<JsonValue> = r
+                    .symbols
+                    .iter()
+                    .take(limit)
+                    .map(|sym| {
+                        let mut sm = BTreeMap::new();
+                        sm.insert("name".to_string(), JsonValue::String(sym.name.clone()));
+                        sm.insert(
+                            "kind".to_string(),
+                            JsonValue::String(sym.kind.as_str().to_string()),
+                        );
+                        sm.insert(
+                            "section".to_string(),
+                            JsonValue::String(sym.section.clone()),
+                        );
+                        sm.insert(
+                            "placement".to_string(),
+                            JsonValue::String(sym.placement.as_str().to_string()),
+                        );
+                        sm.insert(
+                            "addr".to_string(),
+                            JsonValue::String(format!("0x{:08x}", sym.addr)),
+                        );
+                        sm.insert("size_bytes".to_string(), JsonValue::Number(sym.size as i64));
+                        if let Some(f) = &sym.file {
+                            sm.insert("file".to_string(), JsonValue::String(f.clone()));
+                        }
+                        if !sym.aliases.is_empty() {
+                            sm.insert(
+                                "aliases".to_string(),
+                                JsonValue::Array(
+                                    sym.aliases
+                                        .iter()
+                                        .map(|a| JsonValue::String(a.clone()))
+                                        .collect(),
+                                ),
+                            );
+                        }
+                        JsonValue::Object(sm)
+                    })
+                    .collect();
+                m.insert("symbols".to_string(), JsonValue::Array(syms));
             }
             JsonValue::Object(m)
         })
@@ -690,10 +1678,44 @@ fn csv_escape(field: &str) -> String {
 
 /// Render a deterministic, byte-identical CSV report.
 pub fn render_csv(report: &MemoryUsageReport, show_sections: bool) -> String {
+    let opts = RenderOptions {
+        show_sections,
+        ..RenderOptions::default()
+    };
+    render_csv_with_options(report, &opts)
+}
+
+/// Render a deterministic, byte-identical CSV report with full display options.
+pub fn render_csv_with_options(report: &MemoryUsageReport, opts: &RenderOptions) -> String {
     let mut out = String::new();
-    if show_sections {
+    let filtered_regions: Vec<&RegionUsage> = report
+        .regions
+        .iter()
+        .filter(|r| opts.matches_region(&r.region.name))
+        .collect();
+
+    if opts.show_symbols {
+        out.push_str("region,section,placement,kind,symbol,file,addr,size_bytes\n");
+        for r in &filtered_regions {
+            let limit = opts.top.unwrap_or(r.symbols.len()).min(r.symbols.len());
+            for sym in r.symbols.iter().take(limit) {
+                let _ = writeln!(
+                    out,
+                    "{},{},{},{},{},{},0x{:08x},{}",
+                    csv_escape(&r.region.name),
+                    csv_escape(&sym.section),
+                    sym.placement.as_str(),
+                    sym.kind.as_str(),
+                    csv_escape(&sym.name),
+                    csv_escape(sym.file.as_deref().unwrap_or("")),
+                    sym.addr,
+                    sym.size
+                );
+            }
+        }
+    } else if opts.show_sections {
         out.push_str("region,section,placement,vma,lma,size_bytes\n");
-        for r in &report.regions {
+        for r in &filtered_regions {
             for s in &r.sections {
                 let _ = writeln!(
                     out,
@@ -707,20 +1729,22 @@ pub fn render_csv(report: &MemoryUsageReport, show_sections: bool) -> String {
                 );
             }
         }
-        for u in &report.unmapped_sections {
-            let _ = writeln!(
-                out,
-                "UNMAPPED,{},{},0x{:08x},0x{:08x},{}",
-                csv_escape(&u.name),
-                u.placement.as_str(),
-                u.vma,
-                u.lma,
-                u.size
-            );
+        if opts.regions.is_empty() {
+            for u in &report.unmapped_sections {
+                let _ = writeln!(
+                    out,
+                    "UNMAPPED,{},{},0x{:08x},0x{:08x},{}",
+                    csv_escape(&u.name),
+                    u.placement.as_str(),
+                    u.vma,
+                    u.lma,
+                    u.size
+                );
+            }
         }
     } else {
         out.push_str("region,attributes,origin,used_bytes,total_bytes,free_bytes,used_percent\n");
-        for r in &report.regions {
+        for r in &filtered_regions {
             let _ = writeln!(
                 out,
                 "{},{},0x{:08x},{},{},{},{:.2}",
@@ -731,6 +1755,449 @@ pub fn render_csv(report: &MemoryUsageReport, show_sections: bool) -> String {
                 r.region.length,
                 r.free_bytes,
                 r.used_percent
+            );
+        }
+    }
+    out
+}
+
+/// Render a human-readable diff table comparing baseline and current builds.
+pub fn render_diff_table(
+    diff: &DiffReport,
+    baseline_label: &str,
+    current_label: &str,
+    source_label: &str,
+    opts: &RenderOptions,
+    eval: Option<&BudgetEvaluation>,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "rustauto-size diff: {} ({}) [{} -> {}]",
+        arch_str(diff.arch),
+        source_label,
+        baseline_label,
+        current_label
+    );
+
+    let filtered_regions: Vec<&RegionDiff> = diff
+        .regions
+        .iter()
+        .filter(|r| opts.matches_region(&r.name))
+        .collect();
+
+    let name_w = filtered_regions
+        .iter()
+        .map(|r| r.name.len())
+        .max()
+        .unwrap_or(6)
+        .max("Region".len());
+
+    let _ = writeln!(
+        out,
+        "{:<name_w$}  {:>10}  {:>10}  {:>10}  {:>10}  {:>8}",
+        "Region", "Old (B)", "New (B)", "Delta (B)", "Total (B)", "Delta %"
+    );
+    let _ = writeln!(
+        out,
+        "{:-<name_w$}  {:-<10}  {:-<10}  {:-<10}  {:-<10}  {:-<8}",
+        "", "", "", "", "", ""
+    );
+
+    for r in &filtered_regions {
+        let _ = writeln!(
+            out,
+            "{:<name_w$}  {:>10}  {:>10}  {:>10}  {:>10}  {:>8}",
+            r.name,
+            r.old_used_bytes,
+            r.new_used_bytes,
+            format_signed_bytes(r.delta_bytes),
+            r.total_bytes,
+            format_signed_pct(r.delta_percent)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "Totals: flash={} B ({} B), ram={} B ({} B)",
+        diff.total_flash_new,
+        format_signed_bytes(diff.total_flash_delta),
+        diff.total_ram_new,
+        format_signed_bytes(diff.total_ram_delta)
+    );
+
+    if opts.show_sections {
+        let filtered_secs: Vec<&SectionDiff> = diff
+            .sections
+            .iter()
+            .filter(|s| opts.matches_region(&s.region))
+            .collect();
+        if !filtered_secs.is_empty() {
+            let _ = writeln!(out, "Section deltas ({}):", filtered_secs.len());
+            for s in filtered_secs {
+                let _ = writeln!(
+                    out,
+                    "  {:<12} [{:<3}] {:<22} {:<7} {:>8} -> {:>8} B ({:>8} B)",
+                    s.region,
+                    s.placement.as_str(),
+                    s.section,
+                    s.status.as_str(),
+                    s.old_size,
+                    s.new_size,
+                    format_signed_bytes(s.delta_bytes)
+                );
+            }
+        }
+    }
+
+    if opts.show_symbols {
+        if diff.has_symbol_diff {
+            let filtered_syms: Vec<&SymbolDiff> = diff
+                .symbols
+                .iter()
+                .filter(|s| opts.matches_region(&s.region))
+                .collect();
+            if filtered_syms.is_empty() {
+                let _ = writeln!(out, "Symbol deltas: none");
+            } else {
+                let total = filtered_syms.len();
+                let limit = opts.top.unwrap_or(total).min(total);
+                if limit < total {
+                    let _ = writeln!(out, "Symbol deltas (showing top {} of {}):", limit, total);
+                } else {
+                    let _ = writeln!(out, "Symbol deltas ({}):", total);
+                }
+                for sym in filtered_syms.into_iter().take(limit) {
+                    let file_suffix = sym
+                        .file
+                        .as_deref()
+                        .map(|f| format!("  ({f})"))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "  {:<12} [{:<3}] {:<6} {:<18} {:<26} {:<7} {:>8} -> {:>8} B ({:>8} B){}",
+                        sym.region,
+                        sym.placement.as_str(),
+                        sym.kind.as_str(),
+                        sym.section,
+                        sym.name,
+                        sym.status.as_str(),
+                        sym.old_size,
+                        sym.new_size,
+                        format_signed_bytes(sym.delta_bytes),
+                        file_suffix
+                    );
+                }
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "Symbol deltas: unavailable (missing .symtab or symbol data in baseline/current)"
+            );
+        }
+    }
+
+    if let Some(ev) = eval {
+        if ev.passed {
+            let _ = writeln!(out, "Budget status: PASS");
+        } else {
+            let _ = writeln!(
+                out,
+                "Budget status: FAIL ({} violation(s))",
+                ev.violations.len()
+            );
+            for v in &ev.violations {
+                let _ = writeln!(out, "  FAIL [{}]: {}", v.region, v.message);
+            }
+        }
+    }
+
+    out
+}
+
+/// Render a deterministic, byte-identical JSON diff report.
+pub fn render_diff_json(
+    diff: &DiffReport,
+    baseline_label: &str,
+    current_label: &str,
+    source_label: &str,
+    opts: &RenderOptions,
+    eval: &BudgetEvaluation,
+) -> String {
+    let mut root = BTreeMap::new();
+    root.insert(
+        "tool".to_string(),
+        JsonValue::String("rustauto-size".to_string()),
+    );
+    root.insert("mode".to_string(), JsonValue::String("diff".to_string()));
+    root.insert(
+        "arch".to_string(),
+        JsonValue::String(arch_str(diff.arch).to_string()),
+    );
+    root.insert(
+        "baseline".to_string(),
+        JsonValue::String(baseline_label.to_string()),
+    );
+    root.insert(
+        "current".to_string(),
+        JsonValue::String(current_label.to_string()),
+    );
+    root.insert(
+        "memory_source".to_string(),
+        JsonValue::String(source_label.to_string()),
+    );
+    root.insert(
+        "has_symbol_diff".to_string(),
+        JsonValue::Bool(diff.has_symbol_diff),
+    );
+    root.insert(
+        "total_flash_old_bytes".to_string(),
+        JsonValue::Number(diff.total_flash_old as i64),
+    );
+    root.insert(
+        "total_flash_new_bytes".to_string(),
+        JsonValue::Number(diff.total_flash_new as i64),
+    );
+    root.insert(
+        "total_flash_delta_bytes".to_string(),
+        JsonValue::Number(diff.total_flash_delta),
+    );
+    root.insert(
+        "total_ram_old_bytes".to_string(),
+        JsonValue::Number(diff.total_ram_old as i64),
+    );
+    root.insert(
+        "total_ram_new_bytes".to_string(),
+        JsonValue::Number(diff.total_ram_new as i64),
+    );
+    root.insert(
+        "total_ram_delta_bytes".to_string(),
+        JsonValue::Number(diff.total_ram_delta),
+    );
+    root.insert("budget_passed".to_string(), JsonValue::Bool(eval.passed));
+
+    if !opts.warnings.is_empty() {
+        root.insert(
+            "warnings".to_string(),
+            JsonValue::Array(
+                opts.warnings
+                    .iter()
+                    .map(|w| JsonValue::String(w.clone()))
+                    .collect(),
+            ),
+        );
+    }
+
+    let violations_json: Vec<JsonValue> = eval
+        .violations
+        .iter()
+        .map(|v| {
+            let mut m = BTreeMap::new();
+            m.insert("region".to_string(), JsonValue::String(v.region.clone()));
+            m.insert("message".to_string(), JsonValue::String(v.message.clone()));
+            JsonValue::Object(m)
+        })
+        .collect();
+    root.insert(
+        "budget_violations".to_string(),
+        JsonValue::Array(violations_json),
+    );
+
+    let regions_json: Vec<JsonValue> = diff
+        .regions
+        .iter()
+        .filter(|r| opts.matches_region(&r.name))
+        .map(|r| {
+            let mut m = BTreeMap::new();
+            m.insert("name".to_string(), JsonValue::String(r.name.clone()));
+            m.insert(
+                "total_bytes".to_string(),
+                JsonValue::Number(r.total_bytes as i64),
+            );
+            m.insert(
+                "old_used_bytes".to_string(),
+                JsonValue::Number(r.old_used_bytes as i64),
+            );
+            m.insert(
+                "new_used_bytes".to_string(),
+                JsonValue::Number(r.new_used_bytes as i64),
+            );
+            m.insert("delta_bytes".to_string(), JsonValue::Number(r.delta_bytes));
+            m.insert(
+                "old_percent".to_string(),
+                JsonValue::Float(round_pct_2(r.old_percent)),
+            );
+            m.insert(
+                "new_percent".to_string(),
+                JsonValue::Float(round_pct_2(r.new_percent)),
+            );
+            m.insert(
+                "delta_percent".to_string(),
+                JsonValue::Float(round_pct_2(r.delta_percent)),
+            );
+            m.insert(
+                "growth_percent".to_string(),
+                match r.growth_percent {
+                    Some(g) => JsonValue::Float(round_pct_2(g)),
+                    None => JsonValue::Null,
+                },
+            );
+            JsonValue::Object(m)
+        })
+        .collect();
+    root.insert("regions".to_string(), JsonValue::Array(regions_json));
+
+    let sections_json: Vec<JsonValue> = diff
+        .sections
+        .iter()
+        .filter(|s| opts.matches_region(&s.region))
+        .map(|s| {
+            let mut m = BTreeMap::new();
+            m.insert("region".to_string(), JsonValue::String(s.region.clone()));
+            m.insert("section".to_string(), JsonValue::String(s.section.clone()));
+            m.insert(
+                "placement".to_string(),
+                JsonValue::String(s.placement.as_str().to_string()),
+            );
+            m.insert(
+                "status".to_string(),
+                JsonValue::String(s.status.as_str().to_string()),
+            );
+            m.insert(
+                "old_bytes".to_string(),
+                JsonValue::Number(s.old_size as i64),
+            );
+            m.insert(
+                "new_bytes".to_string(),
+                JsonValue::Number(s.new_size as i64),
+            );
+            m.insert("delta_bytes".to_string(), JsonValue::Number(s.delta_bytes));
+            JsonValue::Object(m)
+        })
+        .collect();
+    root.insert("sections".to_string(), JsonValue::Array(sections_json));
+
+    if opts.show_symbols {
+        let filtered_syms: Vec<&SymbolDiff> = diff
+            .symbols
+            .iter()
+            .filter(|s| opts.matches_region(&s.region))
+            .collect();
+        let limit = opts
+            .top
+            .unwrap_or(filtered_syms.len())
+            .min(filtered_syms.len());
+        let symbols_json: Vec<JsonValue> = filtered_syms
+            .into_iter()
+            .take(limit)
+            .map(|sym| {
+                let mut m = BTreeMap::new();
+                m.insert("region".to_string(), JsonValue::String(sym.region.clone()));
+                m.insert(
+                    "section".to_string(),
+                    JsonValue::String(sym.section.clone()),
+                );
+                m.insert(
+                    "placement".to_string(),
+                    JsonValue::String(sym.placement.as_str().to_string()),
+                );
+                m.insert(
+                    "kind".to_string(),
+                    JsonValue::String(sym.kind.as_str().to_string()),
+                );
+                m.insert("name".to_string(), JsonValue::String(sym.name.clone()));
+                m.insert(
+                    "status".to_string(),
+                    JsonValue::String(sym.status.as_str().to_string()),
+                );
+                m.insert(
+                    "old_bytes".to_string(),
+                    JsonValue::Number(sym.old_size as i64),
+                );
+                m.insert(
+                    "new_bytes".to_string(),
+                    JsonValue::Number(sym.new_size as i64),
+                );
+                m.insert(
+                    "delta_bytes".to_string(),
+                    JsonValue::Number(sym.delta_bytes),
+                );
+                if let Some(f) = &sym.file {
+                    m.insert("file".to_string(), JsonValue::String(f.clone()));
+                }
+                JsonValue::Object(m)
+            })
+            .collect();
+        root.insert("symbols".to_string(), JsonValue::Array(symbols_json));
+    }
+
+    JsonValue::Object(root).to_json_pretty()
+}
+
+/// Render a deterministic, byte-identical CSV diff report.
+pub fn render_diff_csv(diff: &DiffReport, opts: &RenderOptions) -> String {
+    let mut out = String::new();
+    if opts.show_symbols && diff.has_symbol_diff {
+        out.push_str(
+            "region,section,placement,kind,symbol,file,status,old_bytes,new_bytes,delta_bytes\n",
+        );
+        let filtered: Vec<&SymbolDiff> = diff
+            .symbols
+            .iter()
+            .filter(|s| opts.matches_region(&s.region))
+            .collect();
+        let limit = opts.top.unwrap_or(filtered.len()).min(filtered.len());
+        for sym in filtered.into_iter().take(limit) {
+            let _ = writeln!(
+                out,
+                "{},{},{},{},{},{},{},{},{},{}",
+                csv_escape(&sym.region),
+                csv_escape(&sym.section),
+                sym.placement.as_str(),
+                sym.kind.as_str(),
+                csv_escape(&sym.name),
+                csv_escape(sym.file.as_deref().unwrap_or("")),
+                sym.status.as_str(),
+                sym.old_size,
+                sym.new_size,
+                sym.delta_bytes
+            );
+        }
+    } else if opts.show_sections {
+        out.push_str("region,section,placement,status,old_bytes,new_bytes,delta_bytes\n");
+        for s in diff
+            .sections
+            .iter()
+            .filter(|s| opts.matches_region(&s.region))
+        {
+            let _ = writeln!(
+                out,
+                "{},{},{},{},{},{},{}",
+                csv_escape(&s.region),
+                csv_escape(&s.section),
+                s.placement.as_str(),
+                s.status.as_str(),
+                s.old_size,
+                s.new_size,
+                s.delta_bytes
+            );
+        }
+    } else {
+        out.push_str(
+            "region,old_bytes,new_bytes,delta_bytes,total_bytes,old_percent,new_percent,delta_percent\n",
+        );
+        for r in diff.regions.iter().filter(|r| opts.matches_region(&r.name)) {
+            let _ = writeln!(
+                out,
+                "{},{},{},{},{},{:.2},{:.2},{:.2}",
+                csv_escape(&r.name),
+                r.old_used_bytes,
+                r.new_used_bytes,
+                r.delta_bytes,
+                r.total_bytes,
+                r.old_percent,
+                r.new_percent,
+                r.delta_percent
             );
         }
     }
@@ -750,6 +2217,8 @@ mod tests {
                 RegionBudget {
                     max_bytes: None,
                     max_percent: Some(80.0),
+                    max_delta_bytes: None,
+                    max_delta_percent: None,
                 }
             )
         );
@@ -760,6 +2229,8 @@ mod tests {
                 RegionBudget {
                     max_bytes: Some(64 * 1024),
                     max_percent: None,
+                    max_delta_bytes: None,
+                    max_delta_percent: None,
                 }
             )
         );
@@ -767,6 +2238,50 @@ mod tests {
         assert!(parse_max_usage_spec(":80%").is_err());
         assert!(parse_max_usage_spec("PFLASH0:101%").is_err());
         assert!(parse_max_usage_spec("PFLASH0:-5%").is_err());
+    }
+
+    #[test]
+    fn parses_max_delta_specs_and_budget_json_delta_fields() {
+        assert_eq!(
+            parse_max_delta_spec("PFLASH0:+4K").unwrap(),
+            (
+                "PFLASH0".to_string(),
+                RegionBudget {
+                    max_bytes: None,
+                    max_percent: None,
+                    max_delta_bytes: Some(4096),
+                    max_delta_percent: None,
+                }
+            )
+        );
+        assert_eq!(
+            parse_max_delta_spec("DSPR0:5.5%").unwrap(),
+            (
+                "DSPR0".to_string(),
+                RegionBudget {
+                    max_bytes: None,
+                    max_percent: None,
+                    max_delta_bytes: None,
+                    max_delta_percent: Some(5.5),
+                }
+            )
+        );
+        assert!(parse_max_delta_spec("PFLASH0:-10%").is_err());
+        assert!(parse_max_delta_spec("PFLASH0").is_err());
+
+        let cfg = parse_budget_json(
+            r#"{
+                "regions": {
+                    "PFLASH0": { "max_delta_bytes": "8K", "max_delta_percent": 10.0 },
+                    "DSPR0": { "max_bytes": 65536, "max_delta_bytes": 1024 }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.regions["PFLASH0"].max_delta_bytes, Some(8192));
+        assert_eq!(cfg.regions["PFLASH0"].max_delta_percent, Some(10.0));
+        assert_eq!(cfg.regions["DSPR0"].max_bytes, Some(65536));
+        assert_eq!(cfg.regions["DSPR0"].max_delta_bytes, Some(1024));
     }
 
     #[test]
@@ -865,6 +2380,7 @@ mod tests {
                     size: 16,
                     placement: PlacementKind::Vma,
                 }],
+                symbols: Vec::new(),
             }],
             unmapped_sections: vec![UnmappedSection {
                 name: "@UNMAPPED,\"x\"".to_string(),
@@ -873,6 +2389,8 @@ mod tests {
                 size: 32,
                 placement: PlacementKind::Vma,
             }],
+            unmapped_symbols: Vec::new(),
+            has_symtab: false,
             total_flash_used: 16,
             total_ram_used: 0,
         };
