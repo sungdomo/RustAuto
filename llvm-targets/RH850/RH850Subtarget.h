@@ -63,8 +63,6 @@ public:
     return TSInfo.get();
   }
 
-  bool hasG3M() const { return HasG3M; }
-  bool hasG3KH() const { return HasG3KH; }
   bool hasG4MH() const { return HasG4MH; }
   bool hasFPU() const { return HasFPU; }
   bool hasSIMD() const { return HasSIMD; }
