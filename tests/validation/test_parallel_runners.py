@@ -34,6 +34,7 @@ def _load_script(filename: str, module_name: str):
 
 run_qemu_check = _load_script("run-qemu-check.py", "test_run_qemu_check_mod")
 test_standalone_c = _load_script("test-standalone-c.py", "test_standalone_c_mod")
+test_cmake_staticlib = _load_script("test-cmake-staticlib.py", "test_cmake_staticlib_mod")
 cli_util = importlib.import_module("cli_util")
 
 
@@ -926,6 +927,233 @@ class TestQualificationParallelRunners(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 cache.get_or_compile("tricore-unknown-none-eabi", "tc37x", "2")
             self.assertIn("boom-compile-error", str(ctx.exception))
+
+
+class TestCmakeStaticlibConcurrency(unittest.TestCase):
+    def test_default_jobs_bounded_by_tasks_and_cpu_count(self) -> None:
+        with mock.patch("os.cpu_count", return_value=None):
+            self.assertEqual(test_cmake_staticlib._default_jobs(5), 4)
+        with mock.patch("os.cpu_count", return_value=2):
+            self.assertEqual(test_cmake_staticlib._default_jobs(5), 2)
+        with mock.patch("os.cpu_count", return_value=4):
+            self.assertEqual(test_cmake_staticlib._default_jobs(5), 4)
+        with mock.patch("os.cpu_count", return_value=16):
+            self.assertEqual(test_cmake_staticlib._default_jobs(5), 5)
+
+    def test_jobs_cli_and_env_precedence_and_validation(self) -> None:
+        with mock.patch("os.cpu_count", return_value=4):
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("RUSTAUTO_TEST_JOBS", None)
+                self.assertEqual(test_cmake_staticlib._resolve_jobs(None, 5), 4)
+            with mock.patch.dict(os.environ, {"RUSTAUTO_TEST_JOBS": "2"}, clear=False):
+                self.assertEqual(test_cmake_staticlib._resolve_jobs(None, 5), 2)
+                self.assertEqual(test_cmake_staticlib._resolve_jobs(3, 5), 3)
+            with mock.patch.dict(os.environ, {"RUSTAUTO_TEST_JOBS": "   "}, clear=False):
+                self.assertEqual(test_cmake_staticlib._resolve_jobs(None, 5), 4)
+            for bad in ("0", "-2", "abc"):
+                with mock.patch.dict(os.environ, {"RUSTAUTO_TEST_JOBS": bad}, clear=False):
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        rc = test_cmake_staticlib.main([])
+                    self.assertEqual(rc, 2)
+                    self.assertIn("RUSTAUTO_TEST_JOBS", stderr.getvalue())
+                    self.assertNotIn("Traceback", stderr.getvalue())
+
+        help_proc = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "test-cmake-staticlib.py"), "--help"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(help_proc.returncode, 0, msg=help_proc.stderr)
+        self.assertIn("--jobs", help_proc.stdout)
+        self.assertIn("-j", help_proc.stdout)
+        self.assertIn("RUSTAUTO_TEST_JOBS", help_proc.stdout)
+
+        for extra in (["--jobs", "0"], ["-j", "-1"], ["--jobs", "abc"]):
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "test-cmake-staticlib.py"), *extra],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertIn("usage:", proc.stderr.lower())
+
+    def test_distinct_temp_roots_and_parallel_execution(self) -> None:
+        seen_dirs: dict[str, Path] = {}
+        seen_jobs: list[int] = []
+        lock = threading.Lock()
+        barrier = threading.Barrier(5, timeout=2.0)
+
+        def record(name: str, sub: Path) -> None:
+            self.assertTrue(sub.is_dir(), f"{name} temp root was not created: {sub}")
+            with lock:
+                seen_dirs[name] = sub
+            barrier.wait()
+
+        def fake_cpus(sub: Path, jobs: int = 1) -> None:
+            with lock:
+                seen_jobs.append(jobs)
+            record("cpus", sub)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(test_cmake_staticlib, "host_triple", return_value="x86_64-unknown-linux-gnu"),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_real_cargo_layering_and_incremental",
+                side_effect=lambda sub, _tri: record("real_cargo", sub),
+            ),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_cpus_build_types_env_and_source_header",
+                side_effect=fake_cpus,
+            ),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_safety_check_fail_closed_and_warnings",
+                side_effect=lambda sub: record("safety_fail", sub),
+            ),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_safety_check_toggle_dedup_and_real_validator",
+                side_effect=lambda sub: record("safety_toggle", sub),
+            ),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_cargo_header_only_ffi_edit",
+                side_effect=lambda sub, _tri: record("hdr_ffi", sub),
+            ),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc = test_cmake_staticlib.main(["--jobs", "5"])
+
+        self.assertEqual(rc, 0, msg=stderr.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertIn("[cmake-staticlib]", stdout.getvalue())
+        self.assertEqual(len(seen_dirs), 5)
+        self.assertEqual(len(set(seen_dirs.values())), 5)
+        self.assertNotEqual(seen_dirs["safety_fail"], seen_dirs["safety_toggle"])
+        self.assertEqual(seen_jobs, [5])
+
+    def test_jobs_one_runs_serially(self) -> None:
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        order: list[str] = []
+
+        def run_one(name: str) -> None:
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                order.append(name)
+            time.sleep(0.01)
+            with lock:
+                active -= 1
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(test_cmake_staticlib, "host_triple", return_value="x86_64-unknown-linux-gnu"),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_real_cargo_layering_and_incremental",
+                side_effect=lambda _sub, _tri: run_one("real_cargo"),
+            ),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_cpus_build_types_env_and_source_header",
+                side_effect=lambda _sub, jobs=1: run_one(f"cpus:{jobs}"),
+            ),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_safety_check_fail_closed_and_warnings",
+                side_effect=lambda _sub: run_one("safety_fail"),
+            ),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_safety_check_toggle_dedup_and_real_validator",
+                side_effect=lambda _sub: run_one("safety_toggle"),
+            ),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_cargo_header_only_ffi_edit",
+                side_effect=lambda _sub, _tri: run_one("hdr_ffi"),
+            ),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc = test_cmake_staticlib.main(["--jobs", "1"])
+
+        self.assertEqual(rc, 0, msg=stderr.getvalue())
+        self.assertEqual(peak, 1)
+        self.assertEqual(
+            order,
+            ["real_cargo", "cpus:1", "safety_fail", "safety_toggle", "hdr_ffi"],
+        )
+
+    def test_worker_failures_report_tracebacks_and_stderr_cleanly(self) -> None:
+        def fail_assertion(_sub: Path) -> None:
+            raise AssertionError("safety check probe mismatch")
+
+        def fail_subprocess(_sub: Path, _tri: str) -> None:
+            raise subprocess.CalledProcessError(
+                returncode=2,
+                cmd=["cmake", "--build", "bad"],
+                output="build stdout",
+                stderr="cmake error detail",
+            )
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(test_cmake_staticlib, "host_triple", return_value="x86_64-unknown-linux-gnu"),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_real_cargo_layering_and_incremental",
+                side_effect=lambda _sub, _tri: None,
+            ),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_cpus_build_types_env_and_source_header",
+                side_effect=lambda _sub, jobs=1: None,
+            ),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_safety_check_fail_closed_and_warnings",
+                side_effect=fail_assertion,
+            ),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_safety_check_toggle_dedup_and_real_validator",
+                side_effect=lambda _sub: None,
+            ),
+            mock.patch.object(
+                test_cmake_staticlib,
+                "test_cargo_header_only_ffi_edit",
+                side_effect=fail_subprocess,
+            ),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc = test_cmake_staticlib.main(["--jobs", "4"])
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        err = stderr.getvalue()
+        self.assertIn("FAIL: test_safety_check_fail_closed_and_warnings", err)
+        self.assertIn("safety check probe mismatch", err)
+        self.assertIn("Traceback", err)
+        self.assertIn("FAIL: test_cargo_header_only_ffi_edit", err)
+        self.assertIn("cmake error detail", err)
+        self.assertIn("Command failed (exit 2)", err)
 
 
 if __name__ == "__main__":

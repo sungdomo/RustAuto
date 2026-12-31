@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Regression tests for CMake staticlib helper & TriCore/RH850 toolchain hardening."""
 
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 import os
 import pathlib
 import shutil
@@ -9,9 +14,76 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
+
+import cli_util
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CMAKE_DIR = REPO_ROOT / "cmake"
+JOBS_ENV_VAR = "RUSTAUTO_TEST_JOBS"
+
+
+class _TaskResult:
+    __slots__ = ("name", "ok", "error")
+
+    def __init__(self, name: str, ok: bool, error: str = "") -> None:
+        self.name = name
+        self.ok = ok
+        self.error = error
+
+
+def _format_exception(exc: BaseException) -> str:
+    parts: list[str] = []
+    if isinstance(exc, subprocess.CalledProcessError):
+        cmd_str = " ".join(str(part) for part in exc.cmd) if isinstance(exc.cmd, (list, tuple)) else str(exc.cmd)
+        parts.append(f"Command failed (exit {exc.returncode}): {cmd_str}")
+        if exc.stdout:
+            parts.append(f"STDOUT:\n{exc.stdout.rstrip()}")
+        if exc.stderr:
+            parts.append(f"STDERR:\n{exc.stderr.rstrip()}")
+    tb = traceback.format_exc().rstrip()
+    if tb:
+        parts.append(tb)
+    return "\n".join(parts)
+
+
+def _safe_run_task(name: str, fn: Callable[[], None]) -> _TaskResult:
+    try:
+        fn()
+    except Exception as exc:
+        return _TaskResult(name=name, ok=False, error=_format_exception(exc))
+    return _TaskResult(name=name, ok=True)
+
+
+def _run_batch(
+    tasks: Sequence[tuple[str, Callable[[], None]]],
+    jobs: int,
+) -> list[_TaskResult]:
+    if not tasks:
+        return []
+    if jobs == 1 or len(tasks) == 1:
+        return [_safe_run_task(name, fn) for name, fn in tasks]
+
+    workers = min(jobs, len(tasks))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_safe_run_task, name, fn) for name, fn in tasks]
+        return [fut.result() for fut in futures]
+
+
+def _default_jobs(num_tasks: int) -> int:
+    return min(max(1, num_tasks), os.cpu_count() or 4)
+
+
+def _resolve_jobs(cli_jobs: int | None, num_tasks: int) -> int:
+    if cli_jobs is not None:
+        return cli_jobs
+    raw_env = os.environ.get(JOBS_ENV_VAR, "").strip()
+    if raw_env:
+        try:
+            return cli_util.positive_int(raw_env)
+        except argparse.ArgumentTypeError as exc:
+            raise ValueError(f"invalid {JOBS_ENV_VAR}={raw_env!r}: {exc}") from exc
+    return _default_jobs(num_tasks)
 
 
 def write_exec(path: pathlib.Path, content: str) -> None:
@@ -327,7 +399,7 @@ def test_real_cargo_layering_and_incremental(tmp: pathlib.Path, triple: str) -> 
             )
 
 
-def test_cpus_build_types_env_and_source_header(tmp: pathlib.Path) -> None:
+def test_cpus_build_types_env_and_source_header(tmp: pathlib.Path, jobs: int = 1) -> None:
     """Verify all 9 CPUs in Cargo & SOURCE modes, build-type alignment & toolchain
     C/C++ flags, ENV{RUSTAUTO_RUSTC}/ENV{RUSTAUTO_CARGO}, and SOURCE+HEADER."""
     tc_root = tmp / "mock-tc"
@@ -373,6 +445,17 @@ def test_cpus_build_types_env_and_source_header(tmp: pathlib.Path) -> None:
         encoding="utf-8",
     )
 
+    alt_dir = tmp / "alt-tools"
+    alt_dir.mkdir()
+    alt_rustc = alt_dir / "rustc"
+    alt_cargo = alt_dir / "cargo"
+    shutil.copy2(tc_root / "bin" / "rustc", alt_rustc)
+    shutil.copy2(tc_root / "bin" / "cargo", alt_cargo)
+
+    src_abs = str((proj / "crate" / "src" / "lib.rs").resolve())
+    safety_check_bin = str((tc_root / "bin" / "rustauto-safety-check").resolve())
+    subtasks: list[tuple[str, Callable[[], None]]] = []
+
     # 1. All 9 CPUs in both Cargo and SOURCE modes + SOURCE+HEADER check
     cpu_matrix = [
         ("tricore-rustauto.cmake", "tc27x", "tricore-tc162-unknown-none-eabi"),
@@ -385,8 +468,8 @@ def test_cpus_build_types_env_and_source_header(tmp: pathlib.Path) -> None:
         ("rh850-rustauto.cmake", "rh850g4mh", "rh850-g4mh-unknown-none-eabi"),
         ("rh850-rustauto.cmake", "rh850g4mh-fxu", "rh850-g4mh-unknown-none-eabi"),
     ]
-    src_abs = str((proj / "crate" / "src" / "lib.rs").resolve())
-    for tc, cpu, triple in cpu_matrix:
+
+    def _check_cpu(tc: str, cpu: str, triple: str) -> None:
         bdir_c = tmp / f"cpu-cargo-{cpu}"
         log_c = tmp / f"cpu-cargo-{cpu}.log"
         run(
@@ -429,27 +512,33 @@ def test_cpus_build_types_env_and_source_header(tmp: pathlib.Path) -> None:
             f"{cpu} SOURCE+HEADER did not pass source file to cbindgen: {text_s}"
         )
 
+    for tc, cpu, triple in cpu_matrix:
+        subtasks.append((f"cpu-{cpu}", lambda tc=tc, cpu=cpu, triple=triple: _check_cpu(tc, cpu, triple)))
+
     # 2. Explicit target-cpu override does not duplicate target-cpu
-    bdir_ov = tmp / "explicit-cpu"
-    log_ov = tmp / "explicit-cpu.log"
-    run(
-        [
-            "cmake",
-            "-S",
-            str(proj),
-            "-B",
-            str(bdir_ov),
-            f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
-            f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
-            "-DRUSTAUTO_CPU=tc37x",
-            "-DTEST_MODE=EXPLICIT_CPU",
-        ]
-    )
-    run(["cmake", "--build", str(bdir_ov), "--target", "rust_dsp_rustauto_build"], env={"RUSTAUTO_LOG": str(log_ov)})
-    text_ov = log_ov.read_text(encoding="utf-8")
-    assert "target-cpu=tc39x" in text_ov and "target-cpu=tc37x" not in text_ov, (
-        f"explicit target-cpu override failed: {text_ov}"
-    )
+    def _check_explicit_cpu() -> None:
+        bdir_ov = tmp / "explicit-cpu"
+        log_ov = tmp / "explicit-cpu.log"
+        run(
+            [
+                "cmake",
+                "-S",
+                str(proj),
+                "-B",
+                str(bdir_ov),
+                f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
+                f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+                "-DRUSTAUTO_CPU=tc37x",
+                "-DTEST_MODE=EXPLICIT_CPU",
+            ]
+        )
+        run(["cmake", "--build", str(bdir_ov), "--target", "rust_dsp_rustauto_build"], env={"RUSTAUTO_LOG": str(log_ov)})
+        text_ov = log_ov.read_text(encoding="utf-8")
+        assert "target-cpu=tc39x" in text_ov and "target-cpu=tc37x" not in text_ov, (
+            f"explicit target-cpu override failed: {text_ov}"
+        )
+
+    subtasks.append(("explicit-cpu", _check_explicit_cpu))
 
     # 3. Build types: C/C++ INIT flags + Cargo profile + SOURCE opt-level & safety parity
     build_types = [
@@ -459,179 +548,203 @@ def test_cpus_build_types_env_and_source_header(tmp: pathlib.Path) -> None:
         ("RelWithDebInfo", True, "release", "opt-level=2", "opt-level=2"),
         ("MinSizeRel", True, "release", 'opt-level="z"', "opt-level=z"),
     ]
-    safety_check_bin = str((tc_root / "bin" / "rustauto-safety-check").resolve())
-    for tc in ("tricore-rustauto.cmake", "rh850-rustauto.cmake"):
+
+    def _check_build_type(
+        tc: str,
+        btype: str,
+        expect_release: bool,
+        expect_prof: str,
+        expect_cargo_opt: str,
+        expect_src_opt: str,
+    ) -> None:
         tc_tag = tc.split("-")[0]
-        for btype, expect_release, expect_prof, expect_cargo_opt, expect_src_opt in build_types:
-            bt_tag = btype or "empty"
-            bdir = tmp / f"bt-{tc_tag}-{bt_tag}"
-            log = tmp / f"bt-{tc_tag}-{bt_tag}.log"
-            cfg_cmd = [
+        bt_tag = btype or "empty"
+        bdir = tmp / f"bt-{tc_tag}-{bt_tag}"
+        log = tmp / f"bt-{tc_tag}-{bt_tag}.log"
+        cfg_cmd = [
+            "cmake",
+            "-S",
+            str(proj),
+            "-B",
+            str(bdir),
+            f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / tc}",
+            f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+        ]
+        if btype:
+            cfg_cmd.append(f"-DCMAKE_BUILD_TYPE={btype}")
+        run(cfg_cmd)
+
+        flags_txt = (bdir / "flags.txt").read_text(encoding="utf-8")
+        for key in ("C_INIT=", "CXX_INIT="):
+            line = next(ln for ln in flags_txt.splitlines() if ln.startswith(key))
+            assert "-ffunction-sections" in line, f"{tc} {bt_tag} missing -ffunction-sections: {line}"
+            assert "-fdata-sections" in line, f"{tc} {bt_tag} missing -fdata-sections: {line}"
+            assert "-fstack-size-section" in line, f"{tc} {bt_tag} missing -fstack-size-section: {line}"
+            assert f"-ffile-prefix-map={proj}=/src" in line, f"{tc} {bt_tag} missing prefix-map: {line}"
+        linker_line = next(ln for ln in flags_txt.splitlines() if ln.startswith("EXE_LINKER_INIT="))
+        assert "-Wl,--gc-sections" in linker_line, f"{tc} {bt_tag} missing -Wl,--gc-sections: {linker_line}"
+
+        run(["cmake", "--build", str(bdir), "--target", "rust_dsp_rustauto_build"], env={"RUSTAUTO_LOG": str(log)})
+        log_txt = log.read_text(encoding="utf-8")
+        assert ("--release" in log_txt) == expect_release, f"{tc} {bt_tag} release mismatch: {log_txt}"
+        assert f'profile."{expect_prof}".debug=2' in log_txt, f"{tc} {bt_tag} debuginfo profile mismatch: {log_txt}"
+        assert f'profile."{expect_prof}".{expect_cargo_opt}' in log_txt, (
+            f"{tc} {bt_tag} missing {expect_cargo_opt}: {log_txt}"
+        )
+        assert f'profile."{expect_prof}".overflow-checks=true' in log_txt, (
+            f"{tc} {bt_tag} missing overflow-checks=true: {log_txt}"
+        )
+        assert f'profile."{expect_prof}".panic="abort"' in log_txt, (
+            f"{tc} {bt_tag} missing panic=abort: {log_txt}"
+        )
+        assert f"RUSTC_WRAPPER={safety_check_bin}" in log_txt, (
+            f"{tc} {bt_tag} missing RUSTC_WRAPPER: {log_txt}"
+        )
+        assert '"-Z","emit-stack-sizes"' in log_txt, f"{tc} {bt_tag} missing -Z emit-stack-sizes: {log_txt}"
+        assert f'"--remap-path-prefix={proj}=/src"' in log_txt, (
+            f"{tc} {bt_tag} missing --remap-path-prefix: {log_txt}"
+        )
+
+        if tc_tag == "tricore":
+            bdir_s = tmp / f"bt-src-{bt_tag}"
+            log_s = tmp / f"bt-src-{bt_tag}.log"
+            cfg_s = [
                 "cmake",
                 "-S",
                 str(proj),
                 "-B",
-                str(bdir),
+                str(bdir_s),
                 f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / tc}",
                 f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+                "-DTEST_MODE=SOURCE_HEADER",
             ]
             if btype:
-                cfg_cmd.append(f"-DCMAKE_BUILD_TYPE={btype}")
-            run(cfg_cmd)
-
-            flags_txt = (bdir / "flags.txt").read_text(encoding="utf-8")
-            for key in ("C_INIT=", "CXX_INIT="):
-                line = next(ln for ln in flags_txt.splitlines() if ln.startswith(key))
-                assert "-ffunction-sections" in line, f"{tc} {bt_tag} missing -ffunction-sections: {line}"
-                assert "-fdata-sections" in line, f"{tc} {bt_tag} missing -fdata-sections: {line}"
-                assert "-fstack-size-section" in line, f"{tc} {bt_tag} missing -fstack-size-section: {line}"
-                assert f"-ffile-prefix-map={proj}=/src" in line, f"{tc} {bt_tag} missing prefix-map: {line}"
-            linker_line = next(ln for ln in flags_txt.splitlines() if ln.startswith("EXE_LINKER_INIT="))
-            assert "-Wl,--gc-sections" in linker_line, f"{tc} {bt_tag} missing -Wl,--gc-sections: {linker_line}"
-
-            run(["cmake", "--build", str(bdir), "--target", "rust_dsp_rustauto_build"], env={"RUSTAUTO_LOG": str(log)})
-            log_txt = log.read_text(encoding="utf-8")
-            assert ("--release" in log_txt) == expect_release, f"{tc} {bt_tag} release mismatch: {log_txt}"
-            assert f'profile."{expect_prof}".debug=2' in log_txt, f"{tc} {bt_tag} debuginfo profile mismatch: {log_txt}"
-            assert f'profile."{expect_prof}".{expect_cargo_opt}' in log_txt, (
-                f"{tc} {bt_tag} missing {expect_cargo_opt}: {log_txt}"
-            )
-            assert f'profile."{expect_prof}".overflow-checks=true' in log_txt, (
-                f"{tc} {bt_tag} missing overflow-checks=true: {log_txt}"
-            )
-            assert f'profile."{expect_prof}".panic="abort"' in log_txt, (
-                f"{tc} {bt_tag} missing panic=abort: {log_txt}"
-            )
-            assert f"RUSTC_WRAPPER={safety_check_bin}" in log_txt, (
-                f"{tc} {bt_tag} missing RUSTC_WRAPPER: {log_txt}"
-            )
-            assert '"-Z","emit-stack-sizes"' in log_txt, f"{tc} {bt_tag} missing -Z emit-stack-sizes: {log_txt}"
-            assert f'"--remap-path-prefix={proj}=/src"' in log_txt, (
-                f"{tc} {bt_tag} missing --remap-path-prefix: {log_txt}"
+                cfg_s.append(f"-DCMAKE_BUILD_TYPE={btype}")
+            run(cfg_s)
+            run(["cmake", "--build", str(bdir_s), "--target", "rust_src_rustauto_build"], env={"RUSTAUTO_LOG": str(log_s)})
+            log_s_txt = log_s.read_text(encoding="utf-8")
+            assert f"{safety_check_bin} " in log_s_txt, f"SOURCE {bt_tag} missing safety-check wrapper: {log_s_txt}"
+            assert "-C panic=abort" in log_s_txt, f"SOURCE {bt_tag} missing -C panic=abort: {log_s_txt}"
+            assert "-C overflow-checks=yes" in log_s_txt, f"SOURCE {bt_tag} missing -C overflow-checks=yes: {log_s_txt}"
+            assert f"-C {expect_src_opt}" in log_s_txt, f"SOURCE {bt_tag} missing -C {expect_src_opt}: {log_s_txt}"
+            assert "-Z emit-stack-sizes" in log_s_txt, f"SOURCE {bt_tag} missing -Z emit-stack-sizes: {log_s_txt}"
+            assert f"--remap-path-prefix={proj}=/src" in log_s_txt, (
+                f"SOURCE {bt_tag} missing --remap-path-prefix: {log_s_txt}"
             )
 
-            if tc_tag == "tricore":
-                bdir_s = tmp / f"bt-src-{bt_tag}"
-                log_s = tmp / f"bt-src-{bt_tag}.log"
-                cfg_s = [
-                    "cmake",
-                    "-S",
-                    str(proj),
-                    "-B",
-                    str(bdir_s),
-                    f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / tc}",
-                    f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
-                    "-DTEST_MODE=SOURCE_HEADER",
-                ]
-                if btype:
-                    cfg_s.append(f"-DCMAKE_BUILD_TYPE={btype}")
-                run(cfg_s)
-                run(["cmake", "--build", str(bdir_s), "--target", "rust_src_rustauto_build"], env={"RUSTAUTO_LOG": str(log_s)})
-                log_s_txt = log_s.read_text(encoding="utf-8")
-                assert f"{safety_check_bin} " in log_s_txt, f"SOURCE {bt_tag} missing safety-check wrapper: {log_s_txt}"
-                assert "-C panic=abort" in log_s_txt, f"SOURCE {bt_tag} missing -C panic=abort: {log_s_txt}"
-                assert "-C overflow-checks=yes" in log_s_txt, f"SOURCE {bt_tag} missing -C overflow-checks=yes: {log_s_txt}"
-                assert f"-C {expect_src_opt}" in log_s_txt, f"SOURCE {bt_tag} missing -C {expect_src_opt}: {log_s_txt}"
-                assert "-Z emit-stack-sizes" in log_s_txt, f"SOURCE {bt_tag} missing -Z emit-stack-sizes: {log_s_txt}"
-                assert f"--remap-path-prefix={proj}=/src" in log_s_txt, (
-                    f"SOURCE {bt_tag} missing --remap-path-prefix: {log_s_txt}"
+    for tc in ("tricore-rustauto.cmake", "rh850-rustauto.cmake"):
+        tc_tag = tc.split("-")[0]
+        for btype, expect_release, expect_prof, expect_cargo_opt, expect_src_opt in build_types:
+            bt_tag = btype or "empty"
+            subtasks.append(
+                (
+                    f"bt-{tc_tag}-{bt_tag}",
+                    lambda tc=tc, btype=btype, er=expect_release, ep=expect_prof, eco=expect_cargo_opt, eso=expect_src_opt: (
+                        _check_build_type(tc, btype, er, ep, eco, eso)
+                    ),
                 )
+            )
 
     # PROFILE override on Debug build preserves user profile without Debug opt-level override
-    bdir_po = tmp / "profile-override"
-    log_po = tmp / "profile-override.log"
-    run(
-        [
-            "cmake",
-            "-S",
-            str(proj),
-            "-B",
-            str(bdir_po),
-            f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
-            f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
-            "-DCMAKE_BUILD_TYPE=Debug",
-            "-DTEST_MODE=PROFILE_OVERRIDE",
-        ]
-    )
-    run(["cmake", "--build", str(bdir_po), "--target", "rust_dsp_rustauto_build"], env={"RUSTAUTO_LOG": str(log_po)})
-    po_txt = log_po.read_text(encoding="utf-8")
-    assert "--release" in po_txt, "PROFILE release did not override Debug"
-    assert "opt-level=" not in po_txt, f"explicit PROFILE override should not inject opt-level: {po_txt}"
+    def _check_profile_override() -> None:
+        bdir_po = tmp / "profile-override"
+        log_po = tmp / "profile-override.log"
+        run(
+            [
+                "cmake",
+                "-S",
+                str(proj),
+                "-B",
+                str(bdir_po),
+                f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
+                f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+                "-DCMAKE_BUILD_TYPE=Debug",
+                "-DTEST_MODE=PROFILE_OVERRIDE",
+            ]
+        )
+        run(["cmake", "--build", str(bdir_po), "--target", "rust_dsp_rustauto_build"], env={"RUSTAUTO_LOG": str(log_po)})
+        po_txt = log_po.read_text(encoding="utf-8")
+        assert "--release" in po_txt, "PROFILE release did not override Debug"
+        assert "opt-level=" not in po_txt, f"explicit PROFILE override should not inject opt-level: {po_txt}"
+
+    subtasks.append(("profile-override", _check_profile_override))
 
     # 4. ENV{RUSTAUTO_RUSTC} and ENV{RUSTAUTO_CARGO} discovery & validation
-    alt_dir = tmp / "alt-tools"
-    alt_dir.mkdir()
-    alt_rustc = alt_dir / "rustc"
-    alt_cargo = alt_dir / "cargo"
-    shutil.copy2(tc_root / "bin" / "rustc", alt_rustc)
-    shutil.copy2(tc_root / "bin" / "cargo", alt_cargo)
+    def _check_env_overrides() -> None:
+        # File path overrides
+        bdir_env_file = tmp / "env-file"
+        run(
+            [
+                "cmake",
+                "-S",
+                str(proj),
+                "-B",
+                str(bdir_env_file),
+                f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
+                f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+            ],
+            env={"RUSTAUTO_RUSTC": str(alt_rustc), "RUSTAUTO_CARGO": str(alt_cargo)},
+        )
+        cache_file = (bdir_env_file / "CMakeCache.txt").read_text(encoding="utf-8")
+        assert f"RUSTAUTO_RUSTC:FILEPATH={alt_rustc}" in cache_file
+        assert f"RUSTAUTO_CARGO:FILEPATH={alt_cargo}" in cache_file
 
-    # File path overrides
-    bdir_env_file = tmp / "env-file"
-    run(
-        [
-            "cmake",
-            "-S",
-            str(proj),
-            "-B",
-            str(bdir_env_file),
-            f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
-            f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
-        ],
-        env={"RUSTAUTO_RUSTC": str(alt_rustc), "RUSTAUTO_CARGO": str(alt_cargo)},
-    )
-    cache_file = (bdir_env_file / "CMakeCache.txt").read_text(encoding="utf-8")
-    assert f"RUSTAUTO_RUSTC:FILEPATH={alt_rustc}" in cache_file
-    assert f"RUSTAUTO_CARGO:FILEPATH={alt_cargo}" in cache_file
+        # Directory path overrides
+        bdir_env_dir = tmp / "env-dir"
+        run(
+            [
+                "cmake",
+                "-S",
+                str(proj),
+                "-B",
+                str(bdir_env_dir),
+                f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
+                f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+            ],
+            env={"RUSTAUTO_RUSTC": str(alt_dir), "RUSTAUTO_CARGO": str(alt_dir)},
+        )
+        cache_dir = (bdir_env_dir / "CMakeCache.txt").read_text(encoding="utf-8")
+        assert f"RUSTAUTO_RUSTC:FILEPATH={alt_rustc}" in cache_dir
+        assert f"RUSTAUTO_CARGO:FILEPATH={alt_cargo}" in cache_dir
 
-    # Directory path overrides
-    bdir_env_dir = tmp / "env-dir"
-    run(
-        [
-            "cmake",
-            "-S",
-            str(proj),
-            "-B",
-            str(bdir_env_dir),
-            f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
-            f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
-        ],
-        env={"RUSTAUTO_RUSTC": str(alt_dir), "RUSTAUTO_CARGO": str(alt_dir)},
-    )
-    cache_dir = (bdir_env_dir / "CMakeCache.txt").read_text(encoding="utf-8")
-    assert f"RUSTAUTO_RUSTC:FILEPATH={alt_rustc}" in cache_dir
-    assert f"RUSTAUTO_CARGO:FILEPATH={alt_cargo}" in cache_dir
+        # Invalid ENV paths fail at configure time
+        bad_rustc = run(
+            [
+                "cmake",
+                "-S",
+                str(proj),
+                "-B",
+                str(tmp / "env-bad-rustc"),
+                f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
+                f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+            ],
+            env={"RUSTAUTO_RUSTC": "/nonexistent/rustc"},
+            check=False,
+        )
+        assert bad_rustc.returncode != 0 and "ENV{RUSTAUTO_RUSTC}" in bad_rustc.stderr
 
-    # Invalid ENV paths fail at configure time
-    bad_rustc = run(
-        [
-            "cmake",
-            "-S",
-            str(proj),
-            "-B",
-            str(tmp / "env-bad-rustc"),
-            f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
-            f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
-        ],
-        env={"RUSTAUTO_RUSTC": "/nonexistent/rustc"},
-        check=False,
-    )
-    assert bad_rustc.returncode != 0 and "ENV{RUSTAUTO_RUSTC}" in bad_rustc.stderr
+        bad_cargo = run(
+            [
+                "cmake",
+                "-S",
+                str(proj),
+                "-B",
+                str(tmp / "env-bad-cargo"),
+                f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
+                f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
+            ],
+            env={"RUSTAUTO_CARGO": "/nonexistent/cargo"},
+            check=False,
+        )
+        assert bad_cargo.returncode != 0 and "ENV{RUSTAUTO_CARGO}" in bad_cargo.stderr
 
-    bad_cargo = run(
-        [
-            "cmake",
-            "-S",
-            str(proj),
-            "-B",
-            str(tmp / "env-bad-cargo"),
-            f"-DCMAKE_TOOLCHAIN_FILE={CMAKE_DIR / 'tricore-rustauto.cmake'}",
-            f"-DRUSTAUTO_TOOLCHAIN_DIR={tc_root}",
-        ],
-        env={"RUSTAUTO_CARGO": "/nonexistent/cargo"},
-        check=False,
-    )
-    assert bad_cargo.returncode != 0 and "ENV{RUSTAUTO_CARGO}" in bad_cargo.stderr
+    subtasks.append(("env-overrides", _check_env_overrides))
+
+    results = _run_batch(subtasks, jobs)
+    failures = [res for res in results if not res.ok]
+    if failures:
+        details = "\n\n".join(f"[{res.name}]\n{res.error}" for res in failures)
+        raise RuntimeError(f"{len(failures)} CPU/build-type sub-check(s) failed:\n{details}")
 
 
 def test_safety_check_toggle_dedup_and_real_validator(tmp: pathlib.Path) -> None:
@@ -1060,15 +1173,80 @@ def test_safety_check_fail_closed_and_warnings(tmp: pathlib.Path) -> None:
         assert f"CXX_LAUNCHER={expected_bin}\n" in launchers, f"{tag} missing CXX launcher: {launchers}"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    num_tasks = 5
+    default_jobs = _default_jobs(num_tasks)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=(
+            f"Environment variables: {JOBS_ENV_VAR} "
+            f"(positive integer overriding default worker count of {default_jobs})."
+        ),
+    )
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=cli_util.positive_int,
+        default=None,
+        help=(
+            f"Maximum concurrent worker threads "
+            f"(default: {JOBS_ENV_VAR} or {default_jobs})"
+        ),
+    )
+    args = parser.parse_args(argv)
+    try:
+        jobs = _resolve_jobs(args.jobs, num_tasks)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     triple = host_triple()
     with tempfile.TemporaryDirectory(prefix="rustauto-cmake-staticlib-") as td:
         tmp = pathlib.Path(td)
-        test_real_cargo_layering_and_incremental(tmp, triple)
-        test_cpus_build_types_env_and_source_header(tmp)
-        test_safety_check_fail_closed_and_warnings(tmp)
-        test_safety_check_toggle_dedup_and_real_validator(tmp)
-        test_cargo_header_only_ffi_edit(tmp, triple)
+        test_specs: list[tuple[str, str, Callable[[pathlib.Path], None]]] = [
+            (
+                "test_real_cargo_layering_and_incremental",
+                "real-cargo-layering",
+                lambda sub: test_real_cargo_layering_and_incremental(sub, triple),
+            ),
+            (
+                "test_cpus_build_types_env_and_source_header",
+                "cpus-build-types-env",
+                lambda sub: test_cpus_build_types_env_and_source_header(sub, jobs=jobs),
+            ),
+            (
+                "test_safety_check_fail_closed_and_warnings",
+                "safety-fail-closed",
+                test_safety_check_fail_closed_and_warnings,
+            ),
+            (
+                "test_safety_check_toggle_dedup_and_real_validator",
+                "safety-toggle-dedup",
+                test_safety_check_toggle_dedup_and_real_validator,
+            ),
+            (
+                "test_cargo_header_only_ffi_edit",
+                "cargo-header-only-ffi",
+                lambda sub: test_cargo_header_only_ffi_edit(sub, triple),
+            ),
+        ]
+
+        def _make_runner(subdir: pathlib.Path, fn: Callable[[pathlib.Path], None]) -> Callable[[], None]:
+            def _run() -> None:
+                subdir.mkdir(parents=True, exist_ok=True)
+                fn(subdir)
+
+            return _run
+
+        tasks = [(name, _make_runner(tmp / slug, fn)) for name, slug, fn in test_specs]
+        results = _run_batch(tasks, jobs)
+
+    failures = [res for res in results if not res.ok]
+    if failures:
+        for res in failures:
+            sys.stderr.write(f"FAIL: {res.name}\n{res.error}\n\n")
+        return 1
+
     print(
         "[cmake-staticlib] All Cargo layering, incremental, CPU, build-type, env, "
         "safety-check, SOURCE+HEADER, and header-only FFI edit checks passed."

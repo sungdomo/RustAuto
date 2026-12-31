@@ -1,7 +1,17 @@
 ##@ Clang, C/C++, Examples & Fuzz Verification
 
+CMAKE_VALIDATION_SUBTARGETS := \
+	test-cmake-validation-toolchain \
+	test-cmake-validation-safety-check \
+	test-cmake-validation-stack-check \
+	test-cmake-validation-memory-report \
+	test-cmake-validation-staticlib-mock \
+	test-cmake-validation-staticlib-py \
+	test-cmake-validation-clang-tidy \
+	test-cmake-validation-space-path
+
 .PHONY: test-lit test-clang test-c-ffi test-c-diff test-standalone-c test-startup-parity test-cmake-example \
-	test-cmake-validation test-lto test-c-fuzz test-installed-c-ffi
+	test-cmake-validation $(CMAKE_VALIDATION_SUBTARGETS) test-lto test-c-fuzz test-installed-c-ffi
 
 test-lit: build-c-runtime ## Run LLVM lit test suite
 	python3 $(LLVM_LIT) -v tests/lit
@@ -52,11 +62,11 @@ test-startup-parity: build-c-runtime ## Verify TriCore & RH850 startup/linker pa
 	LLVM_MC="$(LLVM_MC)" LLD="$(LLD)" LLVM_OBJDUMP="$(LLVM_OBJDUMP)" \
 		python3 scripts/test-startup-parity.py
 
-test-cmake-validation: ## Verify CMake toolchain validation and stack-check hardening
+test-cmake-validation-toolchain:
 	@set -e; \
-	root="$(CURDIR)/build/cmake-demo/validation"; \
+	root="$(CURDIR)/build/cmake-demo/validation/toolchain"; \
 	rm -rf "$$root"; \
-	mkdir -p "$$root/mock-tc/bin" "$$root/partial-tc/bin" "$$root/standalone-cmake" "$$root/analyzer-dir" "$$root/probe-none" "$$root/probe-stack"; \
+	mkdir -p "$$root/mock-tc/bin" "$$root/partial-tc/bin" "$$root/standalone-cmake" "$$root/probe-none"; \
 	for b in clang clang++ ld.lld; do \
 		printf '#!/bin/sh\nexit 0\n' > "$$root/mock-tc/bin/$$b"; \
 		chmod +x "$$root/mock-tc/bin/$$b"; \
@@ -66,12 +76,7 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 		chmod +x "$$root/partial-tc/bin/$$b"; \
 	done; \
 	cp "$(CURDIR)"/cmake/*.cmake "$$root/standalone-cmake/"; \
-	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_TEST_LOG:-}" ]; then printf "%%s\\n" "$$*" >> "$$RUSTAUTO_TEST_LOG"; fi\n' > "$$root/custom-analyzer"; \
-	chmod +x "$$root/custom-analyzer"; \
-	cp "$$root/custom-analyzer" "$$root/analyzer-dir/rustauto-stack-analyzer"; \
-	chmod +x "$$root/analyzer-dir/rustauto-stack-analyzer"; \
 	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_none LANGUAGES NONE)\nfile(WRITE "$${CMAKE_CURRENT_BINARY_DIR}/tc_vars.txt" "ABI=$${RUSTAUTO_ABI}\\nCTGT=$${CMAKE_C_COMPILER_TARGET}\\nCXXTGT=$${CMAKE_CXX_COMPILER_TARGET}\\nASMTGT=$${CMAKE_ASM_COMPILER_TARGET}\\nCFLAGS=$${CMAKE_C_FLAGS_INIT}\\nCXXFLAGS=$${CMAKE_CXX_FLAGS_INIT}\\nASMFLAGS=$${CMAKE_ASM_FLAGS_INIT}\\nLDFLAGS=$${CMAKE_EXE_LINKER_FLAGS_INIT}\\nTRY=$${CMAKE_TRY_COMPILE_PLATFORM_VARIABLES}\\n")\n' > "$$root/probe-none/CMakeLists.txt"; \
-	printf 'int main(void) { return 0; }\n' > "$$root/probe-stack/main.c"; \
 	for tc in tricore-rustauto.cmake rh850-rustauto.cmake; do \
 		if cmake -S examples/cmake-cpp-demo -B "$$root/bad-tc-$$tc" \
 			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
@@ -173,6 +178,22 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 		grep -q "^CFLAGS=.*-isystem \"$$root/mock-tc/lib/clang-runtimes/$$mdir/include/autosar\"" "$$root/autosar-on-$$cpu-$$abi/tc_vars.txt"; \
 		grep -q "^CXXFLAGS=.*-isystem \"$$root/mock-tc/lib/clang-runtimes/$$mdir/include/autosar\"" "$$root/autosar-on-$$cpu-$$abi/tc_vars.txt"; \
 	done; \
+	mkdir -p "$$root/installed-prefix/share/rustauto/cmake" "$$root/installed-prefix/bin"; \
+	cp "$(CURDIR)"/cmake/*.cmake "$$root/installed-prefix/share/rustauto/cmake/"; \
+	cp "$$root/mock-tc/bin/"* "$$root/installed-prefix/bin/"; \
+	env -u RUSTAUTO_TOOLCHAIN_DIR -u RUSTAUTO_HOME cmake -S "$$root/probe-none" -B "$$root/ok-installed-prefix" \
+		-DCMAKE_TOOLCHAIN_FILE="$$root/installed-prefix/share/rustauto/cmake/tricore-rustauto.cmake" >/dev/null; \
+	grep -qx "RUSTAUTO_TOOLCHAIN_DIR:PATH=$$root/installed-prefix" "$$root/ok-installed-prefix/CMakeCache.txt"; \
+	mkdir -p "$$root/home-root/current/bin"; \
+	cp "$$root/mock-tc/bin/"* "$$root/home-root/current/bin/"; \
+	env -u RUSTAUTO_TOOLCHAIN_DIR RUSTAUTO_HOME="$$root/home-root" cmake -S "$$root/probe-none" -B "$$root/ok-rustauto-home" \
+		-DCMAKE_TOOLCHAIN_FILE="$$root/standalone-cmake/tricore-rustauto.cmake" >/dev/null; \
+	grep -qx "RUSTAUTO_TOOLCHAIN_DIR:PATH=$$root/home-root/current" "$$root/ok-rustauto-home/CMakeCache.txt"
+
+test-cmake-validation-safety-check:
+	@set -e; \
+	root="$(CURDIR)/build/cmake-demo/validation/safety-check"; \
+	rm -rf "$$root"; \
 	mkdir -p "$$root/safety-tc/bin" "$$root/probe-safety"; \
 	for b in clang clang++ ld.lld rustauto-safety-check; do \
 		printf '#!/bin/sh\nexit 0\n' > "$$root/safety-tc/bin/$$b"; \
@@ -216,18 +237,19 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 			echo "ERROR: expected invalid -DRUSTAUTO_SAFETY_CHECK=maybe to fail for $$tc" >&2; exit 1; \
 		fi; \
 		grep -q "maybe" "$$root/sc-cli-bad-$$tag.log"; \
-	done; \
-	mkdir -p "$$root/installed-prefix/share/rustauto/cmake" "$$root/installed-prefix/bin"; \
-	cp "$(CURDIR)"/cmake/*.cmake "$$root/installed-prefix/share/rustauto/cmake/"; \
-	cp "$$root/mock-tc/bin/"* "$$root/installed-prefix/bin/"; \
-	env -u RUSTAUTO_TOOLCHAIN_DIR -u RUSTAUTO_HOME cmake -S "$$root/probe-none" -B "$$root/ok-installed-prefix" \
-		-DCMAKE_TOOLCHAIN_FILE="$$root/installed-prefix/share/rustauto/cmake/tricore-rustauto.cmake" >/dev/null; \
-	grep -qx "RUSTAUTO_TOOLCHAIN_DIR:PATH=$$root/installed-prefix" "$$root/ok-installed-prefix/CMakeCache.txt"; \
-	mkdir -p "$$root/home-root/current/bin"; \
-	cp "$$root/mock-tc/bin/"* "$$root/home-root/current/bin/"; \
-	env -u RUSTAUTO_TOOLCHAIN_DIR RUSTAUTO_HOME="$$root/home-root" cmake -S "$$root/probe-none" -B "$$root/ok-rustauto-home" \
-		-DCMAKE_TOOLCHAIN_FILE="$$root/standalone-cmake/tricore-rustauto.cmake" >/dev/null; \
-	grep -qx "RUSTAUTO_TOOLCHAIN_DIR:PATH=$$root/home-root/current" "$$root/ok-rustauto-home/CMakeCache.txt"; \
+	done
+
+test-cmake-validation-stack-check:
+	@set -e; \
+	root="$(CURDIR)/build/cmake-demo/validation/stack-check"; \
+	rm -rf "$$root"; \
+	mkdir -p "$$root/standalone-cmake" "$$root/analyzer-dir" "$$root/probe-stack"; \
+	cp "$(CURDIR)"/cmake/*.cmake "$$root/standalone-cmake/"; \
+	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_TEST_LOG:-}" ]; then printf "%%s\\n" "$$*" >> "$$RUSTAUTO_TEST_LOG"; fi\n' > "$$root/custom-analyzer"; \
+	chmod +x "$$root/custom-analyzer"; \
+	cp "$$root/custom-analyzer" "$$root/analyzer-dir/rustauto-stack-analyzer"; \
+	chmod +x "$$root/analyzer-dir/rustauto-stack-analyzer"; \
+	printf 'int main(void) { return 0; }\n' > "$$root/probe-stack/main.c"; \
 	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_stack LANGUAGES C)\ninclude("$${STACK_CHECK_MODULE}")\nadd_executable(probe_app main.c)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_stack_check(probe_app MAX_STACKS 2048)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_VAL")\n  rustauto_add_stack_check(probe_app MAX_STACK)\nelse()\n  rustauto_add_stack_check(probe_app MAX_STACK 2048 MAX_CSA 16 INDIRECT_CALLS bounds.txt)\nendif()\n' > "$$root/probe-stack/CMakeLists.txt"; \
 	RUSTAUTO_STACK_ANALYZER="$$root/custom-analyzer" cmake -S "$$root/probe-stack" -B "$$root/env-inrepo" \
 		-DSTACK_CHECK_MODULE="$(CURDIR)/cmake/rustauto-stack-check.cmake" >/dev/null; \
@@ -259,7 +281,12 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 	grep -q -- "--strict" "$$root/target-check.log"; \
 	grep -q -- "--max-stack 2048" "$$root/target-check.log"; \
 	grep -q -- "--max-csa 16" "$$root/target-check.log"; \
-	grep -q -- "--indirect-calls bounds.txt" "$$root/target-check.log"; \
+	grep -q -- "--indirect-calls bounds.txt" "$$root/target-check.log"
+
+test-cmake-validation-memory-report:
+	@set -e; \
+	root="$(CURDIR)/build/cmake-demo/validation/memory-report"; \
+	rm -rf "$$root"; \
 	mkdir -p "$$root/probe-mem"; \
 	printf 'int main(void) { return 0; }\n' > "$$root/probe-mem/main.c"; \
 	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_SIZE_LOG:-}" ]; then printf "%%s\\n" "$$*" >> "$$RUSTAUTO_SIZE_LOG"; fi\n' > "$$root/custom-size"; \
@@ -289,8 +316,17 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 	grep -q -- "--sections" "$$root/mem-post-build.log"; \
 	RUSTAUTO_SIZE_LOG="$$root/mem-target.log" cmake --build "$$root/mem-inrepo" --target probe_app_memory_report >/dev/null; \
 	grep -q -- "--script memory.x" "$$root/mem-target.log"; \
-	grep -q -- "--sections" "$$root/mem-target.log"; \
-	mkdir -p "$$root/probe-staticlib/crate/src" "$$root/staticlib-tc/bin"; \
+	grep -q -- "--sections" "$$root/mem-target.log"
+
+test-cmake-validation-staticlib-mock:
+	@set -e; \
+	root="$(CURDIR)/build/cmake-demo/validation/staticlib-mock"; \
+	rm -rf "$$root"; \
+	mkdir -p "$$root/mock-tc/bin" "$$root/probe-staticlib/crate/src" "$$root/staticlib-tc/bin"; \
+	for b in clang clang++ ld.lld; do \
+		printf '#!/bin/sh\nexit 0\n' > "$$root/mock-tc/bin/$$b"; \
+		chmod +x "$$root/mock-tc/bin/$$b"; \
+	done; \
 	for b in clang clang++ ld.lld rustc; do \
 		printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$* [RUSTC=$${RUSTC:-} RUSTFLAGS=$${RUSTFLAGS:-}]" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\nout=""\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "-o" ]; then out="$$2"; shift 2; continue; fi\n  shift\ndone\nif [ -n "$$out" ]; then mkdir -p "$$(dirname "$$out")"; : > "$$out"; fi\n' > "$$root/staticlib-tc/bin/$$b"; \
 		chmod +x "$$root/staticlib-tc/bin/$$b"; \
@@ -384,9 +420,17 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 		-DRUSTAUTO_ABI="ccrh" \
 		-DTEST_MODE=SOURCE_MODE >/dev/null; \
 	RUSTAUTO_STATICLIB_LOG="$$root/sl-src-ccrh.log" cmake --build "$$root/sl-src-ccrh" --target rust_src_rustauto_build >/dev/null; \
-	grep -q -- "--target rh850-g4mh-unknown-none-ccrh" "$$root/sl-src-ccrh.log"; \
-	python3 scripts/test-cmake-staticlib.py; \
-	mkdir -p "$$root/probe-tidy" "$$root/tidy-dir" "$$root/scripts"; \
+	grep -q -- "--target rh850-g4mh-unknown-none-ccrh" "$$root/sl-src-ccrh.log"
+
+test-cmake-validation-staticlib-py:
+	python3 scripts/test-cmake-staticlib.py
+
+test-cmake-validation-clang-tidy:
+	@set -e; \
+	root="$(CURDIR)/build/cmake-demo/validation/clang-tidy"; \
+	rm -rf "$$root"; \
+	mkdir -p "$$root/standalone-cmake" "$$root/probe-tidy" "$$root/tidy-dir" "$$root/scripts"; \
+	cp "$(CURDIR)"/cmake/*.cmake "$$root/standalone-cmake/"; \
 	cp -a "$(CURDIR)/cmake/clang-tidy" "$$root/standalone-cmake/clang-tidy"; \
 	cp -p "$(CURDIR)/scripts/clang-tidy-report.py" "$$root/scripts/clang-tidy-report.py"; \
 	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_TIDY_LOG:-}" ]; then printf "%%s\\n" "$$*" >> "$$RUSTAUTO_TIDY_LOG"; fi\nexit 0\n' > "$$root/custom-clang-tidy"; \
@@ -444,20 +488,29 @@ test-cmake-validation: ## Verify CMake toolchain validation and stack-check hard
 		-DTEST_MODE=MULTI_CACHE_JOBS \
 		-DRUSTAUTO_CLANG_TIDY_JOBS=1 >/dev/null; \
 	RUSTAUTO_TIDY_LOG="$$root/tidy-multi-cache.log" cmake --build "$$root/tidy-multi-cache" --target probe_tidy_app_clang_tidy >/dev/null; \
-	test "$$(wc -l < "$$root/tidy-multi-cache.log")" -eq 1; \
+	test "$$(wc -l < "$$root/tidy-multi-cache.log")" -eq 1
+
+test-cmake-validation-space-path:
+	@set -e; \
+	root="$(CURDIR)/build/cmake-demo/validation/space-path"; \
+	rm -rf "$$root"; \
 	mkdir -p "$$root/space dir"; \
 	printf 'cmake_minimum_required(VERSION 3.20)\nproject(space_probe C)\nadd_library(space_lib STATIC a.c)\n' > "$$root/space dir/CMakeLists.txt"; \
 	printf 'int space_fn(int x) { return x + 1; }\n' > "$$root/space dir/a.c"; \
-	tc_dir="$$(cd "$(TOOLCHAIN_BIN)/.." && pwd)"; \
-	if [ -x "$$tc_dir/bin/clang" ]; then \
-		cmake -S "$$root/space dir" -B "$$root/space-build" \
-			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
-			-DRUSTAUTO_TOOLCHAIN_DIR="$$tc_dir" \
-			-DRUSTAUTO_CPU=tc37x >/dev/null; \
-		cmake --build "$$root/space-build" >/dev/null; \
-		test -f "$$root/space-build/libspace_lib.a"; \
-	fi; \
-	echo "[cmake-validation] All CMake toolchain, staticlib, stack-check, and clang-tidy validation tests passed."
+	if [ -d "$(TOOLCHAIN_BIN)" ]; then \
+		tc_dir="$$(cd "$(TOOLCHAIN_BIN)/.." && pwd)"; \
+		if [ -x "$$tc_dir/bin/clang" ]; then \
+			cmake -S "$$root/space dir" -B "$$root/space-build" \
+				-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
+				-DRUSTAUTO_TOOLCHAIN_DIR="$$tc_dir" \
+				-DRUSTAUTO_CPU=tc37x >/dev/null; \
+			cmake --build "$$root/space-build" >/dev/null; \
+			test -f "$$root/space-build/libspace_lib.a"; \
+		fi; \
+	fi
+
+test-cmake-validation: $(CMAKE_VALIDATION_SUBTARGETS) ## Verify CMake toolchain validation and stack-check hardening
+	@echo "[cmake-validation] All CMake toolchain, staticlib, stack-check, and clang-tidy validation tests passed."
 
 CMAKE_DEMO_SRCS := $(if $(wildcard examples/cmake-cpp-demo),$(shell find examples/cmake-cpp-demo/src examples/cmake-cpp-demo/CMakeLists.txt -type f 2>/dev/null))
 CMAKE_DEMO_SPECS := \
