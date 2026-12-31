@@ -405,8 +405,18 @@ int main(void) {
   assert(f32_bits(ra_nextafterf(0x1.0p-149f, 0.0f)) == f32_bits(0.0f));
 
   /* erf / erff / erfc / erfcf */
-  const double erf_vals[] = {-10.0, -5.0, -2.5, -1.5, -1.25, -1.0, -0.5, -0.1, -1e-7, -0.0,
-                             0.0, 1e-7, 0.1, 0.5, 1.0, 1.25, 1.5, 2.0, 3.0, 5.0, 10.0, 20.0, 26.0};
+  const double erf_vals[] = {
+      -30.0, -28.0, -10.0, -6.001, -6.0, -5.999, -5.0, -4.001, -4.0, -3.999,
+      -2.858, -2.857142857142857, -2.857, -2.5, -2.00001, -2.0, -1.99999,
+      -1.5, -1.25001, -1.25, -1.24999, -1.0, -0.84376, -0.84375, -0.84374,
+      -0.5, -0.250001, -0.25, -0.249999, -0.1, -1e-7, -0x1.0p-28, -0x1.0p-56,
+      -1e-300, -0x1.0p-1074, -0.0,
+      0.0, 0x1.0p-1074, 1e-300, 0x1.0p-56, 0x1.0p-28, 1e-7, 0.1,
+      0.249999, 0.25, 0.250001, 0.5, 0.84374, 0.84375, 0.84376,
+      1.0, 1.24999, 1.25, 1.25001, 1.5, 1.99999, 2.0, 2.00001,
+      2.857, 2.857142857142857, 2.858, 3.0, 3.999, 4.0, 4.001,
+      5.0, 5.999, 6.0, 6.001, 7.9943175, 7.995, 9.19, 9.5, 9.9, 10.0, 10.05, 10.1, 10.5,
+      20.0, 26.0, 26.5, 27.0, 27.5, 28.0, 30.0};
   for (size_t i = 0; i < sizeof(erf_vals) / sizeof(erf_vals[0]); ++i) {
     double x = erf_vals[i];
     check_close_d("erf", ra_erf(x), erf(x), 1e-12);
@@ -414,9 +424,43 @@ int main(void) {
     check_close_f("erff", ra_erff((float)x), erff((float)x), 1e-5f);
     check_close_f("erfcf", ra_erfcf((float)x), erfcf((float)x), 1e-5f);
   }
+  const double erf_edges[] = {0.25, 0.84375, 1.25, 2.0, 2.857142857142857, 4.0, 6.0, 10.0, 26.0, 28.0};
+  for (size_t i = 0; i < sizeof(erf_edges) / sizeof(erf_edges[0]); ++i) {
+    double e = erf_edges[i];
+    double pts_d[6] = {nextafter(e, 0.0), e, nextafter(e, (double)INFINITY),
+                       -nextafter(e, 0.0), -e, -nextafter(e, (double)INFINITY)};
+    for (int j = 0; j < 6; ++j) {
+      check_close_d("erf-edge", ra_erf(pts_d[j]), erf(pts_d[j]), 1e-12);
+      check_close_d("erfc-edge", ra_erfc(pts_d[j]), erfc(pts_d[j]), 1e-11);
+    }
+    float ef = (float)e;
+    float pts_f[6] = {nextafterf(ef, 0.0f), ef, nextafterf(ef, INFINITY),
+                      -nextafterf(ef, 0.0f), -ef, -nextafterf(ef, INFINITY)};
+    for (int j = 0; j < 6; ++j) {
+      check_close_f("erff-edge", ra_erff(pts_f[j]), erff(pts_f[j]), 1e-5f);
+      check_close_f("erfcf-edge", ra_erfcf(pts_f[j]), erfcf(pts_f[j]), 1e-5f);
+    }
+  }
+  /* Tiny float inputs and subnormal erfc/erfcf decay. */
+  const float erff_tiny[] = {-0x1.0p-14f, -0x1.0p-26f, -0x1.0p-126f, -0x1.0p-149f,
+                             0x1.0p-149f, 0x1.0p-126f, 0x1.0p-26f, 0x1.0p-14f};
+  for (size_t i = 0; i < sizeof(erff_tiny) / sizeof(erff_tiny[0]); ++i) {
+    check_close_f("erff-tiny", ra_erff(erff_tiny[i]), erff(erff_tiny[i]), 1e-5f);
+    check_close_f("erfcf-tiny", ra_erfcf(erff_tiny[i]), erfcf(erff_tiny[i]), 1e-5f);
+  }
+  assert(ra_erfc(27.0) > 0.0 && ra_erfc(28.0) == 0.0);
+  assert(ra_erfcf(9.5f) > 0.0f && ra_erfcf(10.1f) == 0.0f);
+  check_close_f("erfcf-pow2", ra_erfcf(7.9943175f), erfcf(7.9943175f), 1e-6f);
   assert(f64_bits(ra_erf(-0.0)) == f64_bits(-0.0));
+  assert(f64_bits(ra_erf(0.0)) == f64_bits(0.0));
+  assert(f32_bits(ra_erff(-0.0f)) == f32_bits(-0.0f));
+  assert(f32_bits(ra_erff(0.0f)) == f32_bits(0.0f));
+  assert(ra_erfc(-0.0) == 1.0 && ra_erfc(0.0) == 1.0);
+  assert(ra_erfcf(-0.0f) == 1.0f && ra_erfcf(0.0f) == 1.0f);
   assert(ra_erf((double)INFINITY) == 1.0 && ra_erf(-(double)INFINITY) == -1.0);
   assert(ra_erfc((double)INFINITY) == 0.0 && ra_erfc(-(double)INFINITY) == 2.0);
+  assert(ra_erff(INFINITY) == 1.0f && ra_erff(-INFINITY) == -1.0f);
+  assert(ra_erfcf(INFINITY) == 0.0f && ra_erfcf(-INFINITY) == 2.0f);
   assert(isnan(ra_erf((double)NAN)) && isnan(ra_erfc((double)NAN)));
   assert(isnan(ra_erff(NAN)) && isnan(ra_erfcf(NAN)));
 
