@@ -924,7 +924,7 @@ rustauto-prof check capture.rapr \
 
 ## 12. `scripts/run-qkit.py`
 
-Zero-dependency Python 3 Customer Qualification Kit (QKit) runner for ISO 26262-8:2018 Clause 11. Validates an installed RustAuto toolchain prefix in the customer's exact build environment—inventorying toolchain binaries and SHA-256 digests, running `rustauto-self-test`, verifying `rustauto-safety-check` negative enforcement, running reproducible multi-optimization `#![no_std]` compilation and syntax-rejection checks, and optionally running a TriCore `tc37x` QEMU execution gate—and emits deterministic Tool Qualification Reports (`TQR.json` and `TQR.md`).
+Zero-dependency Python 3 Customer Qualification Kit (QKit) runner for ISO 26262-8:2018 Clause 11. Validates an installed RustAuto toolchain prefix in the customer's exact build environment—inventorying toolchain binaries and SHA-256 digests, running `rustauto-self-test`, verifying `rustauto-safety-check` negative enforcement (for `rustc` and optionally `clang`/`clang++`), running reproducible multi-optimization `#![no_std]` Rust and C11/C++17 compilation and syntax-rejection checks, validating and replaying customer `RUSTAUTO_AUDIT_MANIFEST` files (`QKIT-PROJECT-MANIFEST`), and optionally running TriCore `tc37x` (`QKIT-QEMU-TRICORE`) and RH850 `rh850-u2b` (`QKIT-QEMU-RH850`, host emulation / non-silicon) QEMU execution gates—and emits deterministic Tool Qualification Reports (`TQR.json` and `TQR.md`).
 
 ### Usage
 
@@ -941,8 +941,12 @@ python3 scripts/run-qkit.py --self-test
 | `--out-dir <dir>` | Output directory for `TQR.json` and `TQR.md` (default: `build/qkit`) |
 | `--target <triple>` | Target triple to qualify (default: `tricore-tc18-unknown-none-eabi`) |
 | `--opt-levels <list>` | Comma-separated optimization levels to verify (default: `0,2,z`) |
-| `--skip-compile` | Skip multi-opt compilation and syntax-rejection checks (`QKIT-REPRO-COMPILE` marked `SKIPPED`) |
+| `--skip-compile` | Skip multi-opt compilation and syntax-rejection checks (`QKIT-REPRO-COMPILE` / `QKIT-REPRO-COMPILE-CLANG` marked `SKIPPED`) |
+| `--audit-manifest <path>` | Path to a `RUSTAUTO_AUDIT_MANIFEST` JSON file to validate and replay via `QKIT-PROJECT-MANIFEST` (repeatable) |
+| `--audit-manifest-dir <dir>` | Directory containing `RUSTAUTO_AUDIT_MANIFEST` JSON files to validate and replay via `QKIT-PROJECT-MANIFEST` (repeatable) |
+| `--with-clang` | Run `QKIT-SAFETY-CHECK-CLANG` and `QKIT-REPRO-COMPILE-CLANG` gates (also auto-enabled when an ingested manifest has `compiler_kind` of `clang` or `clang++`) |
 | `--qemu-tricore` | Run optional TriCore `tc37x` QEMU `#![no_std]` execution gate (`QKIT-QEMU-TRICORE`) |
+| `--qemu-rh850` | Run optional RH850 `rh850-u2b` (`g4mh2`) QEMU `#![no_std]` execution gate (`QKIT-QEMU-RH850`, host emulation; non-silicon) |
 | `--source-date-epoch <sec>` | Override report timestamp with deterministic Unix epoch seconds |
 | `-j`, `--jobs <N>` | Maximum concurrent worker threads for qualification checks |
 | `--self-test` | Run built-in mock pass/fail self-tests and exit |
@@ -952,8 +956,8 @@ python3 scripts/run-qkit.py --self-test
 
 | Code | Meaning |
 | :---: | :--- |
-| `0` | All qualification gates passed (or skipped via `--skip-compile`), or `--self-test` / `--help` succeeded |
-| `1` | One or more qualification gates failed (`verdict: FAIL` recorded in `TQR.json` and `TQR.md`) |
+| `0` | All qualification gates passed, or `--self-test` / `--help` succeeded |
+| `1` | One or more qualification gates failed (`verdict: FAIL`) or were skipped via `--skip-compile` (`verdict: INCOMPLETE`) |
 | `2` | Invalid command-line arguments (including an empty `--opt-levels` list) |
 
 ### Offline Examples
@@ -966,11 +970,21 @@ python3 scripts/run-qkit.py \
   --target tricore-tc18-unknown-none-eabi \
   --opt-levels 0,2,z
 
-# Emit a bit-reproducible TQR with a fixed timestamp and optional QEMU tc37x gate
+# Qualify mixed Rust + C11/C++17 customer project flags from audit manifests with Clang gates
+python3 scripts/run-qkit.py \
+  --prefix ~/.local/rustauto/current \
+  --out-dir build/qkit-project \
+  --audit-manifest build/audit/rust-manifest.json \
+  --audit-manifest-dir build/audit/c-manifests \
+  --with-clang \
+  --source-date-epoch 1735689600
+
+# Emit a bit-reproducible TQR with optional TriCore tc37x and RH850 rh850-u2b QEMU gates
 python3 scripts/run-qkit.py \
   --prefix ~/.local/rustauto/current \
   --out-dir build/qkit-qemu \
   --qemu-tricore \
+  --qemu-rh850 \
   --source-date-epoch 1735689600
 
 # Run the built-in offline self-test

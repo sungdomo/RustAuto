@@ -28,6 +28,9 @@
       "qkit_gates": [
         "QKIT-REPRO-COMPILE"
       ],
+      "optional_qkit_gates": [
+        "QKIT-QEMU-TRICORE"
+      ],
       "status": "Verified (QEMU `tc37x`: `d2 == 108`)"
     },
     {
@@ -54,6 +57,9 @@
         "test-link"
       ],
       "qkit_gates": [],
+      "optional_qkit_gates": [
+        "QKIT-QEMU-RH850"
+      ],
       "status": "Verified (TableGen + ELF/DWARF/GDB)"
     },
     {
@@ -508,6 +514,10 @@
       ],
       "qkit_gates": [
         "QKIT-SELF-TEST"
+      ],
+      "optional_qkit_gates": [
+        "QKIT-SAFETY-CHECK-CLANG",
+        "QKIT-REPRO-COMPILE-CLANG"
       ],
       "status": "Verified (13+ lit, QEMU `tc37x`, 8 multilib ELFs + DWARF)"
     },
@@ -983,6 +993,13 @@
         "QKIT-SAFETY-CHECK",
         "QKIT-REPRO-COMPILE"
       ],
+      "optional_qkit_gates": [
+        "QKIT-PROJECT-MANIFEST",
+        "QKIT-SAFETY-CHECK-CLANG",
+        "QKIT-REPRO-COMPILE-CLANG",
+        "QKIT-QEMU-TRICORE",
+        "QKIT-QEMU-RH850"
+      ],
       "status": "Verified"
     },
     {
@@ -1057,6 +1074,9 @@
         "QKIT-BIN-INVENTORY",
         "QKIT-SELF-TEST",
         "QKIT-SAFETY-CHECK"
+      ],
+      "optional_qkit_gates": [
+        "QKIT-PROJECT-MANIFEST"
       ],
       "status": "Verified"
     },
