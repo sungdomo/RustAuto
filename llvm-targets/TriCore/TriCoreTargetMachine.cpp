@@ -10,20 +10,15 @@
 #include "TriCoreMachineFunctionInfo.h"
 #include "TriCoreTargetObjectFile.h"
 #include "TriCoreTargetTransformInfo.h"
-#include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/CodeGen/Passes.h"
-#include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/IR/Dominators.h"
-#include "llvm/IR/Instructions.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/Compiler.h"
-#include "llvm/Transforms/Utils/Local.h"
 #include "RustAutoCodeSizePhiFold.h"
-#include "llvm/Transforms/Utils/SimplifyCFGOptions.h"
 #include <optional>
 
 using namespace llvm;

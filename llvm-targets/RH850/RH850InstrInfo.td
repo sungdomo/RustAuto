@@ -139,7 +139,6 @@ def HI16_XFORM : SDNodeXForm<imm, [{
 
 def OptForSize : Predicate<"CurDAG->shouldOptForSize()">;
 
-def fi_base : ComplexPattern<i32, 1, "SelectFIBase", [frameindex], []>;
 def sda_addr      : ComplexPattern<i32, 1, "SelectSdaAddr", [RH850Sda, add], []>;
 def sda_addr_even : ComplexPattern<i32, 1, "SelectSdaAddrEven", [RH850Sda, add], []>;
 

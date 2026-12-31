@@ -158,11 +158,9 @@ def abs18sym : Operand<i32> {
 }
 
 def simm4_imm  : ImmLeaf<i32, [{ return isInt<4>(Imm); }]>;
-def simm9_imm  : ImmLeaf<i32, [{ return isInt<9>(Imm); }]>;
 def simm10_imm : ImmLeaf<i32, [{ return isInt<10>(Imm); }]>;
 def simm16_imm : ImmLeaf<i32, [{ return isInt<16>(Imm); }]>;
 def uimm2_imm  : ImmLeaf<i32, [{ return isUInt<2>(Imm); }]>;
-def uimm4_imm  : ImmLeaf<i32, [{ return isUInt<4>(Imm); }]>;
 def uimm5_imm  : ImmLeaf<i32, [{ return isUInt<5>(Imm); }]>;
 def uimm9_imm  : ImmLeaf<i32, [{ return isUInt<9>(Imm); }]>;
 def uimm5_timm  : TImmLeaf<i32, [{ return isUInt<5>(Imm); }]>;
