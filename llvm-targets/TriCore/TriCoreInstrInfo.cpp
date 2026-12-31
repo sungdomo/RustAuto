@@ -6,6 +6,7 @@
 
 #include "TriCoreInstrInfo.h"
 #include "MCTargetDesc/TriCoreMCTargetDesc.h"
+#include "RustAutoInstrInfo.h"
 #include "TriCoreSubtarget.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -178,43 +179,18 @@ bool TriCoreInstrInfo::analyzeBranch(MachineBasicBlock &MBB,
                                      MachineBasicBlock *&FBB,
                                      SmallVectorImpl<MachineOperand> &Cond,
                                      bool AllowModify) const {
-  TBB = FBB = nullptr;
-  MachineBasicBlock::iterator I = MBB.end();
-  while (I != MBB.begin()) {
-    --I;
-    if (I->isDebugInstr())
-      continue;
-    if (!I->isTerminator())
-      break;
-
-    unsigned Opc = I->getOpcode();
-    if (isUncondBranchOpcode(Opc)) {
-      if (!AllowModify && TBB)
-        return true;
-      TBB = I->getOperand(0).getMBB();
-      Cond.clear();
-      FBB = nullptr;
-      continue;
-    }
-    if (isCondBranchOpcode(Opc)) {
-      if (!Cond.empty())
-        return true;
-      FBB = TBB;
-      if (Opc == TriCore::JZT16_d15 || Opc == TriCore::JNZT16_d15) {
-        TBB = I->getOperand(1).getMBB();
-        Cond.push_back(MachineOperand::CreateImm(Opc));
-        Cond.push_back(I->getOperand(0));
-      } else {
-        TBB = I->getOperand(2).getMBB();
-        Cond.push_back(MachineOperand::CreateImm(Opc));
-        Cond.push_back(I->getOperand(0));
-        Cond.push_back(I->getOperand(1));
-      }
-      continue;
-    }
-    return true;
-  }
-  return false;
+  return rustauto::analyzeBranchCommon(
+      MBB, TBB, FBB, Cond, AllowModify, isUncondBranchOpcode,
+      isCondBranchOpcode,
+      [](const MachineInstr &MI, SmallVectorImpl<MachineOperand> &CondOps) {
+        unsigned Opc = MI.getOpcode();
+        CondOps.push_back(MachineOperand::CreateImm(Opc));
+        CondOps.push_back(MI.getOperand(0));
+        if (Opc == TriCore::JZT16_d15 || Opc == TriCore::JNZT16_d15)
+          return MI.getOperand(1).getMBB();
+        CondOps.push_back(MI.getOperand(1));
+        return MI.getOperand(2).getMBB();
+      });
 }
 
 unsigned TriCoreInstrInfo::insertBranch(MachineBasicBlock &MBB,
@@ -261,23 +237,8 @@ unsigned TriCoreInstrInfo::insertBranch(MachineBasicBlock &MBB,
 
 unsigned TriCoreInstrInfo::removeBranch(MachineBasicBlock &MBB,
                                         int *BytesRemoved) const {
-  unsigned Removed = 0;
-  int Bytes = 0;
-  MachineBasicBlock::iterator I = MBB.end();
-  while (I != MBB.begin()) {
-    --I;
-    if (I->isDebugInstr())
-      continue;
-    unsigned Opc = I->getOpcode();
-    if (!isUncondBranchOpcode(Opc) && !isCondBranchOpcode(Opc))
-      break;
-    Bytes += getInstSizeInBytes(*I);
-    I = MBB.erase(I);
-    ++Removed;
-  }
-  if (BytesRemoved)
-    *BytesRemoved = Bytes;
-  return Removed;
+  return rustauto::removeBranchCommon(*this, MBB, BytesRemoved,
+                                      isUncondBranchOpcode, isCondBranchOpcode);
 }
 
 bool TriCoreInstrInfo::reverseBranchCondition(
@@ -349,53 +310,28 @@ bool TriCoreInstrInfo::reverseBranchCondition(
 }
 
 unsigned TriCoreInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
-  if (MI.isMetaInstruction())
-    return 0;
-  unsigned Opc = MI.getOpcode();
-  if (Opc == TargetOpcode::INLINEASM || Opc == TargetOpcode::INLINEASM_BR) {
-    const MachineFunction *MF = MI.getParent()->getParent();
-    const TargetMachine &TM = MF->getTarget();
-    return getInlineAsmLength(MI.getOperand(0).getSymbolName(),
-                              *TM.getMCAsmInfo(), &MF->getSubtarget());
-  }
-  if (Opc == TriCore::CALLI32_d)
-    return 8;
-  return MI.getDesc().getSize();
+  return rustauto::getInstSizeInBytesCommon(*this, MI, TriCore::CALLI32_d);
 }
 
 MachineBasicBlock *
 TriCoreInstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
-  switch (MI.getOpcode()) {
-  case TriCore::J16:
-  case TriCore::J32:
-  case TriCore::LOOPU32:
+  unsigned Opc = MI.getOpcode();
+  if (isUncondBranchOpcode(Opc))
     return MI.getOperand(0).getMBB();
-  case TriCore::JZ16_d:
-  case TriCore::JNZ16_d:
-  case TriCore::JZT16_d15:
-  case TriCore::JNZT16_d15:
+  if (Opc == TriCore::JZT16_d15 || Opc == TriCore::JNZT16_d15)
     return MI.getOperand(1).getMBB();
+  if (isCondBranchOpcode(Opc))
+    return MI.getOperand(2).getMBB();
+  switch (Opc) {
+  case TriCore::LOOPU32:
   case TriCore::JZ16_d15:
   case TriCore::JNZ16_d15:
     return MI.getOperand(0).getMBB();
+  case TriCore::JZ16_d:
+  case TriCore::JNZ16_d:
   case TriCore::LOOP16:
   case TriCore::LOOP32:
     return MI.getOperand(1).getMBB();
-  case TriCore::JEQ32_rr:
-  case TriCore::JNE32_rr:
-  case TriCore::JLT32_rr:
-  case TriCore::JGE32_rr:
-  case TriCore::JLTU32_rr:
-  case TriCore::JGEU32_rr:
-  case TriCore::JEQ32_ri:
-  case TriCore::JNE32_ri:
-  case TriCore::JLT32_ri:
-  case TriCore::JGE32_ri:
-  case TriCore::JLTU32_ri:
-  case TriCore::JGEU32_ri:
-  case TriCore::JZT32:
-  case TriCore::JNZT32:
-    return MI.getOperand(2).getMBB();
   default:
     llvm_unreachable("Unexpected branch instruction in getBranchDestBlock");
   }
@@ -403,38 +339,26 @@ TriCoreInstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
 
 bool TriCoreInstrInfo::isBranchOffsetInRange(unsigned BranchOpc,
                                              int64_t BrOffset) const {
+  if (isUncondBranchOpcode(BranchOpc)) {
+    // 24-bit signed halfword displacement: [-16777216, +16777214], keep margin.
+    // J16 relaxes to J32 in TriCoreAsmBackend when out of [-256, +254].
+    return BrOffset >= -16777200 && BrOffset <= 16777200;
+  }
+  if (isCondBranchOpcode(BranchOpc)) {
+    // 15-bit signed halfword displacement: [-32768, +32766], keep margin.
+    return BrOffset >= -32760 && BrOffset <= 32760;
+  }
   switch (BranchOpc) {
-  case TriCore::JEQ32_rr:
-  case TriCore::JNE32_rr:
-  case TriCore::JLT32_rr:
-  case TriCore::JGE32_rr:
-  case TriCore::JLTU32_rr:
-  case TriCore::JGEU32_rr:
-  case TriCore::JEQ32_ri:
-  case TriCore::JNE32_ri:
-  case TriCore::JLT32_ri:
-  case TriCore::JGE32_ri:
-  case TriCore::JLTU32_ri:
-  case TriCore::JGEU32_ri:
   case TriCore::JZ16_d:
   case TriCore::JNZ16_d:
   case TriCore::JZ16_d15:
   case TriCore::JNZ16_d15:
-  case TriCore::JZT32:
-  case TriCore::JNZT32:
-  case TriCore::JZT16_d15:
-  case TriCore::JNZT16_d15:
   case TriCore::LOOP16:
   case TriCore::LOOP32:
   case TriCore::LOOPU32:
     // 15-bit signed halfword displacement: [-32768, +32766], keep margin.
     // LOOP16/JZ16*/JNZ16* relax to 32-bit in TriCoreAsmBackend.
     return BrOffset >= -32760 && BrOffset <= 32760;
-  case TriCore::J16:
-  case TriCore::J32:
-    // 24-bit signed halfword displacement: [-16777216, +16777214], keep margin.
-    // J16 relaxes to J32 in TriCoreAsmBackend when out of [-256, +254].
-    return BrOffset >= -16777200 && BrOffset <= 16777200;
   default:
     llvm_unreachable("Unexpected branch opcode in isBranchOffsetInRange");
   }
