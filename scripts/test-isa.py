@@ -281,6 +281,26 @@ def verify_rh850(tools: dict[str, str]) -> None:
     ], "rh850_phase5d_isr_fxu.s")
     _assert_absent(isr_s, r"dispose .*, \[lp\]", "rh850_phase5d_isr_fxu.s")
 
+    _run([llc, "-mtriple=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", "-O2",
+          "tests/codegen/rh850_i64_f64_conv.ll", "-o", "build/codegen/rh850_i64_f64_conv_fpu.s"])
+    conv_fpu_s = (ROOT / "build/codegen/rh850_i64_f64_conv_fpu.s").read_text()
+    _check_patterns(conv_fpu_s, [
+        r"\bcvtf\.ld ", r"\bcvtf\.uld ", r"\btrncf\.dl ", r"\btrncf\.dul ",
+        r"__floatdisf", r"__floatundisf", r"__fixsfdi", r"__fixunssfdi",
+    ], "rh850_i64_f64_conv_fpu.s")
+    _assert_absent(conv_fpu_s, r"__(floatdidf|floatundidf|fixdfdi|fixunsdfdi)\b",
+                   "rh850_i64_f64_conv_fpu.s f64 libcall")
+
+    _run([llc, "-mtriple=rh850-unknown-none-eabi", "-mcpu=rh850g4mh", "-mattr=-fpu", "-O2",
+          "tests/codegen/rh850_i64_f64_conv.ll", "-o", "build/codegen/rh850_i64_f64_conv_nofpu.s"])
+    conv_nofpu_s = (ROOT / "build/codegen/rh850_i64_f64_conv_nofpu.s").read_text()
+    _check_patterns(conv_nofpu_s, [
+        r"__floatdidf", r"__floatundidf", r"__fixdfdi", r"__fixunsdfdi",
+        r"__floatdisf", r"__floatundisf", r"__fixsfdi", r"__fixunssfdi",
+    ], "rh850_i64_f64_conv_nofpu.s")
+    _assert_absent(conv_nofpu_s, r"\b(cvtf\.u?ld|trncf\.du?l)\b",
+                   "rh850_i64_f64_conv_nofpu.s hw fpu conv")
+
     _rustc_nostd(rustc, "rh850-g4mh-unknown-none-eabi", "tests/rustc/rh850_phase5d_hal_simd.rs",
                  "build/rustc/rh850_phase5d_hal_simd.s",
                  extra=["--emit=asm", "-O", "-C", "target-feature=+simd,+fixed-div"],
@@ -494,6 +514,26 @@ def verify_tricore(tools: dict[str, str]) -> None:
         r"popcnt\.w ", r"shuffle ", r"dextr ", r"madd ", r"div64 ", r"div64\.u ", r"rem64 ",
         r"rem64\.u ", r"msub\.u ", r"ftohp ", r"hptof ",
     ], "tricore_phase6_isr_dfpu.s")
+
+    _run([llc, "-mtriple=tricore-unknown-none-eabi", "-mcpu=tc49x", "-O2",
+          "tests/codegen/tricore_i64_f64_conv.ll", "-o", "build/codegen/tricore_i64_f64_conv_dfpu.s"])
+    conv_dfpu_s = (ROOT / "build/codegen/tricore_i64_f64_conv_dfpu.s").read_text()
+    _check_patterns(conv_dfpu_s, [
+        r"\bltodf ", r"\bultodf ", r"\bdftolz ", r"\bdftoulz ",
+        r"__floatdisf", r"__floatundisf", r"__fixsfdi", r"__fixunssfdi",
+    ], "tricore_i64_f64_conv_dfpu.s")
+    _assert_absent(conv_dfpu_s, r"__(floatdidf|floatundidf|fixdfdi|fixunsdfdi)\b",
+                   "tricore_i64_f64_conv_dfpu.s f64 libcall")
+
+    _run([llc, "-mtriple=tricore-unknown-none-eabi", "-mcpu=tc49x", "-mattr=-dfpu", "-O2",
+          "tests/codegen/tricore_i64_f64_conv.ll", "-o", "build/codegen/tricore_i64_f64_conv_nodfpu.s"])
+    conv_nodfpu_s = (ROOT / "build/codegen/tricore_i64_f64_conv_nodfpu.s").read_text()
+    _check_patterns(conv_nodfpu_s, [
+        r"__floatdidf", r"__floatundidf", r"__fixdfdi", r"__fixunsdfdi",
+        r"__floatdisf", r"__floatundisf", r"__fixsfdi", r"__fixunssfdi",
+    ], "tricore_i64_f64_conv_nodfpu.s")
+    _assert_absent(conv_nodfpu_s, r"\b(u?ltodf|dftou?lz)\b",
+                   "tricore_i64_f64_conv_nodfpu.s hw dfpu conv")
 
     _rustc_nostd(rustc, "tricore-tc18-unknown-none-eabi", "tests/rustc/tricore_phase6_tc18_hal_dfpu.rs",
                  "build/rustc/tricore_phase6_tc18_hal_dfpu.s", extra=["--emit=asm", "-O"],

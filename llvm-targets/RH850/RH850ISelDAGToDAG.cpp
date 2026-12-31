@@ -651,6 +651,42 @@ public:
       CurDAG->RemoveDeadNode(N);
       return;
     }
+    case RH850ISD::SINT64_TO_F64:
+    case RH850ISD::UINT64_TO_F64: {
+      unsigned Opc = (N->getOpcode() == RH850ISD::SINT64_TO_F64)
+                         ? RH850::CVTF_LD32_r
+                         : RH850::CVTF_ULD32_r;
+      SDNode *SrcPair = CurDAG->getMachineNode(
+          TargetOpcode::REG_SEQUENCE, dl, MVT::Untyped,
+          {CurDAG->getTargetConstant(RH850::GPR64RegClassID, dl, MVT::i32),
+           N->getOperand(0),
+           CurDAG->getTargetConstant(RH850::sub_even, dl, MVT::i32),
+           N->getOperand(1),
+           CurDAG->getTargetConstant(RH850::sub_odd, dl, MVT::i32)});
+      ReplaceNode(N, CurDAG->getMachineNode(Opc, dl, MVT::f64,
+                                            SDValue(SrcPair, 0)));
+      return;
+    }
+    case RH850ISD::F64_TO_SINT64:
+    case RH850ISD::F64_TO_UINT64: {
+      unsigned Opc = (N->getOpcode() == RH850ISD::F64_TO_SINT64)
+                         ? RH850::TRNCF_DL32_r
+                         : RH850::TRNCF_DUL32_r;
+      SDNode *Conv =
+          CurDAG->getMachineNode(Opc, dl, MVT::Untyped, N->getOperand(0));
+      SDNode *Lo = CurDAG->getMachineNode(
+          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+          {SDValue(Conv, 0),
+           CurDAG->getTargetConstant(RH850::sub_even, dl, MVT::i32)});
+      SDNode *Hi = CurDAG->getMachineNode(
+          TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+          {SDValue(Conv, 0),
+           CurDAG->getTargetConstant(RH850::sub_odd, dl, MVT::i32)});
+      ReplaceUses(SDValue(N, 0), SDValue(Lo, 0));
+      ReplaceUses(SDValue(N, 1), SDValue(Hi, 0));
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
     case ISD::OR: {
       if (SDNode *Bins = trySelectBINS(N, dl)) {
         ReplaceNode(N, Bins);
