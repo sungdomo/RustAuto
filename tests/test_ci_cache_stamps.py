@@ -297,6 +297,7 @@ def _prepare_mock_workspace(workspace: Path) -> None:
     for script_name in (
         "build-c-runtime.py",
         "install-toolchain.sh",
+        "generate-sbom.py",
         "cache-stamps.py",
         "lsl-to-ld.py",
         "rlink-to-ld.py",
@@ -652,13 +653,55 @@ class TestCiCacheStamps(unittest.TestCase):
         )
 
         tc_action = (ROOT_DIR / ".github/actions/toolchain-cache/action.yml").read_text(encoding="utf-8")
+        self.assertNotIn(
+            "github.run_id",
+            tc_action,
+            msg="toolchain-cache/action.yml must not reference github.run_id in CACHE_KEY",
+        )
+        self.assertNotIn(
+            "github.run_attempt",
+            tc_action,
+            msg="toolchain-cache/action.yml must not reference github.run_attempt in CACHE_KEY",
+        )
         for needle in (
             "'build/stamps'",
             *(f"'{bin_path}'" for bin_path in SAFETY_TOOL_BINS),
+            "outputs:",
+            "cache-hit:",
+            "cache|save|restore",
+            "python3 scripts/cache-stamps.py key --compiler-key",
+            "restore-keys:",
+            "inputs.mode == 'cache' && steps.cache.outputs.cache-matched-key != ''",
+            "fail-on-cache-miss: true",
             "python3 scripts/cache-stamps.py record",
             "python3 scripts/cache-stamps.py restore",
         ):
             self.assertIn(needle, tc_action)
+
+        # Verify build-compiler invokes toolchain-cache restore before Make and gates Make + save on cache-hit != 'true'.
+        tc_restore_idx = ci_text.index("id: toolchain-cache")
+        make_build_idx = ci_text.index("- name: Build Shared Sysroot, C/C++ Runtime, Safety CLIs & Staged Toolchain")
+        tc_save_idx = ci_text.index("- name: Save Staged Sysroot, C/C++ Runtime & Toolchain Cache")
+        self.assertLess(sync_idx, tc_restore_idx)
+        self.assertLess(tc_restore_idx, make_build_idx)
+        self.assertLess(make_build_idx, tc_save_idx)
+        self.assertIn(
+            "- name: Build Shared Sysroot, C/C++ Runtime, Safety CLIs & Staged Toolchain\n"
+            "        if: steps.toolchain-cache.outputs.cache-hit != 'true'\n"
+            "        env:\n"
+            "          SAFETY_TOOLS_RUSTC_WRAPPER: sccache",
+            ci_text,
+            msg="build-compiler Make step must be gated on toolchain-cache miss and enable sccache for safety-tools",
+        )
+        self.assertIn(
+            "- name: Save Staged Sysroot, C/C++ Runtime & Toolchain Cache\n"
+            "        if: steps.toolchain-cache.outputs.cache-hit != 'true'\n"
+            "        uses: ./.github/actions/toolchain-cache\n"
+            "        with:\n"
+            "          mode: save",
+            ci_text,
+            msg="build-compiler toolchain-cache save must be gated on exact cache miss",
+        )
 
         cc_action = (ROOT_DIR / ".github/actions/compiler-cache/action.yml").read_text(encoding="utf-8")
         for needle in (
@@ -669,6 +712,22 @@ class TestCiCacheStamps(unittest.TestCase):
             "'upstream/rust/library'",
         ):
             self.assertIn(needle, cc_action)
+
+        tc_ck_match = re.search(r"^\s*COMPILER_CACHE_KEY:\s*(.+)$", tc_action, re.MULTILINE)
+        cc_ck_match = re.search(r"^\s*CACHE_KEY:\s*(.+)$", cc_action, re.MULTILINE)
+        self.assertIsNotNone(tc_ck_match, msg="COMPILER_CACHE_KEY missing in toolchain-cache/action.yml")
+        self.assertIsNotNone(cc_ck_match, msg="CACHE_KEY missing in compiler-cache/action.yml")
+        assert tc_ck_match is not None and cc_ck_match is not None
+        self.assertEqual(
+            tc_ck_match.group(1).strip(),
+            cc_ck_match.group(1).strip(),
+            msg="COMPILER_CACHE_KEY in toolchain-cache must match CACHE_KEY in compiler-cache",
+        )
+        self.assertNotIn(
+            "'rustauto-toolchain-v1-'",
+            tc_action,
+            msg="toolchain-cache restore-keys must not fall back across compiler keys",
+        )
 
     def test_restored_downstream_caches_with_bundled_upstream_slices_trigger_zero_rebuilds(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rustauto-cache-bundled-") as td:
@@ -1247,6 +1306,209 @@ class TestCiCacheStamps(unittest.TestCase):
             ]
             actual_names = [line.split()[-1] for line in lines]
             self.assertEqual(actual_names, expected_names)
+
+    def test_cache_key_content_addressing_and_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rustauto-cache-key-") as td:
+            ws = Path(td)
+            _prepare_mock_workspace(ws)
+
+            def _run_key(compiler_key: str) -> str:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ws / "scripts/cache-stamps.py"),
+                        "key",
+                        "--root",
+                        str(ws),
+                        "--compiler-key",
+                        compiler_key,
+                    ],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                digest = proc.stdout.strip()
+                self.assertEqual(len(digest), 64)
+                return digest
+
+            key_a = _run_key("rustauto-compiler-v8-aaa")
+            key_a_repeat = _run_key("rustauto-compiler-v8-aaa")
+            self.assertEqual(key_a, key_a_repeat)
+
+            # Changing compiler_key must change the digest.
+            key_b = _run_key("rustauto-compiler-v8-bbb")
+            self.assertNotEqual(key_a, key_b)
+
+            # Unrelated files and bytecode/target artifacts must not change the digest.
+            _write_file(ws / "docs/UNRELATED.md", b"unrelated doc change\n")
+            _write_file(ws / "bsp/common/__pycache__/stale.cpython-312.pyc", b"pyc")
+            self.assertEqual(_run_key("rustauto-compiler-v8-aaa"), key_a)
+
+            # Modifying a tracked safety-tools source must change the digest.
+            src = ws / "crates/rustauto-stack-analyzer/src/main.rs"
+            src.write_text(src.read_text(encoding="utf-8") + "\n// change\n", encoding="utf-8")
+            key_c = _run_key("rustauto-compiler-v8-aaa")
+            self.assertNotEqual(key_c, key_a)
+
+            # Omitting --compiler-key must fail with exit code 2.
+            missing = subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "key", "--root", str(ws)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(missing.returncode, 2)
+
+    def test_safety_tools_sccache_wrapper_isolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rustauto-sccache-iso-") as td:
+            ws = Path(td)
+            _prepare_mock_workspace(ws)
+
+            subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "record", "--root", str(ws)],
+                check=True,
+                capture_output=True,
+            )
+            old_ns = time.time_ns() - 3600 * 1_000_000_000
+            for cached in (ws / "build", ws / "target/release"):
+                _set_tree_mtime(cached, old_ns)
+
+            # Simulate editing one safety CLI crate after prefix-fallback restore.
+            cli_src = ws / "crates/rustauto-size/src/main.rs"
+            cli_src.write_text(cli_src.read_text(encoding="utf-8") + "\n// edit\n", encoding="utf-8")
+            rest = subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "restore", "--root", str(ws)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(rest.returncode, 0, msg=rest.stderr)
+            self.assertIn("invalidated: safety-tools, install-toolchain", rest.stdout)
+
+            # Only safety-tools and install-toolchain rebuild, with RUSTC_WRAPPER="sccache" on Cargo.
+            inc_out = _run_make_dry_run(
+                ws,
+                [
+                    "build-sysroot",
+                    "build-atomic64",
+                    "build-rh850-hal",
+                    "build-tricore-hal",
+                    "build-c-runtime",
+                    "build-safety-tools",
+                    "install-toolchain",
+                ],
+                extra_args=["SAFETY_TOOLS_RUSTC_WRAPPER=sccache"],
+            )
+            self.assertNotIn("--crate-name core", inc_out)
+            self.assertNotIn("scripts/build-c-runtime.py", inc_out)
+            self.assertIn('RUSTC_WRAPPER="sccache"', inc_out)
+            self.assertIn("cargo build --offline --release", inc_out)
+            self.assertIn("bash scripts/install-toolchain.sh", inc_out)
+
+            # Empty SAFETY_TOOLS_RUSTC_WRAPPER omits RUSTC_WRAPPER.
+            no_wrap_out = _run_make_dry_run(
+                ws,
+                ["build-safety-tools"],
+                extra_args=["SAFETY_TOOLS_RUSTC_WRAPPER="],
+            )
+            self.assertNotIn("RUSTC_WRAPPER=", no_wrap_out)
+            self.assertIn("cargo build --offline --release", no_wrap_out)
+
+            # Stage-1 rustc cross-compilation targets must NEVER set RUSTC_WRAPPER.
+            sysroot_out = _run_make_dry_run(
+                ws,
+                ["build-sysroot", "build-atomic64", "build-rh850-hal", "build-tricore-hal"],
+                extra_args=["FORCE=1", "SAFETY_TOOLS_RUSTC_WRAPPER=sccache"],
+            )
+            self.assertIn("--crate-name core", sysroot_out)
+            self.assertNotIn("RUSTC_WRAPPER", sysroot_out)
+
+    def test_mk_build_edit_invalidates_all_groups_and_unlinks_outputs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rustauto-mk-inval-") as td:
+            ws = Path(td)
+            _prepare_mock_workspace(ws)
+            _write_file(ws / "build/toolchain/bin/rustc", b"#!/bin/sh\n", executable=True)
+
+            subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "record", "--root", str(ws)],
+                check=True,
+                capture_output=True,
+            )
+
+            build_mk = ws / "mk/build.mk"
+            build_mk.write_text(build_mk.read_text(encoding="utf-8") + "\n# edit\n", encoding="utf-8")
+
+            rest = subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "restore", "--root", str(ws)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(rest.returncode, 0, msg=rest.stderr)
+            self.assertIn("Restored timestamps for 0/11 groups", rest.stdout)
+            for rel in (
+                "build/stamps/safety-tools.stamp",
+                "build/stamps/sysroot.stamp",
+                "build/stamps/install-toolchain.stamp",
+                "target/release/rustauto-size",
+            ):
+                self.assertFalse((ws / rel).exists(), msg=f"{rel} must be unlinked when invalidated")
+            self.assertFalse(
+                (ws / "build/toolchain").exists(),
+                msg="build/toolchain must be removed when install-toolchain is invalidated",
+            )
+
+    def test_embedded_targets_json_edit_invalidates_safety_tools_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rustauto-targets-json-") as td:
+            ws = Path(td)
+            _prepare_mock_workspace(ws)
+            _write_file(ws / "build/toolchain/bin/rustc", b"#!/bin/sh\n", executable=True)
+
+            def _key() -> str:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ws / "scripts/cache-stamps.py"),
+                        "key",
+                        "--root",
+                        str(ws),
+                        "--compiler-key",
+                        "rustauto-compiler-v8-test",
+                    ],
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                return proc.stdout.strip()
+
+            key_before = _key()
+            subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "record", "--root", str(ws)],
+                check=True,
+                capture_output=True,
+            )
+
+            targets_json = ws / "bsp/common/ld/targets.json"
+            targets_json.write_text(
+                targets_json.read_text(encoding="utf-8") + "\n",
+                encoding="utf-8",
+            )
+
+            self.assertNotEqual(_key(), key_before)
+            rest = subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "restore", "--root", str(ws)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(rest.returncode, 0, msg=rest.stderr)
+            self.assertIn("invalidated: c-runtime, safety-tools, install-toolchain", rest.stdout)
+            self.assertIn("sysroot-core", rest.stdout.split("; invalidated:")[0])
+            self.assertFalse((ws / "target/release/rustauto-size").exists())
+            self.assertFalse((ws / "build/stamps/safety-tools.stamp").exists())
+            self.assertFalse((ws / "build/toolchain").exists())
+            self.assertTrue((ws / "build/stamps/sysroot.stamp").is_file())
 
 
 if __name__ == "__main__":
