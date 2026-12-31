@@ -341,3 +341,54 @@ fn rh850_u2x_script_report_counts_data_lma_in_cflash_and_vma_in_local_ram() {
     // CLUSTER_RAM: 8192
     assert!(json.contains("\"used_bytes\": 8192"), "{json}");
 }
+
+#[test]
+fn csv_out_neutralizes_formula_prefixed_section_names() {
+    let td = PrivateTempDir::new("rustauto-size-csv-formula").unwrap();
+    let elf_path = td.path().join("formula.elf");
+    let script_path = td.path().join("memory.ld");
+    let csv_path = td.path().join("size.csv");
+
+    let payload = vec![0xAAu8; 16];
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x8000_0000);
+    b.add_phdr(make_load_phdr(
+        0x8000_0000,
+        0x8000_0000,
+        &payload,
+        16,
+        PF_R | PF_X,
+    ));
+    let mut formula_sec = SectionSpec::progbits("=1+1", &payload);
+    formula_sec.sh_flags = SHF_ALLOC | SHF_EXECINSTR;
+    formula_sec.sh_addr = 0x8000_0000;
+    b.add_section(formula_sec);
+    fs::write(&elf_path, b.build()).unwrap();
+
+    fs::write(
+        &script_path,
+        "MEMORY {\n  FLASH (rx) : ORIGIN = 0x80000000, LENGTH = 64K\n}\n",
+    )
+    .unwrap();
+
+    let out = Command::new(BIN)
+        .arg(&elf_path)
+        .arg("--script")
+        .arg(&script_path)
+        .arg("--sections")
+        .arg("--csv-out")
+        .arg(&csv_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let csv = fs::read_to_string(&csv_path).unwrap();
+    assert!(
+        csv.contains("FLASH,'=1+1,VMA,0x80000000,0x80000000,16\n"),
+        "expected neutralized section cell in CSV:\n{csv}"
+    );
+}
