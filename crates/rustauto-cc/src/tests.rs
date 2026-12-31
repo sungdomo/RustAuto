@@ -2181,6 +2181,256 @@ fn compile_commands_export_supports_env_var_and_custom_paths() {
     assert!(custom_dir.join("compile_commands.json").is_file());
 }
 
+fn make_compile_db_entry(dir: &str, flag: &str, file: &str, output: &str) -> String {
+    format!(
+        "{{\n    \"directory\": \"{dir}\",\n    \"arguments\": [\n      \"/opt/rustauto/bin/clang\",\n      \"--target=tricore-unknown-none-eabi\",\n      \"-mcpu=tc37x\",\n      \"{flag}\",\n      \"-c\",\n      \"{file}\",\n      \"-o\",\n      \"{output}\"\n    ],\n    \"file\": \"{file}\",\n    \"output\": \"{output}\"\n  }}"
+    )
+}
+
+fn make_compile_db_array(entries: &[String]) -> String {
+    let mut out = String::from("[\n");
+    for (idx, obj) in entries.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(obj);
+        if idx + 1 < entries.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("]\n");
+    out
+}
+
+#[test]
+fn compile_commands_merge_handles_updates_appends_duplicates_missing_keys_and_malformed_json() {
+    let a = make_compile_db_entry("/repo", "-DO=1", "/repo/a.c", "/out/a.o");
+    let b = make_compile_db_entry("/repo", "-DO=1", "/repo/b.c", "/out/b.o");
+    let c = make_compile_db_entry("/repo", "-DO=1", "/repo/c.c", "/out/c.o");
+    let b_v2 = make_compile_db_entry("/repo", "-DO=2", "/repo/b.c", "/out/b.o");
+    let d = make_compile_db_entry("/repo", "-DO=1", "/repo/d.c", "/out/d.o");
+    let d_v2 = make_compile_db_entry("/repo", "-DO=3", "/repo/d.c", "/out/d.o");
+    let e = make_compile_db_entry("/repo", "-DO=1", "/repo/e.c", "/out/e.o");
+
+    // 1. In-place update preserves original order and leaves unrelated entries intact.
+    let existing = make_compile_db_array(&[a.clone(), b.clone(), c.clone()]);
+    let incoming = make_compile_db_array(std::slice::from_ref(&b_v2));
+    let merged = build::merge_compile_commands_json(&existing, &incoming);
+    assert_eq!(
+        merged,
+        make_compile_db_array(&[a.clone(), b_v2.clone(), c.clone()])
+    );
+    let parsed = parse_compile_db_entries(&merged);
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].2, "/repo/a.c");
+    assert_eq!(parsed[1].2, "/repo/b.c");
+    assert!(parsed[1].1.contains(&"-DO=2".to_string()));
+    assert_eq!(parsed[2].2, "/repo/c.c");
+
+    // 2. Disjoint appends preserve existing entries and append new entries in order.
+    let merged_append = build::merge_compile_commands_json(
+        &make_compile_db_array(&[a.clone(), b.clone()]),
+        &make_compile_db_array(&[c.clone(), d.clone()]),
+    );
+    assert_eq!(
+        merged_append,
+        make_compile_db_array(&[a.clone(), b.clone(), c.clone(), d.clone()])
+    );
+
+    // 3. Duplicate incoming keys overwrite the newly appended entry in place.
+    let merged_dup = build::merge_compile_commands_json(
+        &make_compile_db_array(std::slice::from_ref(&a)),
+        &make_compile_db_array(&[d.clone(), e.clone(), d_v2.clone()]),
+    );
+    assert_eq!(
+        merged_dup,
+        make_compile_db_array(&[a.clone(), d_v2.clone(), e.clone()])
+    );
+
+    // 4. Duplicate existing keys preserve first-match replacement semantics.
+    let merged_existing_dup = build::merge_compile_commands_json(
+        &make_compile_db_array(&[b.clone(), a.clone(), b.clone()]),
+        &make_compile_db_array(std::slice::from_ref(&b_v2)),
+    );
+    assert_eq!(
+        merged_existing_dup,
+        make_compile_db_array(&[b_v2.clone(), a.clone(), b.clone()])
+    );
+
+    // 5. Entries lacking a valid (file, output) key are preserved without dropping.
+    let keyless_existing =
+        "{\n    \"directory\": \"/repo\",\n    \"file\": \"/repo/no_out.c\"\n  }".to_string();
+    let keyless_incoming =
+        "{\n    \"directory\": \"/repo\",\n    \"output\": \"/out/no_file.o\"\n  }".to_string();
+    let merged_keyless = build::merge_compile_commands_json(
+        &make_compile_db_array(&[keyless_existing.clone(), b.clone()]),
+        &make_compile_db_array(&[b_v2.clone(), keyless_incoming.clone()]),
+    );
+    assert_eq!(
+        merged_keyless,
+        make_compile_db_array(&[keyless_existing, b_v2, keyless_incoming])
+    );
+
+    // 6. Malformed or truncated existing JSON falls back cleanly to new_json.
+    let valid_new = make_compile_db_array(&[a, c]);
+    assert_eq!(
+        build::merge_compile_commands_json("[{\"file\": \"/repo/truncated.c\"", &valid_new),
+        valid_new
+    );
+    assert_eq!(
+        build::merge_compile_commands_json("not valid json", &valid_new),
+        valid_new
+    );
+}
+
+#[test]
+fn compile_commands_atomic_export_merges_incrementally_and_recovers_from_malformed_file() {
+    let tmp = TempDir::new("compile-db-merge-e2e");
+    let tc_root = tmp.path().join("tc");
+    let log_file = tmp.path().join("calls.log");
+    make_mock_toolchain(&tc_root, &log_file);
+
+    let tc = Toolchain::from_root(&tc_root, "tricore-tc162-unknown-none-eabi").expect("tc");
+    let manifest_dir = tmp.path().join("workspace");
+    let out_a = tmp.path().join("out_a");
+    let out_b = tmp.path().join("out_b");
+    let db_path = tmp.path().join("shared/compile_commands.json");
+    fs::create_dir_all(&manifest_dir).expect("create manifest dir");
+
+    let env_fn = |k: &str| match k {
+        "CARGO_MANIFEST_DIR" => Some(manifest_dir.display().to_string()),
+        "NUM_JOBS" => Some("1".to_string()),
+        _ => None,
+    };
+
+    // Crate A exports initial entry.
+    let mut stderr_buf = Vec::new();
+    let mut build_a = tc.build();
+    build_a
+        .file("csrc/a.c")
+        .define("REV", Some("1"))
+        .out_dir(&out_a)
+        .compile_commands_path(&db_path)
+        .emit_cargo_directives(false);
+    build_a
+        .compile_with_env_and_stderr("crate_a", env_fn, &mut stderr_buf)
+        .expect("compile crate_a");
+
+    // Crate B appends its entry while preserving Crate A.
+    let mut build_b = tc.build();
+    build_b
+        .file("csrc/b.c")
+        .define("REV", Some("1"))
+        .out_dir(&out_b)
+        .compile_commands_path(&db_path)
+        .emit_cargo_directives(false);
+    build_b
+        .compile_with_env_and_stderr("crate_b", env_fn, &mut stderr_buf)
+        .expect("compile crate_b");
+
+    // Incremental rebuild of Crate A updates its entry in place at index 0.
+    let mut build_a_v2 = tc.build();
+    build_a_v2
+        .file("csrc/a.c")
+        .define("REV", Some("2"))
+        .out_dir(&out_a)
+        .compile_commands_path(&db_path)
+        .emit_cargo_directives(false);
+    build_a_v2
+        .compile_with_env_and_stderr("crate_a", env_fn, &mut stderr_buf)
+        .expect("recompile crate_a");
+
+    let raw = fs::read_to_string(&db_path).expect("read merged compile_commands.json");
+    let entries = parse_compile_db_entries(&raw);
+    assert_eq!(entries.len(), 2, "expected 2 merged entries");
+    assert_eq!(
+        entries[0].2,
+        manifest_dir.join("csrc/a.c").display().to_string()
+    );
+    assert!(entries[0].1.contains(&"-DREV=2".to_string()));
+    assert_eq!(
+        entries[1].2,
+        manifest_dir.join("csrc/b.c").display().to_string()
+    );
+    assert!(entries[1].1.contains(&"-DREV=1".to_string()));
+
+    // Corrupt compile_commands.json and verify clean recovery.
+    fs::write(&db_path, "[{\"directory\": \"/broken\"").expect("write malformed db");
+    build_b
+        .compile_with_env_and_stderr("crate_b", env_fn, &mut stderr_buf)
+        .expect("recover from malformed compile_commands.json");
+
+    let recovered_raw = fs::read_to_string(&db_path).expect("read recovered compile_commands.json");
+    let recovered = parse_compile_db_entries(&recovered_raw);
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(
+        recovered[0].2,
+        manifest_dir.join("csrc/b.c").display().to_string()
+    );
+    assert!(
+        !db_path.with_extension("json.lock").exists(),
+        "lock file must be cleaned up"
+    );
+}
+
+#[test]
+fn compile_commands_merge_scales_linearly_at_4000_entries() {
+    const N: usize = 4_000;
+    let existing_entries: Vec<String> = (0..N)
+        .map(|i| {
+            make_compile_db_entry(
+                "/workspace/ecu",
+                "-O2",
+                &format!("/workspace/ecu/src/mod_{i:04}.c"),
+                &format!("/workspace/ecu/target/out/mod_{i:04}.o"),
+            )
+        })
+        .collect();
+    let update_entries: Vec<String> = (0..N)
+        .map(|i| {
+            make_compile_db_entry(
+                "/workspace/ecu",
+                "-Os",
+                &format!("/workspace/ecu/src/mod_{i:04}.c"),
+                &format!("/workspace/ecu/target/out/mod_{i:04}.o"),
+            )
+        })
+        .collect();
+    let disjoint_entries: Vec<String> = (N..2 * N)
+        .map(|i| {
+            make_compile_db_entry(
+                "/workspace/ecu",
+                "-O2",
+                &format!("/workspace/ecu/src/mod_{i:04}.c"),
+                &format!("/workspace/ecu/target/out/mod_{i:04}.o"),
+            )
+        })
+        .collect();
+
+    let existing_json = make_compile_db_array(&existing_entries);
+    let update_json = make_compile_db_array(&update_entries);
+    let disjoint_json = make_compile_db_array(&disjoint_entries);
+
+    let update_start = std::time::Instant::now();
+    let merged_update = build::merge_compile_commands_json(&existing_json, &update_json);
+    let update_elapsed = update_start.elapsed();
+    assert_eq!(merged_update, update_json);
+    assert!(
+        update_elapsed < std::time::Duration::from_secs(5),
+        "4,000-entry full update took too long: {update_elapsed:?}"
+    );
+
+    let append_start = std::time::Instant::now();
+    let merged_append = build::merge_compile_commands_json(&existing_json, &disjoint_json);
+    let append_elapsed = append_start.elapsed();
+    let mut expected_append = existing_entries;
+    expected_append.extend(disjoint_entries);
+    assert_eq!(merged_append, make_compile_db_array(&expected_append));
+    assert!(
+        append_elapsed < std::time::Duration::from_secs(5),
+        "4,000-entry disjoint append took too long: {append_elapsed:?}"
+    );
+}
+
 #[test]
 fn target_json_extractor_ignores_nested_and_quoted_substrings() {
     let dir = TempDir::new("json-extract");

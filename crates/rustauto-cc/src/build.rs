@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -1252,10 +1252,20 @@ fn split_json_array_objects(text: &str) -> Option<Vec<String>> {
     Some(objects)
 }
 
-fn extract_json_string_field(obj: &str, field: &str) -> Option<String> {
-    let needle = format!("\"{field}\"");
-    let pos = obj.find(&needle)?;
-    let rest = obj[pos + needle.len()..]
+struct RenderedCompileEntry {
+    key: Option<(String, String)>,
+    json: String,
+}
+
+impl AsRef<str> for RenderedCompileEntry {
+    fn as_ref(&self) -> &str {
+        &self.json
+    }
+}
+
+fn extract_json_string_field(obj: &str, quoted_field: &str) -> Option<String> {
+    let pos = obj.find(quoted_field)?;
+    let rest = obj[pos + quoted_field.len()..]
         .trim_start()
         .strip_prefix(':')?
         .trim_start();
@@ -1288,42 +1298,70 @@ fn extract_json_string_field(obj: &str, field: &str) -> Option<String> {
 
 fn entry_key(obj: &str) -> Option<(String, String)> {
     Some((
-        extract_json_string_field(obj, "file")?,
-        extract_json_string_field(obj, "output")?,
+        extract_json_string_field(obj, "\"file\"")?,
+        extract_json_string_field(obj, "\"output\"")?,
     ))
 }
 
-fn merge_compile_commands_json(existing_text: &str, new_json: &str) -> String {
-    let (Some(mut existing), Some(incoming)) = (
-        split_json_array_objects(existing_text),
-        split_json_array_objects(new_json),
-    ) else {
-        return new_json.to_string();
-    };
-
-    for obj in incoming {
-        if let Some(key) = entry_key(&obj)
-            && let Some(slot) = existing
-                .iter_mut()
-                .find(|prev| entry_key(prev).as_ref() == Some(&key))
-        {
-            *slot = obj;
-            continue;
-        }
-        existing.push(obj);
-    }
-
-    let mut out = String::from("[\n");
-    for (idx, obj) in existing.iter().enumerate() {
+fn format_compile_commands_array<T: AsRef<str>>(entries: &[T]) -> String {
+    let total_len: usize = 4 + entries.iter().map(|e| e.as_ref().len() + 4).sum::<usize>();
+    let mut out = String::with_capacity(total_len);
+    out.push_str("[\n");
+    for (idx, obj) in entries.iter().enumerate() {
         out.push_str("  ");
-        out.push_str(obj);
-        if idx + 1 < existing.len() {
+        out.push_str(obj.as_ref());
+        if idx + 1 < entries.len() {
             out.push(',');
         }
         out.push('\n');
     }
     out.push_str("]\n");
     out
+}
+
+fn merge_compile_entries(mut existing: Vec<String>, incoming: Vec<RenderedCompileEntry>) -> String {
+    let mut index: HashMap<(String, String), usize> = HashMap::with_capacity(existing.len());
+    for (idx, obj) in existing.iter().enumerate() {
+        if let Some(key) = entry_key(obj) {
+            index.entry(key).or_insert(idx);
+        }
+    }
+
+    for entry in incoming {
+        if let Some(key) = entry.key {
+            if let Some(&idx) = index.get(&key) {
+                existing[idx] = entry.json;
+            } else {
+                let idx = existing.len();
+                existing.push(entry.json);
+                index.insert(key, idx);
+            }
+        } else {
+            existing.push(entry.json);
+        }
+    }
+
+    format_compile_commands_array(&existing)
+}
+
+#[cfg(test)]
+pub(crate) fn merge_compile_commands_json(existing_text: &str, new_json: &str) -> String {
+    let (Some(existing), Some(incoming_objects)) = (
+        split_json_array_objects(existing_text),
+        split_json_array_objects(new_json),
+    ) else {
+        return new_json.to_string();
+    };
+
+    let incoming: Vec<RenderedCompileEntry> = incoming_objects
+        .into_iter()
+        .map(|json| {
+            let key = entry_key(&json);
+            RenderedCompileEntry { key, json }
+        })
+        .collect();
+
+    merge_compile_entries(existing, incoming)
 }
 
 fn write_compile_commands_atomic(
@@ -1340,6 +1378,8 @@ fn write_compile_commands_atomic(
         source,
     })?;
 
+    let incoming = render_compile_entries(working_dir, jobs);
+
     let _lock = CompileDbLock::acquire(dest_path).ok_or_else(|| Error::Io {
         context: format!(
             "acquiring lock for compilation database '{}'",
@@ -1348,10 +1388,12 @@ fn write_compile_commands_atomic(
         source: io::Error::new(io::ErrorKind::TimedOut, "compile_commands lock timeout"),
     })?;
 
-    let new_json = render_compile_commands_json(working_dir, jobs);
-    let json = match fs::read_to_string(dest_path) {
-        Ok(existing) => merge_compile_commands_json(&existing, &new_json),
-        Err(_) => new_json,
+    let json = match fs::read_to_string(dest_path)
+        .ok()
+        .and_then(|existing| split_json_array_objects(&existing))
+    {
+        Some(existing) => merge_compile_entries(existing, incoming),
+        None => format_compile_commands_array(&incoming),
     };
     let seq = COMPILE_DB_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = dest_path
@@ -1385,10 +1427,10 @@ fn write_compile_commands_atomic(
     Ok(())
 }
 
-fn render_compile_commands_json(working_dir: &Path, jobs: &[CompileJob]) -> String {
+fn render_compile_entries(working_dir: &Path, jobs: &[CompileJob]) -> Vec<RenderedCompileEntry> {
     let dir_str = working_dir.display().to_string();
-    let mut out = String::from("[\n");
-    for (idx, job) in jobs.iter().enumerate() {
+    let mut entries = Vec::with_capacity(jobs.len());
+    for job in jobs {
         let file_path = if job.input.is_relative() {
             working_dir.join(&job.input)
         } else {
@@ -1397,7 +1439,8 @@ fn render_compile_commands_json(working_dir: &Path, jobs: &[CompileJob]) -> Stri
         let file_str = file_path.display().to_string();
         let output_str = job.output.display().to_string();
 
-        out.push_str("  {\n");
+        let mut out = String::new();
+        out.push_str("{\n");
         out.push_str("    \"directory\": ");
         push_json_string(&mut out, &dir_str);
         out.push_str(",\n");
@@ -1433,13 +1476,13 @@ fn render_compile_commands_json(working_dir: &Path, jobs: &[CompileJob]) -> Stri
         push_json_string(&mut out, &output_str);
         out.push('\n');
         out.push_str("  }");
-        if idx + 1 < jobs.len() {
-            out.push(',');
-        }
-        out.push('\n');
+
+        entries.push(RenderedCompileEntry {
+            key: Some((file_str, output_str)),
+            json: out,
+        });
     }
-    out.push_str("]\n");
-    out
+    entries
 }
 
 fn push_json_string(out: &mut String, s: &str) {
