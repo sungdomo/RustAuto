@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import time
 
@@ -24,6 +25,14 @@ if str(SCRIPT_DIR) not in sys.path:
 import cli_util  # noqa: E402
 
 MANIFEST_REL = Path("build/stamps/cache-manifest.json")
+
+CACHE_KEY_EXTRA_INPUTS: tuple[tuple[str, bool], ...] = (
+    ("mk/common.mk", False),
+    ("mk/build.mk", False),
+    ("scripts/cache-stamps.py", False),
+)
+CACHE_KEY_SKIP_DIRS: frozenset[str] = frozenset({"__pycache__", "target"})
+CACHE_KEY_SKIP_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo")
 
 SYSROOT_TARGETS = (
     "tricore-tc162-unknown-none-eabi",
@@ -140,6 +149,9 @@ def _prefetch_sha256(
 def _collect_files(
     root: Path,
     specs: list[tuple[str, bool]],
+    *,
+    skip_dirs: frozenset[str] = frozenset(),
+    skip_suffixes: tuple[str, ...] = (),
 ) -> list[Path]:
     """Collect sorted existing files from (rel_path, top_level_only) specs."""
     found: set[Path] = set()
@@ -148,16 +160,23 @@ def _collect_files(
         if not target.exists():
             continue
         if target.is_file():
-            found.add(target)
+            if not skip_suffixes or not target.name.endswith(skip_suffixes):
+                found.add(target)
         elif target.is_dir():
             if top_only:
                 for entry in target.iterdir():
-                    if entry.is_file():
+                    if entry.is_file() and (
+                        not skip_suffixes or not entry.name.endswith(skip_suffixes)
+                    ):
                         found.add(entry)
             else:
-                for dirpath, _dirnames, filenames in os.walk(target):
+                for dirpath, dirnames, filenames in os.walk(target):
+                    if skip_dirs:
+                        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
                     dp = Path(dirpath)
                     for name in filenames:
+                        if skip_suffixes and name.endswith(skip_suffixes):
+                            continue
                         p = dp / name
                         if p.is_file():
                             found.add(p)
@@ -202,6 +221,10 @@ def _group_specs() -> list[dict]:
     safety_inputs: list[tuple[str, bool]] = [
         ("Cargo.toml", False),
         ("Cargo.lock", False),
+        ("mk/common.mk", False),
+        ("mk/build.mk", False),
+        ("bsp/common/ld/targets.json", False),
+        ("bsp/rh850-u2x/memory.x", False),
     ]
     for crate in SAFETY_TOOL_CRATES:
         safety_inputs.append((f"crates/{crate}/Cargo.toml", False))
@@ -211,7 +234,11 @@ def _group_specs() -> list[dict]:
         {
             "name": "sysroot-core",
             "deps": [],
-            "repo_inputs": [(RUSTC_STAGE1_REL, False)],
+            "repo_inputs": [
+                (RUSTC_STAGE1_REL, False),
+                ("mk/common.mk", False),
+                ("mk/build.mk", False),
+            ],
             "optional_upstream_inputs": [("upstream/rust/library/core/src", False)],
             "outputs": [f"build/sysroot/{t}/libcore.rlib" for t in SYSROOT_TARGETS],
             "output_dirs": [],
@@ -296,6 +323,8 @@ def _group_specs() -> list[dict]:
                 ("scripts/build-c-runtime.py", False),
                 ("runtime/c", False),
                 ("bsp/common", False),
+                ("mk/common.mk", False),
+                ("mk/build.mk", False),
             ]
             + [(tool, False) for tool in C_RUNTIME_TOOLS],
             "optional_upstream_inputs": [
@@ -328,6 +357,7 @@ def _group_specs() -> list[dict]:
             ],
             "repo_inputs": [
                 ("scripts/install-toolchain.sh", False),
+                ("scripts/generate-sbom.py", False),
                 ("scripts/lsl-to-ld.py", False),
                 ("scripts/rlink-to-ld.py", False),
                 ("scripts/cargo-stack-check.sh", False),
@@ -337,6 +367,8 @@ def _group_specs() -> list[dict]:
                 ("scripts/cli_util.py", False),
                 ("scripts/qemu_util.py", False),
                 ("scripts/elf32_util.py", False),
+                ("mk/common.mk", False),
+                ("mk/build.mk", False),
                 ("bsp", False),
                 ("cmake", False),
                 ("qualification", False),
@@ -361,10 +393,20 @@ def _collect_group_files(
 ) -> list[tuple[dict, list[Path], list[Path]]]:
     collected: list[tuple[dict, list[Path], list[Path]]] = []
     for spec in specs:
-        repo_files = _collect_files(root, spec["repo_inputs"])
+        repo_files = _collect_files(
+            root,
+            spec["repo_inputs"],
+            skip_dirs=CACHE_KEY_SKIP_DIRS,
+            skip_suffixes=CACHE_KEY_SKIP_SUFFIXES,
+        )
         if spec.get("include_std_rlibs"):
             repo_files = sorted(set(repo_files) | set(_collect_std_sysroot_rlibs(root)))
-        upstream_files = _collect_files(root, spec["optional_upstream_inputs"])
+        upstream_files = _collect_files(
+            root,
+            spec["optional_upstream_inputs"],
+            skip_dirs=CACHE_KEY_SKIP_DIRS,
+            skip_suffixes=CACHE_KEY_SKIP_SUFFIXES,
+        )
         collected.append((spec, repo_files, upstream_files))
     return collected
 
@@ -409,6 +451,13 @@ def _touch_paths(paths: list[Path], ts_ns: int) -> int:
             os.utime(p, ns=(ts_ns, ts_ns))
             touched += 1
     return touched
+
+
+def _invalidate_group(root: Path, spec: dict) -> None:
+    for rel in spec["outputs"]:
+        (root / rel).unlink(missing_ok=True)
+    if spec["name"] == "install-toolchain":
+        shutil.rmtree(root / "build/toolchain", ignore_errors=True)
 
 
 def restore_timestamps(
@@ -470,12 +519,14 @@ def restore_timestamps(
         rec = recorded_groups.get(name)
         deps_ok = all(group_valid.get(dep, False) for dep in spec["deps"])
         if rec is None or not deps_ok:
+            _invalidate_group(root, spec)
             group_valid[name] = False
             mismatched.append(name)
             continue
 
         cur_repo_digest = _digest_files(root, repo_files, file_cache)
         if cur_repo_digest != rec.get("repo_digest"):
+            _invalidate_group(root, spec)
             group_valid[name] = False
             mismatched.append(name)
             continue
@@ -483,6 +534,7 @@ def restore_timestamps(
         if upstream_files:
             rec_up = rec.get("upstream_digest")
             if rec_up is None or _digest_files(root, upstream_files, file_cache) != rec_up:
+                _invalidate_group(root, spec)
                 group_valid[name] = False
                 mismatched.append(name)
                 continue
@@ -490,6 +542,7 @@ def restore_timestamps(
         # Verify every expected explicit output exists before refreshing timestamps.
         output_paths = [root / rel for rel in spec["outputs"]]
         if not all(p.is_file() for p in output_paths):
+            _invalidate_group(root, spec)
             group_valid[name] = False
             mismatched.append(name)
             continue
@@ -519,12 +572,56 @@ def restore_timestamps(
     return matched, mismatched
 
 
+def compute_cache_key_digest(
+    root: Path,
+    compiler_key: str,
+    *,
+    workers: int | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 content digest for toolchain-cache keying.
+
+    Combines `compiler_key` (which content-addresses LLVM 22, stage-1 rustc, and
+    bundled upstream sources) with all repository-tracked inputs from
+    `_group_specs()` plus core build definitions.
+    """
+    repo_specs: list[tuple[str, bool]] = list(CACHE_KEY_EXTRA_INPUTS)
+    for spec in _group_specs():
+        for rel, top_only in spec["repo_inputs"]:
+            if rel.startswith(("build/", "upstream/")):
+                continue
+            repo_specs.append((rel, top_only))
+
+    repo_files = _collect_files(
+        root,
+        repo_specs,
+        skip_dirs=CACHE_KEY_SKIP_DIRS,
+        skip_suffixes=CACHE_KEY_SKIP_SUFFIXES,
+    )
+    file_cache: dict[Path, str] = {}
+    _prefetch_sha256(repo_files, file_cache, workers=workers)
+
+    h = hashlib.sha256()
+    h.update(b"compiler_key\0")
+    h.update(compiler_key.encode("utf-8"))
+    h.update(b"\n")
+    for path in repo_files:
+        rel = path.relative_to(root).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(_sha256_file(path, file_cache).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "command",
-        choices=("record", "restore"),
-        help="Record input digests before cache save, or restore output/stamp mtimes after cache restore.",
+        choices=("record", "restore", "key"),
+        help=(
+            "Record input digests before cache save, restore output/stamp mtimes "
+            "after cache restore, or compute the content-addressed cache key digest."
+        ),
     )
     parser.add_argument(
         "--root",
@@ -532,8 +629,20 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(__file__).resolve().parent.parent,
         help="Repository root directory (default: parent of scripts/).",
     )
+    parser.add_argument(
+        "--compiler-key",
+        default="",
+        help="Compiler cache key prefix to fold into the toolchain cache key digest (required for 'key').",
+    )
     args = parser.parse_args(argv)
     root = args.root.resolve()
+
+    if args.command == "key":
+        if not args.compiler_key:
+            print("ERROR: --compiler-key is required for 'key'", file=sys.stderr)
+            return 2
+        print(compute_cache_key_digest(root, args.compiler_key))
+        return 0
 
     if args.command == "record":
         manifest_path = record_manifest(root)

@@ -1,10 +1,15 @@
 name: Toolchain Cache
-description: Save or restore the staged sysroot, C/C++ runtime, and toolchain cache.
+description: Cache, save, or restore the staged sysroot, C/C++ runtime, and toolchain cache.
 
 inputs:
   mode:
-    description: Cache operation mode ('save' for build-compiler, 'restore' for downstream jobs).
+    description: Cache operation mode ('cache' or 'save' for build-compiler, 'restore' for downstream jobs).
     required: true
+
+outputs:
+  cache-hit:
+    description: Whether an exact toolchain cache hit occurred.
+    value: ${{ steps.cache.outputs.cache-hit || steps.restore.outputs.cache-hit }}
 
 runs:
   using: composite
@@ -14,17 +19,24 @@ runs:
       shell: bash
       env:
         CACHE_MODE: ${{ inputs.mode }}
-        CACHE_KEY: rustauto-toolchain-run-${{ github.run_id }}-${{ github.run_attempt }}
+        COMPILER_CACHE_KEY: rustauto-compiler-v8-llvm22.1.8-rust1.101.0-${{ hashFiles('patches/*.patch', 'llvm-targets/**', 'scripts/sync-upstream.sh', 'scripts/build-llvm.sh', 'scripts/build-rustc.sh') }}
       run: |
         case "${CACHE_MODE}" in
-          save|restore) ;;
+          cache|save|restore) ;;
           *)
-            echo "ERROR: unsupported toolchain-cache mode '${CACHE_MODE}' (expected 'save' or 'restore')" >&2
+            echo "ERROR: unsupported toolchain-cache mode '${CACHE_MODE}' (expected 'cache', 'save', or 'restore')" >&2
             exit 1
             ;;
         esac
+        INPUTS_HASH="$(python3 scripts/cache-stamps.py key --compiler-key "${COMPILER_CACHE_KEY}")"
+        CACHE_PREFIX="rustauto-toolchain-v1-${COMPILER_CACHE_KEY}-"
+        CACHE_KEY="${CACHE_PREFIX}${INPUTS_HASH}"
         {
           echo "key=${CACHE_KEY}"
+          echo "restore-keys<<EOF"
+          printf '%s\n' \
+            "${CACHE_PREFIX}"
+          echo "EOF"
           echo "path<<EOF"
           printf '%s\n' \
             'build/sysroot' \
@@ -47,6 +59,20 @@ runs:
           echo "EOF"
         } >> "$GITHUB_OUTPUT"
 
+    - name: Restore Staged Sysroot, C/C++ Runtime & Toolchain Cache (Incremental)
+      id: cache
+      if: inputs.mode == 'cache'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.config.outputs.path }}
+        key: ${{ steps.config.outputs.key }}
+        restore-keys: ${{ steps.config.outputs.restore-keys }}
+
+    - name: Verify Digests & Normalize Restored Incremental Cache Timestamps
+      if: inputs.mode == 'cache' && steps.cache.outputs.cache-matched-key != ''
+      shell: bash
+      run: python3 scripts/cache-stamps.py restore
+
     - name: Record Cache Stamp Input Digests
       if: inputs.mode == 'save'
       shell: bash
@@ -60,6 +86,7 @@ runs:
         key: ${{ steps.config.outputs.key }}
 
     - name: Restore Staged Sysroot, C/C++ Runtime & Toolchain
+      id: restore
       if: inputs.mode == 'restore'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:

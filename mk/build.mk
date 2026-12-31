@@ -100,9 +100,11 @@ $(STAMP_DIR)/c-runtime.stamp: scripts/build-c-runtime.py $(C_RUNTIME_SRCS) $(COM
 
 build-c-runtime: $(STAMP_DIR)/c-runtime.stamp ## Build freestanding C/C++ runtimes
 
+SAFETY_TOOLS_RUSTC_WRAPPER ?= $(shell command -v sccache 2>/dev/null)
+
 $(STAMP_DIR)/safety-tools.stamp: $(SAFETY_TOOLS_SRCS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
-	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release \
+	$(if $(strip $(SAFETY_TOOLS_RUSTC_WRAPPER)),RUSTC_WRAPPER="$(strip $(SAFETY_TOOLS_RUSTC_WRAPPER))" )PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) build --offline --release \
 		-p rustauto-targets -p rustauto-stack-analyzer -p cargo-rustauto-cov -p cargo-rustauto-new -p rustauto-qemu-runner -p rustauto-image -p rustauto-size -p rustauto-prof
 	@touch $@
 
@@ -110,6 +112,7 @@ build-safety-tools: $(STAMP_DIR)/safety-tools.stamp ## Build release host safety
 
 INSTALL_TOOLCHAIN_ASSETS := \
 	scripts/install-toolchain.sh \
+	scripts/generate-sbom.py \
 	scripts/lsl-to-ld.py \
 	scripts/rlink-to-ld.py \
 	scripts/cargo-stack-check.sh \

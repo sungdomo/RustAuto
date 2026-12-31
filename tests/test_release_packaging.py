@@ -1141,6 +1141,304 @@ class TestReleasePackaging(unittest.TestCase):
             self.assertNotIn(".pyc", manifest)
             self.assertNotIn(".pyo", manifest)
 
+    def test_package_release_prefers_release_rustauto_targets_and_release_cargo_fallback(self) -> None:
+        pkg_script_text = PACKAGE_RELEASE.read_text(encoding="utf-8")
+        self.assertIn('${ROOT_DIR}/target/release/rustauto-targets', pkg_script_text)
+        self.assertIn('run --offline --release', pkg_script_text)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_repo = root / "repo"
+            fake_repo.mkdir()
+            for name in (
+                "targets",
+                "patches",
+                "cmake",
+                "bsp",
+                "qualification",
+                "scripts",
+                "crates",
+                "Cargo.toml",
+                "Cargo.lock",
+            ):
+                (fake_repo / name).symlink_to(ROOT_DIR / name)
+
+            for tgt in NOSTD_TARGETS:
+                tgt_dir = fake_repo / "build" / "sysroot" / tgt
+                tgt_dir.mkdir(parents=True)
+                for lib in ("libcore.rlib", "libcompiler_builtins.rlib", "liballoc.rlib"):
+                    (tgt_dir / lib).write_bytes(f"{tgt}:{lib}\n".encode() * 32)
+
+            # 1. When target/release/rustauto-targets exists, execute it directly without calling cargo.
+            rt_log = root / "rustauto_targets.log"
+            rt_bin = fake_repo / "target" / "release" / "rustauto-targets"
+            _make_executable(
+                rt_bin,
+                f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{rt_log}"\nexit 0\n',
+            )
+            env_direct = os.environ.copy()
+            env_direct["SOURCE_DATE_EPOCH"] = "1735689600"
+            env_direct["RUSTAUTO_VERSION"] = "0.4.0"
+            env_direct["RUSTAUTO_JOBS"] = "2"
+            env_direct["CARGO"] = "/nonexistent/cargo-must-not-run"
+
+            out_direct = root / "direct.tar.gz"
+            res_direct = subprocess.run(
+                ["bash", str(fake_repo / "scripts" / "package-release.sh"), str(out_direct)],
+                env=env_direct,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_direct.returncode, 0, msg=res_direct.stderr)
+            self.assertTrue(rt_log.is_file())
+            self.assertIn(f"check --root {fake_repo}", rt_log.read_text(encoding="utf-8"))
+
+            # 2. When target/release/rustauto-targets is absent, fall back to cargo run --offline --release.
+            rt_bin.unlink()
+            cargo_log = root / "cargo_fallback.log"
+            fake_cargo = root / "fake-cargo"
+            _make_executable(
+                fake_cargo,
+                f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{cargo_log}"\nexit 0\n',
+            )
+            env_fallback = env_direct.copy()
+            env_fallback["CARGO"] = str(fake_cargo)
+
+            out_fallback = root / "fallback.tar.gz"
+            res_fallback = subprocess.run(
+                ["bash", str(fake_repo / "scripts" / "package-release.sh"), str(out_fallback)],
+                env=env_fallback,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_fallback.returncode, 0, msg=res_fallback.stderr)
+            cargo_args = cargo_log.read_text(encoding="utf-8")
+            self.assertIn("run --offline --release", cargo_args)
+            self.assertIn("-p rustauto-targets --bin rustauto-targets -- check --root", cargo_args)
+
+    def test_package_release_reuses_staged_build_toolchain_and_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_repo = root / "repo"
+            fake_repo.mkdir()
+            for name in (
+                "targets",
+                "patches",
+                "cmake",
+                "bsp",
+                "qualification",
+                "crates",
+                "examples",
+                "docs",
+                "Cargo.toml",
+                "Cargo.lock",
+            ):
+                (fake_repo / name).symlink_to(ROOT_DIR / name)
+
+            # Copy scripts/ so we can substitute install-toolchain.sh with a sentinel tracker.
+            scripts_dir = fake_repo / "scripts"
+            scripts_dir.mkdir()
+            for script in (ROOT_DIR / "scripts").iterdir():
+                if script.name == "install-toolchain.sh":
+                    continue
+                (scripts_dir / script.name).symlink_to(script)
+
+            install_log = root / "install_toolchain.log"
+            sentinel_install = scripts_dir / "install-toolchain.sh"
+            _make_executable(
+                sentinel_install,
+                "#!/usr/bin/env bash\n"
+                f'printf "%s\\n" "$*" >> "{install_log}"\n'
+                'prefix=""\n'
+                'while (( $# > 0 )); do\n'
+                '  if [[ "$1" == "--prefix" ]]; then prefix="$2"; shift 2; else shift; fi\n'
+                'done\n'
+                f'cp -a "{fake_repo}/build/toolchain" "$prefix"\n'
+                'rm -f "$prefix/MANIFEST.sha256" "$prefix/BUILD_METADATA.txt"\n',
+            )
+
+            # Populate nostd and std sysroots + prebuilt BSP objects.
+            for tgt in NOSTD_TARGETS:
+                tgt_dir = fake_repo / "build" / "sysroot" / tgt
+                tgt_dir.mkdir(parents=True)
+                for lib in (
+                    "libcore.rlib",
+                    "libcompiler_builtins.rlib",
+                    "liballoc.rlib",
+                    "libprofiler_builtins.rlib",
+                ):
+                    (tgt_dir / lib).write_bytes(f"{tgt}:{lib}\n".encode() * 16)
+                if tgt.startswith("tricore-"):
+                    (tgt_dir / "librustauto_tricore.rlib").write_bytes(b"tc-hal")
+                else:
+                    (tgt_dir / "librustauto_rh850.rlib").write_bytes(b"rh-hal")
+
+            stage1_rustlib = fake_repo / "upstream/rust/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib"
+            for tgt in STD_TARGETS:
+                std_lib_dir = stage1_rustlib / tgt / "lib"
+                std_lib_dir.mkdir(parents=True)
+                (std_lib_dir / "libstd-deadbeef.rlib").write_bytes(b"std-rlib")
+
+            (fake_repo / "build/bsp").mkdir(parents=True, exist_ok=True)
+            (fake_repo / "build/bsp/tricore_start_qemu.o").write_bytes(b"obj")
+            (fake_repo / "build/bsp/rh850_start.o").write_bytes(b"obj")
+
+            # Populate a valid staged build/toolchain passing verify_toolchain_layout + verify_helper_scripts.
+            staged_tc = fake_repo / "build/toolchain"
+            for tool in (*REQUIRED_ARCHIVE_TOOLS, "clang", "clang++", "lld"):
+                _make_executable(staged_tc / "bin" / tool)
+            _make_executable(staged_tc / "libexec/rust-analyzer-proc-macro-srv")
+            for req_src in ("core/src/lib.rs", "alloc/src/lib.rs", "std/src/lib.rs", "proc_macro/src/lib.rs"):
+                p = staged_tc / "lib/rustlib/src/rust/library" / req_src
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("// src\n", encoding="utf-8")
+            for helper in HELPER_SCRIPTS:
+                _make_executable(staged_tc / "scripts" / helper)
+            for mod in ("cli_util.py", "qemu_util.py", "elf32_util.py"):
+                (staged_tc / "scripts" / mod).write_text("# mod\n", encoding="utf-8")
+            for req_share in (
+                "bsp/common/tricore_startup.inc",
+                "bsp/common/rh850_startup.inc",
+                "bsp/tricore-tc3xx/start.s",
+                "bsp/tricore-tc3xx/memory.x",
+                "bsp/tricore-tc4xx/start.s",
+                "bsp/tricore-tc4xx/memory.x",
+                "bsp/rh850-u2x/start.s",
+                "bsp/rh850-u2x/memory.x",
+                "cmake/tricore-rustauto.cmake",
+                "cmake/rh850-rustauto.cmake",
+                "qualification/SAFETY_MANUAL.md",
+                "crates/rustauto-cc/Cargo.toml",
+                "crates/rustauto-bmhd/Cargo.toml",
+                "crates/rustauto-profile/Cargo.toml",
+                "crates/rustauto-tricore/Cargo.toml",
+                "crates/rustauto-rh850/Cargo.toml",
+            ):
+                p = staged_tc / "share/rustauto" / req_share
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("asset\n", encoding="utf-8")
+            for tgt in NOSTD_TARGETS:
+                lib_dir = staged_tc / "lib/rustlib" / tgt / "lib"
+                lib_dir.mkdir(parents=True, exist_ok=True)
+                for lib in (
+                    "libcore.rlib",
+                    "libcompiler_builtins.rlib",
+                    "liballoc.rlib",
+                    "libprofiler_builtins.rlib",
+                ):
+                    (lib_dir / lib).write_bytes(b"rlib")
+                if tgt.startswith("tricore-"):
+                    (lib_dir / "librustauto_tricore.rlib").write_bytes(b"tc-hal")
+                else:
+                    (lib_dir / "librustauto_rh850.rlib").write_bytes(b"rh-hal")
+            for tgt in STD_TARGETS:
+                lib_dir = staged_tc / "lib/rustlib" / tgt / "lib"
+                lib_dir.mkdir(parents=True, exist_ok=True)
+                (lib_dir / "libstd-deadbeef.rlib").write_bytes(b"std-rlib")
+
+            # Seed stale metadata files inside build/toolchain to confirm they are stripped/refreshed.
+            (staged_tc / "MANIFEST.sha256").write_text("stale-manifest\n", encoding="utf-8")
+            (staged_tc / "BUILD_METADATA.txt").write_text("Version: 0.0.1-stale\n", encoding="utf-8")
+            (staged_tc / "SBOM.spdx.json").write_text('{"stale": true}\n', encoding="utf-8")
+
+            stamp_path = fake_repo / "build/stamps/install-toolchain.stamp"
+            stamp_path.parent.mkdir(parents=True, exist_ok=True)
+            stamp_path.write_text("", encoding="utf-8")
+
+            rt_bin = fake_repo / "target/release/rustauto-targets"
+            _make_executable(rt_bin)
+
+            env = os.environ.copy()
+            env["SOURCE_DATE_EPOCH"] = "1735689600"
+            env["RUSTAUTO_VERSION"] = "0.5.0"
+            env["RUSTAUTO_JOBS"] = "2"
+            env["CARGO"] = "/nonexistent/cargo-must-not-run"
+
+            # 1. Valid build/toolchain + stamp -> reused via cp -a, install-toolchain.sh NOT invoked.
+            out_reused = root / "reused-full.tar.gz"
+            res_reused = subprocess.run(
+                [
+                    "bash",
+                    str(fake_repo / "scripts/package-release.sh"),
+                    "--with-toolchain",
+                    str(out_reused),
+                ],
+                env=env,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_reused.returncode, 0, msg=res_reused.stderr)
+            self.assertFalse(
+                install_log.exists(),
+                "install-toolchain.sh must not be invoked when build/toolchain and stamp are valid",
+            )
+
+            extract_dir = root / "extract_reused"
+            extract_dir.mkdir()
+            subprocess.run(["tar", "-xzf", str(out_reused), "-C", str(extract_dir)], check=True)
+            pkg_root = extract_dir / "rustauto-0.5.0-linux-x86_64"
+            subprocess.run(["sha256sum", "-c", "--quiet", "MANIFEST.sha256"], cwd=pkg_root, check=True)
+            self.assertFalse(
+                (pkg_root / "toolchain/MANIFEST.sha256").exists(),
+                "stale MANIFEST.sha256 must not be copied into packaged toolchain/",
+            )
+            self.assertEqual(
+                (pkg_root / "BUILD_METADATA.txt").read_bytes(),
+                (pkg_root / "toolchain/BUILD_METADATA.txt").read_bytes(),
+            )
+            self.assertIn("Version: 0.5.0", (pkg_root / "toolchain/BUILD_METADATA.txt").read_text(encoding="utf-8"))
+            self.assertEqual(
+                (pkg_root / "SBOM.spdx.json").read_bytes(),
+                (pkg_root / "toolchain/SBOM.spdx.json").read_bytes(),
+            )
+
+            # 2. Missing install-toolchain.stamp -> falls back to install-toolchain.sh --prefix.
+            stamp_path.unlink()
+            out_fallback = root / "fallback-full.tar.gz"
+            res_fb = subprocess.run(
+                [
+                    "bash",
+                    str(fake_repo / "scripts/package-release.sh"),
+                    "--with-toolchain",
+                    str(out_fallback),
+                ],
+                env=env,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_fb.returncode, 0, msg=res_fb.stderr)
+            self.assertTrue(install_log.is_file(), "install-toolchain.sh must run when stamp is missing")
+            self.assertIn("--prefix ", install_log.read_text(encoding="utf-8"))
+
+            # 3. Newer scripts/install-toolchain.sh -> falls back to install-toolchain.sh --prefix.
+            install_log.unlink()
+            stamp_path.write_text("", encoding="utf-8")
+            stamp_ns = stamp_path.stat().st_mtime_ns
+            os.utime(sentinel_install, ns=(stamp_ns + 2_000_000_000, stamp_ns + 2_000_000_000))
+            out_newer = root / "newer-input-full.tar.gz"
+            res_newer = subprocess.run(
+                [
+                    "bash",
+                    str(fake_repo / "scripts/package-release.sh"),
+                    "--with-toolchain",
+                    str(out_newer),
+                ],
+                env=env,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_newer.returncode, 0, msg=res_newer.stderr)
+            self.assertTrue(
+                install_log.is_file(),
+                "install-toolchain.sh must run when a staging input is newer than the stamp",
+            )
+            self.assertIn("--prefix ", install_log.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

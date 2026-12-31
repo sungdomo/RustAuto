@@ -166,7 +166,83 @@ build_tarball() {
   done
 
   if (( WITH_TOOLCHAIN == 1 )); then
-    bash "${ROOT_DIR}/scripts/install-toolchain.sh" --prefix "${pkg_dir}/toolchain" >/dev/null
+    local staged_tc="${ROOT_DIR}/build/toolchain"
+    local staged_stamp="${ROOT_DIR}/build/stamps/install-toolchain.stamp"
+    local can_reuse_staged=0
+    if [[ -d "${staged_tc}" && -f "${staged_stamp}" ]]; then
+      can_reuse_staged=1
+      for dep_stamp in \
+        "${ROOT_DIR}/build/stamps/sysroot.stamp" \
+        "${ROOT_DIR}/build/stamps/atomic64.stamp" \
+        "${ROOT_DIR}/build/stamps/rh850-hal.stamp" \
+        "${ROOT_DIR}/build/stamps/tricore-hal.stamp" \
+        "${ROOT_DIR}/build/stamps/c-runtime.stamp" \
+        "${ROOT_DIR}/build/stamps/safety-tools.stamp"; do
+        if [[ -f "${dep_stamp}" && "${dep_stamp}" -nt "${staged_stamp}" ]]; then
+          can_reuse_staged=0
+          break
+        fi
+      done
+      if (( can_reuse_staged == 1 )); then
+        for dep_file in \
+          "${ROOT_DIR}/scripts/install-toolchain.sh" \
+          "${ROOT_DIR}/scripts/generate-sbom.py" \
+          "${ROOT_DIR}/scripts/lsl-to-ld.py" \
+          "${ROOT_DIR}/scripts/rlink-to-ld.py" \
+          "${ROOT_DIR}/scripts/cargo-stack-check.sh" \
+          "${ROOT_DIR}/scripts/verify-tricore-flash-elf.py" \
+          "${ROOT_DIR}/scripts/clang-tidy-report.py" \
+          "${ROOT_DIR}/scripts/run-qkit.py" \
+          "${ROOT_DIR}/scripts/elf32_util.py" \
+          "${ROOT_DIR}/scripts/cli_util.py" \
+          "${ROOT_DIR}/scripts/qemu_util.py" \
+          "${STAGE1}/bin/rustc"; do
+          if [[ -e "${dep_file}" && "${dep_file}" -nt "${staged_stamp}" ]]; then
+            can_reuse_staged=0
+            break
+          fi
+        done
+      fi
+      if (( can_reuse_staged == 1 )); then
+        local dep_dirs=(
+          "${ROOT_DIR}/bsp"
+          "${ROOT_DIR}/cmake"
+          "${ROOT_DIR}/qualification"
+          "${ROOT_DIR}/crates/rustauto-cc"
+          "${ROOT_DIR}/crates/rustauto-bmhd"
+          "${ROOT_DIR}/crates/rustauto-profile"
+          "${ROOT_DIR}/crates/rustauto-tricore"
+          "${ROOT_DIR}/crates/rustauto-rh850"
+        )
+        for spec in "${STD_TARGET_SPECS[@]}"; do
+          local std_tgt="${spec%%:*}"
+          dep_dirs+=("${STAGE1}/lib/rustlib/${std_tgt}/lib")
+        done
+        for dep_dir in "${dep_dirs[@]}"; do
+          if [[ -e "${dep_dir}" ]] && [[ -n "$(find -L "${dep_dir}" \( -name __pycache__ -o -name target \) -prune -o -type f -newer "${staged_stamp}" -print -quit 2>/dev/null)" ]]; then
+            can_reuse_staged=0
+            break
+          fi
+        done
+      fi
+      if (( can_reuse_staged == 1 )); then
+        if ! verify_toolchain_layout "${staged_tc}" >/dev/null 2>&1 \
+          || ! verify_helper_scripts "${staged_tc}/scripts" >/dev/null 2>&1; then
+          can_reuse_staged=0
+        fi
+      fi
+    fi
+
+    if (( can_reuse_staged == 1 )); then
+      rm -rf "${pkg_dir}/toolchain"
+      cp -a "${staged_tc}" "${pkg_dir}/toolchain"
+      rm -f \
+        "${pkg_dir}/toolchain/BUILD_METADATA.txt" \
+        "${pkg_dir}/toolchain/SBOM.spdx.json" \
+        "${pkg_dir}/toolchain/MANIFEST.sha256"
+    else
+      bash "${ROOT_DIR}/scripts/install-toolchain.sh" --prefix "${pkg_dir}/toolchain" >/dev/null
+    fi
 
     verify_toolchain_layout "${pkg_dir}/toolchain"
 
@@ -284,17 +360,20 @@ EOF
   ACTIVE_STAGE_ROOT=""
 }
 
-CARGO_BIN="${CARGO:-}"
-if [[ -z "${CARGO_BIN}" ]]; then
-  if [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
-    CARGO_BIN="${HOME}/.cargo/bin/cargo"
-  else
-    CARGO_BIN="$(command -v cargo)"
-  fi
-fi
-
 echo "[package-release] Running target catalog parity preflight check..."
-"${CARGO_BIN}" run --offline --quiet --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-targets --bin rustauto-targets -- check --root "${ROOT_DIR}"
+if [[ -x "${ROOT_DIR}/target/release/rustauto-targets" ]]; then
+  "${ROOT_DIR}/target/release/rustauto-targets" check --root "${ROOT_DIR}"
+else
+  CARGO_BIN="${CARGO:-}"
+  if [[ -z "${CARGO_BIN}" ]]; then
+    if [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+      CARGO_BIN="${HOME}/.cargo/bin/cargo"
+    else
+      CARGO_BIN="$(command -v cargo)"
+    fi
+  fi
+  "${CARGO_BIN}" run --offline --release --quiet --manifest-path "${ROOT_DIR}/Cargo.toml" -p rustauto-targets --bin rustauto-targets -- check --root "${ROOT_DIR}"
+fi
 
 for out_file in "${OUT_FILES[@]}"; do
   build_tarball "${out_file}"
