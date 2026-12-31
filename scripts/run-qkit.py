@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import platform
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -28,7 +27,14 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import cli_util  # noqa: E402
-from elf32_util import find_symbol, read_elf32_section_headers  # noqa: E402
+from elf32_util import (  # noqa: E402
+    EM_TRICORE,
+    ET_REL,
+    Elf32SectionSpec,
+    build_elf32,
+    find_symbol,
+    read_elf32_section_headers,
+)
 from qemu_util import run_qemu_tricore  # noqa: E402
 
 _default_jobs = cli_util.default_jobs
@@ -911,30 +917,11 @@ def _write_exec(path: Path, content: str) -> None:
 
 def _minimal_elf32_with_stack_sizes() -> bytes:
     """Build a minimal valid little-endian ELF32 object containing .stack_sizes."""
-    shstrtab = b"\x00.stack_sizes\x00.shstrtab\x00"
-    shstrtab_off = 52
-    shoff = shstrtab_off + len(shstrtab)
-    ehdr = struct.pack(
-        "<16sHHIIIIIHHHHHH",
-        b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
-        1,  # ET_REL
-        44,  # EM_TRICORE
-        1,  # EV_CURRENT
-        0,  # e_entry
-        0,  # e_phoff
-        shoff,  # e_shoff
-        0,  # e_flags
-        52,  # e_ehsize
-        0,  # e_phentsize
-        0,  # e_phnum
-        40,  # e_shentsize
-        3,  # e_shnum
-        2,  # e_shstrndx
+    return build_elf32(
+        e_type=ET_REL,
+        e_machine=EM_TRICORE,
+        sections=(Elf32SectionSpec(name=".stack_sizes"),),
     )
-    sh_null = struct.pack("<10I", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-    sh_stack = struct.pack("<10I", 1, 1, 0, 0, shstrtab_off, 0, 0, 0, 1, 0)
-    sh_shstr = struct.pack("<10I", 14, 3, 0, 0, shstrtab_off, len(shstrtab), 0, 0, 1, 0)
-    return ehdr + shstrtab + sh_null + sh_stack + sh_shstr
 
 
 def run_self_test() -> int:

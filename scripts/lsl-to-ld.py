@@ -51,7 +51,6 @@ import functools
 import json
 import os
 import re
-import struct
 import subprocess
 import sys
 import tempfile
@@ -5053,62 +5052,19 @@ section_layout :tc0:linear
 
     # 6. Select attribute filters with --objects ELF32 flag resolution vs warning without --objects
     def _build_synthetic_elf32_obj(sections: Sequence[tuple[str, int]]) -> bytes:
-        shstr = bytearray(b"\x00")
-        name_offs: list[int] = []
-        for sname, _sflags in sections:
-            name_offs.append(len(shstr))
-            shstr.extend(sname.encode("utf-8") + b"\x00")
-        shstrtab_name_off = len(shstr)
-        shstr.extend(b".shstrtab\x00")
-        e_shnum = len(sections) + 2  # null + sections + .shstrtab
-        e_shstrndx = len(sections) + 1
-        shstr_off = elf32_util.ELF32_EHDR_SIZE
-        shoff = (shstr_off + len(shstr) + 3) & ~3
-        ehdr = struct.pack(
-            "<4sBBBBB7sHHIIIIIHHHHHH",
-            elf32_util.ELF_MAGIC,
-            elf32_util.ELFCLASS32,
-            elf32_util.ELFDATA2LSB,
-            1,
-            0,
-            0,
-            b"\x00" * 7,
-            1,  # ET_REL
-            elf32_util.EM_TRICORE,
-            1,
-            0,
-            0,
-            shoff,
-            0,
-            elf32_util.ELF32_EHDR_SIZE,
-            0,
-            0,
-            elf32_util.ELF32_SHDR_SIZE,
-            e_shnum,
-            e_shstrndx,
+        return elf32_util.build_elf32(
+            e_type=elf32_util.ET_REL,
+            e_machine=elf32_util.EM_TRICORE,
+            sections=[
+                elf32_util.Elf32SectionSpec(
+                    name=sname,
+                    data=b"\x00" * 4,
+                    sh_flags=sflags,
+                    sh_addralign=4,
+                )
+                for sname, sflags in sections
+            ],
         )
-        pad = b"\x00" * (shoff - (shstr_off + len(shstr)))
-        shdrs = [struct.pack("<IIIIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
-        for (_sname, sflags), noff in zip(sections, name_offs, strict=True):
-            shdrs.append(
-                struct.pack("<IIIIIIIIII", noff, 1, sflags, 0, 0, 4, 0, 0, 4, 0)
-            )
-        shdrs.append(
-            struct.pack(
-                "<IIIIIIIIII",
-                shstrtab_name_off,
-                3,  # SHT_STRTAB
-                0,
-                0,
-                shstr_off,
-                len(shstr),
-                0,
-                0,
-                1,
-                0,
-            )
-        )
-        return ehdr + bytes(shstr) + pad + b"".join(shdrs)
 
     filter_lsl = """
 memory PFLASH0 { mau = 8; size = 1M; type = rom; map (dest_offset=0x80000000, size=1M); }

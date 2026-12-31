@@ -24,15 +24,31 @@ ELF_MAGIC = b"\x7fELF"
 ELFCLASS32 = 1
 ELFDATA2LSB = 1
 
+ET_REL = 1
+ET_EXEC = 2
+
 PT_LOAD = 1
+SHT_NULL = 0
+SHT_PROGBITS = 1
 SHT_SYMTAB = 2
+SHT_STRTAB = 3
 SHT_RELA = 4
+SHT_NOBITS = 8
 SHT_REL = 9
+
+SHF_WRITE = 0x1
+SHF_ALLOC = 0x2
+SHF_EXECINSTR = 0x4
+
+PF_X = 0x1
+PF_W = 0x2
+PF_R = 0x4
 
 STB_LOCAL = 0
 STB_GLOBAL = 1
 STB_WEAK = 2
 
+EM_386 = 3
 EM_V800 = 36
 EM_TRICORE = 44
 
@@ -976,6 +992,282 @@ def read_elf32_flags(path: str | os.PathLike[str]) -> int:
 def find_symbol(path: str | os.PathLike[str], sym_name: str) -> int:
     """Return the ``st_value`` of ``sym_name`` in ``path`` or raise ``RuntimeError``."""
     return parse_elf32(path).find_symbol(sym_name)
+
+
+@dataclass(frozen=True)
+class Elf32SegmentSpec:
+    """Declarative ELF32 program header and payload specification."""
+
+    p_vaddr: int = 0
+    data: bytes = b""
+    p_paddr: int | None = None
+    p_memsz: int | None = None
+    p_type: int = PT_LOAD
+    p_flags: int = PF_R | PF_X
+    p_align: int = 4
+
+
+@dataclass(frozen=True)
+class Elf32SectionSpec:
+    """Declarative ELF32 section header and optional payload specification."""
+
+    name: str
+    data: bytes = b""
+    sh_type: int = SHT_PROGBITS
+    sh_flags: int = 0
+    sh_addr: int = 0
+    sh_size: int | None = None
+    sh_link: int = 0
+    sh_info: int = 0
+    sh_addralign: int = 1
+    sh_entsize: int = 0
+    segment_index: int | None = None
+    segment_offset: int = 0
+
+
+@dataclass(frozen=True)
+class Elf32SymbolSpec:
+    """Declarative ELF32 symbol table entry specification."""
+
+    name: str
+    st_value: int = 0
+    st_size: int = 0
+    st_info: int = (STB_GLOBAL << 4) | 2
+    st_other: int = 0
+    st_shndx: int = 1
+
+
+@dataclass(frozen=True)
+class Elf32RelocationSectionSpec:
+    """Declarative ELF32 SHT_REL / SHT_RELA section linked to ``.symtab``."""
+
+    name: str
+    sh_type: int = SHT_REL
+    data: bytes = b""
+    sh_entsize: int = ELF32_REL_SIZE
+    sh_info: int = 0
+    sh_addralign: int = 4
+    sh_flags: int = 0
+
+
+def build_elf32(
+    *,
+    e_type: int = ET_EXEC,
+    e_machine: int = EM_TRICORE,
+    e_entry: int = 0,
+    e_flags: int = 0,
+    ei_class: int = ELFCLASS32,
+    ei_data: int = ELFDATA2LSB,
+    magic: bytes = ELF_MAGIC,
+    segments: Sequence[Elf32SegmentSpec] = (),
+    sections: Sequence[Elf32SectionSpec] = (),
+    symbols: Sequence[Elf32SymbolSpec] = (),
+    relocations: Sequence[Elf32RelocationSectionSpec] = (),
+) -> bytes:
+    """Build a synthetic little-endian ELF32 binary (or intentionally malformed header)."""
+    ehdr_size = ELF32_EHDR_SIZE
+    phdr_size = ELF32_PHDR_SIZE
+    shdr_size = ELF32_SHDR_SIZE
+
+    e_phoff = ehdr_size if segments else 0
+    cursor = ehdr_size + len(segments) * phdr_size
+
+    seg_offsets: list[int] = []
+    phdr_bytes = bytearray()
+    seg_blobs = bytearray()
+    for seg in segments:
+        p_offset = cursor
+        seg_offsets.append(p_offset)
+        seg_blobs.extend(seg.data)
+        cursor += len(seg.data)
+        p_paddr = seg.p_vaddr if seg.p_paddr is None else seg.p_paddr
+        p_filesz = len(seg.data)
+        p_memsz = p_filesz if seg.p_memsz is None else seg.p_memsz
+        phdr_bytes.extend(
+            struct.pack(
+                "<IIIIIIII",
+                seg.p_type,
+                p_offset,
+                seg.p_vaddr,
+                p_paddr,
+                p_filesz,
+                p_memsz,
+                seg.p_flags,
+                seg.p_align,
+            )
+        )
+
+    shstrtab = bytearray(b"\x00")
+    sh_entries: list[tuple[int, int, int, int, int, int, int, int, int, int]] = [
+        (0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0)
+    ]
+    sec_blobs = bytearray()
+
+    def _add_shstr(name: str) -> int:
+        if not name:
+            return 0
+        off = len(shstrtab)
+        shstrtab.extend(name.encode("utf-8") + b"\x00")
+        return off
+
+    def _align_sec_blobs(align: int) -> None:
+        nonlocal cursor
+        rem = cursor % align
+        if rem:
+            pad = align - rem
+            sec_blobs.extend(b"\x00" * pad)
+            cursor += pad
+
+    for sec in sections:
+        sh_name = _add_shstr(sec.name)
+        if sec.segment_index is not None:
+            if not (0 <= sec.segment_index < len(segments)):
+                raise ValueError(
+                    f"Section {sec.name!r} references invalid segment_index={sec.segment_index} "
+                    f"(have {len(segments)} segments)"
+                )
+            if sec.segment_offset < 0:
+                raise ValueError(
+                    f"Section {sec.name!r} has negative segment_offset={sec.segment_offset}"
+                )
+            sh_offset = seg_offsets[sec.segment_index] + sec.segment_offset
+            if sec.sh_size is not None:
+                sh_size = sec.sh_size
+            else:
+                sh_size = max(0, len(segments[sec.segment_index].data) - sec.segment_offset)
+        elif sec.sh_type == SHT_NOBITS:
+            sh_offset = 0
+            sh_size = len(sec.data) if sec.sh_size is None else sec.sh_size
+        else:
+            sh_offset = cursor
+            sec_blobs.extend(sec.data)
+            cursor += len(sec.data)
+            sh_size = len(sec.data) if sec.sh_size is None else sec.sh_size
+        sh_entries.append(
+            (
+                sh_name,
+                sec.sh_type,
+                sec.sh_flags,
+                sec.sh_addr,
+                sh_offset,
+                sh_size,
+                sec.sh_link,
+                sec.sh_info,
+                sec.sh_addralign,
+                sec.sh_entsize,
+            )
+        )
+
+    symtab_idx = 0
+    if symbols:
+        strtab = bytearray(b"\x00")
+        symtab = bytearray(ELF32_SYM_SIZE)  # STN_UNDEF
+        last_local = 0
+        for idx, sym in enumerate(symbols, start=1):
+            if sym.name:
+                st_name = len(strtab)
+                strtab.extend(sym.name.encode("utf-8") + b"\x00")
+            else:
+                st_name = 0
+            if (sym.st_info >> 4) == STB_LOCAL:
+                last_local = idx
+            symtab.extend(
+                struct.pack(
+                    "<IIIBBH",
+                    st_name,
+                    sym.st_value,
+                    sym.st_size,
+                    sym.st_info,
+                    sym.st_other,
+                    sym.st_shndx,
+                )
+            )
+
+        strtab_idx = len(sh_entries)
+        strtab_off = cursor
+        sec_blobs.extend(strtab)
+        cursor += len(strtab)
+        sh_entries.append(
+            (_add_shstr(".strtab"), SHT_STRTAB, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
+        )
+
+        _align_sec_blobs(4)
+        symtab_idx = len(sh_entries)
+        symtab_off = cursor
+        sec_blobs.extend(symtab)
+        cursor += len(symtab)
+        sh_entries.append(
+            (
+                _add_shstr(".symtab"),
+                SHT_SYMTAB,
+                0,
+                0,
+                symtab_off,
+                len(symtab),
+                strtab_idx,
+                last_local + 1,
+                4,
+                ELF32_SYM_SIZE,
+            )
+        )
+
+    for rel in relocations:
+        _align_sec_blobs(4)
+        rel_off = cursor
+        sec_blobs.extend(rel.data)
+        cursor += len(rel.data)
+        sh_entries.append(
+            (
+                _add_shstr(rel.name),
+                rel.sh_type,
+                rel.sh_flags,
+                0,
+                rel_off,
+                len(rel.data),
+                symtab_idx,
+                rel.sh_info,
+                rel.sh_addralign,
+                rel.sh_entsize,
+            )
+        )
+
+    if len(sh_entries) > 1:
+        e_shstrndx = len(sh_entries)
+        shstr_name = _add_shstr(".shstrtab")
+        shstr_off = cursor
+        sec_blobs.extend(shstrtab)
+        cursor += len(shstrtab)
+        sh_entries.append(
+            (shstr_name, SHT_STRTAB, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
+        )
+        _align_sec_blobs(4)
+        e_shoff = cursor
+        e_shnum = len(sh_entries)
+        shdr_bytes = b"".join(struct.pack("<IIIIIIIIII", *entry) for entry in sh_entries)
+    else:
+        e_shstrndx = 0
+        e_shoff = 0
+        e_shnum = 0
+        shdr_bytes = b""
+
+    e_ident = magic + bytes([ei_class, ei_data, 1]) + b"\x00" * 9
+    ehdr = e_ident + struct.pack(
+        "<HHIIIIIHHHHHH",
+        e_type,
+        e_machine,
+        1,  # EV_CURRENT
+        e_entry,
+        e_phoff,
+        e_shoff,
+        e_flags,
+        ehdr_size,
+        phdr_size if segments else 0,
+        len(segments),
+        shdr_size if e_shnum else 0,
+        e_shnum,
+        e_shstrndx,
+    )
+    return ehdr + bytes(phdr_bytes) + bytes(seg_blobs) + bytes(sec_blobs) + shdr_bytes
 
 
 def _parse_int(value: str) -> int:

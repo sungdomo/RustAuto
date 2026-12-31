@@ -537,38 +537,25 @@ def _build_synthetic_elf(
     copy_bytes = b"".join(struct.pack("<III", s, d, length) for s, d, length in copy_entries)
 
     bmhd_bytes = _build_bmhd_blob(is_tc4xx=is_tc4xx, ucb_addr=ucb_addr, corrupt=corrupt)
+    Seg = elf32_util.Elf32SegmentSpec
+    Sec = elf32_util.Elf32SectionSpec
+    nobits = elf32_util.SHT_NOBITS
 
-    ehdr_size = 52
-    phdr_size = 32
-    phnum = 8 if illd else 7
-    cur = ehdr_size + phnum * phdr_size
+    segments = [
+        Seg(ucb_addr, bmhd_bytes, p_flags=4),
+        Seg(clear_addr, clear_bytes + copy_bytes, p_memsz=0x100, p_flags=5),
+        Seg(pspr, b"\x00" * pspr_size, p_paddr=pspr_lma, p_flags=7),
+        Seg(sdata_vma, b"\x44\x33\x22\x11", p_paddr=sdata_lma, p_memsz=8, p_flags=6),
+        Seg(sdata3_vma, b"\x88\x77\x66\x55", p_paddr=sdata3_lma, p_memsz=8, p_flags=6),
+        Seg(sdata4_vma, b"\xcc\xbb\xaa\x99", p_paddr=sdata4_lma, p_memsz=8, p_flags=6),
+        Seg(data_vma, b"\x40\x30\x20\x10", p_paddr=data_lma, p_memsz=8, p_flags=6),
+    ]
+    if illd:
+        segments.append(
+            Seg(prf_data_vma, b"\x01\x02\x03\x04\x05\x06\x07\x08", p_paddr=prf_data_lma, p_memsz=8, p_flags=6, p_align=8)
+        )
 
-    def alloc_blob(blob: bytes) -> tuple[int, int]:
-        nonlocal cur
-        off = cur
-        cur += len(blob)
-        return off, len(blob)
-
-    payloads = bytearray()
-
-    def push(blob: bytes) -> tuple[int, int]:
-        off, sz = alloc_blob(blob)
-        payloads.extend(blob)
-        return off, sz
-
-    bmhd_off, bmhd_sz = push(bmhd_bytes)
-    clear_off, clear_sz = push(clear_bytes)
-    copy_off, copy_sz = push(copy_bytes)
-    pspr_off, _ = push(b"\x00" * pspr_size)
-    sdata_off, _ = push(b"\x44\x33\x22\x11")
-    sdata3_off, _ = push(b"\x88\x77\x66\x55")
-    sdata4_off, _ = push(b"\xcc\xbb\xaa\x99")
-    data_off, _ = push(b"\x40\x30\x20\x10")
-    prf_data_off, _ = push(b"\x01\x02\x03\x04\x05\x06\x07\x08")
-
-    # Symbol table + strtab
     sym_defs = [
-        ("", 0),
         ("__clear_table", clear_addr),
         ("__copy_table", copy_addr),
         ("_SMALL_DATA_", sdata_vma),
@@ -599,118 +586,45 @@ def _build_synthetic_elf(
     if corrupt != "missing_multicore_sym":
         sym_defs.append(("__ISTACK0", dspr + 0x5000))
 
-    strtab = bytearray(b"\0")
-    symtab = bytearray()
-    for sname, sval in sym_defs:
-        if sname:
-            soff = len(strtab)
-            strtab.extend(sname.encode() + b"\0")
-        else:
-            soff = 0
-        symtab.extend(struct.pack("<IIIBBH", soff, sval, 0, 0x10, 0, 1))
-
-    sym_off, sym_sz = push(bytes(symtab))
-    str_off, str_sz = push(bytes(strtab))
-
     traptab_size = 0 if corrupt == "empty_traptab" else 264
-    sec_defs = [
-        ("", 0, 0, 0, 0, 0, 0, 0, 0, 0),
-        (".bmhd_0", 1, 2, ucb_addr, bmhd_off, bmhd_sz, 0, 0, 4, 0),
-        (".traptab_tc0", 1, 6, traptab_addr, clear_off, traptab_size, 0, 0, 256, 0),
-        (".inttab_tc0", 1, 6, inttab_addr, clear_off, 0, 0, 0, 8192, 0),
-        (".clear_sec", 1, 2, clear_addr, clear_off, clear_sz, 0, 0, 4, 0),
-        (".copy_sec", 1, 2, copy_addr, copy_off, copy_sz, 0, 0, 4, 0),
-        (".pspr_code", 1, 6, pspr, pspr_off, pspr_size, 0, 0, 4, 0),
-        (".sdata", 1, 3, sdata_vma, sdata_off, 4, 0, 0, 4, 0),
-        (".sbss", 8, 3, sbss_vma, 0, 4, 0, 0, 4, 0),
-        (".sdata3", 1, 3, sdata3_vma, sdata3_off, 4, 0, 0, 4, 0),
-        (".sbss3", 8, 3, sbss3_vma, 0, 4, 0, 0, 4, 0),
-        (".sdata4", 1, 3, sdata4_vma, sdata4_off, 4, 0, 0, 4, 0),
-        (".sbss4", 8, 3, sbss4_vma, 0, 4, 0, 0, 4, 0),
-        (".data", 1, 3, data_vma, data_off, 4, 0, 0, 4, 0),
-        (".bss", 8, 3, bss_vma, 0, 4, 0, 0, 4, 0),
-        (".noinit", 8, 3, noinit_vma, 0, 4, 0, 0, 4, 0),
-        (".csa", 8, 3, csa_vma, 0, csa_size, 0, 0, 64, 0),
+    sections = [
+        Sec(".bmhd_0", sh_flags=2, sh_addr=ucb_addr, sh_addralign=4, segment_index=0),
+        Sec(".traptab_tc0", b"\x00" * traptab_size, sh_flags=6, sh_addr=traptab_addr, sh_addralign=256),
+        Sec(".inttab_tc0", sh_flags=6, sh_addr=inttab_addr, sh_addralign=8192),
+        Sec(".clear_sec", sh_flags=2, sh_addr=clear_addr, sh_size=len(clear_bytes), sh_addralign=4, segment_index=1),
+        Sec(".copy_sec", sh_flags=2, sh_addr=copy_addr, sh_size=len(copy_bytes), sh_addralign=4, segment_index=1, segment_offset=len(clear_bytes)),
+        Sec(".pspr_code", sh_flags=6, sh_addr=pspr, sh_addralign=4, segment_index=2),
+        Sec(".sdata", sh_flags=3, sh_addr=sdata_vma, sh_addralign=4, segment_index=3),
+        Sec(".sbss", sh_type=nobits, sh_flags=3, sh_addr=sbss_vma, sh_size=4, sh_addralign=4),
+        Sec(".sdata3", sh_flags=3, sh_addr=sdata3_vma, sh_addralign=4, segment_index=4),
+        Sec(".sbss3", sh_type=nobits, sh_flags=3, sh_addr=sbss3_vma, sh_size=4, sh_addralign=4),
+        Sec(".sdata4", sh_flags=3, sh_addr=sdata4_vma, sh_addralign=4, segment_index=5),
+        Sec(".sbss4", sh_type=nobits, sh_flags=3, sh_addr=sbss4_vma, sh_size=4, sh_addralign=4),
+        Sec(".data", sh_flags=3, sh_addr=data_vma, sh_addralign=4, segment_index=6),
+        Sec(".bss", sh_type=nobits, sh_flags=3, sh_addr=bss_vma, sh_size=4, sh_addralign=4),
+        Sec(".noinit", sh_type=nobits, sh_flags=3, sh_addr=noinit_vma, sh_size=4, sh_addralign=4),
+        Sec(".csa", sh_type=nobits, sh_flags=3, sh_addr=csa_vma, sh_size=csa_size, sh_addralign=64),
     ]
     if illd:
-        sec_defs.extend(
+        sections.extend(
             [
-                ("__llvm_prf_data", 1, 3, prf_data_vma, prf_data_off, 8, 0, 0, 8, 0),
-                ("__llvm_prf_cnts", 8, 3, prf_cnts_vma, 0, 8, 0, 0, 8, 0),
-                ("__llvm_prf_bits", 8, 3, prf_bits_vma, 0, 8, 0, 0, 8, 0),
+                Sec("__llvm_prf_data", sh_flags=3, sh_addr=prf_data_vma, sh_addralign=8, segment_index=7),
+                Sec("__llvm_prf_cnts", sh_type=nobits, sh_flags=3, sh_addr=prf_cnts_vma, sh_size=8, sh_addralign=8),
+                Sec("__llvm_prf_bits", sh_type=nobits, sh_flags=3, sh_addr=prf_bits_vma, sh_size=8, sh_addralign=8),
             ]
         )
 
-    strtab_idx = len(sec_defs) + 1
-    sec_defs.extend(
-        [
-            (".symtab", elf32_util.SHT_SYMTAB, 0, 0, sym_off, sym_sz, strtab_idx, 1, 4, 16),
-            (".strtab", 3, 0, 0, str_off, str_sz, 0, 0, 1, 0),
-            (".shstrtab", 3, 0, 0, 0, 0, 0, 0, 1, 0),
-        ]
-    )
-
-    shstrtab = bytearray(b"\0")
-    sh_name_offs = []
-    for sd in sec_defs:
-        if sd[0]:
-            sh_name_offs.append(len(shstrtab))
-            shstrtab.extend(sd[0].encode() + b"\0")
-        else:
-            sh_name_offs.append(0)
-
-    shstr_off, shstr_sz = push(bytes(shstrtab))
-    sec_defs[-1] = (".shstrtab", 3, 0, 0, shstr_off, shstr_sz, 0, 0, 1, 0)
-
-    shoff = cur
-    shdrs = b"".join(
-        struct.pack(
-            "<IIIIIIIIII",
-            sh_name_offs[i],
-            sd[1],
-            sd[2],
-            sd[3],
-            sd[4],
-            sd[5],
-            sd[6],
-            sd[7],
-            sd[8],
-            sd[9],
-        )
-        for i, sd in enumerate(sec_defs)
-    )
-
-    phdr_list = [
-        struct.pack("<IIIIIIII", elf32_util.PT_LOAD, bmhd_off, ucb_addr, ucb_addr, bmhd_sz, bmhd_sz, 4, 4),
-        struct.pack("<IIIIIIII", elf32_util.PT_LOAD, clear_off, clear_addr, clear_addr, clear_sz + copy_sz, 0x100, 5, 4),
-        struct.pack("<IIIIIIII", elf32_util.PT_LOAD, pspr_off, pspr, pspr_lma, pspr_size, pspr_size, 7, 4),
-        struct.pack("<IIIIIIII", elf32_util.PT_LOAD, sdata_off, sdata_vma, sdata_lma, 4, 8, 6, 4),
-        struct.pack("<IIIIIIII", elf32_util.PT_LOAD, sdata3_off, sdata3_vma, sdata3_lma, 4, 8, 6, 4),
-        struct.pack("<IIIIIIII", elf32_util.PT_LOAD, sdata4_off, sdata4_vma, sdata4_lma, 4, 8, 6, 4),
-        struct.pack("<IIIIIIII", elf32_util.PT_LOAD, data_off, data_vma, data_lma, 4, 8, 6, 4),
-    ]
-    if illd:
-        phdr_list.append(
-            struct.pack("<IIIIIIII", elf32_util.PT_LOAD, prf_data_off, prf_data_vma, prf_data_lma, 8, 8, 6, 8)
-        )
-    phdrs = b"".join(phdr_list)
-
-    ehdr = struct.pack(
-        "<16sHHIIIIIHHHHHH",
-        b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
-        2,
-        44,  # EM_TRICORE
-        1,
-        pflash,
-        ehdr_size,
-        shoff,
-        EF_TRICORE_TC18 if is_tc4xx else EF_TRICORE_TC162,
-        ehdr_size,
-        phdr_size,
-        phnum,
-        40,
-        len(sec_defs),
-        len(sec_defs) - 1,
+    elf_bytes = elf32_util.build_elf32(
+        e_type=elf32_util.ET_EXEC,
+        e_machine=elf32_util.EM_TRICORE,
+        e_entry=pflash,
+        e_flags=EF_TRICORE_TC18 if is_tc4xx else EF_TRICORE_TC162,
+        segments=segments,
+        sections=sections,
+        symbols=[
+            elf32_util.Elf32SymbolSpec(name=sname, st_value=sval, st_info=0x10)
+            for sname, sval in sym_defs
+        ],
     )
 
     def split_hilo(addr: int) -> tuple[int, int]:
@@ -754,7 +668,7 @@ def _build_synthetic_elf(
         "80000050 <_halt>:\n"
         "80000050: 00 00 00 00   j 0\n"
     )
-    return ehdr + phdrs + bytes(payloads) + shdrs, dis
+    return elf_bytes, dis
 
 
 def run_self_test() -> None:

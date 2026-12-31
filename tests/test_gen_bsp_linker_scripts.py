@@ -6,7 +6,6 @@ from __future__ import annotations
 from pathlib import Path
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -112,87 +111,39 @@ class TestGenBspLinkerScripts(unittest.TestCase):
     @staticmethod
     def _build_minimal_elf32_relocatable(*, include_hvtab: bool) -> bytes:
         """Build a minimal 32-bit little-endian ELF relocatable object for linker-script probing."""
-        sections: list[tuple[str, int, int, bytes, int]] = [
-            (".text._start", 1, 0x6, b"\x90" * 32, 4),
-            (".traptab_tc0", 1, 0x6, b"\x90" * 256, 256),
-            (".inttab_tc0", 1, 0x6, b"\x90" * 256, 8192),
+        exec_flags = elf32_util.SHF_ALLOC | elf32_util.SHF_EXECINSTR
+        sections = [
+            elf32_util.Elf32SectionSpec(
+                ".text._start", data=b"\x90" * 32, sh_flags=exec_flags, sh_addralign=4
+            ),
+            elf32_util.Elf32SectionSpec(
+                ".traptab_tc0", data=b"\x90" * 256, sh_flags=exec_flags, sh_addralign=256
+            ),
+            elf32_util.Elf32SectionSpec(
+                ".inttab_tc0", data=b"\x90" * 256, sh_flags=exec_flags, sh_addralign=8192
+            ),
         ]
         if include_hvtab:
-            sections.append((".hvtab_tc0", 1, 0x6, b"\x90" * 256, 256))
-        sections.append((".text", 1, 0x6, b"\x90" * 16, 4))
-
-        strtab = bytearray(b"\0")
-
-        def add_str(buf: bytearray, text: str) -> int:
-            off = len(buf)
-            buf.extend(text.encode("ascii") + b"\0")
-            return off
-
-        start_name = add_str(strtab, "_start")
-        # Section indices: 0=NULL, 1=.text._start, ...
-        symtab = bytearray()
-        symtab.extend(struct.pack("<IIIBBH", 0, 0, 0, 0, 0, 0))  # STN_UNDEF
-        # STB_GLOBAL (1) << 4 | STT_FUNC (2) = 0x12, shndx=1 (.text._start), value=0
-        symtab.extend(struct.pack("<IIIBBH", start_name, 0, 32, 0x12, 0, 1))
-
-        shstrtab = bytearray(b"\0")
-        ehdr_size = 52
-        cur = ehdr_size
-        payloads = bytearray()
-        sh_entries: list[tuple[int, int, int, int, int, int, int, int, int, int]] = [
-            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-        ]
-
-        for name, sh_type, sh_flags, data, align in sections:
-            name_off = add_str(shstrtab, name)
-            off = cur
-            payloads.extend(data)
-            cur += len(data)
-            sh_entries.append((name_off, sh_type, sh_flags, 0, off, len(data), 0, 0, align, 0))
-
-        symtab_idx = len(sh_entries)
-        strtab_idx = symtab_idx + 1
-        shstrtab_idx = symtab_idx + 2
-
-        symtab_name = add_str(shstrtab, ".symtab")
-        strtab_name = add_str(shstrtab, ".strtab")
-        shstrtab_name = add_str(shstrtab, ".shstrtab")
-
-        sym_off = cur
-        payloads.extend(symtab)
-        cur += len(symtab)
-        sh_entries.append((symtab_name, 2, 0, 0, sym_off, len(symtab), strtab_idx, 1, 4, 16))
-
-        str_off = cur
-        payloads.extend(strtab)
-        cur += len(strtab)
-        sh_entries.append((strtab_name, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0))
-
-        shstr_off = cur
-        payloads.extend(shstrtab)
-        cur += len(shstrtab)
-        sh_entries.append((shstrtab_name, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0))
-
-        shoff = cur
-        shdrs = b"".join(struct.pack("<IIIIIIIIII", *entry) for entry in sh_entries)
-        ehdr = struct.pack(
-            "<16sHHIIIIIHHHHHH",
-            b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
-            1,  # ET_REL
-            3,  # EM_386 (host-independent 32-bit probe accepted by ld.lld)
-            1,
-            0,
-            0,
-            shoff,
-            0,
-            ehdr_size,
-            0,
-            0,
-            40,
-            len(sh_entries),
-            shstrtab_idx,
+            sections.append(
+                elf32_util.Elf32SectionSpec(
+                    ".hvtab_tc0", data=b"\x90" * 256, sh_flags=exec_flags, sh_addralign=256
+                )
+            )
+        sections.append(
+            elf32_util.Elf32SectionSpec(
+                ".text", data=b"\x90" * 16, sh_flags=exec_flags, sh_addralign=4
+            )
         )
-        return ehdr + bytes(payloads) + shdrs
+        return elf32_util.build_elf32(
+            e_type=elf32_util.ET_REL,
+            e_machine=elf32_util.EM_386,
+            sections=sections,
+            symbols=(
+                elf32_util.Elf32SymbolSpec(
+                    name="_start", st_value=0, st_size=32, st_info=0x12, st_shndx=1
+                ),
+            ),
+        )
 
     def test_tricore_flash_scripts_place_start_at_pflash_origin(self) -> None:
         cases = (

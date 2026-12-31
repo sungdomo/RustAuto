@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -743,45 +742,20 @@ class TestReleasePackaging(unittest.TestCase):
 
             # Build a minimal ELF32 object containing .stack_sizes and a _halt symbol
             # so mock rustc satisfies both QKit compile checks and --qemu-tricore.
-            shstrtab = b"\x00.stack_sizes\x00.shstrtab\x00.symtab\x00.strtab\x00"
-            strtab = b"\x00_halt\x00"
-            symtab = (
-                struct.pack("<IIIBBH", 0, 0, 0, 0, 0, 0)
-                + struct.pack("<IIIBBH", 1, 0x80000100, 4, 0x10, 0, 1)
-            )
-            shstrtab_off = 52
-            strtab_off = shstrtab_off + len(shstrtab)
-            symtab_off = strtab_off + len(strtab)
-            pad = (-symtab_off) % 4
-            symtab_off += pad
-            shoff = symtab_off + len(symtab)
-            mock_obj_hex = (
-                struct.pack(
-                    "<16sHHIIIIIHHHHHH",
-                    b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
-                    1,
-                    44,
-                    1,
-                    0,
-                    0,
-                    shoff,
-                    0,
-                    52,
-                    0,
-                    0,
-                    40,
-                    5,
-                    2,
-                )
-                + shstrtab
-                + strtab
-                + (b"\x00" * pad)
-                + symtab
-                + struct.pack("<10I", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-                + struct.pack("<10I", 1, 1, 0, 0, shstrtab_off, 0, 0, 0, 1, 0)
-                + struct.pack("<10I", 14, 3, 0, 0, shstrtab_off, len(shstrtab), 0, 0, 1, 0)
-                + struct.pack("<10I", 24, 2, 0, 0, symtab_off, len(symtab), 4, 1, 4, 16)
-                + struct.pack("<10I", 32, 3, 0, 0, strtab_off, len(strtab), 0, 0, 1, 0)
+            scripts_dir = str(ROOT_DIR / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import elf32_util
+
+            mock_obj_hex = elf32_util.build_elf32(
+                e_type=elf32_util.ET_REL,
+                e_machine=elf32_util.EM_TRICORE,
+                sections=(elf32_util.Elf32SectionSpec(name=".stack_sizes"),),
+                symbols=(
+                    elf32_util.Elf32SymbolSpec(
+                        name="_halt", st_value=0x80000100, st_size=4, st_info=0x10
+                    ),
+                ),
             ).hex()
             _make_executable(
                 tc_dir / "bin" / "rustc",

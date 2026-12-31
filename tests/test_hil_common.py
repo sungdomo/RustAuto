@@ -22,6 +22,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import elf32_util  # noqa: E402
 import hil_common  # noqa: E402
 
 
@@ -31,169 +32,30 @@ def build_elf32(
     segments: list[tuple[int, bytes, int]] | None = None,
     symbols: list[tuple[str, int, int]] | None = None,
     sections: list[tuple[str, int]] | None = None,
-    ei_class: int = 1,
-    ei_data: int = 1,
-    e_machine: int = 44,
+    ei_class: int = elf32_util.ELFCLASS32,
+    ei_data: int = elf32_util.ELFDATA2LSB,
+    e_machine: int = elf32_util.EM_TRICORE,
 ) -> bytes:
     """Build a minimal valid ELF32 image with optional PT_LOAD segments, symbols, and sections."""
-    segments = segments or []
-    symbols = symbols or []
-    sections = sections or []
-
-    ehdr_size = 52
-    phentsize = 32
-    shentsize = 40
-
-    phoff = ehdr_size if segments else 0
-    cursor = ehdr_size + len(segments) * phentsize
-
-    phdrs = bytearray()
-    payloads = bytearray()
-    for paddr, blob, memsz in segments:
-        p_offset = cursor + len(payloads)
-        payloads.extend(blob)
-        phdrs.extend(
-            struct.pack(
-                "<IIIIIIII",
-                1,  # PT_LOAD
-                p_offset,
-                paddr,
-                paddr,
-                len(blob),
-                memsz,
-                5,  # PF_R | PF_X
-                4,
-            )
-        )
-
-    body = bytearray(payloads)
-
-    # Build .strtab and .symtab
-    strtab = bytearray(b"\x00")
-    symtab = bytearray(b"\x00" * 16)  # STN_UNDEF
-    for name, value, size in symbols:
-        name_off = len(strtab)
-        strtab.extend(name.encode("utf-8") + b"\x00")
-        symtab.extend(struct.pack("<IIIBBH", name_off, value, size, 0x12, 0, 1))
-
-    # Build .shstrtab
-    shstrtab = bytearray(b"\x00")
-
-    def add_shname(s: str) -> int:
-        off = len(shstrtab)
-        shstrtab.extend(s.encode("utf-8") + b"\x00")
-        return off
-
-    # Section table:
-    # 0: SHT_NULL
-    # 1..N: user sections (SHT_PROGBITS)
-    # N+1: .strtab (SHT_STRTAB)
-    # N+2: .symtab (SHT_SYMTAB, sh_link = N+1)
-    # N+3: .shstrtab (SHT_STRTAB)
-    shdrs: list[bytes] = [b"\x00" * shentsize]
-
-    for sec_name, sec_size in sections:
-        sh_name = add_shname(sec_name)
-        sh_offset = cursor + len(body)
-        body.extend(b"\x00" * sec_size)
-        shdrs.append(
-            struct.pack(
-                "<IIIIIIIIII",
-                sh_name,
-                1,  # SHT_PROGBITS
-                0,
-                0,
-                sh_offset,
-                sec_size,
-                0,
-                0,
-                1,
-                0,
-            )
-        )
-
-    strtab_idx = len(shdrs)
-    strtab_name = add_shname(".strtab")
-    strtab_off = cursor + len(body)
-    body.extend(strtab)
-    shdrs.append(
-        struct.pack(
-            "<IIIIIIIIII",
-            strtab_name,
-            3,  # SHT_STRTAB
-            0,
-            0,
-            strtab_off,
-            len(strtab),
-            0,
-            0,
-            1,
-            0,
-        )
+    return elf32_util.build_elf32(
+        e_type=elf32_util.ET_EXEC,
+        e_machine=e_machine,
+        e_entry=entry,
+        ei_class=ei_class,
+        ei_data=ei_data,
+        segments=[
+            elf32_util.Elf32SegmentSpec(p_vaddr=paddr, p_paddr=paddr, data=blob, p_memsz=memsz)
+            for paddr, blob, memsz in (segments or [])
+        ],
+        sections=[
+            elf32_util.Elf32SectionSpec(name=sec_name, data=b"\x00" * sec_size)
+            for sec_name, sec_size in (sections or [])
+        ],
+        symbols=[
+            elf32_util.Elf32SymbolSpec(name=name, st_value=value, st_size=size)
+            for name, value, size in (symbols or [])
+        ],
     )
-
-    symtab_name = add_shname(".symtab")
-    symtab_off = cursor + len(body)
-    body.extend(symtab)
-    shdrs.append(
-        struct.pack(
-            "<IIIIIIIIII",
-            symtab_name,
-            2,  # SHT_SYMTAB
-            0,
-            0,
-            symtab_off,
-            len(symtab),
-            strtab_idx,
-            0,
-            4,
-            16,
-        )
-    )
-
-    shstrndx = len(shdrs)
-    shstr_name = add_shname(".shstrtab")
-    shstr_off = cursor + len(body)
-    body.extend(shstrtab)
-    shdrs.append(
-        struct.pack(
-            "<IIIIIIIIII",
-            shstr_name,
-            3,  # SHT_STRTAB
-            0,
-            0,
-            shstr_off,
-            len(shstrtab),
-            0,
-            0,
-            1,
-            0,
-        )
-    )
-
-    shoff = cursor + len(body)
-    e_ident = (
-        b"\x7fELF"
-        + bytes([ei_class, ei_data, 1, 0])
-        + b"\x00" * 8
-    )
-    ehdr = e_ident + struct.pack(
-        "<HHIIIIIHHHHHH",
-        2,  # ET_EXEC
-        e_machine,
-        1,  # EV_CURRENT
-        entry,
-        phoff,
-        shoff,
-        0,
-        ehdr_size,
-        phentsize,
-        len(segments),
-        shentsize,
-        len(shdrs),
-        shstrndx,
-    )
-    return ehdr + bytes(phdrs) + bytes(body) + b"".join(shdrs)
 
 
 def make_fake_ic(*, has_fclose: bool = True, has_reset_and_run: bool = True):
