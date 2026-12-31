@@ -1415,7 +1415,7 @@ for raw in sys.stdin:
 #[test]
 fn rtt_batch_bounds_num_up_buffers() {
     let mut lines = Vec::new();
-    append_rtt_down_inject_lines(&mut lines, 0xFDE0_0100, Path::new("/tmp/in.bin"), 4);
+    append_rtt_down_inject_lines(&mut lines, 0xFDE0_0100, Path::new("/tmp/in.bin"), 4).unwrap();
     assert!(
         lines
             .iter()
@@ -1461,17 +1461,264 @@ fn classify_mi_stopped_halts_on_fatal_signals_and_resumes_on_sigint() {
 #[test]
 fn format_gdb_path_preserves_plain_and_quotes_spaces() {
     assert_eq!(
-        format_gdb_path(Path::new("/tmp/seg_0.bin")),
+        format_gdb_path(Path::new("/tmp/seg_0.bin")).unwrap(),
         "/tmp/seg_0.bin"
     );
     assert_eq!(
-        format_gdb_path(Path::new("/tmp/dir with spaces/seg 0.bin")),
+        format_gdb_path(Path::new("/tmp/dir with spaces/seg 0.bin")).unwrap(),
         "\"/tmp/dir with spaces/seg 0.bin\""
     );
     assert_eq!(
-        format_mi_console_cmd("restore \"/tmp/a b.bin\" binary 0x80000000"),
+        format_gdb_path(Path::new("/tmp/it's/a\"b\\c.bin")).unwrap(),
+        "\"/tmp/it's/a\\\"b\\\\c.bin\""
+    );
+    assert_eq!(
+        format_mi_console_cmd("restore \"/tmp/a b.bin\" binary 0x80000000").unwrap(),
         "-interpreter-exec console \"restore \\\"/tmp/a b.bin\\\" binary 0x80000000\""
     );
+}
+
+#[test]
+fn formatters_and_mi_reject_control_characters() {
+    for bad in [
+        "/tmp/app\nshell touch canary\n.elf",
+        "/tmp/app\rshell touch canary.elf",
+        "/tmp/app\0.elf",
+        "/tmp/app\t.elf",
+        "/tmp/app\x1b.elf",
+        "/tmp/app\x7f.elf",
+    ] {
+        assert!(
+            format_gdb_path(Path::new(bad)).is_err(),
+            "format_gdb_path should reject {bad:?}"
+        );
+        assert!(
+            format_mi_console_cmd(bad).is_err(),
+            "format_mi_console_cmd should reject {bad:?}"
+        );
+        assert!(
+            validate_mi_command(bad).is_err(),
+            "validate_mi_command should reject {bad:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8 = Path::new(OsStr::from_bytes(b"/tmp/\xff/app.elf"));
+        assert!(
+            format_gdb_path(non_utf8).is_err(),
+            "format_gdb_path should reject non-UTF-8 Unix paths"
+        );
+    }
+}
+
+#[test]
+fn script_builders_reject_paths_with_control_characters() {
+    let ok_path = Path::new("/tmp/ok.bin");
+    for bad_raw in [
+        "/tmp/bad\nshell id\n.bin",
+        "/tmp/bad\rshell id.bin",
+        "/tmp/bad\0.bin",
+    ] {
+        let bad_path = Path::new(bad_raw);
+
+        // Segment path in batch script
+        assert!(
+            build_gdb_batch_script_with_rtt(
+                "localhost:2331",
+                0xFE00_0000,
+                "_halt",
+                Some(0xFE00_0100),
+                "r10",
+                &[(0xFE00_0000, bad_path)],
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // Mailbox zero_bin and out_bin in batch script
+        assert!(
+            build_gdb_batch_script_with_rtt(
+                "localhost:2331",
+                0xFE00_0000,
+                "_halt",
+                Some(0xFE00_0100),
+                "r10",
+                &[(0xFE00_0000, ok_path)],
+                Some((0xFDE0_0000, bad_path, ok_path)),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            build_gdb_batch_script_with_rtt(
+                "localhost:2331",
+                0xFE00_0000,
+                "_halt",
+                Some(0xFE00_0100),
+                "r10",
+                &[(0xFE00_0000, ok_path)],
+                Some((0xFDE0_0000, ok_path, bad_path)),
+                None,
+            )
+            .is_err()
+        );
+
+        // RTT down_in, cb_out, up_out in batch script
+        assert!(
+            build_gdb_batch_script_with_rtt(
+                "localhost:2331",
+                0xFE00_0000,
+                "_halt",
+                Some(0xFE00_0100),
+                "r10",
+                &[(0xFE00_0000, ok_path)],
+                None,
+                Some(GdbRttScriptConfig {
+                    cb_addr: 0xFDE0_0100,
+                    cb_out: None,
+                    up_out: None,
+                    down_in: Some((bad_path, 4)),
+                    down_inject_addr: Some(0xFE00_0040),
+                    dropped_addr: None,
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            build_gdb_batch_script_with_rtt(
+                "localhost:2331",
+                0xFE00_0000,
+                "_halt",
+                Some(0xFE00_0100),
+                "r10",
+                &[(0xFE00_0000, ok_path)],
+                None,
+                Some(GdbRttScriptConfig {
+                    cb_addr: 0xFDE0_0100,
+                    cb_out: Some(bad_path),
+                    up_out: Some(ok_path),
+                    down_in: None,
+                    down_inject_addr: None,
+                    dropped_addr: None,
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            build_gdb_batch_script_with_rtt(
+                "localhost:2331",
+                0xFE00_0000,
+                "_halt",
+                Some(0xFE00_0100),
+                "r10",
+                &[(0xFE00_0000, ok_path)],
+                None,
+                Some(GdbRttScriptConfig {
+                    cb_addr: 0xFDE0_0100,
+                    cb_out: Some(ok_path),
+                    up_out: Some(bad_path),
+                    down_in: None,
+                    down_inject_addr: None,
+                    dropped_addr: None,
+                }),
+            )
+            .is_err()
+        );
+
+        // Interactive script RTT down_in path
+        assert!(
+            build_gdb_interactive_script_with_rtt(
+                "localhost:2331",
+                0xFE00_0000,
+                "_halt",
+                Some(0xFE00_0100),
+                &[(0xFE00_0000, ok_path)],
+                Some(GdbRttScriptConfig {
+                    cb_addr: 0xFDE0_0100,
+                    cb_out: None,
+                    up_out: None,
+                    down_in: Some((bad_path, 4)),
+                    down_inject_addr: None,
+                    dropped_addr: None,
+                }),
+            )
+            .is_err()
+        );
+
+        // Attach batch script mailbox and RTT output paths
+        assert!(
+            build_gdb_attach_batch_script_with_rtt(
+                "localhost:2331",
+                "_halt",
+                Some(0xFE00_0100),
+                "r10",
+                Some((0xFDE0_0000, bad_path)),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            build_gdb_attach_batch_script_with_rtt(
+                "localhost:2331",
+                "_halt",
+                Some(0xFE00_0100),
+                "r10",
+                None,
+                Some(GdbRttScriptConfig {
+                    cb_addr: 0xFDE0_0100,
+                    cb_out: Some(bad_path),
+                    up_out: Some(ok_path),
+                    down_in: None,
+                    down_inject_addr: None,
+                    dropped_addr: None,
+                }),
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn run_elf_gdb_with_stream_rejects_control_chars_in_elf_path() {
+    let temp_dir = PrivateTempDir::new("rustauto-gdb-cmdi-reject").unwrap();
+    let canary = temp_dir.path().join("gdb_cmdi_canary.marker");
+    let cfg = GdbConfig {
+        target: "127.0.0.1:1".to_string(),
+        gdb_bin: Some("nonexistent-gdb-must-not-run".to_string()),
+        mode: GdbMode::Batch,
+        probe: GdbProbe::OpenOcd,
+        halt_symbol: "_halt".to_string(),
+        timeout_ms: 5000,
+        capture_rtt: false,
+        stream_rtt: true,
+        stdin_data: Vec::new(),
+        flash: false,
+        no_load: true,
+        rtt_entry_symbol: None,
+        rtt_poll_interval_ms: DEFAULT_RTT_POLL_INTERVAL_MS,
+    };
+
+    for bad_name in [
+        format!("app\nshell touch {}\n.elf", canary.display()),
+        "app\rshell touch canary.elf".to_string(),
+        "app\0.elf".to_string(),
+    ] {
+        let bad_path = temp_dir.path().join(bad_name);
+        let err =
+            run_elf_gdb_with_stream(&bad_path, &[], Architecture::Rh850, &cfg, None).unwrap_err();
+        assert!(
+            err.contains("control characters"),
+            "expected control-character validation error, got: {err}"
+        );
+        assert!(
+            !canary.exists(),
+            "canary file must never be created when ELF path contains control characters"
+        );
+    }
 }
 
 #[test]

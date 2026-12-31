@@ -7,14 +7,27 @@ use rustauto_targets::Architecture;
 use std::fs;
 use std::path::Path;
 
-pub(super) fn format_gdb_path(path: &Path) -> String {
-    let raw = path.display().to_string();
+pub(super) fn validate_gdb_path(path: &Path) -> Result<&str, String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| format!("GDB path '{}' is not valid UTF-8", path.display()))?;
+    if raw.chars().any(char::is_control) {
+        return Err(
+            "GDB path must not contain newlines, carriage returns, or control characters"
+                .to_string(),
+        );
+    }
+    Ok(raw)
+}
+
+pub(super) fn format_gdb_path(path: &Path) -> Result<String, String> {
+    let raw = validate_gdb_path(path)?;
     let needs_quote = raw.is_empty()
         || raw
             .chars()
             .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
     if !needs_quote {
-        return raw;
+        return Ok(raw.to_string());
     }
     let mut quoted = String::with_capacity(raw.len() + 2);
     quoted.push('"');
@@ -25,10 +38,16 @@ pub(super) fn format_gdb_path(path: &Path) -> String {
         quoted.push(ch);
     }
     quoted.push('"');
-    quoted
+    Ok(quoted)
 }
 
-pub(super) fn format_mi_console_cmd(console_cmd: &str) -> String {
+pub(super) fn format_mi_console_cmd(console_cmd: &str) -> Result<String, String> {
+    if console_cmd.chars().any(char::is_control) {
+        return Err(
+            "GDB-MI console command must not contain newlines, carriage returns, or control characters"
+                .to_string(),
+        );
+    }
     let mut escaped = String::with_capacity(console_cmd.len());
     for ch in console_cmd.chars() {
         if matches!(ch, '"' | '\\') {
@@ -36,7 +55,7 @@ pub(super) fn format_mi_console_cmd(console_cmd: &str) -> String {
         }
         escaped.push(ch);
     }
-    format!("-interpreter-exec console \"{escaped}\"")
+    Ok(format!("-interpreter-exec console \"{escaped}\""))
 }
 
 fn build_gdb_script_preamble(
@@ -59,13 +78,13 @@ fn build_gdb_script_preamble(
         if let Some((mb_addr, zero_bin)) = mailbox_zero {
             lines.push(format!(
                 "restore {} binary 0x{mb_addr:08x}",
-                format_gdb_path(zero_bin)
+                format_gdb_path(zero_bin)?
             ));
         }
         for (paddr, seg_path) in seg_files {
             lines.push(format!(
                 "restore {} binary 0x{paddr:08x}",
-                format_gdb_path(seg_path)
+                format_gdb_path(seg_path)?
             ));
         }
         lines.push(format!("set $pc = 0x{entry:08x}"));
@@ -82,10 +101,11 @@ pub(super) fn append_rtt_down_inject_lines(
     cb_addr: u32,
     down_path: &Path,
     down_len: usize,
-) {
+) -> Result<(), String> {
     if down_len == 0 {
-        return;
+        return Ok(());
     }
+    let formatted_down_path = format_gdb_path(down_path)?;
     let num_up_addr = cb_addr.wrapping_add(16);
     let num_down_addr = cb_addr.wrapping_add(20);
     lines.push(format!("set $rtt_num_up = *(int *)0x{num_up_addr:08x}"));
@@ -107,13 +127,13 @@ pub(super) fn append_rtt_down_inject_lines(
     lines.push("    end".to_string());
     lines.push("    if $rtt_down_n > 0".to_string());
     lines.push(format!(
-        "      restore {} binary $rtt_down_buf 0 $rtt_down_n",
-        format_gdb_path(down_path)
+        "      restore {formatted_down_path} binary $rtt_down_buf 0 $rtt_down_n"
     ));
     lines.push("      set *(unsigned int *)($rtt_down0 + 12) = $rtt_down_n".to_string());
     lines.push("    end".to_string());
     lines.push("  end".to_string());
     lines.push("end".to_string());
+    Ok(())
 }
 
 fn append_deferred_rtt_down_inject_lines(
@@ -123,27 +143,34 @@ fn append_deferred_rtt_down_inject_lines(
     down_path: &Path,
     down_len: usize,
     inject_addr: Option<u32>,
-) {
+) -> Result<(), String> {
     if down_len == 0 {
-        return;
+        return Ok(());
     }
+    validate_gdb_path(down_path)?;
     if let Some(addr) = inject_addr
         && addr != e_entry
     {
         lines.push(format!("tbreak *0x{addr:08x}"));
         lines.push("continue".to_string());
     }
-    append_rtt_down_inject_lines(lines, cb_addr, down_path, down_len);
+    append_rtt_down_inject_lines(lines, cb_addr, down_path, down_len)
 }
 
-fn append_rtt_up_dump_lines(lines: &mut Vec<String>, cb_addr: u32, cb_out: &Path, up_out: &Path) {
+fn append_rtt_up_dump_lines(
+    lines: &mut Vec<String>,
+    cb_addr: u32,
+    cb_out: &Path,
+    up_out: &Path,
+) -> Result<(), String> {
+    let formatted_cb_out = format_gdb_path(cb_out)?;
+    let formatted_up_out = format_gdb_path(up_out)?;
     let cb_end = cb_addr.wrapping_add(SEGGER_RTT_CB_SIZE_32 as u32);
     let num_up_addr = cb_addr.wrapping_add(16);
     let up_buf_addr = cb_addr.wrapping_add(28);
     let up_sz_addr = cb_addr.wrapping_add(32);
     lines.push(format!(
-        "dump binary memory {} 0x{cb_addr:08x} 0x{cb_end:08x}",
-        format_gdb_path(cb_out)
+        "dump binary memory {formatted_cb_out} 0x{cb_addr:08x} 0x{cb_end:08x}"
     ));
     lines.push(format!("set $rtt_num_up = *(int *)0x{num_up_addr:08x}"));
     lines.push("if $rtt_num_up >= 1".to_string());
@@ -157,11 +184,11 @@ fn append_rtt_up_dump_lines(lines: &mut Vec<String>, cb_addr: u32, cb_out: &Path
         "  if $rtt_up_buf != 0 && $rtt_up_sz > 1 && $rtt_up_sz <= {MAX_RTT_BUFFER_SIZE}"
     ));
     lines.push(format!(
-        "    dump binary memory {} $rtt_up_buf ($rtt_up_buf + $rtt_up_sz)",
-        format_gdb_path(up_out)
+        "    dump binary memory {formatted_up_out} $rtt_up_buf ($rtt_up_buf + $rtt_up_sz)"
     ));
     lines.push("  end".to_string());
     lines.push("end".to_string());
+    Ok(())
 }
 
 /// Builds a GDB batch command script that connects to a remote target, loads all
@@ -219,7 +246,7 @@ pub fn build_gdb_batch_script_with_rtt(
             down_path,
             down_len,
             rtt_cfg.down_inject_addr,
-        );
+        )?;
     }
     lines.push("continue".to_string());
     lines.push(format!(
@@ -229,12 +256,12 @@ pub fn build_gdb_batch_script_with_rtt(
         let mb_end = mb_addr.wrapping_add(HIL_MAILBOX_SIZE as u32);
         lines.push(format!(
             "dump binary memory {} 0x{mb_addr:08x} 0x{mb_end:08x}",
-            format_gdb_path(out_bin)
+            format_gdb_path(out_bin)?
         ));
     }
     if let Some(rtt_cfg) = rtt {
         if let (Some(cb_out), Some(up_out)) = (rtt_cfg.cb_out, rtt_cfg.up_out) {
-            append_rtt_up_dump_lines(&mut lines, rtt_cfg.cb_addr, cb_out, up_out);
+            append_rtt_up_dump_lines(&mut lines, rtt_cfg.cb_addr, cb_out, up_out)?;
         }
         if let Some(dropped_addr) = rtt_cfg.dropped_addr {
             lines.push(format!(
@@ -288,7 +315,7 @@ pub fn build_gdb_interactive_script_with_rtt(
             down_path,
             down_len,
             rtt_cfg.down_inject_addr,
-        );
+        )?;
     }
     let mut script = lines.join("\n");
     script.push('\n');
@@ -315,12 +342,12 @@ pub fn build_gdb_attach_batch_script_with_rtt(
         let mb_end = mb_addr.wrapping_add(HIL_MAILBOX_SIZE as u32);
         lines.push(format!(
             "dump binary memory {} 0x{mb_addr:08x} 0x{mb_end:08x}",
-            format_gdb_path(out_bin)
+            format_gdb_path(out_bin)?
         ));
     }
     if let Some(rtt_cfg) = rtt {
         if let (Some(cb_out), Some(up_out)) = (rtt_cfg.cb_out, rtt_cfg.up_out) {
-            append_rtt_up_dump_lines(&mut lines, rtt_cfg.cb_addr, cb_out, up_out);
+            append_rtt_up_dump_lines(&mut lines, rtt_cfg.cb_addr, cb_out, up_out)?;
         }
         if let Some(dropped_addr) = rtt_cfg.dropped_addr {
             lines.push(format!(
