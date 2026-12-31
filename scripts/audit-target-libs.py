@@ -9,8 +9,8 @@ and TC1.6.2 soft-float vs. TC1.8 hardware DFPU lowering.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -34,6 +34,19 @@ TC18_TARGET = "tricore-tc18-unknown-none-eabi"
 TC18_EFLAGS = 0x80000
 SOFT_F64_ARITH_SYMS = ("__adddf3", "__muldf3", "__divdf3")
 FORBIDDEN_PREFIXES = ("_RNvNtCs", "alloc::", "std::", "_ZN5alloc", "_ZN3std")
+
+
+@dataclass(frozen=True)
+class _TargetAuditSpec:
+    work_prefix: str
+    id_tag: str
+    target: str
+    sysroot: Path
+    ld_script: Path
+    start_obj: Path
+    opt_levels: tuple[str, ...]
+    require_soft_f64: bool
+    expected_eflags: int | None = None
 
 
 def _parse_nm_symbols(nm_output: str) -> dict[str, list[str]]:
@@ -221,15 +234,16 @@ def run_audit(json_out: Path, md_out: Path, *, jobs: int | None = None) -> tuple
             raise RuntimeError(f"Host compiler_builtins oracle failed:\n{hc.stderr}")
         host_expected = int(_run_cmd([str(host_bin)]).stdout.strip(), 10)
 
-        def run_tc162_check(opt: str) -> dict:
-            work = tmp / f"tc162_O{opt}"
+        def run_target_check(spec: _TargetAuditSpec, opt: str) -> dict:
+            check_id = f"C12-{spec.id_tag}-O{opt}"
+            work = tmp / f"{spec.work_prefix}_O{opt}"
             work.mkdir()
-            elf = work / f"val_cb_tc162_O{opt}.elf"
+            elf = work / f"val_cb_{spec.work_prefix}_O{opt}.elf"
             comp = _run_cmd(
                 [
                     str(rustc),
                     "--target",
-                    TC162_TARGET,
+                    spec.target,
                     "--edition=2024",
                     "-g",
                     "-C",
@@ -237,13 +251,13 @@ def run_audit(json_out: Path, md_out: Path, *, jobs: int | None = None) -> tuple
                     "-C",
                     f"opt-level={opt}",
                     "--extern",
-                    f"core={tc162_sys / 'libcore.rlib'}",
+                    f"core={spec.sysroot / 'libcore.rlib'}",
                     "--extern",
-                    f"compiler_builtins={tc162_sys / 'libcompiler_builtins.rlib'}",
+                    f"compiler_builtins={spec.sysroot / 'libcompiler_builtins.rlib'}",
                     "-C",
-                    f"link-arg=-T{tc3_ld}",
+                    f"link-arg=-T{spec.ld_script}",
                     "-C",
-                    f"link-arg={tc3_start}",
+                    f"link-arg={spec.start_obj}",
                     str(src),
                     "-o",
                     str(elf),
@@ -252,8 +266,8 @@ def run_audit(json_out: Path, md_out: Path, *, jobs: int | None = None) -> tuple
             )
             if comp.returncode != 0:
                 return {
-                    "id": f"C12-TC162-O{opt}",
-                    "target": TC162_TARGET,
+                    "id": check_id,
+                    "target": spec.target,
                     "opt_level": opt,
                     "status": "FAIL",
                     "detail": f"compile failed: {comp.stderr.strip()[:160]}",
@@ -261,110 +275,70 @@ def run_audit(json_out: Path, md_out: Path, *, jobs: int | None = None) -> tuple
                 }
             nm_out = _run_cmd([str(llvm_nm), str(elf)]).stdout
             sym_info = _classify_linked_symbols(nm_out)
-            dw = _run_cmd([dwarfdump, "--verify", str(elf)])
-            halt_pc = find_symbol(str(elf), "_halt")
-            got = run_qemu_tricore(str(elf), halt_pc, timeout_s=15.0)
             issues: list[str] = []
-            if got != host_expected:
-                issues.append(f"d2=0x{got:08x}!=0x{host_expected:08x}")
+            if spec.expected_eflags is None:
+                dw = _run_cmd([dwarfdump, "--verify", str(elf)])
+                halt_pc = find_symbol(str(elf), "_halt")
+                got = run_qemu_tricore(str(elf), halt_pc, timeout_s=15.0)
+                if got != host_expected:
+                    issues.append(f"d2=0x{got:08x}!=0x{host_expected:08x}")
+                pass_detail = f"d2=0x{got:08x}, soft_f64={sym_info['soft_f64_arith_symbols']}"
+            else:
+                eflags = read_elf32_flags(str(elf))
+                dw = _run_cmd([dwarfdump, "--verify", str(elf)])
+                if eflags != spec.expected_eflags:
+                    issues.append(f"e_flags=0x{eflags:x}!=0x{spec.expected_eflags:x}")
+                pass_detail = f"e_flags=0x{eflags:x}, hw_dfpu=true, DWARF verified"
             if dw.returncode != 0:
                 issues.append("dwarf_verify_fail")
             if sym_info["undefined_symbols"]:
                 issues.append(f"undef={len(sym_info['undefined_symbols'])}")
             if sym_info["forbidden_symbols"]:
                 issues.append(f"forbidden={sym_info['forbidden_symbols'][:3]}")
-            if not sym_info["soft_f64_arith_symbols"]:
+            if spec.require_soft_f64 and not sym_info["soft_f64_arith_symbols"]:
                 issues.append("expected soft-f64 builtins on TC1.6.2")
-            return {
-                "id": f"C12-TC162-O{opt}",
-                "target": TC162_TARGET,
-                "opt_level": opt,
-                "status": "PASS" if not issues else "FAIL",
-                "detail": (
-                    f"d2=0x{got:08x}, soft_f64={sym_info['soft_f64_arith_symbols']}"
-                    if not issues
-                    else "; ".join(issues)
-                ),
-                "symbols": sym_info,
-            }
-
-        def run_tc18_check(opt: str) -> dict:
-            work = tmp / f"tc18_O{opt}"
-            work.mkdir()
-            elf = work / f"val_cb_tc18_O{opt}.elf"
-            comp = _run_cmd(
-                [
-                    str(rustc),
-                    "--target",
-                    TC18_TARGET,
-                    "--edition=2024",
-                    "-g",
-                    "-C",
-                    "panic=abort",
-                    "-C",
-                    f"opt-level={opt}",
-                    "--extern",
-                    f"core={tc18_sys / 'libcore.rlib'}",
-                    "--extern",
-                    f"compiler_builtins={tc18_sys / 'libcompiler_builtins.rlib'}",
-                    "-C",
-                    f"link-arg=-T{tc4_ld}",
-                    "-C",
-                    f"link-arg={tc4_start}",
-                    str(src),
-                    "-o",
-                    str(elf),
-                ],
-                cwd=work,
-            )
-            if comp.returncode != 0:
-                return {
-                    "id": f"C12-TC18-O{opt}",
-                    "target": TC18_TARGET,
-                    "opt_level": opt,
-                    "status": "FAIL",
-                    "detail": f"compile failed: {comp.stderr.strip()[:160]}",
-                    "symbols": {},
-                }
-            nm_out = _run_cmd([str(llvm_nm), str(elf)]).stdout
-            sym_info = _classify_linked_symbols(nm_out)
-            eflags = read_elf32_flags(str(elf))
-            dw = _run_cmd([dwarfdump, "--verify", str(elf)])
-            issues: list[str] = []
-            if eflags != TC18_EFLAGS:
-                issues.append(f"e_flags=0x{eflags:x}!=0x{TC18_EFLAGS:x}")
-            if dw.returncode != 0:
-                issues.append("dwarf_verify_fail")
-            if sym_info["undefined_symbols"]:
-                issues.append(f"undef={len(sym_info['undefined_symbols'])}")
-            if sym_info["forbidden_symbols"]:
-                issues.append(f"forbidden={sym_info['forbidden_symbols'][:3]}")
-            if sym_info["soft_f64_arith_symbols"]:
+            elif not spec.require_soft_f64 and sym_info["soft_f64_arith_symbols"]:
                 issues.append(f"unexpected_soft_f64={sym_info['soft_f64_arith_symbols']}")
             return {
-                "id": f"C12-TC18-O{opt}",
-                "target": TC18_TARGET,
+                "id": check_id,
+                "target": spec.target,
                 "opt_level": opt,
                 "status": "PASS" if not issues else "FAIL",
-                "detail": (
-                    f"e_flags=0x{eflags:x}, hw_dfpu=true, DWARF verified"
-                    if not issues
-                    else "; ".join(issues)
-                ),
+                "detail": pass_detail if not issues else "; ".join(issues),
                 "symbols": sym_info,
             }
 
-        tasks: list[Callable[[], dict]] = [
-            (lambda o=opt: run_tc162_check(o)) for opt in ("0", "2", "z")
-        ]
-        tasks.extend((lambda o=opt: run_tc18_check(o)) for opt in ("2", "z"))
+        target_specs = (
+            _TargetAuditSpec(
+                work_prefix="tc162",
+                id_tag="TC162",
+                target=TC162_TARGET,
+                sysroot=tc162_sys,
+                ld_script=tc3_ld,
+                start_obj=tc3_start,
+                opt_levels=("0", "2", "z"),
+                require_soft_f64=True,
+            ),
+            _TargetAuditSpec(
+                work_prefix="tc18",
+                id_tag="TC18",
+                target=TC18_TARGET,
+                sysroot=tc18_sys,
+                ld_script=tc4_ld,
+                start_obj=tc4_start,
+                opt_levels=("2", "z"),
+                require_soft_f64=False,
+                expected_eflags=TC18_EFLAGS,
+            ),
+        )
+        work_items = [(spec, opt) for spec in target_specs for opt in spec.opt_levels]
 
-        if worker_jobs == 1 or len(tasks) <= 1:
-            for task in tasks:
-                checks.append(task())
+        if worker_jobs == 1 or len(work_items) <= 1:
+            for spec, opt in work_items:
+                checks.append(run_target_check(spec, opt))
         else:
-            with ThreadPoolExecutor(max_workers=min(worker_jobs, len(tasks))) as pool:
-                futs = [pool.submit(task) for task in tasks]
+            with ThreadPoolExecutor(max_workers=min(worker_jobs, len(work_items))) as pool:
+                futs = [pool.submit(run_target_check, spec, opt) for spec, opt in work_items]
                 for fut in futs:
                     checks.append(fut.result())
 
