@@ -571,6 +571,40 @@ impl GdbMiSession {
         }
     }
 
+    fn finish_timeout_error(
+        &mut self,
+        arch: Architecture,
+        rtt_addr: Option<u32>,
+        rtt_state: &mut RttStreamState,
+        console_output: &mut String,
+        stream_to: &mut Option<&mut dyn Write>,
+        mut err_msg: String,
+    ) -> String {
+        let drain_deadline = Instant::now() + Duration::from_millis(GDB_MI_CLEANUP_GRACE_MS);
+        let _ = self.interrupt_for_poll(drain_deadline);
+        if let Some(addr) = rtt_addr {
+            self.poll_rtt(addr, rtt_state, console_output, stream_to, drain_deadline);
+        }
+        let diag_deadline = Instant::now() + Duration::from_millis(GDB_TIMEOUT_DIAG_GRACE_MS);
+        let diag_res = self.capture_timeout_diagnostics(arch, diag_deadline);
+        if !console_output.is_empty() {
+            err_msg.push_str("\nRTT_CONSOLE:\n");
+            err_msg.push_str(console_output);
+        }
+        match diag_res {
+            Ok(diag) => {
+                err_msg.push_str("\nTIMEOUT_DIAGNOSTICS:\n");
+                err_msg.push_str(&diag);
+            }
+            Err(diag_err) => {
+                err_msg.push_str(&format!(
+                    "\n(timeout diagnostic register/backtrace capture failed: {diag_err})"
+                ));
+            }
+        }
+        err_msg
+    }
+
     fn finish(mut self, deadline: Instant) -> (String, String) {
         let exit_deadline =
             deadline.max(Instant::now() + Duration::from_millis(GDB_MI_CLEANUP_GRACE_MS));
@@ -671,42 +705,18 @@ pub(super) fn run_elf_gdb_mi(
                         }
                     }
                     Err(e) => {
-                        let drain_deadline =
-                            Instant::now() + Duration::from_millis(GDB_MI_CLEANUP_GRACE_MS);
-                        let _ = mi.interrupt_for_poll(drain_deadline);
-                        if cfg.capture_rtt {
-                            mi.poll_rtt(
-                                addr,
-                                &mut rtt_state,
-                                &mut console_output,
-                                &mut stream_to,
-                                drain_deadline,
-                            );
-                        }
-                        let diag_deadline =
-                            Instant::now() + Duration::from_millis(GDB_TIMEOUT_DIAG_GRACE_MS);
-                        let diag_res = mi.capture_timeout_diagnostics(arch, diag_deadline);
-                        let mut err_msg = format!(
-                            "GDB ({gdb_bin}) timed out or disconnected before RTT stdin injection while running {} on {}: {e}",
-                            elf_path.display(),
-                            cfg.target
-                        );
-                        if !console_output.is_empty() {
-                            err_msg.push_str("\nRTT_CONSOLE:\n");
-                            err_msg.push_str(&console_output);
-                        }
-                        match diag_res {
-                            Ok(diag) => {
-                                err_msg.push_str("\nTIMEOUT_DIAGNOSTICS:\n");
-                                err_msg.push_str(&diag);
-                            }
-                            Err(diag_err) => {
-                                err_msg.push_str(&format!(
-                                    "\n(timeout diagnostic register/backtrace capture failed: {diag_err})"
-                                ));
-                            }
-                        }
-                        return Err(err_msg);
+                        return Err(mi.finish_timeout_error(
+                            arch,
+                            cfg.capture_rtt.then_some(addr),
+                            &mut rtt_state,
+                            &mut console_output,
+                            &mut stream_to,
+                            format!(
+                                "GDB ({gdb_bin}) timed out or disconnected before RTT stdin injection while running {} on {}: {e}",
+                                elf_path.display(),
+                                cfg.target
+                            ),
+                        ));
                     }
                 }
             } else {
@@ -790,45 +800,19 @@ pub(super) fn run_elf_gdb_mi(
             }
 
             if timed_out {
-                let drain_deadline =
-                    Instant::now() + Duration::from_millis(GDB_MI_CLEANUP_GRACE_MS);
-                let _ = mi.interrupt_for_poll(drain_deadline);
-                if let Some(addr) = syms.rtt_addr
-                    && cfg.capture_rtt
-                {
-                    mi.poll_rtt(
-                        addr,
-                        &mut rtt_state,
-                        &mut console_output,
-                        &mut stream_to,
-                        drain_deadline,
-                    );
-                }
-                let diag_deadline =
-                    Instant::now() + Duration::from_millis(GDB_TIMEOUT_DIAG_GRACE_MS);
-                let diag_res = mi.capture_timeout_diagnostics(arch, diag_deadline);
-                let mut err_msg = format!(
-                    "GDB ({gdb_bin}) timed out after {}ms while running {} on {}",
-                    cfg.timeout_ms,
-                    elf_path.display(),
-                    cfg.target
-                );
-                if !console_output.is_empty() {
-                    err_msg.push_str("\nRTT_CONSOLE:\n");
-                    err_msg.push_str(&console_output);
-                }
-                match diag_res {
-                    Ok(diag) => {
-                        err_msg.push_str("\nTIMEOUT_DIAGNOSTICS:\n");
-                        err_msg.push_str(&diag);
-                    }
-                    Err(diag_err) => {
-                        err_msg.push_str(&format!(
-                            "\n(timeout diagnostic register/backtrace capture failed: {diag_err})"
-                        ));
-                    }
-                }
-                return Err(err_msg);
+                return Err(mi.finish_timeout_error(
+                    arch,
+                    syms.rtt_addr.filter(|_| cfg.capture_rtt),
+                    &mut rtt_state,
+                    &mut console_output,
+                    &mut stream_to,
+                    format!(
+                        "GDB ({gdb_bin}) timed out after {}ms while running {} on {}",
+                        cfg.timeout_ms,
+                        elf_path.display(),
+                        cfg.target
+                    ),
+                ));
             }
 
             if let Some(e) = disconnect_err {
