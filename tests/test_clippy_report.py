@@ -100,6 +100,21 @@ sys.exit(0)
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+def _has_working_cargo_clippy() -> bool:
+    if not shutil.which("cargo"):
+        return False
+    try:
+        proc = subprocess.run(
+            ["cargo", "clippy", "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    return proc.returncode == 0
+
+
 class TestClippyReport(unittest.TestCase):
     def _run_cli(
         self,
@@ -466,7 +481,7 @@ class TestClippyReport(unittest.TestCase):
         self.assertTrue(common_keys.issubset(ct_mat.keys()))
         self.assertEqual(set(clippy_mat["rules"][0].keys()), set(ct_mat["rules"][0].keys()))
 
-    @unittest.skipUnless(shutil.which("cargo-clippy"), "cargo-clippy not installed")
+    @unittest.skipUnless(_has_working_cargo_clippy(), "cargo-clippy component not installed")
     def test_real_cargo_clippy_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
