@@ -21,8 +21,12 @@ mod tricore_smp_demo {
 
     const BARRIER_TIMEOUT_SPINS: u32 = 1_000_000;
 
-    static BOOT_BARRIER: SyncBarrier = SyncBarrier::new();
-    static ACTIVE_CORES: AtomicU32 = AtomicU32::new(0);
+    rustauto_tricore::dlmu_bss! {
+        /// Placed in `.dlmu_bss_tc0` (`DLMU0`) so `CPU0..CPU5` share non-cached
+        /// DLMU synchronization state as documented in `rustauto_tricore::smp::SyncBarrier`.
+        static BOOT_BARRIER: SyncBarrier = SyncBarrier::new();
+        static ACTIVE_CORES: AtomicU32 = AtomicU32::new(0);
+    }
 
     unsafe extern "C" {
         fn _start();
@@ -108,13 +112,12 @@ mod rh850_smp_demo {
 
     const BARRIER_TIMEOUT_SPINS: u32 = 1_000_000;
 
-    /// Placed in `.shared_bss` (`CLUSTER_RAM`) so `PE0..PE3` share the same
-    /// barrier address rather than private per-PE `LOCAL_RAM` `.bss`.
-    #[unsafe(link_section = ".shared_bss")]
-    static BOOT_BARRIER: SyncBarrier = SyncBarrier::new();
-
-    #[unsafe(link_section = ".shared_bss")]
-    static ACTIVE_PES: AtomicU32 = AtomicU32::new(0);
+    rustauto_rh850::shared_bss! {
+        /// Placed in `.shared_bss` (`CLUSTER_RAM`) so `PE0..PE3` share the same
+        /// barrier address rather than private per-PE `LOCAL_RAM` `.bss`.
+        static BOOT_BARRIER: SyncBarrier = SyncBarrier::new();
+        static ACTIVE_PES: AtomicU32 = AtomicU32::new(0);
+    }
 
     fn rendezvous(pe: PeId) -> u32 {
         match BOOT_BARRIER.wait_with_timeout(pe, MASK_ALL_PES, BARRIER_TIMEOUT_SPINS) {

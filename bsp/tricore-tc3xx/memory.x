@@ -218,6 +218,18 @@ SECTIONS
     LONG(0 + ADDR(.sbss3)); LONG(SIZEOF(.sbss3));
     LONG(0 + ADDR(.sbss4));           LONG(SIZEOF(.sbss4));
     LONG(0 + ADDR(.zbss));            LONG(SIZEOF(.zbss));
+    LONG(0 + ADDR(.bss_tc1));         LONG(SIZEOF(.bss_tc1));
+    LONG(0 + ADDR(.bss_tc2));         LONG(SIZEOF(.bss_tc2));
+    LONG(0 + ADDR(.bss_tc3));         LONG(SIZEOF(.bss_tc3));
+    LONG(0 + ADDR(.bss_tc4));         LONG(SIZEOF(.bss_tc4));
+    LONG(0 + ADDR(.bss_tc5));         LONG(SIZEOF(.bss_tc5));
+    LONG(0 + ADDR(.shared_bss));      LONG(SIZEOF(.shared_bss));
+    LONG(0 + ADDR(.dlmu_bss_tc0));    LONG(SIZEOF(.dlmu_bss_tc0));
+    LONG(0 + ADDR(.dlmu_bss_tc1));    LONG(SIZEOF(.dlmu_bss_tc1));
+    LONG(0 + ADDR(.dlmu_bss_tc2));    LONG(SIZEOF(.dlmu_bss_tc2));
+    LONG(0 + ADDR(.dlmu_bss_tc3));    LONG(SIZEOF(.dlmu_bss_tc3));
+    LONG(0 + ADDR(.dlmu_bss_tc4));    LONG(SIZEOF(.dlmu_bss_tc4));
+    LONG(0 + ADDR(.dlmu_bss_tc5));    LONG(SIZEOF(.dlmu_bss_tc5));
     LONG(0 + ADDR(__llvm_prf_cnts));  LONG(SIZEOF(__llvm_prf_cnts));
     LONG(0 + ADDR(__llvm_prf_bits));  LONG(SIZEOF(__llvm_prf_bits));
     LONG(-1); LONG(-1);
@@ -226,12 +238,30 @@ SECTIONS
   .copy_sec : ALIGN(4)
   {
     __copy_table = .;
-    LONG(LOADADDR(.pspr_code)); LONG(0 + ADDR(.pspr_code)); LONG(SIZEOF(.pspr_code));
-    LONG(LOADADDR(.data));      LONG(0 + ADDR(.data));      LONG(SIZEOF(.data));
-    LONG(LOADADDR(.sdata));     LONG(0 + ADDR(.sdata));     LONG(SIZEOF(.sdata));
-    LONG(LOADADDR(.sdata3));    LONG(0 + ADDR(.sdata3));    LONG(SIZEOF(.sdata3));
-    LONG(LOADADDR(.sdata4));    LONG(0 + ADDR(.sdata4));    LONG(SIZEOF(.sdata4));
-    LONG(LOADADDR(.zdata));     LONG(0 + ADDR(.zdata));     LONG(SIZEOF(.zdata));
+    LONG(LOADADDR(.pspr_code));       LONG(0 + ADDR(.pspr_code));       LONG(SIZEOF(.pspr_code));
+    LONG(LOADADDR(.pspr_code_tc1));   LONG(0 + ADDR(.pspr_code_tc1));   LONG(SIZEOF(.pspr_code_tc1));
+    LONG(LOADADDR(.pspr_code_tc2));   LONG(0 + ADDR(.pspr_code_tc2));   LONG(SIZEOF(.pspr_code_tc2));
+    LONG(LOADADDR(.pspr_code_tc3));   LONG(0 + ADDR(.pspr_code_tc3));   LONG(SIZEOF(.pspr_code_tc3));
+    LONG(LOADADDR(.pspr_code_tc4));   LONG(0 + ADDR(.pspr_code_tc4));   LONG(SIZEOF(.pspr_code_tc4));
+    LONG(LOADADDR(.pspr_code_tc5));   LONG(0 + ADDR(.pspr_code_tc5));   LONG(SIZEOF(.pspr_code_tc5));
+    LONG(LOADADDR(.data));            LONG(0 + ADDR(.data));            LONG(SIZEOF(.data));
+    LONG(LOADADDR(.sdata));           LONG(0 + ADDR(.sdata));           LONG(SIZEOF(.sdata));
+    LONG(LOADADDR(.sdata3));          LONG(0 + ADDR(.sdata3));          LONG(SIZEOF(.sdata3));
+    LONG(LOADADDR(.sdata4));          LONG(0 + ADDR(.sdata4));          LONG(SIZEOF(.sdata4));
+    LONG(LOADADDR(.zdata));           LONG(0 + ADDR(.zdata));           LONG(SIZEOF(.zdata));
+    LONG(LOADADDR(.data_tc1));        LONG(0 + ADDR(.data_tc1));        LONG(SIZEOF(.data_tc1));
+    LONG(LOADADDR(.data_tc2));        LONG(0 + ADDR(.data_tc2));        LONG(SIZEOF(.data_tc2));
+    LONG(LOADADDR(.data_tc3));        LONG(0 + ADDR(.data_tc3));        LONG(SIZEOF(.data_tc3));
+    LONG(LOADADDR(.data_tc4));        LONG(0 + ADDR(.data_tc4));        LONG(SIZEOF(.data_tc4));
+    LONG(LOADADDR(.data_tc5));        LONG(0 + ADDR(.data_tc5));        LONG(SIZEOF(.data_tc5));
+    LONG(LOADADDR(.shared_data));     LONG(0 + ADDR(.shared_data));     LONG(SIZEOF(.shared_data));
+    LONG(LOADADDR(.dlmu_data_tc0));   LONG(0 + ADDR(.dlmu_data_tc0));   LONG(SIZEOF(.dlmu_data_tc0));
+    LONG(LOADADDR(.dlmu_data_tc1));   LONG(0 + ADDR(.dlmu_data_tc1));   LONG(SIZEOF(.dlmu_data_tc1));
+    LONG(LOADADDR(.dlmu_data_tc2));   LONG(0 + ADDR(.dlmu_data_tc2));   LONG(SIZEOF(.dlmu_data_tc2));
+    LONG(LOADADDR(.dlmu_data_tc3));   LONG(0 + ADDR(.dlmu_data_tc3));   LONG(SIZEOF(.dlmu_data_tc3));
+    LONG(LOADADDR(.dlmu_data_tc4));   LONG(0 + ADDR(.dlmu_data_tc4));   LONG(SIZEOF(.dlmu_data_tc4));
+    LONG(LOADADDR(.dlmu_data_tc5));   LONG(0 + ADDR(.dlmu_data_tc5));   LONG(SIZEOF(.dlmu_data_tc5));
+    LONG(LOADADDR(.cal_overlay));     LONG(0 + ADDR(.cal_overlay));     LONG(SIZEOF(.cal_overlay));
     LONG(-1); LONG(-1); LONG(-1);
   } > PFLASH0
 
@@ -239,10 +269,56 @@ SECTIONS
   {
     __PSPR_BEGIN = .;
     *(.pspr .pspr.*)
+    *(.pspr_tc0 .pspr_tc0.* .pspr_code_tc0 .pspr_code_tc0.*)
     . = ALIGN(4);
     __PSPR_END = .;
   } > PSPR0 AT > PFLASH0
   __PSPR_LMA = LOADADDR(.pspr_code);
+
+  .pspr_code_tc1 : ALIGN(4)
+  {
+    __PSPR_TC1_BEGIN = .;
+    *(.pspr_code_tc1 .pspr_code_tc1.* .pspr_tc1 .pspr_tc1.*)
+    . = ALIGN(4);
+    __PSPR_TC1_END = .;
+  } > PSPR1 AT > PFLASH0
+  __PSPR_TC1_LMA = LOADADDR(.pspr_code_tc1);
+
+  .pspr_code_tc2 : ALIGN(4)
+  {
+    __PSPR_TC2_BEGIN = .;
+    *(.pspr_code_tc2 .pspr_code_tc2.* .pspr_tc2 .pspr_tc2.*)
+    . = ALIGN(4);
+    __PSPR_TC2_END = .;
+  } > PSPR2 AT > PFLASH0
+  __PSPR_TC2_LMA = LOADADDR(.pspr_code_tc2);
+
+  .pspr_code_tc3 : ALIGN(4)
+  {
+    __PSPR_TC3_BEGIN = .;
+    *(.pspr_code_tc3 .pspr_code_tc3.* .pspr_tc3 .pspr_tc3.*)
+    . = ALIGN(4);
+    __PSPR_TC3_END = .;
+  } > PSPR3 AT > PFLASH0
+  __PSPR_TC3_LMA = LOADADDR(.pspr_code_tc3);
+
+  .pspr_code_tc4 : ALIGN(4)
+  {
+    __PSPR_TC4_BEGIN = .;
+    *(.pspr_code_tc4 .pspr_code_tc4.* .pspr_tc4 .pspr_tc4.*)
+    . = ALIGN(4);
+    __PSPR_TC4_END = .;
+  } > PSPR4 AT > PFLASH0
+  __PSPR_TC4_LMA = LOADADDR(.pspr_code_tc4);
+
+  .pspr_code_tc5 : ALIGN(4)
+  {
+    __PSPR_TC5_BEGIN = .;
+    *(.pspr_code_tc5 .pspr_code_tc5.* .pspr_tc5 .pspr_tc5.*)
+    . = ALIGN(4);
+    __PSPR_TC5_END = .;
+  } > PSPR5 AT > PFLASH0
+  __PSPR_TC5_LMA = LOADADDR(.pspr_code_tc5);
 
   .zdata : ALIGN(4)
   {
@@ -340,6 +416,7 @@ SECTIONS
   {
     __DATA_BEGIN = .;
     *(.data .data.*)
+    *(.data_tc0 .data_tc0.*)
     . = ALIGN(4);
     __DATA_END = .;
   } > DSPR0 AT > PFLASH0
@@ -349,6 +426,7 @@ SECTIONS
   {
     __BSS_BEGIN = .;
     *(.bss .bss.*)
+    *(.bss_tc0 .bss_tc0.*)
     *(COMMON)
     . = ALIGN(4);
     __BSS_END = .;
@@ -358,6 +436,7 @@ SECTIONS
   {
     __NOINIT_BEGIN = .;
     *(.noinit .noinit.*)
+    *(.noinit_tc0 .noinit_tc0.*)
     . = ALIGN(4);
     __NOINIT_END = .;
   } > DSPR0
@@ -399,7 +478,32 @@ SECTIONS
     __STACK_BEGIN = .;
   } > DSPR0
 
-  /* Secondary Cores (CPU1..CPU5) per-core CSA, Interrupt Stack, and User Stack */
+  /* Secondary Cores (CPU1..CPU5) per-core data, bss, noinit, CSA, and stacks */
+  .data_tc1 : ALIGN(4)
+  {
+    __DATA_TC1_BEGIN = .;
+    *(.data_tc1 .data_tc1.* .data.tc1 .data.tc1.*)
+    . = ALIGN(4);
+    __DATA_TC1_END = .;
+  } > DSPR1 AT > PFLASH0
+  __DATA_TC1_LMA = LOADADDR(.data_tc1);
+
+  .bss_tc1 (NOLOAD) : ALIGN(4)
+  {
+    __BSS_TC1_BEGIN = .;
+    *(.bss_tc1 .bss_tc1.* .bss.tc1 .bss.tc1.*)
+    . = ALIGN(4);
+    __BSS_TC1_END = .;
+  } > DSPR1
+
+  .noinit_tc1 (NOLOAD) : ALIGN(4)
+  {
+    __NOINIT_TC1_BEGIN = .;
+    *(.noinit_tc1 .noinit_tc1.* .noinit.tc1 .noinit.tc1.*)
+    . = ALIGN(4);
+    __NOINIT_TC1_END = .;
+  } > DSPR1
+
   .csa_tc1 (NOLOAD) : ALIGN(64)
   {
     __CSA1_BEGIN = .;
@@ -423,6 +527,31 @@ SECTIONS
     . = ALIGN(8);
     __USTACK1 = .;
   } > DSPR1
+
+  .data_tc2 : ALIGN(4)
+  {
+    __DATA_TC2_BEGIN = .;
+    *(.data_tc2 .data_tc2.* .data.tc2 .data.tc2.*)
+    . = ALIGN(4);
+    __DATA_TC2_END = .;
+  } > DSPR2 AT > PFLASH0
+  __DATA_TC2_LMA = LOADADDR(.data_tc2);
+
+  .bss_tc2 (NOLOAD) : ALIGN(4)
+  {
+    __BSS_TC2_BEGIN = .;
+    *(.bss_tc2 .bss_tc2.* .bss.tc2 .bss.tc2.*)
+    . = ALIGN(4);
+    __BSS_TC2_END = .;
+  } > DSPR2
+
+  .noinit_tc2 (NOLOAD) : ALIGN(4)
+  {
+    __NOINIT_TC2_BEGIN = .;
+    *(.noinit_tc2 .noinit_tc2.* .noinit.tc2 .noinit.tc2.*)
+    . = ALIGN(4);
+    __NOINIT_TC2_END = .;
+  } > DSPR2
 
   .csa_tc2 (NOLOAD) : ALIGN(64)
   {
@@ -448,6 +577,31 @@ SECTIONS
     __USTACK2 = .;
   } > DSPR2
 
+  .data_tc3 : ALIGN(4)
+  {
+    __DATA_TC3_BEGIN = .;
+    *(.data_tc3 .data_tc3.* .data.tc3 .data.tc3.*)
+    . = ALIGN(4);
+    __DATA_TC3_END = .;
+  } > DSPR3 AT > PFLASH0
+  __DATA_TC3_LMA = LOADADDR(.data_tc3);
+
+  .bss_tc3 (NOLOAD) : ALIGN(4)
+  {
+    __BSS_TC3_BEGIN = .;
+    *(.bss_tc3 .bss_tc3.* .bss.tc3 .bss.tc3.*)
+    . = ALIGN(4);
+    __BSS_TC3_END = .;
+  } > DSPR3
+
+  .noinit_tc3 (NOLOAD) : ALIGN(4)
+  {
+    __NOINIT_TC3_BEGIN = .;
+    *(.noinit_tc3 .noinit_tc3.* .noinit.tc3 .noinit.tc3.*)
+    . = ALIGN(4);
+    __NOINIT_TC3_END = .;
+  } > DSPR3
+
   .csa_tc3 (NOLOAD) : ALIGN(64)
   {
     __CSA3_BEGIN = .;
@@ -471,6 +625,31 @@ SECTIONS
     . = ALIGN(8);
     __USTACK3 = .;
   } > DSPR3
+
+  .data_tc4 : ALIGN(4)
+  {
+    __DATA_TC4_BEGIN = .;
+    *(.data_tc4 .data_tc4.* .data.tc4 .data.tc4.*)
+    . = ALIGN(4);
+    __DATA_TC4_END = .;
+  } > DSPR4 AT > PFLASH0
+  __DATA_TC4_LMA = LOADADDR(.data_tc4);
+
+  .bss_tc4 (NOLOAD) : ALIGN(4)
+  {
+    __BSS_TC4_BEGIN = .;
+    *(.bss_tc4 .bss_tc4.* .bss.tc4 .bss.tc4.*)
+    . = ALIGN(4);
+    __BSS_TC4_END = .;
+  } > DSPR4
+
+  .noinit_tc4 (NOLOAD) : ALIGN(4)
+  {
+    __NOINIT_TC4_BEGIN = .;
+    *(.noinit_tc4 .noinit_tc4.* .noinit.tc4 .noinit.tc4.*)
+    . = ALIGN(4);
+    __NOINIT_TC4_END = .;
+  } > DSPR4
 
   .csa_tc4 (NOLOAD) : ALIGN(64)
   {
@@ -496,6 +675,31 @@ SECTIONS
     __USTACK4 = .;
   } > DSPR4
 
+  .data_tc5 : ALIGN(4)
+  {
+    __DATA_TC5_BEGIN = .;
+    *(.data_tc5 .data_tc5.* .data.tc5 .data.tc5.*)
+    . = ALIGN(4);
+    __DATA_TC5_END = .;
+  } > DSPR5 AT > PFLASH0
+  __DATA_TC5_LMA = LOADADDR(.data_tc5);
+
+  .bss_tc5 (NOLOAD) : ALIGN(4)
+  {
+    __BSS_TC5_BEGIN = .;
+    *(.bss_tc5 .bss_tc5.* .bss.tc5 .bss.tc5.*)
+    . = ALIGN(4);
+    __BSS_TC5_END = .;
+  } > DSPR5
+
+  .noinit_tc5 (NOLOAD) : ALIGN(4)
+  {
+    __NOINIT_TC5_BEGIN = .;
+    *(.noinit_tc5 .noinit_tc5.* .noinit.tc5 .noinit.tc5.*)
+    . = ALIGN(4);
+    __NOINIT_TC5_END = .;
+  } > DSPR5
+
   .csa_tc5 (NOLOAD) : ALIGN(64)
   {
     __CSA5_BEGIN = .;
@@ -519,6 +723,191 @@ SECTIONS
     . = ALIGN(8);
     __USTACK5 = .;
   } > DSPR5
+
+  /* Shared Distributed LMU (DLMU0..DLMU5) and optional calibration overlay */
+  .shared_data : ALIGN(4)
+  {
+    __SHARED_DATA_BEGIN = .;
+    *(.shared_data .shared_data.*)
+    . = ALIGN(4);
+    __SHARED_DATA_END = .;
+  } > DLMU0 AT > PFLASH0
+  __SHARED_DATA_LMA = LOADADDR(.shared_data);
+
+  .shared_bss (NOLOAD) : ALIGN(4)
+  {
+    __SHARED_BSS_BEGIN = .;
+    *(.shared_bss .shared_bss.*)
+    . = ALIGN(4);
+    __SHARED_BSS_END = .;
+  } > DLMU0
+
+  .shared_noinit (NOLOAD) : ALIGN(4)
+  {
+    __SHARED_NOINIT_BEGIN = .;
+    *(.shared_noinit .shared_noinit.*)
+    . = ALIGN(4);
+    __SHARED_NOINIT_END = .;
+  } > DLMU0
+
+  .dlmu_data_tc0 : ALIGN(4)
+  {
+    __DLMU_DATA_TC0_BEGIN = .;
+    *(.dlmu_data_tc0 .dlmu_data_tc0.* .dlmu_data .dlmu_data.*)
+    . = ALIGN(4);
+    __DLMU_DATA_TC0_END = .;
+  } > DLMU0 AT > PFLASH0
+  __DLMU_DATA_TC0_LMA = LOADADDR(.dlmu_data_tc0);
+
+  .dlmu_bss_tc0 (NOLOAD) : ALIGN(4)
+  {
+    __DLMU_BSS_TC0_BEGIN = .;
+    *(.dlmu_bss_tc0 .dlmu_bss_tc0.* .dlmu_bss .dlmu_bss.*)
+    . = ALIGN(4);
+    __DLMU_BSS_TC0_END = .;
+  } > DLMU0
+
+  .dlmu_noinit_tc0 (NOLOAD) : ALIGN(4)
+  {
+    __DLMU_NOINIT_TC0_BEGIN = .;
+    *(.dlmu_noinit_tc0 .dlmu_noinit_tc0.* .dlmu_noinit .dlmu_noinit.*)
+    . = ALIGN(4);
+    __DLMU_NOINIT_TC0_END = .;
+  } > DLMU0
+
+  .cal_overlay : ALIGN(4)
+  {
+    __CAL_OVERLAY_BEGIN = .;
+    *(.cal_overlay .cal_overlay.*)
+    . = ALIGN(4);
+    __CAL_OVERLAY_END = .;
+  } > DLMU0 AT > PFLASH0
+  __CAL_OVERLAY_LMA = LOADADDR(.cal_overlay);
+
+  .dlmu_data_tc1 : ALIGN(4)
+  {
+    __DLMU_DATA_TC1_BEGIN = .;
+    *(.dlmu_data_tc1 .dlmu_data_tc1.*)
+    . = ALIGN(4);
+    __DLMU_DATA_TC1_END = .;
+  } > DLMU1 AT > PFLASH0
+  __DLMU_DATA_TC1_LMA = LOADADDR(.dlmu_data_tc1);
+
+  .dlmu_bss_tc1 (NOLOAD) : ALIGN(4)
+  {
+    __DLMU_BSS_TC1_BEGIN = .;
+    *(.dlmu_bss_tc1 .dlmu_bss_tc1.*)
+    . = ALIGN(4);
+    __DLMU_BSS_TC1_END = .;
+  } > DLMU1
+
+  .dlmu_noinit_tc1 (NOLOAD) : ALIGN(4)
+  {
+    __DLMU_NOINIT_TC1_BEGIN = .;
+    *(.dlmu_noinit_tc1 .dlmu_noinit_tc1.*)
+    . = ALIGN(4);
+    __DLMU_NOINIT_TC1_END = .;
+  } > DLMU1
+
+  .dlmu_data_tc2 : ALIGN(4)
+  {
+    __DLMU_DATA_TC2_BEGIN = .;
+    *(.dlmu_data_tc2 .dlmu_data_tc2.*)
+    . = ALIGN(4);
+    __DLMU_DATA_TC2_END = .;
+  } > DLMU2 AT > PFLASH0
+  __DLMU_DATA_TC2_LMA = LOADADDR(.dlmu_data_tc2);
+
+  .dlmu_bss_tc2 (NOLOAD) : ALIGN(4)
+  {
+    __DLMU_BSS_TC2_BEGIN = .;
+    *(.dlmu_bss_tc2 .dlmu_bss_tc2.*)
+    . = ALIGN(4);
+    __DLMU_BSS_TC2_END = .;
+  } > DLMU2
+
+  .dlmu_noinit_tc2 (NOLOAD) : ALIGN(4)
+  {
+    __DLMU_NOINIT_TC2_BEGIN = .;
+    *(.dlmu_noinit_tc2 .dlmu_noinit_tc2.*)
+    . = ALIGN(4);
+    __DLMU_NOINIT_TC2_END = .;
+  } > DLMU2
+
+  .dlmu_data_tc3 : ALIGN(4)
+  {
+    __DLMU_DATA_TC3_BEGIN = .;
+    *(.dlmu_data_tc3 .dlmu_data_tc3.*)
+    . = ALIGN(4);
+    __DLMU_DATA_TC3_END = .;
+  } > DLMU3 AT > PFLASH0
+  __DLMU_DATA_TC3_LMA = LOADADDR(.dlmu_data_tc3);
+
+  .dlmu_bss_tc3 (NOLOAD) : ALIGN(4)
+  {
+    __DLMU_BSS_TC3_BEGIN = .;
+    *(.dlmu_bss_tc3 .dlmu_bss_tc3.*)
+    . = ALIGN(4);
+    __DLMU_BSS_TC3_END = .;
+  } > DLMU3
+
+  .dlmu_noinit_tc3 (NOLOAD) : ALIGN(4)
+  {
+    __DLMU_NOINIT_TC3_BEGIN = .;
+    *(.dlmu_noinit_tc3 .dlmu_noinit_tc3.*)
+    . = ALIGN(4);
+    __DLMU_NOINIT_TC3_END = .;
+  } > DLMU3
+
+  .dlmu_data_tc4 : ALIGN(4)
+  {
+    __DLMU_DATA_TC4_BEGIN = .;
+    *(.dlmu_data_tc4 .dlmu_data_tc4.*)
+    . = ALIGN(4);
+    __DLMU_DATA_TC4_END = .;
+  } > DLMU4 AT > PFLASH0
+  __DLMU_DATA_TC4_LMA = LOADADDR(.dlmu_data_tc4);
+
+  .dlmu_bss_tc4 (NOLOAD) : ALIGN(4)
+  {
+    __DLMU_BSS_TC4_BEGIN = .;
+    *(.dlmu_bss_tc4 .dlmu_bss_tc4.*)
+    . = ALIGN(4);
+    __DLMU_BSS_TC4_END = .;
+  } > DLMU4
+
+  .dlmu_noinit_tc4 (NOLOAD) : ALIGN(4)
+  {
+    __DLMU_NOINIT_TC4_BEGIN = .;
+    *(.dlmu_noinit_tc4 .dlmu_noinit_tc4.*)
+    . = ALIGN(4);
+    __DLMU_NOINIT_TC4_END = .;
+  } > DLMU4
+
+  .dlmu_data_tc5 : ALIGN(4)
+  {
+    __DLMU_DATA_TC5_BEGIN = .;
+    *(.dlmu_data_tc5 .dlmu_data_tc5.*)
+    . = ALIGN(4);
+    __DLMU_DATA_TC5_END = .;
+  } > DLMU5 AT > PFLASH0
+  __DLMU_DATA_TC5_LMA = LOADADDR(.dlmu_data_tc5);
+
+  .dlmu_bss_tc5 (NOLOAD) : ALIGN(4)
+  {
+    __DLMU_BSS_TC5_BEGIN = .;
+    *(.dlmu_bss_tc5 .dlmu_bss_tc5.*)
+    . = ALIGN(4);
+    __DLMU_BSS_TC5_END = .;
+  } > DLMU5
+
+  .dlmu_noinit_tc5 (NOLOAD) : ALIGN(4)
+  {
+    __DLMU_NOINIT_TC5_BEGIN = .;
+    *(.dlmu_noinit_tc5 .dlmu_noinit_tc5.*)
+    . = ALIGN(4);
+    __DLMU_NOINIT_TC5_END = .;
+  } > DLMU5
 
   /DISCARD/ :
   {

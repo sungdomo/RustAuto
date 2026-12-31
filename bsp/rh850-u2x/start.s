@@ -33,6 +33,7 @@ _start:
 .endif
 
 	rh850_zero_cluster_ram_ecc
+	rh850_zero_cluster1_ram_ecc
 
 	/* Opt-in clock/PLL initialization hook (weak no-op by default). */
 .ifdef RH850_CCRH
@@ -43,6 +44,7 @@ _start:
 
 	rh850_copy_data
 	rh850_init_shared_ram
+	rh850_init_multicore_ram
 
 	/* Opt-in safety bring-up hook (ECM/MPU, weak no-op by default). */
 .ifdef RH850_CCRH
@@ -69,6 +71,7 @@ _start:
 
 .Lpe1:
 	rh850_copy_data
+	rh850_init_pe_ram __DATA_PE1_LMA, __DATA_PE1_BEGIN, __DATA_PE1_END, __BSS_PE1_BEGIN, __BSS_PE1_END
 .ifdef RH850_CCRH
 	jarl _rust_main_pe1, r31
 .else
@@ -78,6 +81,7 @@ _start:
 
 .Lpe2:
 	rh850_copy_data
+	rh850_init_pe_ram __DATA_PE2_LMA, __DATA_PE2_BEGIN, __DATA_PE2_END, __BSS_PE2_BEGIN, __BSS_PE2_END
 .ifdef RH850_CCRH
 	jarl _rust_main_pe2, r31
 .else
@@ -87,6 +91,7 @@ _start:
 
 .Lpe3:
 	rh850_copy_data
+	rh850_init_pe_ram __DATA_PE3_LMA, __DATA_PE3_BEGIN, __DATA_PE3_END, __BSS_PE3_BEGIN, __BSS_PE3_END
 .ifdef RH850_CCRH
 	jarl _rust_main_pe3, r31
 .else

@@ -32,6 +32,8 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
         .expect("read tricore endinit.rs");
     let tc_clock = fs::read_to_string(root.join("crates/rustauto-tricore/src/clock.rs"))
         .expect("read tricore clock.rs");
+    let tc_smp = fs::read_to_string(root.join("crates/rustauto-tricore/src/smp.rs"))
+        .expect("read tricore smp.rs");
     let tc_mtu = fs::read_to_string(root.join("crates/rustauto-tricore/src/mtu.rs"))
         .expect("read tricore mtu.rs");
     let tc_smu = fs::read_to_string(root.join("crates/rustauto-tricore/src/smu.rs"))
@@ -52,6 +54,7 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
         let tmp = PrivateTempDir::new("rustauto_tc_guards_nostd").expect("create temp dir");
         fs::write(tmp.path().join("endinit.rs"), &tc_endinit).expect("write endinit.rs");
         fs::write(tmp.path().join("clock.rs"), &tc_clock).expect("write clock.rs");
+        fs::write(tmp.path().join("smp.rs"), &tc_smp).expect("write smp.rs");
         fs::write(tmp.path().join("mtu.rs"), &tc_mtu).expect("write mtu.rs");
         fs::write(tmp.path().join("smu.rs"), &tc_smu).expect("write smu.rs");
         fs::write(tmp.path().join("watchdog.rs"), &tc_watchdog).expect("write watchdog.rs");
@@ -77,6 +80,7 @@ fn hal_register_guards_compile_nostd_deny_docs_and_reject_send_sync() {
              pub mod clock;\n\
              pub mod endinit;\n\
              pub mod mtu;\n\
+             pub mod smp;\n\
              pub mod smu;\n\
              pub mod watchdog;\n\
              pub mod bringup;\n",
@@ -306,6 +310,10 @@ fn tricore_guards_polling_and_clock_timeout_host_runtime() {
         &fs::read_to_string(root.join("crates/rustauto-tricore/src/clock.rs"))
             .expect("read tricore clock.rs"),
     );
+    let tc_smp = patch_volatile_imports(
+        &fs::read_to_string(root.join("crates/rustauto-tricore/src/smp.rs"))
+            .expect("read tricore smp.rs"),
+    );
     let tc_mtu = patch_volatile_imports(
         &fs::read_to_string(root.join("crates/rustauto-tricore/src/mtu.rs"))
             .expect("read tricore mtu.rs"),
@@ -324,6 +332,7 @@ fn tricore_guards_polling_and_clock_timeout_host_runtime() {
     let tmp = PrivateTempDir::new("rustauto_tc_guards_runtime").expect("create temp dir");
     fs::write(tmp.path().join("endinit.rs"), tc_endinit).expect("write endinit.rs");
     fs::write(tmp.path().join("clock.rs"), tc_clock).expect("write clock.rs");
+    fs::write(tmp.path().join("smp.rs"), tc_smp).expect("write smp.rs");
     fs::write(tmp.path().join("mtu.rs"), tc_mtu).expect("write mtu.rs");
     fs::write(tmp.path().join("smu.rs"), tc_smu).expect("write smu.rs");
     fs::write(tmp.path().join("watchdog.rs"), tc_watchdog).expect("write watchdog.rs");
@@ -482,6 +491,7 @@ mod mock_mmio {
 pub mod clock;
 pub mod endinit;
 pub mod mtu;
+pub mod smp;
 pub mod smu;
 pub mod watchdog;
 mod bringup;
@@ -949,6 +959,7 @@ fn main() {
     let tc4_endinit =
         fs::read_to_string(tmp.path().join("endinit.rs")).expect("read patched endinit");
     let tc4_clock = fs::read_to_string(tmp.path().join("clock.rs")).expect("read patched clock");
+    let tc4_smp = fs::read_to_string(tmp.path().join("smp.rs")).expect("read patched smp");
     let tc4_mtu = fs::read_to_string(tmp.path().join("mtu.rs")).expect("read patched mtu");
     let tc4_smu = fs::read_to_string(tmp.path().join("smu.rs")).expect("read patched smu");
     let tc4_watchdog =
@@ -958,6 +969,7 @@ fn main() {
         .replace("target_feature = \"tc18\"", "feature = \"mock-tc18\"");
     fs::write(tc4_tmp.path().join("endinit.rs"), tc4_endinit).expect("write tc4 endinit.rs");
     fs::write(tc4_tmp.path().join("clock.rs"), tc4_clock).expect("write tc4 clock.rs");
+    fs::write(tc4_tmp.path().join("smp.rs"), tc4_smp).expect("write tc4 smp.rs");
     fs::write(tc4_tmp.path().join("mtu.rs"), tc4_mtu).expect("write tc4 mtu.rs");
     fs::write(tc4_tmp.path().join("smu.rs"), tc4_smu).expect("write tc4 smu.rs");
     fs::write(tc4_tmp.path().join("watchdog.rs"), tc4_watchdog).expect("write tc4 watchdog.rs");
@@ -1071,6 +1083,7 @@ mod mock_mmio {
 pub mod clock;
 pub mod endinit;
 pub mod mtu;
+pub mod smp;
 pub mod smu;
 pub mod watchdog;
 mod bringup;

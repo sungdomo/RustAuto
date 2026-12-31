@@ -17,6 +17,7 @@ pub mod ecm;
 pub mod exception;
 pub mod intc;
 pub mod mpu;
+pub mod placement;
 pub mod pmu;
 pub mod smp;
 pub mod uart;

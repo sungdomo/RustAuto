@@ -96,6 +96,51 @@
 	syncm
 .endm
 
+.macro rh850_zero_cluster1_ram_ecc
+	/* Zero-initialize secondary shared Cluster RAM (__CRAM1_BEGIN..__CRAM1_END) on PE0
+	 * for ECC safety before .cluster1_data copy and secondary PE release.
+	 */
+	mov __CRAM1_BEGIN, r7
+	mov __CRAM1_END, r8
+.Lcram1_ecc_loop_\@:
+	cmp r8, r7
+	bnl .Lcram1_ecc_done_\@
+	st.w r0, 0[r7]
+	addi 4, r7, r7
+	jr .Lcram1_ecc_loop_\@
+.Lcram1_ecc_done_\@:
+	syncm
+.endm
+
+.macro rh850_copy_range lma_sym, begin_sym, end_sym
+	/* Copy 4-byte aligned words from lma_sym into [begin_sym, end_sym). */
+	mov \lma_sym, r6
+	mov \begin_sym, r7
+	mov \end_sym, r8
+.Lcopy_range_loop_\@:
+	cmp r8, r7
+	bnl .Lcopy_range_done_\@
+	ld.w 0[r6], r9
+	st.w r9, 0[r7]
+	addi 4, r6, r6
+	addi 4, r7, r7
+	jr .Lcopy_range_loop_\@
+.Lcopy_range_done_\@:
+.endm
+
+.macro rh850_zero_range begin_sym, end_sym
+	/* Zero 4-byte aligned words in [begin_sym, end_sym). */
+	mov \begin_sym, r7
+	mov \end_sym, r8
+.Lzero_range_loop_\@:
+	cmp r8, r7
+	bnl .Lzero_range_done_\@
+	st.w r0, 0[r7]
+	addi 4, r7, r7
+	jr .Lzero_range_loop_\@
+.Lzero_range_done_\@:
+.endm
+
 .macro rh850_init_base_regs
 	/* Initialize stack pointer (r3) and CC-RH cstart.asm base registers (r4=gp, r5=tp, r30=ep). */
 	mov __STACK_BEGIN, r3
@@ -145,6 +190,28 @@
 	addi 4, r7, r7
 	jr .Lshared_bss_loop_\@
 .Lshared_bss_done_\@:
+.endm
+
+.macro rh850_init_pe_ram lma_sym, data_begin, data_end, bss_begin, bss_end
+	/* Initialize this PE's global-view .data_peN and .bss_peN after its own
+	 * Local RAM ECC zeroing completes.
+	 */
+	rh850_copy_range \lma_sym, \data_begin, \data_end
+	rh850_zero_range \bss_begin, \bss_end
+	syncm
+.endm
+
+.macro rh850_init_multicore_ram
+	/* Master-core (PE0) ROM-to-RAM copy and zero loops for PE0_LRAM and
+	 * CLUSTER1_RAM before releasing secondary PEs. Each secondary PE initializes
+	 * its own .data_peN/.bss_peN after running rh850_zero_local_ram_ecc so
+	 * waking cores never wipe data written by PE0.
+	 */
+	rh850_copy_range __DATA_PE0_LMA, __DATA_PE0_BEGIN, __DATA_PE0_END
+	rh850_zero_range __BSS_PE0_BEGIN, __BSS_PE0_END
+	rh850_copy_range __CLUSTER1_DATA_LMA, __CLUSTER1_DATA_BEGIN, __CLUSTER1_DATA_END
+	rh850_zero_range __CLUSTER1_BSS_BEGIN, __CLUSTER1_BSS_END
+	syncm
 .endm
 
 .macro rh850_run_init_array

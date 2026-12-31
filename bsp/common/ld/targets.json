@@ -447,7 +447,8 @@
         "has_register_base_comment": true,
         "has_opbt": true,
         "has_tdata": true,
-        "has_cluster_ram_comment": true
+        "has_cluster_ram_comment": true,
+        "has_multicore_ram": true
       },
       "blocks": {
         "tail_section_order": [
@@ -475,7 +476,8 @@
         "has_register_base_comment": false,
         "has_opbt": false,
         "has_tdata": false,
-        "has_cluster_ram_comment": false
+        "has_cluster_ram_comment": false,
+        "has_multicore_ram": false
       },
       "blocks": {
         "tail_section_order": [

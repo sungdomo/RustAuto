@@ -11,6 +11,7 @@ fn tricore_clock_and_watchdog_unit_tests_pass_on_host() {
     let clock_path = root.join("crates/rustauto-tricore/src/clock.rs");
     let endinit_path = root.join("crates/rustauto-tricore/src/endinit.rs");
     let watchdog_path = root.join("crates/rustauto-tricore/src/watchdog.rs");
+    let smp_path = root.join("crates/rustauto-tricore/src/smp.rs");
     let mtu_path = root.join("crates/rustauto-tricore/src/mtu.rs");
     let bringup_path = root.join("crates/rustauto-tricore/src/bringup.rs");
 
@@ -51,6 +52,9 @@ pub mod clock;
 
 #[path = {watchdog:?}]
 pub mod watchdog;
+
+#[path = {smp:?}]
+pub mod smp;
 
 #[path = {mtu:?}]
 pub mod mtu;
@@ -210,6 +214,7 @@ mod bringup_tests {{
         endinit = endinit_path.display().to_string(),
         clock = clock_path.display().to_string(),
         watchdog = watchdog_path.display().to_string(),
+        smp = smp_path.display().to_string(),
         mtu = mtu_path.display().to_string(),
         bringup = bringup_path.display().to_string(),
     );
@@ -745,6 +750,8 @@ fn tricore_safety_modules_compile_nostd_and_clippy_tc3xx_and_tc4xx() {
         .expect("read tricore smu.rs");
     let tc_cache = fs::read_to_string(root.join("crates/rustauto-tricore/src/cache.rs"))
         .expect("read tricore cache.rs");
+    let tc_smp = fs::read_to_string(root.join("crates/rustauto-tricore/src/smp.rs"))
+        .expect("read tricore smp.rs");
     let tc_mtu = fs::read_to_string(root.join("crates/rustauto-tricore/src/mtu.rs"))
         .expect("read tricore mtu.rs");
     let tc_bringup = fs::read_to_string(root.join("crates/rustauto-tricore/src/bringup.rs"))
@@ -757,6 +764,7 @@ fn tricore_safety_modules_compile_nostd_and_clippy_tc3xx_and_tc4xx() {
         fs::write(tmp.path().join("mpu.rs"), &tc_mpu).expect("write mpu.rs");
         fs::write(tmp.path().join("smu.rs"), &tc_smu).expect("write smu.rs");
         fs::write(tmp.path().join("cache.rs"), &tc_cache).expect("write cache.rs");
+        fs::write(tmp.path().join("smp.rs"), &tc_smp).expect("write smp.rs");
         fs::write(tmp.path().join("mtu.rs"), &tc_mtu).expect("write mtu.rs");
         let bringup_src = if is_tc4xx {
             tc_bringup.replace("target_feature = \"tc18\"", "feature = \"mock-tc18\"")
@@ -793,6 +801,7 @@ fn tricore_safety_modules_compile_nostd_and_clippy_tc3xx_and_tc4xx() {
              pub mod endinit;\n\
              pub mod mpu;\n\
              pub mod mtu;\n\
+             pub mod smp;\n\
              pub mod smu;\n"
         );
         fs::write(&lib_rs, harness).expect("write tc lib.rs");
@@ -958,6 +967,7 @@ fn tricore_mpu_smu_mtu_cache_and_bringup_behavioral_tests() {
         "mpu.rs",
         "smu.rs",
         "cache.rs",
+        "smp.rs",
         "mtu.rs",
         "bringup.rs",
     ] {
@@ -1085,6 +1095,7 @@ pub mod clock;
 pub mod endinit;
 pub mod mpu;
 pub mod mtu;
+pub mod smp;
 pub mod smu;
 
 static LAST_FAIL_CODE: AtomicU32 = AtomicU32::new(0);
