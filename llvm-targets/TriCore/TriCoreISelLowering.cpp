@@ -329,7 +329,8 @@ TriCoreTargetLowering::TriCoreTargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::SETCC, MVT::f64, Custom);
     setOperationAction(ISD::BR_CC, MVT::f64, Custom);
     setOperationAction(ISD::SELECT_CC, MVT::f64, Expand);
-    setOperationAction(ISD::BITCAST, MVT::f64, Expand);
+    setOperationAction(ISD::BITCAST, MVT::f64, Custom);
+    setOperationAction(ISD::BITCAST, MVT::i64, Custom);
 
     for (unsigned Opc : FPExpandOps)
       setOperationAction(Opc, MVT::f64, Expand);
@@ -667,6 +668,8 @@ SDValue TriCoreTargetLowering::LowerOperation(SDValue Op,
   case ISD::SRL_PARTS:
   case ISD::SRA_PARTS:
     return LowerShiftParts(Op, DAG);
+  case ISD::BITCAST:
+    return LowerBITCAST(Op, DAG);
   default:
     llvm_unreachable("Unhandled custom lowering operation in TriCore");
   }
@@ -735,9 +738,38 @@ SDValue TriCoreTargetLowering::LowerShiftParts(SDValue Op,
   return DAG.getMergeValues({OutLo, OutHi}, dl);
 }
 
+SDValue TriCoreTargetLowering::LowerBITCAST(SDValue Op,
+                                            SelectionDAG &DAG) const {
+  if (!Subtarget.hasDFPU() || Op.getValueType() != MVT::f64 ||
+      Op.getOperand(0).getValueType() != MVT::i64)
+    return SDValue();
+
+  SDLoc dl(Op);
+  SDValue Src = Op.getOperand(0);
+  SDValue Zero = DAG.getIntPtrConstant(0, dl);
+  SDValue One = DAG.getIntPtrConstant(1, dl);
+  SDValue Lo = DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, Src, Zero);
+  SDValue Hi = DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, Src, One);
+  SDValue Pair =
+      DAG.getNode(TriCoreISD::BUILD_PAIR64, dl, MVT::Untyped, Lo, Hi);
+  return DAG.getNode(TriCoreISD::PAIR_TO_F64, dl, MVT::f64, Pair);
+}
+
 void TriCoreTargetLowering::ReplaceNodeResults(
     SDNode *N, SmallVectorImpl<SDValue> &Results, SelectionDAG &DAG) const {
   SDLoc dl(N);
+  if (N->getOpcode() == ISD::BITCAST) {
+    if (!Subtarget.hasDFPU() || N->getValueType(0) != MVT::i64 ||
+        N->getOperand(0).getValueType() != MVT::f64)
+      return;
+    SDValue Pair =
+        DAG.getNode(TriCoreISD::F64_TO_PAIR, dl, MVT::Untyped, N->getOperand(0));
+    SDValue Split = DAG.getNode(TriCoreISD::SPLIT_PAIR64, dl,
+                                DAG.getVTList(MVT::i32, MVT::i32), Pair);
+    Results.push_back(DAG.getNode(ISD::BUILD_PAIR, dl, MVT::i64,
+                                  Split.getValue(0), Split.getValue(1)));
+    return;
+  }
   unsigned TCOpc = 0;
   switch (N->getOpcode()) {
   case ISD::SDIV:

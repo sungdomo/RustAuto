@@ -36,6 +36,8 @@ enum NodeType : unsigned {
   LDV_W,
   LDV_W_LANE,
   STV_W,
+  BUILD_F64,
+  SPLIT_F64,
 };
 } // namespace RH850ISD
 

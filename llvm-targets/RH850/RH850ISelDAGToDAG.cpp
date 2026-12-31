@@ -606,6 +606,34 @@ public:
       ReplaceNode(N, emitImm32(dl, MVT::f32, Bits));
       return;
     }
+    case RH850ISD::BUILD_F64: {
+      SDValue Ops[] = {
+          CurDAG->getTargetConstant(RH850::GPR64RegClassID, dl, MVT::i32),
+          N->getOperand(0),
+          CurDAG->getTargetConstant(RH850::sub_even, dl, MVT::i32),
+          N->getOperand(1),
+          CurDAG->getTargetConstant(RH850::sub_odd, dl, MVT::i32)};
+      ReplaceNode(N, CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, dl,
+                                            MVT::f64, Ops));
+      return;
+    }
+    case RH850ISD::SPLIT_F64: {
+      SDValue Src = N->getOperand(0);
+      if (!SDValue(N, 0).use_empty()) {
+        SDNode *Lo = CurDAG->getMachineNode(
+            TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+            {Src, CurDAG->getTargetConstant(RH850::sub_even, dl, MVT::i32)});
+        ReplaceUses(SDValue(N, 0), SDValue(Lo, 0));
+      }
+      if (!SDValue(N, 1).use_empty()) {
+        SDNode *Hi = CurDAG->getMachineNode(
+            TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
+            {Src, CurDAG->getTargetConstant(RH850::sub_odd, dl, MVT::i32)});
+        ReplaceUses(SDValue(N, 1), SDValue(Hi, 0));
+      }
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
     case ISD::OR: {
       if (SDNode *Bins = trySelectBINS(N, dl)) {
         ReplaceNode(N, Bins);
