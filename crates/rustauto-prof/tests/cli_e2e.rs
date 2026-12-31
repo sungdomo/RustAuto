@@ -151,3 +151,121 @@ fn cli_check_budget_exits_zero_on_pass_and_nonzero_on_violation() {
     assert!(fail_str.contains("\"control_loop\""), "{fail_str}");
     assert!(fail_str.contains("\"pid_step\""), "{fail_str}");
 }
+
+#[test]
+fn cli_overlapping_ranges_and_matching_format_flags_preserve_parity() {
+    let td = PrivateTempDir::new("rustauto-prof-overlap-parity").unwrap();
+
+    // Build an ELF with overlapping STT_FUNC ranges.
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    let text = b.add_text(0x8000_0000, SHF_EXECINSTR, &[0u8; 0x300]);
+    b.add_func_symbol("outer_fn", 0x8000_0100, 0x80, text)
+        .add_func_symbol("overlap_tail", 0x8000_0140, 0x80, text);
+    let elf_path = td.path().join("overlap.elf");
+    fs::write(&elf_path, b.build()).unwrap();
+
+    // Emit spans at interior addresses:
+    // - 0x8000_0150 is inside both outer_fn [0x100, 0x180) and overlap_tail [0x140, 0x1c0)
+    //   -> first-match precedence resolves to outer_fn.
+    // - 0x8000_0190 is only inside overlap_tail [0x140, 0x1c0) -> resolves to overlap_tail.
+    let ring: SpanRingBuffer<16> = SpanRingBuffer::new(TraceArch::TriCore, 300_000_000);
+    let clk = TestClock::new();
+    clk.advance(100, 0);
+    {
+        let _outer = ring.enter_span(0x8000_0150, &clk);
+        clk.advance(80, 60);
+        {
+            let _inner = ring.enter_span(0x8000_0190, &clk);
+            clk.advance(120, 100);
+        }
+        clk.advance(40, 30);
+    }
+    let mut scratch = [0u8; 40];
+    let mut trace_bytes = Vec::new();
+    ring.stream_chunks(&mut scratch, |chunk| -> Result<(), ()> {
+        trace_bytes.extend_from_slice(chunk);
+        Ok(())
+    })
+    .unwrap();
+    let trace_path = td.path().join("overlap.rapr");
+    fs::write(&trace_path, trace_bytes).unwrap();
+
+    // 1. Matching --format chrome-trace and --chrome-trace <PATH>
+    let chrome_path = td.path().join("out.chrome.json");
+    let chrome_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "report",
+            trace_path.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--format",
+            "chrome-trace",
+            "--chrome-trace",
+            chrome_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        chrome_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&chrome_out.stderr)
+    );
+    let chrome_stdout = String::from_utf8(chrome_out.stdout).unwrap();
+    let chrome_file = fs::read_to_string(&chrome_path).unwrap();
+    assert_eq!(chrome_stdout, chrome_file);
+    assert!(
+        chrome_stdout.contains("\"name\": \"outer_fn\""),
+        "{chrome_stdout}"
+    );
+    assert!(
+        chrome_stdout.contains("\"name\": \"overlap_tail\""),
+        "{chrome_stdout}"
+    );
+
+    // 2. Matching --format folded and --folded <PATH>
+    let folded_path = td.path().join("out.folded");
+    let folded_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "report",
+            trace_path.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--format",
+            "folded",
+            "--folded",
+            folded_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        folded_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&folded_out.stderr)
+    );
+    let folded_stdout = String::from_utf8(folded_out.stdout).unwrap();
+    let folded_file = fs::read_to_string(&folded_path).unwrap();
+    assert_eq!(folded_stdout, folded_file);
+    assert_eq!(folded_stdout, "outer_fn 120\nouter_fn;overlap_tail 120\n");
+
+    // 3. --format folded with --budget still evaluates budget and fails on violation
+    let budget_path = td.path().join("budget.json");
+    fs::write(&budget_path, r#"{"outer_fn": 200}"#).unwrap();
+    let budget_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "check",
+            trace_path.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--budget",
+            budget_path.to_str().unwrap(),
+            "--format",
+            "folded",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(budget_out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(budget_out.stdout).unwrap(),
+        "outer_fn 120\nouter_fn;overlap_tail 120\n"
+    );
+}
