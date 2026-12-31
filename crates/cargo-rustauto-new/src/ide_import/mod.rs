@@ -1,0 +1,1031 @@
+//! Native vendor IDE project importer for Infineon AURIX Development Studio (ADS),
+//! HighTec, Renesas e2 studio, and Renesas CS+.
+
+pub mod csplus;
+pub mod eclipse;
+pub mod flags;
+pub mod mcu;
+#[cfg(test)]
+mod tests;
+
+use crate::scaffold::{
+    ResolvedAssets, validate_no_control_chars_path, validate_no_control_chars_str,
+};
+use flags::{FlagTranslationResult, translate_vendor_flags};
+use rustauto_targets::Architecture;
+use rustauto_targets::catalog::CatalogTarget;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VendorIde {
+    Auto,
+    Ads,
+    HighTec,
+    E2Studio,
+    CsPlus,
+}
+
+impl VendorIde {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "ads" => Ok(Self::Ads),
+            "hightec" => Ok(Self::HighTec),
+            "e2studio" | "e2-studio" => Ok(Self::E2Studio),
+            "csplus" | "cs+" => Ok(Self::CsPlus),
+            other => Err(format!(
+                "unsupported vendor IDE '{other}' (expected one of: auto, ads, hightec, e2studio, csplus)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ads => "ads",
+            Self::HighTec => "hightec",
+            Self::E2Studio => "e2studio",
+            Self::CsPlus => "csplus",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto-detected",
+            Self::Ads => "Infineon AURIX Development Studio (ADS)",
+            Self::HighTec => "HighTec Development Platform",
+            Self::E2Studio => "Renesas e2 studio",
+            Self::CsPlus => "Renesas CS+ for CC",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkerScriptKind {
+    TaskingLsl,
+    RenesasSub,
+    GnuLd,
+    Unknown,
+}
+
+impl LinkerScriptKind {
+    pub fn from_path(path: &Path) -> Self {
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "lsl" => Self::TaskingLsl,
+            "sub" => Self::RenesasSub,
+            "ld" | "x" => Self::GnuLd,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkerScriptInfo {
+    pub raw_reference: String,
+    pub source_path: Option<PathBuf>,
+    pub kind: LinkerScriptKind,
+    pub copied_rel_path: Option<String>,
+    pub translated_ld_rel_path: Option<String>,
+    pub translation_command: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkedResourceStatus {
+    Resolved,
+    Missing(String),
+    Unresolved(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedResource {
+    pub name: String,
+    pub raw_location: String,
+    pub resolved_path: Option<PathBuf>,
+    pub is_dir: bool,
+    pub status: LinkedResourceStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportWarning {
+    pub category: String,
+    pub message: String,
+    pub remediation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PragmaFinding {
+    pub file: String,
+    pub line: usize,
+    pub directive: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedProject {
+    pub ide: VendorIde,
+    pub project_name: String,
+    pub source_root: PathBuf,
+    pub selected_config: String,
+    pub available_configs: Vec<String>,
+    pub detected_mcu: Option<String>,
+    pub source_files: Vec<String>,
+    pub excluded_patterns: Vec<String>,
+    pub include_paths: Vec<String>,
+    pub macros: Vec<String>,
+    pub raw_flags: Vec<String>,
+    pub linker_script: Option<LinkerScriptInfo>,
+    pub linked_resources: Vec<LinkedResource>,
+    pub warnings: Vec<ImportWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedImport {
+    pub project: ImportedProject,
+    pub flags: FlagTranslationResult,
+    pub pragma_findings: Vec<PragmaFinding>,
+    pub target: &'static CatalogTarget,
+    pub cpu: &'static str,
+}
+
+pub fn is_source_file_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "c" | "cpp" | "cc" | "cxx" | "s" | "asm"
+    )
+}
+
+pub fn is_header_file_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "h" | "hpp" | "hh" | "hxx" | "inc"
+    )
+}
+
+pub fn normalize_rel_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let bytes = replaced.as_bytes();
+    let (prefix, rest) = if replaced.starts_with('/') {
+        ("/".to_string(), replaced.trim_start_matches('/'))
+    } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        (
+            replaced[..2].to_string(),
+            replaced[2..].trim_start_matches('/'),
+        )
+    } else {
+        (String::new(), replaced.as_str())
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if prefix.is_empty() {
+        joined
+    } else if prefix == "/" {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}/{joined}")
+    }
+}
+
+pub fn validate_safe_relative_path(rel: &str) -> Result<(), String> {
+    validate_no_control_chars_str("imported path", rel)?;
+    let trimmed = rel.trim();
+    let bytes = trimmed.as_bytes();
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        return Err(format!(
+            "unsafe path '{rel}' escapes project root (path traversal rejected)"
+        ));
+    }
+    let path = Path::new(trimmed);
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "unsafe path '{rel}' escapes project root (path traversal rejected)"
+                ));
+            }
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Parses a vendor IDE project from `--from-ide <PATH>` without modifying any
+/// files on disk.
+pub fn parse_vendor_project(
+    from_ide: &Path,
+    requested_ide: VendorIde,
+    requested_config: Option<&str>,
+) -> Result<ImportedProject, String> {
+    validate_no_control_chars_path("--from-ide", from_ide)?;
+    if let Some(cfg) = requested_config {
+        validate_no_control_chars_str("--config", cfg)?;
+    }
+
+    if !from_ide.exists() {
+        return Err(format!(
+            "vendor IDE project path '{}' does not exist",
+            from_ide.display()
+        ));
+    }
+
+    let resolved_ide = resolve_input_kind(from_ide, requested_ide)?;
+    let project = match resolved_ide {
+        InputKind::CsPlusFile(mtpj) => csplus::parse_csplus_project(&mtpj, requested_config)?,
+        InputKind::EclipseDir(dir, ide) => {
+            eclipse::parse_eclipse_project(&dir, ide, requested_config)?
+        }
+    };
+
+    // Validate all extracted paths for control chars / traversal safety
+    for src in &project.source_files {
+        validate_safe_relative_path(src)?;
+    }
+    for inc in &project.include_paths {
+        validate_safe_relative_path(inc)?;
+    }
+    for m in &project.macros {
+        validate_no_control_chars_str("preprocessor macro", m)?;
+    }
+    for f in &project.raw_flags {
+        validate_no_control_chars_str("compiler/linker flag", f)?;
+    }
+    if let Some(ref ld) = project.linker_script {
+        validate_no_control_chars_str("linker script", &ld.raw_reference)?;
+        validate_safe_relative_path(&ld.raw_reference)?;
+    }
+
+    Ok(project)
+}
+
+enum InputKind {
+    CsPlusFile(PathBuf),
+    EclipseDir(PathBuf, VendorIde),
+}
+
+fn resolve_input_kind(path: &Path, requested: VendorIde) -> Result<InputKind, String> {
+    if path.is_file() {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if ext == "mtpj" {
+            if matches!(
+                requested,
+                VendorIde::Ads | VendorIde::HighTec | VendorIde::E2Studio
+            ) {
+                return Err(format!(
+                    "input '{}' is a Renesas CS+ .mtpj file, which conflicts with --ide {}",
+                    path.display(),
+                    requested.as_str()
+                ));
+            }
+            return Ok(InputKind::CsPlusFile(path.to_path_buf()));
+        }
+        if file_name == ".cproject" || file_name == ".project" {
+            let parent = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            return Ok(InputKind::EclipseDir(parent, requested));
+        }
+        return Err(format!(
+            "unsupported vendor project file '{}' (expected a .mtpj file or a directory containing .project/.cproject or .mtpj)",
+            path.display()
+        ));
+    }
+
+    // Directory input
+    let has_cproject = path.join(".cproject").is_file();
+    let mtpj_file = find_mtpj_in_dir(path)?;
+
+    match requested {
+        VendorIde::CsPlus => {
+            let Some(mtpj) = mtpj_file else {
+                return Err(format!(
+                    "no .mtpj file found in '{}' for --ide csplus",
+                    path.display()
+                ));
+            };
+            Ok(InputKind::CsPlusFile(mtpj))
+        }
+        VendorIde::Ads | VendorIde::HighTec | VendorIde::E2Studio => {
+            if !has_cproject {
+                return Err(format!(
+                    "no .cproject file found in '{}' for --ide {}",
+                    path.display(),
+                    requested.as_str()
+                ));
+            }
+            Ok(InputKind::EclipseDir(path.to_path_buf(), requested))
+        }
+        VendorIde::Auto => {
+            if has_cproject {
+                Ok(InputKind::EclipseDir(path.to_path_buf(), VendorIde::Auto))
+            } else if let Some(mtpj) = mtpj_file {
+                Ok(InputKind::CsPlusFile(mtpj))
+            } else {
+                Err(format!(
+                    "could not detect a supported vendor IDE project in '{}' (expected .cproject/.project or *.mtpj)",
+                    path.display()
+                ))
+            }
+        }
+    }
+}
+
+fn find_mtpj_in_dir(dir: &Path) -> Result<Option<PathBuf>, String> {
+    let mut found = Vec::new();
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory '{}': {e}", dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("failed to read entry in '{}': {e}", dir.display()))?;
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mtpj"))
+        {
+            found.push(p);
+        }
+    }
+    found.sort();
+    Ok(found.into_iter().next())
+}
+
+/// Prepares the full import plan (target/CPU resolution, flag translation,
+/// read-only pragma scan, warnings) without writing any files.
+pub fn prepare_import(
+    from_ide: &Path,
+    requested_ide: VendorIde,
+    requested_config: Option<&str>,
+    cli_target: Option<&str>,
+    cli_cpu: Option<&str>,
+) -> Result<PreparedImport, String> {
+    let mut project = parse_vendor_project(from_ide, requested_ide, requested_config)?;
+    let resolved =
+        mcu::resolve_imported_target_and_cpu(project.detected_mcu.as_deref(), cli_target, cli_cpu)?;
+    let flags = translate_vendor_flags(project.ide, &project.raw_flags);
+
+    for unmapped in &flags.unmapped {
+        project.warnings.push(ImportWarning {
+            category: "unmapped-flag".to_string(),
+            message: format!(
+                "Unmapped vendor compiler/linker flag '{}'",
+                unmapped.vendor_flag
+            ),
+            remediation: unmapped.remediation.clone(),
+        });
+    }
+
+    let pragma_findings = scan_vendor_pragmas(&project.source_root, &project.source_files);
+    if !pragma_findings.is_empty() {
+        project.warnings.push(ImportWarning {
+            category: "vendor-pragma".to_string(),
+            message: format!(
+                "Detected {} proprietary vendor #pragma / keyword usage(s) requiring manual review",
+                pragma_findings.len()
+            ),
+            remediation: "Review the Vendor Pragmas & Intrinsics section in IMPORT_REPORT.md; RustAuto does not rewrite C sources automatically.".to_string(),
+        });
+    }
+
+    Ok(PreparedImport {
+        project,
+        flags,
+        pragma_findings,
+        target: resolved.target,
+        cpu: resolved.cpu,
+    })
+}
+
+/// Read-only scan of imported C/C++ source files for proprietary TASKING,
+/// HighTec, and Renesas CC-RH `#pragma` directives and keywords.
+pub fn scan_vendor_pragmas(source_root: &Path, source_files: &[String]) -> Vec<PragmaFinding> {
+    let mut findings = Vec::new();
+    for rel in source_files {
+        let full = source_root.join(rel);
+        let Ok(content) = fs::read_to_string(&full) else {
+            continue;
+        };
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            let line_no = idx + 1;
+            if trimmed.starts_with("#pragma") {
+                let rest = trimmed.trim_start_matches("#pragma").trim();
+                let lower = rest.to_ascii_lowercase();
+                if lower.starts_with("section")
+                    || lower.starts_with("align")
+                    || lower.starts_with("interrupt")
+                    || lower.starts_with("inline_asm")
+                    || lower.starts_with("rambss")
+                    || lower.starts_with("far")
+                    || lower.starts_with("near")
+                    || lower.starts_with("protect")
+                    || lower.starts_with("optimize")
+                    || lower.starts_with("noinline")
+                {
+                    findings.push(PragmaFinding {
+                        file: rel.clone(),
+                        line: line_no,
+                        directive: trimmed.to_string(),
+                        note: "Replace vendor #pragma with Clang __attribute__((section(...))), __attribute__((aligned(...))), or standard C11/C++17 constructs.".to_string(),
+                    });
+                }
+            } else if !trimmed.starts_with("//") && !trimmed.starts_with("/*") {
+                for kw in ["__interrupt", "__far", "__near", "__at(", "__sfr", "__asm("] {
+                    if trimmed.contains(kw) {
+                        findings.push(PragmaFinding {
+                            file: rel.clone(),
+                            line: line_no,
+                            directive: kw.to_string(),
+                            note: format!(
+                                "Vendor extension '{kw}' requires manual porting to Clang attributes or inline assembly."
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    findings
+}
+
+/// Copies imported source files and headers into `<DEST>/imported/` without
+/// ever modifying `<SRC_DIR>`.
+pub fn copy_imported_sources(
+    project: &ImportedProject,
+    dest_root: &Path,
+    written: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let imported_dir = dest_root.join("imported");
+    fs::create_dir_all(&imported_dir).map_err(|e| {
+        format!(
+            "failed to create imported sources directory '{}': {e}",
+            imported_dir.display()
+        )
+    })?;
+
+    let mut files_to_copy: BTreeSet<String> = BTreeSet::new();
+    for src in &project.source_files {
+        files_to_copy.insert(src.clone());
+    }
+
+    // Also copy header files under source_root (and declared include paths) so
+    // the generated workspace builds standalone without referencing SRC_DIR.
+    collect_headers_recursive(
+        &project.source_root,
+        &project.source_root,
+        &mut files_to_copy,
+    )?;
+
+    let canon_root = fs::canonicalize(&project.source_root).map_err(|e| {
+        format!(
+            "failed to canonicalize source root '{}': {e}",
+            project.source_root.display()
+        )
+    })?;
+
+    for rel in files_to_copy {
+        validate_safe_relative_path(&rel)?;
+        let src_path = project.source_root.join(&rel);
+        let meta = match fs::symlink_metadata(&src_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect imported source '{}': {e}",
+                    src_path.display()
+                ));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to copy symlink '{}' (symlinks are rejected for safety)",
+                src_path.display()
+            ));
+        }
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let canon_src = fs::canonicalize(&src_path).map_err(|e| {
+            format!(
+                "failed to canonicalize imported source '{}': {e}",
+                src_path.display()
+            )
+        })?;
+        if !canon_src.starts_with(&canon_root) {
+            return Err(format!(
+                "unsafe path '{rel}' resolves outside source root (path traversal rejected)"
+            ));
+        }
+        let dst_path = imported_dir.join(&rel);
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+        }
+        fs::copy(&canon_src, &dst_path).map_err(|e| {
+            format!(
+                "failed to copy '{}' -> '{}': {e}",
+                src_path.display(),
+                dst_path.display()
+            )
+        })?;
+        written.push(dst_path);
+    }
+
+    Ok(())
+}
+
+fn collect_headers_recursive(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.')
+            || matches!(
+                name_str.as_ref(),
+                "Debug" | "Release" | "Default" | "build" | "target" | "__pycache__"
+            )
+        {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                collect_headers_recursive(root, &path, out)?;
+            } else if ft.is_file()
+                && is_header_file_ext(&path)
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                out.insert(normalize_rel_path(&rel.to_string_lossy()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Locates `scripts/lsl-to-ld.py` or `scripts/rlink-to-ld.py` across the
+/// toolchain prefix, repository root, or cmake sibling directory.
+pub fn locate_linker_translator_script(
+    script_name: &str,
+    assets: &ResolvedAssets,
+) -> Option<PathBuf> {
+    let mut candidates = vec![assets.prefix_dir.join("scripts").join(script_name)];
+    if let Some(parent) = assets.cmake_dir.parent() {
+        candidates.push(parent.join("scripts").join(script_name));
+        if let Some(grandparent) = parent.parent() {
+            candidates.push(grandparent.join("scripts").join(script_name));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && let Ok(repo_root) = rustauto_targets::cli::discover_repo_root(&cwd)
+    {
+        candidates.push(repo_root.join("scripts").join(script_name));
+    }
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Handles copying and optional translation of `.lsl`, `.sub`, or `.ld` linker
+/// scripts into `<DEST>/linker/`.
+pub fn process_linker_script(
+    prepared: &mut PreparedImport,
+    dest_root: &Path,
+    assets: &ResolvedAssets,
+    dry_run: bool,
+    written: &mut Vec<PathBuf>,
+) -> Result<Option<String>, String> {
+    let Some(mut info) = prepared.project.linker_script.clone() else {
+        return Ok(None);
+    };
+
+    validate_no_control_chars_str("linker script", &info.raw_reference)?;
+    validate_safe_relative_path(&info.raw_reference)?;
+
+    let file_name = Path::new(&info.raw_reference)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("linker_script")
+        .to_string();
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+    {
+        return Err(format!(
+            "unsafe linker script filename '{}' (path traversal rejected)",
+            info.raw_reference
+        ));
+    }
+    let stem = Path::new(&file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("linker")
+        .to_string();
+
+    let copied_rel = format!("linker/{file_name}");
+    info.copied_rel_path = Some(copied_rel.clone());
+
+    let Some(src_path) = info.source_path.clone() else {
+        prepared.project.warnings.push(ImportWarning {
+            category: "linker-script".to_string(),
+            message: format!(
+                "Referenced linker script '{}' was not found in source project",
+                info.raw_reference
+            ),
+            remediation: "Copy the linker script manually into linker/ and translate or wire it via target_link_options(-T ...).".to_string(),
+        });
+        prepared.project.linker_script = Some(info);
+        return Ok(None);
+    };
+
+    let meta = fs::symlink_metadata(&src_path).map_err(|e| {
+        format!(
+            "failed to inspect linker script '{}': {e}",
+            src_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to copy symlinked linker script '{}' (symlinks are rejected for safety)",
+            src_path.display()
+        ));
+    }
+    let canon_root = fs::canonicalize(&prepared.project.source_root).map_err(|e| {
+        format!(
+            "failed to canonicalize source root '{}': {e}",
+            prepared.project.source_root.display()
+        )
+    })?;
+    let canon_src = fs::canonicalize(&src_path).map_err(|e| {
+        format!(
+            "failed to canonicalize linker script '{}': {e}",
+            src_path.display()
+        )
+    })?;
+    if !canon_src.starts_with(&canon_root) {
+        return Err(format!(
+            "unsafe linker script '{}' resolves outside source root (path traversal rejected)",
+            info.raw_reference
+        ));
+    }
+
+    if !dry_run {
+        let dst_path = dest_root.join(&copied_rel);
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+        }
+        fs::copy(&canon_src, &dst_path).map_err(|e| {
+            format!(
+                "failed to copy linker script '{}' -> '{}': {e}",
+                src_path.display(),
+                dst_path.display()
+            )
+        })?;
+        written.push(dst_path);
+    }
+
+    match info.kind {
+        LinkerScriptKind::GnuLd => {
+            info.translated_ld_rel_path = Some(copied_rel.clone());
+            prepared.project.linker_script = Some(info);
+            Ok(Some(copied_rel))
+        }
+        LinkerScriptKind::TaskingLsl | LinkerScriptKind::RenesasSub => {
+            let script_name = match info.kind {
+                LinkerScriptKind::TaskingLsl => "lsl-to-ld.py",
+                LinkerScriptKind::RenesasSub => "rlink-to-ld.py",
+                _ => unreachable!(),
+            };
+            let out_ld_rel = format!("linker/{stem}.ld");
+            let script_path = locate_linker_translator_script(script_name, assets);
+            let display_script = script_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("scripts/{script_name}"));
+            let exact_cmd = format!("python3 {display_script} {copied_rel} -o {out_ld_rel}");
+            info.translation_command = Some(exact_cmd.clone());
+
+            if dry_run {
+                prepared.project.linker_script = Some(info);
+                return Ok(None);
+            }
+
+            let python_ok = Command::new("python3").arg("--version").output().is_ok();
+            if let (true, Some(script)) = (python_ok, script_path) {
+                let in_abs = dest_root.join(&copied_rel);
+                let out_abs = dest_root.join(&out_ld_rel);
+                let mut cmd = Command::new("python3");
+                cmd.arg(&script).arg(&in_abs).arg("-o").arg(&out_abs);
+                if info.kind == LinkerScriptKind::RenesasSub
+                    && prepared.target.arch == Architecture::Rh850
+                {
+                    let preset = if prepared.cpu.contains("g3") {
+                        "g3m"
+                    } else {
+                        "g4mh"
+                    };
+                    cmd.arg("-cpu").arg(preset);
+                }
+                match cmd.output() {
+                    Ok(output) if output.status.success() && out_abs.is_file() => {
+                        written.push(out_abs);
+                        info.translated_ld_rel_path = Some(out_ld_rel.clone());
+                        prepared.project.linker_script = Some(info);
+                        return Ok(Some(out_ld_rel));
+                    }
+                    Ok(output) => {
+                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                        prepared.project.warnings.push(ImportWarning {
+                            category: "linker-script".to_string(),
+                            message: format!(
+                                "Automatic linker script translation via {script_name} did not complete: {}",
+                                if stderr.is_empty() {
+                                    "non-zero exit status".to_string()
+                                } else {
+                                    stderr
+                                }
+                            ),
+                            remediation: format!(
+                                "Run `{exact_cmd} --allow-unsupported` and wire `-T ${{CMAKE_CURRENT_SOURCE_DIR}}/{out_ld_rel}` in CMakeLists.txt."
+                            ),
+                        });
+                    }
+                    Err(e) => {
+                        prepared.project.warnings.push(ImportWarning {
+                            category: "linker-script".to_string(),
+                            message: format!("Failed to invoke python3 for {script_name}: {e}"),
+                            remediation: format!("Run `{exact_cmd}` manually."),
+                        });
+                    }
+                }
+            } else {
+                prepared.project.warnings.push(ImportWarning {
+                    category: "linker-script".to_string(),
+                    message: format!(
+                        "Linker script '{}' was not translated automatically (python3 or {script_name} unavailable)",
+                        info.raw_reference
+                    ),
+                    remediation: format!("Run `{exact_cmd}` to generate `{out_ld_rel}`."),
+                });
+            }
+
+            prepared.project.linker_script = Some(info);
+            Ok(None)
+        }
+        LinkerScriptKind::Unknown => {
+            prepared.project.warnings.push(ImportWarning {
+                category: "linker-script".to_string(),
+                message: format!(
+                    "Unrecognized linker script extension for '{}'",
+                    info.raw_reference
+                ),
+                remediation:
+                    "Inspect the linker file in linker/ and convert to GNU .ld format for LLD."
+                        .to_string(),
+            });
+            prepared.project.linker_script = Some(info);
+            Ok(None)
+        }
+    }
+}
+
+/// Renders a deterministic `IMPORT_REPORT.md` migration report.
+pub fn render_import_report(prepared: &PreparedImport, package_name: &str) -> String {
+    let p = &prepared.project;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# RustAuto Vendor IDE Import Report — `{package_name}`\n\n"
+    ));
+    out.push_str("## Summary\n\n");
+    out.push_str(&format!(
+        "- **Source IDE**: {} (`{}`)\n",
+        p.ide.display_name(),
+        p.ide.as_str()
+    ));
+    out.push_str(&format!("- **Source project**: `{}`\n", p.project_name));
+    out.push_str(&format!(
+        "- **Selected configuration**: `{}`\n",
+        p.selected_config
+    ));
+    out.push_str(&format!(
+        "- **Discovered configurations**: {}\n",
+        p.available_configs
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    out.push_str(&format!(
+        "- **Detected MCU**: {}\n",
+        p.detected_mcu
+            .as_deref()
+            .map(|m| format!("`{m}`"))
+            .unwrap_or_else(|| "_none (overridden via CLI)_".to_string())
+    ));
+    out.push_str(&format!(
+        "- **Resolved RustAuto target**: `{}`\n",
+        prepared.target.triple
+    ));
+    out.push_str(&format!("- **Resolved CPU**: `{}`\n", prepared.cpu));
+    out.push_str(&format!(
+        "- **Imported source files**: {}\n",
+        p.source_files.len()
+    ));
+    out.push_str(&format!(
+        "- **Include directories**: {}\n",
+        p.include_paths.len()
+    ));
+    out.push_str(&format!("- **Preprocessor macros**: {}\n", p.macros.len()));
+    out.push_str(&format!("- **Warnings**: {}\n\n", p.warnings.len()));
+
+    out.push_str("## Source Files & Exclusions\n\n");
+    if p.source_files.is_empty() {
+        out.push_str("_No source files discovered._\n\n");
+    } else {
+        for src in &p.source_files {
+            out.push_str(&format!("- `imported/{src}`\n"));
+        }
+        out.push('\n');
+    }
+    if !p.excluded_patterns.is_empty() {
+        out.push_str("### Excluded Patterns\n\n");
+        for pat in &p.excluded_patterns {
+            out.push_str(&format!("- `{pat}`\n"));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Include Paths & Preprocessor Macros\n\n");
+    out.push_str("### Include Paths\n\n");
+    if p.include_paths.is_empty() {
+        out.push_str("_None_\n\n");
+    } else {
+        for inc in &p.include_paths {
+            out.push_str(&format!("- `imported/{inc}`\n"));
+        }
+        out.push('\n');
+    }
+    out.push_str("### Preprocessor Macros\n\n");
+    if p.macros.is_empty() {
+        out.push_str("_None_\n\n");
+    } else {
+        for mac in &p.macros {
+            out.push_str(&format!("- `{mac}`\n"));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Compiler & Linker Flag Translation\n\n");
+    if prepared.flags.translations.is_empty() {
+        out.push_str("_No vendor compiler flags required translation._\n\n");
+    } else {
+        out.push_str("| Vendor Flag | RustAuto Clang/LLD Equivalent | Notes |\n");
+        out.push_str("| :--- | :--- | :--- |\n");
+        for tr in &prepared.flags.translations {
+            let mapped = if tr.rustauto_flags.is_empty() {
+                "_handled by toolchain_".to_string()
+            } else {
+                tr.rustauto_flags
+                    .iter()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let note = tr.note.as_deref().unwrap_or("—");
+            out.push_str(&format!(
+                "| `{}` | {} | {} |\n",
+                tr.vendor_flag, mapped, note
+            ));
+        }
+        out.push('\n');
+    }
+
+    if !prepared.flags.unmapped.is_empty() {
+        out.push_str("### Unmapped Vendor Flags (Action Required)\n\n");
+        out.push_str("| Vendor Flag | Remediation |\n");
+        out.push_str("| :--- | :--- |\n");
+        for u in &prepared.flags.unmapped {
+            out.push_str(&format!("| `{}` | {} |\n", u.vendor_flag, u.remediation));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Linker Script\n\n");
+    match &p.linker_script {
+        Some(ls) => {
+            out.push_str(&format!("- **Referenced file**: `{}`\n", ls.raw_reference));
+            if let Some(copied) = &ls.copied_rel_path {
+                out.push_str(&format!("- **Copied to**: `{copied}`\n"));
+            }
+            if let Some(ld) = &ls.translated_ld_rel_path {
+                out.push_str(&format!(
+                    "- **Status**: Ready and wired into `CMakeLists.txt` (`{ld}`)\n"
+                ));
+            } else {
+                out.push_str("- **Status**: Manual translation required\n");
+            }
+            if let Some(cmd) = &ls.translation_command {
+                out.push_str(&format!("- **Translation command**: `{cmd}`\n"));
+            }
+            out.push('\n');
+        }
+        None => {
+            out.push_str("_No custom linker script referenced; using RustAuto default BSP linker script._\n\n");
+        }
+    }
+
+    if !p.linked_resources.is_empty() {
+        out.push_str("## Linked Eclipse Resources\n\n");
+        out.push_str("| Name | Location | Status |\n");
+        out.push_str("| :--- | :--- | :--- |\n");
+        for lr in &p.linked_resources {
+            let status_str = match &lr.status {
+                LinkedResourceStatus::Resolved => "Resolved".to_string(),
+                LinkedResourceStatus::Missing(d) => format!("Missing (`{d}`)"),
+                LinkedResourceStatus::Unresolved(d) => format!("Unresolved variable (`{d}`)"),
+            };
+            out.push_str(&format!(
+                "| `{}` | `{}` | {} |\n",
+                lr.name, lr.raw_location, status_str
+            ));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Vendor Pragmas & Proprietary Intrinsics\n\n");
+    if prepared.pragma_findings.is_empty() {
+        out.push_str("_No proprietary vendor `#pragma` directives or intrinsics detected._\n\n");
+    } else {
+        out.push_str(
+            "RustAuto does not rewrite C/C++ sources automatically. Review the following locations manually:\n\n",
+        );
+        out.push_str("| File | Line | Directive / Keyword | Remediation |\n");
+        out.push_str("| :--- | :---: | :--- | :--- |\n");
+        for f in &prepared.pragma_findings {
+            out.push_str(&format!(
+                "| `imported/{}` | {} | `{}` | {} |\n",
+                f.file, f.line, f.directive, f.note
+            ));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Warnings Summary\n\n");
+    if p.warnings.is_empty() {
+        out.push_str("_No warnings._\n");
+    } else {
+        for w in &p.warnings {
+            out.push_str(&format!(
+                "- **[{}]** {}: {}\n",
+                w.category, w.message, w.remediation
+            ));
+        }
+    }
+
+    out
+}

@@ -1,3 +1,4 @@
+use crate::ide_import::VendorIde;
 use rustauto_targets::Architecture;
 use rustauto_targets::catalog::{CatalogTarget, TARGET_CATALOG, lookup_target};
 use rustauto_targets::cli::{ArgParser, ArgToken};
@@ -241,13 +242,17 @@ pub struct CliConfig {
     pub debuggers: DebuggerSelection,
     pub vendor_crates: bool,
     pub force: bool,
+    pub from_ide: Option<PathBuf>,
+    pub ide: VendorIde,
+    pub config: Option<String>,
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
     Help,
     Version,
-    Run(CliConfig),
+    Run(Box<CliConfig>),
 }
 
 pub fn usage_text() -> String {
@@ -287,6 +292,10 @@ Options:
       --debuggers <LIST>          Comma-separated debugger configs to generate: trace32, gdb, ude,
                                   winidea, csplus, e2studio, all, or none (default: all)
       --vendor-crates             Copy companion crates (e.g. rustauto-cc, rustauto-bmhd, rustauto-tricore, rustauto-rh850) into project/vendor/
+      --from-ide <PATH>           Import an existing vendor IDE project directory (.project/.cproject) or CS+ .mtpj file
+      --ide <KIND>                Vendor IDE format for --from-ide: auto, ads, hightec, e2studio, csplus (default: auto)
+      --config <NAME>             Build configuration name to import from a multi-configuration vendor project
+      --dry-run                   Preview vendor IDE import results and warnings without writing files to <PATH>
       --force                     Allow scaffolding into a non-empty directory / overwriting files
   -h, --help                      Print this help message
   -V, --version                   Print version information
@@ -316,6 +325,11 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
     let mut debuggers = DebuggerSelection::all();
     let mut vendor_crates = false;
     let mut force = false;
+    let mut from_ide: Option<PathBuf> = None;
+    let mut ide = VendorIde::Auto;
+    let mut ide_explicit = false;
+    let mut config: Option<String> = None;
+    let mut dry_run = false;
 
     while let Some(token) = parser.next_token() {
         match token {
@@ -407,6 +421,35 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                 vendor_crates = true;
             }
             ArgToken::Flag {
+                name: "--from-ide",
+                inline_value,
+            } => {
+                let val = parser.take_value("--from-ide", inline_value, Some("<path>"))?;
+                from_ide = Some(PathBuf::from(val));
+            }
+            ArgToken::Flag {
+                name: "--ide",
+                inline_value,
+            } => {
+                let val = parser.take_value("--ide", inline_value, Some("<kind>"))?;
+                ide = VendorIde::parse(val)?;
+                ide_explicit = true;
+            }
+            ArgToken::Flag {
+                name: "--config",
+                inline_value,
+            } => {
+                let val = parser.take_value("--config", inline_value, Some("<name>"))?;
+                config = Some(val.to_string());
+            }
+            ArgToken::Flag {
+                name: "--dry-run",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--dry-run", inline_value)?;
+                dry_run = true;
+            }
+            ArgToken::Flag {
                 name: "--force",
                 inline_value,
             } => {
@@ -429,7 +472,19 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
         return Err("missing required <PATH> argument".to_string());
     };
 
-    Ok(CliAction::Run(CliConfig {
+    if from_ide.is_none() {
+        if ide_explicit {
+            return Err("--ide requires --from-ide <PATH>".to_string());
+        }
+        if config.is_some() {
+            return Err("--config requires --from-ide <PATH>".to_string());
+        }
+        if dry_run {
+            return Err("--dry-run requires --from-ide <PATH>".to_string());
+        }
+    }
+
+    Ok(CliAction::Run(Box::new(CliConfig {
         project_dir,
         package_name,
         target,
@@ -443,7 +498,11 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
         debuggers,
         vendor_crates,
         force,
-    }))
+        from_ide,
+        ide,
+        config,
+        dry_run,
+    })))
 }
 
 pub fn validate_package_name(name: &str) -> Result<(), String> {

@@ -283,3 +283,36 @@ cargo rustauto-new my-rh850-e2 \
 1. Import `debug-e2studio.launch` in **Renesas e2 studio** via **Run -> Debug Configurations -> Renesas GDB Hardware Debugging**.
 2. Verify the target device (`R7F701587` for G3M or `R7F702544` for G4MH), ELF path, and GDB server port (`localhost:61234`, backed by `e2-server-gdb`).
 3. For command-line batch or interactive runs against `e2-server-gdb`, invoke `rustauto-runner --backend e2-gdb` (or set `RUSTAUTO_E2_SERVER_BIN` / `RUSTAUTO_E2_GDB_TARGET`).
+
+## 6. Importing Existing Vendor IDE Projects (`--from-ide`)
+
+Teams migrating existing C/C++ firmware from **Infineon AURIX Development Studio (ADS)**, **HighTec**, **Renesas e2 studio**, or **Renesas CS+** can import projects offline in one command without modifying the original vendor directory:
+
+```bash
+# Auto-detect and import an Infineon ADS or HighTec Eclipse CDT project
+cargo rustauto-new migrated-tricore --from-ide /path/to/ads-project
+
+# Select a specific build configuration and preview warnings before writing files
+cargo rustauto-new migrated-tricore --from-ide /path/to/hightec-project --config Release --dry-run
+
+# Import a Renesas CS+ .mtpj project (or e2 studio directory) for RH850
+cargo rustauto-new migrated-rh850 --from-ide /path/to/project/BodyCtrl.mtpj
+cargo rustauto-new migrated-e2 --from-ide /path/to/e2studio-project --ide e2studio
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `--from-ide <PATH>` | Source vendor IDE project directory (`.project`/`.cproject`) or CS+ `.mtpj` file (read-only; never modified) |
+| `--ide <KIND>` | Override IDE auto-detection: `auto` (default), `ads`, `hightec`, `e2studio`, or `csplus` |
+| `--config <NAME>` | Build configuration / build mode to extract from multi-configuration projects |
+| `--dry-run` | Preview detected target, CPU, and migration warnings without writing files to `<DEST>` |
+| `-t, --target` / `--cpu` | Override detected MCU-to-target mapping when a derivative string is ambiguous or custom |
+
+### What `--from-ide` Generates
+
+1. Copies non-excluded C/C++/ASM sources and headers into `<DEST>/imported/` (honoring Eclipse CDT `excluding` filters and CS+ `Exclude` flags).
+2. Generates `CMakeLists.txt`, `CMakePresets.json`, `Cargo.toml`, `.cargo/config.toml`, `rust_dsp/*`, `.vscode/*`, `.clangd`, `.clang-tidy`, and matching debugger configs (`debug.cmm`, `.gdbinit`, `debug.wsx`, `debug.xjrf`, plus `debug_csplus.mtpj`/`debug_csplus.py` and `debug-e2studio.launch` for RH850).
+3. Translates common TASKING, HighTec GCC, and Renesas CC-RH compiler/linker flags into RustAuto Clang/LLD equivalents.
+4. Copies referenced `.lsl`, `.sub`, or `.ld` linker scripts into `<DEST>/linker/` and automatically invokes `scripts/lsl-to-ld.py` or `scripts/rlink-to-ld.py` when Python is available (or records the exact manual translation command in `IMPORT_REPORT.md` and next-steps output).
+5. Emits a deterministic `IMPORT_REPORT.md` documenting every transferred setting, unmapped vendor flag, missing/unresolved linked Eclipse resource, and proprietary `#pragma` / intrinsic usage requiring manual review (C sources are never rewritten automatically).
+

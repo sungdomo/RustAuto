@@ -160,3 +160,90 @@ fn cli_scaffolds_workspace_template_with_multiple_cores() {
     assert!(stdout.contains("cargo test"), "{stdout}");
     assert!(stdout.contains("cargo build-fw"), "{stdout}");
 }
+
+#[test]
+fn cli_imports_vendor_ide_projects_and_emits_warnings_and_report() {
+    let base_guard =
+        PrivateTempDir::new_with_suffix("cargo_rustauto_new_cli_test", "ide_import_cli").unwrap();
+    let base = base_guard.path();
+
+    // Create a minimal Renesas CS+ .mtpj fixture with an unmapped CC-RH flag
+    let cs_src = base.join("cs_fixture");
+    fs::create_dir_all(cs_src.join("src")).unwrap();
+    fs::create_dir_all(cs_src.join("inc")).unwrap();
+    fs::write(cs_src.join("inc/cfg.h"), "#define VERSION 1\n").unwrap();
+    fs::write(
+        cs_src.join("src/main.c"),
+        "#include \"cfg.h\"\n#pragma section text \"fast\"\nint main(void) { return VERSION; }\n",
+    )
+    .unwrap();
+    let mtpj = cs_src.join("Demo.mtpj");
+    fs::write(
+        &mtpj,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<MicomToolCommonProjectFile Version="1.00">
+  <Project Name="Demo">
+    <Device>R7F702544</Device>
+    <Files><File Path="src\main.c" /></Files>
+    <BuildMode Name="DefaultBuild" Active="true">
+      <IncludePath>inc</IncludePath>
+      <MacroDefinition>DEMO_MODE=1</MacroDefinition>
+      <CompilerOptions>-Ospeed -Xpack=4</CompilerOptions>
+    </BuildMode>
+  </Project>
+</MicomToolCommonProjectFile>
+"#,
+    )
+    .unwrap();
+
+    // 1. --dry-run previews import and prints warnings without creating <DEST>
+    let dry_dest = base.join("dry-dest");
+    let dry_out = Command::new(new_bin())
+        .args([
+            dry_dest.to_str().unwrap(),
+            "--from-ide",
+            mtpj.to_str().unwrap(),
+            "--dry-run",
+            "--allow-missing-prefix",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        dry_out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&dry_out.stdout),
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    assert!(!dry_dest.exists());
+    let dry_stdout = String::from_utf8_lossy(&dry_out.stdout);
+    assert!(dry_stdout.contains("Dry-run"), "stdout={dry_stdout}");
+    assert!(dry_stdout.contains("-Xpack=4"), "stdout={dry_stdout}");
+
+    // 2. Full import generates workspace, IMPORT_REPORT.md, and prints warnings
+    let dest = base.join("imported-demo");
+    let out = Command::new(new_bin())
+        .args([
+            dest.to_str().unwrap(),
+            "--from-ide",
+            mtpj.to_str().unwrap(),
+            "--allow-missing-prefix",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("warning:"), "stdout={stdout}");
+    assert!(dest.join("CMakeLists.txt").is_file());
+    assert!(dest.join("CMakePresets.json").is_file());
+    assert!(dest.join("Cargo.toml").is_file());
+    assert!(dest.join(".cargo/config.toml").is_file());
+    assert!(dest.join("debug_csplus.mtpj").is_file());
+    assert!(dest.join("IMPORT_REPORT.md").is_file());
+}

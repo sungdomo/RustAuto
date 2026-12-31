@@ -122,6 +122,10 @@ cargo-rustauto-new <PATH> [OPTIONS]
 | `--rustup-toolchain <NAME>` | Rustup toolchain name written into `rust-toolchain.toml` and `.vscode/settings.json` (default: `rustauto-<version>` from `BUILD_METADATA.txt`, or `rustauto`) |
 | `--debuggers <LIST>` | Comma-separated starter debugger configs to emit: `trace32`, `gdb`, `ude`, `winidea`, `csplus`, `e2studio`, `all`, or `none` (default: `all`) |
 | `--vendor-crates` | Copy bundled companion crates (e.g., `rustauto-cc`, `rustauto-bmhd`, `rustauto-tricore`, `rustauto-rh850`) into `<PATH>/vendor/` |
+| `--from-ide <PATH>` | Import an existing vendor IDE project directory (`.project`/`.cproject`) or Renesas CS+ `.mtpj` file into a hybrid CMake + Cargo RustAuto workspace |
+| `--ide <KIND>` | Vendor IDE format for `--from-ide`: `auto` (default), `ads`, `hightec`, `e2studio`, or `csplus` |
+| `--config <NAME>` | Build configuration name to select from a multi-configuration vendor IDE project (requires `--from-ide`) |
+| `--dry-run` | Preview vendor IDE import results, target mapping, and warnings without writing files to `<PATH>` (requires `--from-ide`) |
 | `--force` | Allow scaffolding into a non-empty directory and overwriting existing files |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
@@ -159,6 +163,13 @@ cargo rustauto-new my-rh850-mc --target rh850-g4mh-unknown-none-eabi --template 
 # Scaffold a Cargo workspace with host-testable core library and single- or multi-core firmware crates
 cargo rustauto-new my-ecu-ws --target tricore-tc162-unknown-none-eabi --template workspace --board qemu
 cargo rustauto-new my-mc-ws --target tricore-tc18-unknown-none-eabi --template workspace --cores 2 --board silicon
+
+# Import an existing Infineon ADS or HighTec Eclipse CDT TriCore project
+cargo rustauto-new migrated-ads --from-ide ./legacy-ads-project --config Release
+
+# Preview importing a Renesas CS+ .mtpj or e2 studio RH850 project without writing files
+cargo rustauto-new migrated-csplus --from-ide ./legacy-rh850/BodyCtrl.mtpj --dry-run
+cargo rustauto-new migrated-e2 --from-ide ./legacy-e2studio --ide e2studio --target rh850-g4mh-unknown-none-ccrh
 ```
 
 ---
