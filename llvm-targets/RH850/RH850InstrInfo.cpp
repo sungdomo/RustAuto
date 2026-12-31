@@ -7,6 +7,7 @@
 #include "RH850InstrInfo.h"
 #include "MCTargetDesc/RH850MCTargetDesc.h"
 #include "RH850Subtarget.h"
+#include "RustAutoInstrInfo.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
@@ -48,21 +49,6 @@ static bool isCondBranchOpcode(unsigned Opc) {
     return true;
   default:
     return false;
-  }
-}
-
-static unsigned getBranchByteSize(unsigned Opc) {
-  switch (Opc) {
-  case RH850::BEQ16:
-  case RH850::BNE16:
-  case RH850::BLT16:
-  case RH850::BGE16:
-  case RH850::BLTU16:
-  case RH850::BGEU16:
-  case RH850::BR16:
-    return 2;
-  default:
-    return 4;
   }
 }
 
@@ -182,35 +168,13 @@ bool RH850InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
                                    MachineBasicBlock *&FBB,
                                    SmallVectorImpl<MachineOperand> &Cond,
                                    bool AllowModify) const {
-  TBB = FBB = nullptr;
-  MachineBasicBlock::iterator I = MBB.end();
-  while (I != MBB.begin()) {
-    --I;
-    if (I->isDebugInstr())
-      continue;
-    if (!I->isTerminator())
-      break;
-
-    unsigned Opc = I->getOpcode();
-    if (isUncondBranchOpcode(Opc)) {
-      if (!AllowModify && TBB)
-        return true;
-      TBB = I->getOperand(0).getMBB();
-      Cond.clear();
-      FBB = nullptr;
-      continue;
-    }
-    if (isCondBranchOpcode(Opc)) {
-      if (!Cond.empty())
-        return true;
-      FBB = TBB;
-      TBB = I->getOperand(0).getMBB();
-      Cond.push_back(MachineOperand::CreateImm(Opc));
-      continue;
-    }
-    return true;
-  }
-  return false;
+  return rustauto::analyzeBranchCommon(
+      MBB, TBB, FBB, Cond, AllowModify, isUncondBranchOpcode,
+      isCondBranchOpcode,
+      [](const MachineInstr &MI, SmallVectorImpl<MachineOperand> &CondOps) {
+        CondOps.push_back(MachineOperand::CreateImm(MI.getOpcode()));
+        return MI.getOperand(0).getMBB();
+      });
 }
 
 unsigned RH850InstrInfo::insertBranch(MachineBasicBlock &MBB,
@@ -231,7 +195,7 @@ unsigned RH850InstrInfo::insertBranch(MachineBasicBlock &MBB,
     unsigned Opc = static_cast<unsigned>(Cond[0].getImm());
     BuildMI(&MBB, DL, get(Opc)).addMBB(TBB);
     Count = 1;
-    Bytes = static_cast<int>(getBranchByteSize(Opc));
+    Bytes = static_cast<int>(get(Opc).getSize());
     if (FBB) {
       BuildMI(&MBB, DL, get(RH850::BR16)).addMBB(FBB);
       Count = 2;
@@ -245,23 +209,8 @@ unsigned RH850InstrInfo::insertBranch(MachineBasicBlock &MBB,
 
 unsigned RH850InstrInfo::removeBranch(MachineBasicBlock &MBB,
                                       int *BytesRemoved) const {
-  unsigned Removed = 0;
-  int Bytes = 0;
-  MachineBasicBlock::iterator I = MBB.end();
-  while (I != MBB.begin()) {
-    --I;
-    if (I->isDebugInstr())
-      continue;
-    unsigned Opc = I->getOpcode();
-    if (!isUncondBranchOpcode(Opc) && !isCondBranchOpcode(Opc))
-      break;
-    Bytes += static_cast<int>(getBranchByteSize(Opc));
-    I = MBB.erase(I);
-    ++Removed;
-  }
-  if (BytesRemoved)
-    *BytesRemoved = Bytes;
-  return Removed;
+  return rustauto::removeBranchCommon(*this, MBB, BytesRemoved,
+                                      isUncondBranchOpcode, isCondBranchOpcode);
 }
 
 bool RH850InstrInfo::reverseBranchCondition(
@@ -513,72 +462,34 @@ bool RH850InstrInfo::isTailCall(const MachineInstr &MI) const {
 }
 
 unsigned RH850InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
-  if (MI.isMetaInstruction())
-    return 0;
-  unsigned Opc = MI.getOpcode();
-  if (Opc == TargetOpcode::INLINEASM || Opc == TargetOpcode::INLINEASM_BR) {
-    const MachineFunction *MF = MI.getParent()->getParent();
-    const TargetMachine &TM = MF->getTarget();
-    return getInlineAsmLength(MI.getOperand(0).getSymbolName(),
-                              *TM.getMCAsmInfo(), &MF->getSubtarget());
-  }
-  if (Opc == RH850::CMOV64_PSEUDO)
-    return 8;
-  return MI.getDesc().getSize();
+  return rustauto::getInstSizeInBytesCommon(*this, MI, RH850::CMOV64_PSEUDO);
 }
 
 MachineBasicBlock *
 RH850InstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
-  switch (MI.getOpcode()) {
-  case RH850::BEQ16:
-  case RH850::BNE16:
-  case RH850::BLT16:
-  case RH850::BGE16:
-  case RH850::BLTU16:
-  case RH850::BGEU16:
-  case RH850::BEQ32:
-  case RH850::BNE32:
-  case RH850::BLT32:
-  case RH850::BGE32:
-  case RH850::BLTU32:
-  case RH850::BGEU32:
-  case RH850::BR16:
-  case RH850::JR32:
+  unsigned Opc = MI.getOpcode();
+  if (isUncondBranchOpcode(Opc) || isCondBranchOpcode(Opc))
     return MI.getOperand(0).getMBB();
-  case RH850::LOOP32:
+  if (Opc == RH850::LOOP32)
     return MI.getOperand(2).getMBB();
-  default:
-    llvm_unreachable("Unexpected branch instruction in getBranchDestBlock");
-  }
+  llvm_unreachable("Unexpected branch instruction in getBranchDestBlock");
 }
 
 bool RH850InstrInfo::isBranchOffsetInRange(unsigned BranchOpc,
                                            int64_t BrOffset) const {
-  switch (BranchOpc) {
-  case RH850::BEQ16:
-  case RH850::BNE16:
-  case RH850::BLT16:
-  case RH850::BGE16:
-  case RH850::BLTU16:
-  case RH850::BGEU16:
-  case RH850::BEQ32:
-  case RH850::BNE32:
-  case RH850::BLT32:
-  case RH850::BGE32:
-  case RH850::BLTU32:
-  case RH850::BGEU32:
-    // RH850AsmBackend relaxes 9-bit Bcond16 to 17-bit Bcond32 (+/-64 KiB).
-    return BrOffset >= -65520 && BrOffset <= 65520;
-  case RH850::BR16:
-  case RH850::JR32:
+  if (isUncondBranchOpcode(BranchOpc)) {
     // BR16 relaxes to JR32; 22-bit signed byte displacement (+/-2 MiB) with safety margin.
     return BrOffset >= -2097136 && BrOffset <= 2097136;
-  case RH850::LOOP32:
+  }
+  if (isCondBranchOpcode(BranchOpc)) {
+    // RH850AsmBackend relaxes 9-bit Bcond16 to 17-bit Bcond32 (+/-64 KiB).
+    return BrOffset >= -65520 && BrOffset <= 65520;
+  }
+  if (BranchOpc == RH850::LOOP32) {
     // 16-bit unsigned negative magnitude displacement: [-65534, 0].
     return BrOffset >= -65520 && BrOffset <= 0;
-  default:
-    llvm_unreachable("Unexpected branch opcode in isBranchOffsetInRange");
   }
+  llvm_unreachable("Unexpected branch opcode in isBranchOffsetInRange");
 }
 
 void RH850InstrInfo::insertIndirectBranch(MachineBasicBlock &MBB,
