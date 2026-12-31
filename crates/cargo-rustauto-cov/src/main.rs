@@ -2,10 +2,11 @@ use cargo_rustauto_cov::{
     AuditManifest, CliAction, CliConfig, CoverageReport, ReportFormat, RunnerKind,
     ThresholdVerdict, build_cargo_mcdc, collect_profraw_inputs, discover_toolchain,
     evaluate_thresholds, extract_profile_gdb_with_bytes, extract_profile_qemu_with_bytes,
-    extract_profile_winidea_with_bytes, generate_coverage_exports_with_objects,
-    inspect_c_cpp_instrumentation_multi, list_elf32_sections, parse_cli_args, reassemble_chunks,
-    render_audit_manifest_json, render_json_report, run_llvm_coverage_pipeline_multi_with_objects,
-    usage_text, validate_object_elf32_files, validate_runner_preflight,
+    extract_profile_winidea_with_bytes, generate_coverage_exports_with_validated_objects,
+    inspect_c_cpp_instrumentation_with_object_metadata, list_elf32_sections, parse_cli_args,
+    reassemble_chunks, render_audit_manifest_json, render_json_report,
+    run_llvm_coverage_pipeline_multi_with_validated_objects, usage_text,
+    validate_object_elf32_files_streaming, validate_runner_preflight,
 };
 use rustauto_targets::cli::{
     EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error, print_help, print_version,
@@ -23,12 +24,13 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
     resolved_cfg.resolve_cargo_config();
     let cfg = &resolved_cfg;
     validate_runner_preflight(cfg)?;
-    let object_bytes = validate_object_elf32_files(&cfg.objects)?;
-    let is_elf_build_only = cfg.elf.is_some()
-        && cfg.runner == RunnerKind::None
+    let is_build_only = cfg.runner == RunnerKind::None
         && cfg.profraw.is_empty()
         && cfg.profraw_dirs.is_empty()
         && cfg.reassemble_chunks.is_empty();
+    let object_audit_metadata =
+        validate_object_elf32_files_streaming(&cfg.objects, !is_build_only)?;
+    let is_elf_build_only = cfg.elf.is_some() && is_build_only;
     let tc = if is_elf_build_only {
         None
     } else {
@@ -53,11 +55,7 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
     };
 
     // 2. Build-only mode: verify ELF32 structure and LLVM profile sections cleanly.
-    if cfg.runner == RunnerKind::None
-        && cfg.profraw.is_empty()
-        && cfg.profraw_dirs.is_empty()
-        && cfg.reassemble_chunks.is_empty()
-    {
+    if is_build_only {
         let bytes = fs::read(&elf).map_err(|e| format!("failed to read {}: {e}", elf.display()))?;
         let sections = list_elf32_sections(&bytes)?;
         let required = [
@@ -147,7 +145,7 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
     // 4. Validate all `.profraw` v10 headers, merge via `llvm-profdata`, and evaluate MC/DC.
     let artifact_dir = cfg.audit_bundle.as_deref().unwrap_or(&cfg.out_dir);
     let profdata = artifact_dir.join("coverage.profdata");
-    let (summary, raw_report) = run_llvm_coverage_pipeline_multi_with_objects(
+    let (summary, raw_report) = run_llvm_coverage_pipeline_multi_with_validated_objects(
         &elf,
         &cfg.objects,
         &profraw_inputs,
@@ -164,7 +162,7 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
         } else {
             cfg.formats.clone()
         };
-    let artifacts = generate_coverage_exports_with_objects(
+    let artifacts = generate_coverage_exports_with_validated_objects(
         &elf,
         &cfg.objects,
         &profdata,
@@ -188,13 +186,12 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
             elf_bytes.as_deref().unwrap_or(&[])
         }
     };
-    let mut all_elf_slices: Vec<&[u8]> = Vec::with_capacity(1 + object_bytes.len());
-    all_elf_slices.push(elf_slice);
-    for bytes in &object_bytes {
-        all_elf_slices.push(bytes.as_slice());
-    }
-    let c_cpp_instrumentation =
-        inspect_c_cpp_instrumentation_multi(&all_elf_slices, Some(&raw_report), c_cpp_mode);
+    let c_cpp_instrumentation = inspect_c_cpp_instrumentation_with_object_metadata(
+        elf_slice,
+        &object_audit_metadata,
+        Some(&raw_report),
+        c_cpp_mode,
+    );
     if let Some(warning) = &c_cpp_instrumentation.warning {
         eprintln!("[cargo-rustauto-cov] WARNING: {warning}");
     }

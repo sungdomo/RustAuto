@@ -4307,3 +4307,236 @@ fn validate_object_elf32_files_rejects_missing_and_non_elf_files() {
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0], valid_bytes);
 }
+
+#[test]
+fn validate_object_elf32_files_streaming_extracts_metadata_and_matches_multi_audit() {
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_validate_objects_streaming").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
+
+    // Missing file error matches validate_object_elf32_files.
+    let missing = tmp.join("missing.elf");
+    let err_missing = validate_object_elf32_files_streaming(&[missing], true).unwrap_err();
+    assert!(
+        err_missing.contains("failed to read --object"),
+        "err={err_missing}"
+    );
+
+    // Invalid ELF32 header error matches validate_object_elf32_files.
+    let bad_elf = tmp.join("bad.elf");
+    fs::write(&bad_elf, b"not an elf").unwrap();
+    let err_bad = validate_object_elf32_files_streaming(&[bad_elf], false).unwrap_err();
+    assert!(err_bad.contains("invalid ELF32 --object"), "err={err_bad}");
+
+    // Valid primary and secondary ELFs with/without __llvm_covmap.
+    let primary_bytes = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16)],
+        &[("primary_c.c", 0, STT_FILE)],
+        &[("__llvm_covmap", &[1, 2, 3, 4])],
+    );
+    let secondary_no_covmap = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16)],
+        &[("extra_cpp.cpp", 0, STT_FILE)],
+        &[],
+    );
+    let secondary_with_covmap = build_elf32_with_load_and_symbols(
+        rustauto_elf::EM_TRICORE,
+        0x7010_0000,
+        &[(0x7010_0000, 16, 16)],
+        &[("extra_cpp.cpp", 0, STT_FILE)],
+        &[("__llvm_covmap", &[1, 2, 3, 4])],
+    );
+
+    let obj_no_covmap = tmp.join("secondary_no_covmap.elf");
+    let obj_with_covmap = tmp.join("secondary_with_covmap.elf");
+    fs::write(&obj_no_covmap, &secondary_no_covmap).unwrap();
+    fs::write(&obj_with_covmap, &secondary_with_covmap).unwrap();
+
+    // When collect_audit_metadata = false, returns empty metadata Vec while still validating.
+    let empty_meta =
+        validate_object_elf32_files_streaming(std::slice::from_ref(&obj_no_covmap), false)
+            .expect("streaming validation without metadata should succeed");
+    assert!(empty_meta.is_empty());
+
+    // When collect_audit_metadata = true, matches inspect_c_cpp_instrumentation_multi exactly.
+    let meta_missing = validate_object_elf32_files_streaming(&[obj_no_covmap], true).unwrap();
+    assert_eq!(meta_missing.len(), 1);
+    assert_eq!(
+        meta_missing[0].c_cpp_units,
+        vec!["extra_cpp.cpp".to_string()]
+    );
+    assert!(!meta_missing[0].has_covmap_section);
+
+    let report_missing = "Filename Regions\nprimary_c.c 10 0 100.00%\nTOTAL 10 0 100.00%\n";
+    let expected_missing = inspect_c_cpp_instrumentation_multi(
+        &[&primary_bytes, &secondary_no_covmap],
+        Some(report_missing),
+        "external",
+    );
+    let actual_missing = inspect_c_cpp_instrumentation_with_object_metadata(
+        &primary_bytes,
+        &meta_missing,
+        Some(report_missing),
+        "external",
+    );
+    assert_eq!(actual_missing, expected_missing);
+
+    let meta_ok = validate_object_elf32_files_streaming(&[obj_with_covmap], true).unwrap();
+    assert_eq!(meta_ok.len(), 1);
+    assert!(meta_ok[0].has_covmap_section);
+
+    let report_ok = "Filename Regions\nprimary_c.c 10 0 100.00%\nextra_cpp.cpp 5 0 100.00%\nTOTAL 15 0 100.00%\n";
+    let expected_ok = inspect_c_cpp_instrumentation_multi(
+        &[&primary_bytes, &secondary_with_covmap],
+        Some(report_ok),
+        "external",
+    );
+    let actual_ok = inspect_c_cpp_instrumentation_with_object_metadata(
+        &primary_bytes,
+        &meta_ok,
+        Some(report_ok),
+        "external",
+    );
+    assert_eq!(actual_ok, expected_ok);
+}
+
+#[test]
+fn empty_formats_fast_path_skips_object_reads_and_validated_helpers_do_not_reread_objects() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_no_reread_regression").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
+
+    let write_script = |name: &str, body: &str| -> PathBuf {
+        let p = tmp.join(name);
+        fs::write(&p, body).unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
+        p
+    };
+
+    let mock_profdata = write_script(
+        "llvm-profdata",
+        r#"#!/bin/sh
+set -eu
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+printf 'MOCK_PROFDATA' > "$out"
+"#,
+    );
+    let mock_cov = write_script(
+        "llvm-cov",
+        r#"#!/bin/sh
+set -eu
+subcmd="$1"
+shift
+case "$subcmd" in
+  report)
+    printf 'Filename Regions Missed Cover Functions Missed Executed Lines Missed Cover Branches Missed Cover MC/DC Missed Cover\n'
+    printf 'TOTAL 4 0 100.00%% 1 0 100.00%% 4 0 100.00%% 2 0 100.00%% 2 0 100.00%%\n'
+    ;;
+  export)
+    printf 'SF:src/lib.rs\nDA:1,1\nend_of_record\n'
+    ;;
+  *)
+    echo "unexpected subcmd: $subcmd" >&2
+    exit 1
+    ;;
+esac
+"#,
+    );
+
+    let tc = ToolchainPaths {
+        rustc: PathBuf::from("rustc"),
+        llvm_profdata: mock_profdata,
+        llvm_cov: mock_cov,
+        llvm_nm: PathBuf::from("llvm-nm"),
+        toolchain_dir: None,
+    };
+
+    let elf = tmp.join("primary.elf");
+    fs::write(&elf, b"\x7fELFmock").unwrap();
+    let profdata = tmp.join("coverage.profdata");
+    fs::write(&profdata, b"MOCK_PROFDATA").unwrap();
+    let out_dir = tmp.join("exports");
+
+    // 1. Empty formats fast path in generate_coverage_exports_with_objects must perform zero
+    //    object disk I/O (succeeds even when --object does not exist on disk).
+    let missing_obj = tmp.join("never_touched.elf");
+    let empty_artifacts = generate_coverage_exports_with_objects(
+        &elf,
+        std::slice::from_ref(&missing_obj),
+        &profdata,
+        &out_dir,
+        &[],
+        &[],
+        &tc,
+    )
+    .expect("empty formats should return immediately without reading --object files");
+    assert_eq!(empty_artifacts, GeneratedArtifacts::default());
+    assert!(!out_dir.exists());
+
+    // 2. Non-empty formats in public generate_coverage_exports_with_objects still validate objects.
+    let err = generate_coverage_exports_with_objects(
+        &elf,
+        std::slice::from_ref(&missing_obj),
+        &profdata,
+        &out_dir,
+        &[ReportFormat::Lcov],
+        &[],
+        &tc,
+    )
+    .unwrap_err();
+    assert!(err.contains("failed to read --object"), "err={err}");
+
+    // 3. Validate an object once, then corrupt it on disk; pre-validated pipeline and export
+    //    helpers must succeed without re-reading the object file.
+    let obj_path = tmp.join("core1.elf");
+    let valid_bytes = build_profile_test_elf32(rustauto_elf::EM_TRICORE, 0x7010_0000, &[], 0);
+    fs::write(&obj_path, &valid_bytes).unwrap();
+    validate_object_elf32_files_streaming(std::slice::from_ref(&obj_path), true).unwrap();
+
+    // Overwrite object with invalid bytes to catch any accidental re-read/re-validation.
+    fs::write(&obj_path, b"CORRUPTED_AFTER_VALIDATION").unwrap();
+
+    let profraw = tmp.join("run.profraw");
+    let mut profraw_bytes = vec![0u8; 192];
+    profraw_bytes[0..8].copy_from_slice(&PROF_RAW_MAGIC_32.to_le_bytes());
+    profraw_bytes[8..16].copy_from_slice(&PROF_RAW_VERSION.to_le_bytes());
+    profraw_bytes[24..32].copy_from_slice(&1u64.to_le_bytes());
+    profraw_bytes[40..48].copy_from_slice(&4u64.to_le_bytes());
+    profraw_bytes[56..64].copy_from_slice(&2u64.to_le_bytes());
+    profraw_bytes[72..80].copy_from_slice(&16u64.to_le_bytes());
+    fs::write(&profraw, &profraw_bytes).unwrap();
+
+    let (summary, _report) = run_llvm_coverage_pipeline_multi_with_validated_objects(
+        &elf,
+        std::slice::from_ref(&obj_path),
+        &[profraw],
+        &profdata,
+        &[],
+        &tc,
+    )
+    .expect("pre-validated pipeline helper must not re-read --object files");
+    assert_eq!(summary.mcdc_pct, Some(100.0));
+
+    let artifacts = generate_coverage_exports_with_validated_objects(
+        &elf,
+        std::slice::from_ref(&obj_path),
+        &profdata,
+        &out_dir,
+        &[ReportFormat::Lcov],
+        &[],
+        &tc,
+    )
+    .expect("pre-validated export helper must not re-read --object files");
+    assert_eq!(artifacts.lcov, Some(out_dir.join("coverage.info")));
+}
