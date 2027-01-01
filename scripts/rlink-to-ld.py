@@ -1918,6 +1918,7 @@ def _emit_ram_role_section(
     fsym_starts: list[str] | None = None,
     fsym_ends: list[str] | None = None,
     lma_expr: str | None = None,
+    reset_lma_region: bool = False,
 ) -> list[str]:
     starts = fsym_starts or []
     ends = fsym_ends or []
@@ -1927,6 +1928,7 @@ def _emit_ram_role_section(
         else (f" {vma_addr}" if isinstance(vma_addr, str) else "")
     )
     at_clause = f" AT({lma_expr})" if lma_expr is not None else ""
+    noload_tail = f"> {region_name} AT > {region_name}" if reset_lma_region else f"> {region_name}"
     if role == "tdata":
         return [
             f"  .tdata{addr_expr} (NOLOAD) : ALIGN({align})",
@@ -1937,7 +1939,7 @@ def _emit_ram_role_section(
             "    . = ALIGN(4);",
             "    __TDATA_END = .;",
             *ends,
-            f"  }} > {region_name}",
+            f"  }} {noload_tail}",
             "",
         ]
     if role == "data":
@@ -1968,7 +1970,7 @@ def _emit_ram_role_section(
             "    . = ALIGN(4);",
             "    __BSS_END = .;",
             *ends,
-            f"  }} > {region_name}",
+            f"  }} {noload_tail}",
             "",
         ]
     if role == "stack":
@@ -1983,7 +1985,7 @@ def _emit_ram_role_section(
             "    __STACK_BEGIN = .;",
             "    PROVIDE(___STACK_BEGIN = .);",
             *ends,
-            f"  }} > {region_name}",
+            f"  }} {noload_tail}",
             "",
         ]
     if role == "shared_data":
@@ -2011,7 +2013,7 @@ def _emit_ram_role_section(
             "    . = ALIGN(4);",
             "    __SHARED_BSS_END = .;",
             *ends,
-            f"  }} > {region_name}",
+            f"  }} {noload_tail}",
             "",
         ]
     if role == "heap":
@@ -2026,7 +2028,7 @@ def _emit_ram_role_section(
             "    __HEAP_END = .;",
             "    PROVIDE(___HEAP_END = .);",
             *ends,
-            f"  }} > {region_name}",
+            f"  }} {noload_tail}",
             "",
         ]
     raise ValueError(f"unknown RAM role: {role!r}")
@@ -2049,6 +2051,7 @@ def _emit_custom_section(
     pad_fill_lines: list[str] | None = None,
     pad_align_lines: list[str] | None = None,
     lma_expr: str | None = None,
+    reset_lma_region: bool = False,
 ) -> list[str]:
     sec_key = pl.section.lower()
     out_name = _custom_output_section_name(pl.section)
@@ -2096,6 +2099,7 @@ def _emit_custom_section(
             "",
         ]
     if region is not None:
+        plain_tail = f"> {region.name} AT > {region.name}" if reset_lma_region else f"> {region.name}"
         return [
             f"  {out_name}{addr_expr} : ALIGN({align})",
             "  {",
@@ -2104,7 +2108,7 @@ def _emit_custom_section(
             *keep_lines,
             *align_lines,
             *end_syms,
-            f"  }} > {region.name}",
+            f"  }} {plain_tail}",
             "",
         ]
     return [
@@ -2298,12 +2302,14 @@ def _emit_rom_role_section(
     pad_fill_lines: list[str],
     pad_align_lines: list[str],
     region_name: str = "CFLASH",
+    reset_lma_region: bool = False,
 ) -> list[str]:
     addr_expr = (
         f" 0x{vma_addr:08X}"
         if isinstance(vma_addr, int)
         else (f" {vma_addr}" if isinstance(vma_addr, str) else "")
     )
+    region_tail = f"> {region_name} AT > {region_name}" if reset_lma_region else f"> {region_name}"
     if role == "vectortable":
         vt_extra: list[str] = []
         if model.vect_addr is not None:
@@ -2318,7 +2324,7 @@ def _emit_rom_role_section(
             *vt_extra,
             *pad_align_lines,
             *fsym_ends,
-            f"  }} > {region_name}",
+            f"  }} {region_tail}",
             "",
         ]
     if role == "eiint_table":
@@ -2336,7 +2342,7 @@ def _emit_rom_role_section(
             *vectn_lines,
             *pad_align_lines,
             *fsym_ends,
-            f"  }} > {region_name}",
+            f"  }} {region_tail}",
             "",
         ]
     if role == "text":
@@ -2349,7 +2355,7 @@ def _emit_rom_role_section(
             "    *(.text .text.* .textf .textf.*)",
             *pad_align_lines,
             *fsym_ends,
-            f"  }} > {region_name}",
+            f"  }} {region_tail}",
             "",
         ]
     if role == "rodata":
@@ -2361,7 +2367,7 @@ def _emit_rom_role_section(
             "    *(.rodata .rodata.* .const .const.* .constf .constf.*)",
             *pad_align_lines,
             *fsym_ends,
-            f"  }} > {region_name}",
+            f"  }} {region_tail}",
             "",
         ]
     raise ValueError(f"unknown ROM role: {role!r}")
@@ -2776,7 +2782,12 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
     cflash_groups = rom_groups_by_region.get("CFLASH", [])
     emitted_rom_roles: set[str] = set()
 
-    def _emit_rom_role(role: str, vma: int | str | None, region_name: str = "CFLASH") -> None:
+    def _emit_rom_role(
+        role: str,
+        vma: int | str | None,
+        region_name: str = "CFLASH",
+        reset_lma_region: bool = False,
+    ) -> None:
         align = _align_val(role, rom_role_default_align[role])
         lines.extend(
             _emit_rom_role_section(
@@ -2789,12 +2800,17 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                 _pad_fill_lines(),
                 _pad_align_lines(align),
                 region_name=region_name,
+                reset_lma_region=reset_lma_region,
             )
         )
         emitted_rom_roles.add(role)
 
-    def _emit_cpp_runtime_tables(first_vma: str | None = None) -> list[str]:
+    def _emit_cpp_runtime_tables(
+        first_vma: str | None = None,
+        reset_lma_region: bool = False,
+    ) -> list[str]:
         init_addr = f" {first_vma}" if first_vma is not None else ""
+        init_tail = "> CFLASH AT > CFLASH" if reset_lma_region else "> CFLASH"
         return [
             f"  .init_array{init_addr} : ALIGN(4)",
             "  {",
@@ -2804,7 +2820,7 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
             "    KEEP(*(.init_array .ctors))",
             "    PROVIDE_HIDDEN(__init_array_end = .);",
             "    PROVIDE_HIDDEN(___init_array_end = .);",
-            "  } > CFLASH",
+            f"  }} {init_tail}",
             "",
             "  .fini_array : ALIGN(4)",
             "  {",
@@ -3215,6 +3231,9 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
         ".eh_frame" if (last_cflash_rom_follower is not None and cpp_tables_emitted) else None
     )
 
+    # Track whether an explicit AT(expr) section left ld.lld's sticky LMA cursor pointed at
+    # another region so the next NOLOAD / non-AT(expr) section resets it via AT > <region>.
+    lma_offset_dirty = False
     emitted_cluster_header = False
     for uid in ordered_uids:
         _, _, reg, _, entries, _, _ = ram_units[uid]
@@ -3246,6 +3265,7 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                 ):
                     eff_lma = f"ALIGN(LOADADDR({cflash_lma_tail}) + SIZEOF({cflash_lma_tail}), {align})"
                     cflash_lma_tail = out_sec_name
+                is_loaded_role = role_name in {"data", "shared_data"}
                 lines.extend(
                     _emit_ram_role_section(
                         role_name,
@@ -3255,8 +3275,10 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                         _fsym_starts(role_name),
                         _fsym_ends(role_name),
                         eff_lma,
+                        reset_lma_region=(not is_loaded_role and lma_offset_dirty),
                     )
                 )
+                lma_offset_dirty = (eff_lma is not None) if is_loaded_role else False
                 if out_sec_name == last_cflash_rom_follower and not cpp_tables_emitted:
                     cflash_lma_tail = last_cflash_rom_follower
             elif kind == "custom":
@@ -3264,10 +3286,11 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                 align = pl.align if pl.align is not None else 4
                 out_sec_name = _custom_output_section_name(pl.section)
                 eff_lma = lma_expr
+                is_rom_mapped_custom = pl.section.lower() in rom_ram_targets
                 if (
                     last_cflash_rom_follower is not None
                     and eff_lma is None
-                    and pl.section.lower() in rom_ram_targets
+                    and is_rom_mapped_custom
                     and cflash_lma_tail is not None
                 ):
                     eff_lma = f"ALIGN(LOADADDR({cflash_lma_tail}) + SIZEOF({cflash_lma_tail}), {align})"
@@ -3283,8 +3306,10 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                         _pad_fill_lines(),
                         _pad_align_lines(align),
                         eff_lma,
+                        reset_lma_region=(not is_rom_mapped_custom and lma_offset_dirty),
                     )
                 )
+                lma_offset_dirty = (eff_lma is not None) if is_rom_mapped_custom else False
                 if out_sec_name == last_cflash_rom_follower and not cpp_tables_emitted:
                     cflash_lma_tail = last_cflash_rom_follower
             else:
@@ -3304,7 +3329,8 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                 if tail_anchor is not None
                 else None
             )
-            _emit_rom_role(role, vma_expr)
+            _emit_rom_role(role, vma_expr, reset_lma_region=lma_offset_dirty)
+            lma_offset_dirty = False
             tail_anchor = None
         if not cpp_tables_emitted:
             first_vma = (
@@ -3312,7 +3338,8 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                 if tail_anchor is not None
                 else None
             )
-            lines.extend(_emit_cpp_runtime_tables(first_vma))
+            lines.extend(_emit_cpp_runtime_tables(first_vma, reset_lma_region=lma_offset_dirty))
+            lma_offset_dirty = False
             cpp_tables_emitted = True
 
     unmatched_anchor = (
@@ -3329,6 +3356,8 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
             else ""
         )
         unmatched_anchor = None
+        cflash_tail = "> CFLASH AT > CFLASH" if lma_offset_dirty else "> CFLASH"
+        lma_offset_dirty = False
         lines.extend(
             [
                 f"  {out_name}{addr_clause} : ALIGN(4)",
@@ -3338,7 +3367,7 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                 f"    KEEP(*({sec_name}))",
                 *_pad_align_lines(4),
                 f"    PROVIDE(__e.{stem} = .);",
-                "  } > CFLASH",
+                f"  }} {cflash_tail}",
                 "",
             ]
         )
