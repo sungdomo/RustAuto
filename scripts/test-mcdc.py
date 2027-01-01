@@ -658,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
     ])
     rh_rt = ROOT / "build" / "toolchain" / "lib" / "clang-runtimes" / "rh850" / "g4mh" / "lib"
     run([
-        str(LLD), "-flavor", "gnu", "-T", str(ROOT / "runtime" / "c" / "ld" / "rh850_default.ld"),
+        str(LLD), "-flavor", "gnu", "-T", str(ROOT / "bsp" / "rh850-u2x" / "memory.x"),
         str(rh_start_o), str(rh_drv_o), str(rh_safety_o),
         str(rh_rt / "libclang_rt.profile.a"),
         str(rh_rt / "libc.a"),
