@@ -46,6 +46,7 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -1912,7 +1913,7 @@ def _validate_rom_source_region(
 def _emit_ram_role_section(
     role: str,
     region_name: str,
-    vma_addr: int | None,
+    vma_addr: int | str | None,
     align: int,
     fsym_starts: list[str] | None = None,
     fsym_ends: list[str] | None = None,
@@ -1920,7 +1921,11 @@ def _emit_ram_role_section(
 ) -> list[str]:
     starts = fsym_starts or []
     ends = fsym_ends or []
-    addr_expr = f" 0x{vma_addr:08X}" if vma_addr is not None else ""
+    addr_expr = (
+        f" 0x{vma_addr:08X}"
+        if isinstance(vma_addr, int)
+        else (f" {vma_addr}" if isinstance(vma_addr, str) else "")
+    )
     at_clause = f" AT({lma_expr})" if lma_expr is not None else ""
     if role == "tdata":
         return [
@@ -2285,7 +2290,7 @@ def _select_ram_floating_slot(
 
 def _emit_rom_role_section(
     role: str,
-    vma_addr: int | None,
+    vma_addr: int | str | None,
     align: int,
     model: RlinkModel,
     fsym_starts: list[str],
@@ -2294,7 +2299,11 @@ def _emit_rom_role_section(
     pad_align_lines: list[str],
     region_name: str = "CFLASH",
 ) -> list[str]:
-    addr_expr = f" 0x{vma_addr:08X}" if vma_addr is not None else ""
+    addr_expr = (
+        f" 0x{vma_addr:08X}"
+        if isinstance(vma_addr, int)
+        else (f" {vma_addr}" if isinstance(vma_addr, str) else "")
+    )
     if role == "vectortable":
         vt_extra: list[str] = []
         if model.vect_addr is not None:
@@ -2360,8 +2369,7 @@ def _emit_rom_role_section(
 
 def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
     """Emit an LLD-compatible GNU linker script (.ld) from an RlinkModel."""
-    # Determine explicit start addresses by canonical role and plan ROM/RAM placements
-    role_addr: dict[str, int] = {}
+    # Determine explicit alignments by canonical role and plan ROM/RAM placements
     role_align: dict[str, int] = {}
 
     rom_ram_targets: dict[str, str] = {}
@@ -2392,8 +2400,6 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
         role = _role_for_section(pl.section)
         sec_key = pl.section.lower()
         if role is not None:
-            if role not in role_addr:
-                role_addr[role] = pl.address
             if pl.align is not None and role not in role_align:
                 role_align[role] = pl.align
             if role in RAM_ROLE_DEFAULT_REGION:
@@ -2535,7 +2541,7 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
     rom_role_lma: dict[str, str] = {}
     custom_ram_lma: dict[str, str] = {}
     ram_lma_deps: dict[str, tuple[str, StartPlacement]] = {}
-    rom_groups_with_rom_followers: set[int] = set()
+    rom_group_last_follower: dict[int, str] = {}
     for grp_pls in placements_by_group.values():
         grp_pls.sort(key=lambda p: p.group_index)
         if not grp_pls:
@@ -2568,8 +2574,10 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                     lma_expr = f"ALIGN(LOADADDR({prev_out_sec}) + SIZEOF({prev_out_sec}), {align})"
                     if prev_is_ram_section:
                         dep_ram_sec = prev_out_sec
+                        if pl.group_id in rom_group_last_follower:
+                            rom_group_last_follower[pl.group_id] = out_sec
                     else:
-                        rom_groups_with_rom_followers.add(pl.group_id)
+                        rom_group_last_follower[pl.group_id] = out_sec
                 else:
                     continue
                 if ram_role in RAM_ROLE_DEFAULT_REGION:
@@ -2588,10 +2596,12 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                     grp_reg = model.region_for_address(pl.address)
                     prev_is_standard_cflash_role = grp_reg is None or grp_reg.name == "CFLASH"
                     prev_is_ram_section = False
+                    rom_group_last_follower.pop(pl.group_id, None)
                 elif skey in placed_custom_rom:
                     prev_out_sec = _custom_output_section_name(placed_custom_rom[skey][1].section)
                     prev_is_standard_cflash_role = False
                     prev_is_ram_section = False
+                    rom_group_last_follower.pop(pl.group_id, None)
                 else:
                     prev_out_sec = None
                     prev_is_standard_cflash_role = False
@@ -2766,7 +2776,7 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
     cflash_groups = rom_groups_by_region.get("CFLASH", [])
     emitted_rom_roles: set[str] = set()
 
-    def _emit_rom_role(role: str, vma: int | None, region_name: str = "CFLASH") -> None:
+    def _emit_rom_role(role: str, vma: int | str | None, region_name: str = "CFLASH") -> None:
         align = _align_val(role, rom_role_default_align[role])
         lines.extend(
             _emit_rom_role_section(
@@ -2783,55 +2793,59 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
         )
         emitted_rom_roles.add(role)
 
-    cpp_runtime_tables = [
-        "  .init_array : ALIGN(4)",
-        "  {",
-        "    PROVIDE_HIDDEN(__init_array_start = .);",
-        "    PROVIDE_HIDDEN(___init_array_start = .);",
-        "    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))",
-        "    KEEP(*(.init_array .ctors))",
-        "    PROVIDE_HIDDEN(__init_array_end = .);",
-        "    PROVIDE_HIDDEN(___init_array_end = .);",
-        "  } > CFLASH",
-        "",
-        "  .fini_array : ALIGN(4)",
-        "  {",
-        "    PROVIDE_HIDDEN(__fini_array_start = .);",
-        "    PROVIDE_HIDDEN(___fini_array_start = .);",
-        "    KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))",
-        "    KEEP(*(.fini_array .dtors))",
-        "    PROVIDE_HIDDEN(__fini_array_end = .);",
-        "    PROVIDE_HIDDEN(___fini_array_end = .);",
-        "  } > CFLASH",
-        "",
-        "  .gcc_except_table : ALIGN(4)",
-        "  {",
-        "    KEEP(*(.gcc_except_table .gcc_except_table.*))",
-        "  } > CFLASH",
-        "",
-        "  .eh_frame_hdr : ALIGN(4)",
-        "  {",
-        "    PROVIDE_HIDDEN(__eh_frame_hdr_start = .);",
-        "    PROVIDE_HIDDEN(___eh_frame_hdr_start = .);",
-        "    KEEP(*(.eh_frame_hdr))",
-        "    PROVIDE_HIDDEN(__eh_frame_hdr_end = .);",
-        "    PROVIDE_HIDDEN(___eh_frame_hdr_end = .);",
-        "  } > CFLASH",
-        "",
-        "  .eh_frame : ALIGN(4)",
-        "  {",
-        "    PROVIDE_HIDDEN(__eh_frame_start = .);",
-        "    PROVIDE_HIDDEN(___eh_frame_start = .);",
-        "    KEEP(*(.eh_frame .eh_frame.*))",
-        "    LONG(0);",
-        "    PROVIDE_HIDDEN(__eh_frame_end = .);",
-        "    PROVIDE_HIDDEN(___eh_frame_end = .);",
-        "  } > CFLASH",
-        "",
-    ]
-    last_cflash_has_rom_follower = bool(
-        cflash_groups and cflash_groups[-1].group_id in rom_groups_with_rom_followers
+    def _emit_cpp_runtime_tables(first_vma: str | None = None) -> list[str]:
+        init_addr = f" {first_vma}" if first_vma is not None else ""
+        return [
+            f"  .init_array{init_addr} : ALIGN(4)",
+            "  {",
+            "    PROVIDE_HIDDEN(__init_array_start = .);",
+            "    PROVIDE_HIDDEN(___init_array_start = .);",
+            "    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))",
+            "    KEEP(*(.init_array .ctors))",
+            "    PROVIDE_HIDDEN(__init_array_end = .);",
+            "    PROVIDE_HIDDEN(___init_array_end = .);",
+            "  } > CFLASH",
+            "",
+            "  .fini_array : ALIGN(4)",
+            "  {",
+            "    PROVIDE_HIDDEN(__fini_array_start = .);",
+            "    PROVIDE_HIDDEN(___fini_array_start = .);",
+            "    KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))",
+            "    KEEP(*(.fini_array .dtors))",
+            "    PROVIDE_HIDDEN(__fini_array_end = .);",
+            "    PROVIDE_HIDDEN(___fini_array_end = .);",
+            "  } > CFLASH",
+            "",
+            "  .gcc_except_table : ALIGN(4)",
+            "  {",
+            "    KEEP(*(.gcc_except_table .gcc_except_table.*))",
+            "  } > CFLASH",
+            "",
+            "  .eh_frame_hdr : ALIGN(4)",
+            "  {",
+            "    PROVIDE_HIDDEN(__eh_frame_hdr_start = .);",
+            "    PROVIDE_HIDDEN(___eh_frame_hdr_start = .);",
+            "    KEEP(*(.eh_frame_hdr))",
+            "    PROVIDE_HIDDEN(__eh_frame_hdr_end = .);",
+            "    PROVIDE_HIDDEN(___eh_frame_hdr_end = .);",
+            "  } > CFLASH",
+            "",
+            "  .eh_frame : ALIGN(4)",
+            "  {",
+            "    PROVIDE_HIDDEN(__eh_frame_start = .);",
+            "    PROVIDE_HIDDEN(___eh_frame_start = .);",
+            "    KEEP(*(.eh_frame .eh_frame.*))",
+            "    LONG(0);",
+            "    PROVIDE_HIDDEN(__eh_frame_end = .);",
+            "    PROVIDE_HIDDEN(___eh_frame_end = .);",
+            "  } > CFLASH",
+            "",
+        ]
+
+    last_cflash_rom_follower: str | None = (
+        rom_group_last_follower.get(cflash_groups[-1].group_id) if cflash_groups else None
     )
+    last_cflash_has_rom_follower = last_cflash_rom_follower is not None
     cpp_tables_emitted = False
 
     # Emit default .vectortable (and floating .eiint_table if space permits) before higher CFLASH groups
@@ -2904,17 +2918,28 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
         ):
             if "rodata" not in placed_rom_roles and "rodata" not in emitted_rom_roles:
                 _emit_rom_role("rodata", None)
-            lines.extend(cpp_runtime_tables)
+            lines.extend(_emit_cpp_runtime_tables())
             cpp_tables_emitted = True
 
-    # Emit any remaining floating standard CFLASH roles (excluding roles placed in other ROM regions)
-    for role in ROM_CFLASH_ROLES:
-        if role not in placed_rom_roles and role not in emitted_rom_roles:
+    remaining_cflash_roles = [
+        role for role in ROM_CFLASH_ROLES if role not in placed_rom_roles and role not in emitted_rom_roles
+    ]
+    # When the final CFLASH group ends with a -rom follower (whose explicit AT(...) does not
+    # advance CFLASH's LMA cursor), defer remaining floating CFLASH roles and C++ runtime tables
+    # until after RAM sections so we can anchor them past the trailing follower / chained LMAs.
+    defer_cflash_tail = last_cflash_rom_follower is not None and (
+        not cpp_tables_emitted or bool(remaining_cflash_roles)
+    )
+    if not defer_cflash_tail:
+        # Emit any remaining floating standard CFLASH roles (excluding roles placed in other ROM regions)
+        for role in remaining_cflash_roles:
             _emit_rom_role(role, None)
+        remaining_cflash_roles = []
 
-    # C++/runtime unwind & constructor tables (matching bsp/rh850-u2x/memory.x)
-    if not cpp_tables_emitted:
-        lines.extend(cpp_runtime_tables)
+        # C++/runtime unwind & constructor tables (matching bsp/rh850-u2x/memory.x)
+        if not cpp_tables_emitted:
+            lines.extend(_emit_cpp_runtime_tables())
+            cpp_tables_emitted = True
 
     # Non-CFLASH read-only sections (e.g. OPBT_AREA or custom -cpu ROM regions), emitted before
     # RAM sections so any RAM section chaining LOADADDR() off a custom ROM predecessor is backward.
@@ -2962,49 +2987,49 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
 
     # Build RAM emission units across writable regions and topologically order them when
     # sequential -rom followers depend on another RAM section's LOADADDR()/SIZEOF().
-    # Each unit is (reg_idx, unit_seq, region, emitted_sec_names, rendered_lines).
-    ram_units: list[tuple[int, int, MemoryRegion, list[str], list[str]]] = []
+    # Each entry in a unit is:
+    #   ("role", role_name, vma_addr, lma_expr)
+    #   ("custom", placement, vma_addr, lma_expr)
+    #   ("assert", next_anchor, last_sec)
+    # Each unit is (reg_idx, unit_seq, reg, sec_names, entries, is_slot0, has_unplaced_cflash_lma).
+    ram_units: list[tuple[int, int, MemoryRegion, list[str], list[tuple[Any, ...]], bool, bool]] = []
     unit_deps: dict[int, set[int]] = {}
     unit_of_sec: dict[str, tuple[int, int]] = {}
 
-    def _render_floating_roles(
-        reg: MemoryRegion,
+    def _build_floating_entries(
         reg_floating: list[str],
         next_anchor: int | None,
-    ) -> tuple[list[str], list[str]]:
+    ) -> tuple[list[str], list[tuple[Any, ...]]]:
         sec_names: list[str] = []
-        rendered: list[str] = []
+        entries: list[tuple[Any, ...]] = []
         for role in reg_floating:
             sec_names.append(f".{role}")
-            rendered.extend(
-                _emit_ram_role_section(
-                    role,
-                    reg.name,
-                    None,
-                    _align_val(role, ram_role_default_align[role]),
-                    _fsym_starts(role),
-                    _fsym_ends(role),
-                    rom_role_lma.get(role),
-                )
-            )
+            entries.append(("role", role, None, rom_role_lma.get(role)))
         if next_anchor is not None and reg_floating:
-            last_sec = f".{reg_floating[-1]}"
-            rendered.append(
-                f'  ASSERT(ADDR({last_sec}) + SIZEOF({last_sec}) <= 0x{next_anchor:08X}, '
-                f'"{reg.name} floating sections overflow into 0x{next_anchor:08X}")'
-            )
-            rendered.append("")
-        return sec_names, rendered
+            entries.append(("assert", next_anchor, f".{reg_floating[-1]}"))
+        return sec_names, entries
+
+    def _entry_uses_unplaced_cflash_lma(entry: tuple[Any, ...]) -> bool:
+        kind = entry[0]
+        if kind == "role":
+            _, role_name, _, lma_expr = entry
+            return role_name in {"data", "shared_data"} and lma_expr is None
+        if kind == "custom":
+            _, pl, _, lma_expr = entry
+            return pl.section.lower() in rom_ram_targets and lma_expr is None
+        return False
 
     def _register_ram_unit(
         reg_idx: int,
         unit_seq: int,
         reg: MemoryRegion,
         sec_names: list[str],
-        rendered: list[str],
+        entries: list[tuple[Any, ...]],
+        is_slot0: bool = False,
     ) -> int:
         uid = len(ram_units)
-        ram_units.append((reg_idx, unit_seq, reg, sec_names, rendered))
+        has_unplaced_cflash = any(_entry_uses_unplaced_cflash_lma(e) for e in entries)
+        ram_units.append((reg_idx, unit_seq, reg, sec_names, entries, is_slot0, has_unplaced_cflash))
         unit_deps[uid] = set()
         for pos, sname in enumerate(sec_names):
             unit_of_sec[sname] = (uid, pos)
@@ -3025,21 +3050,11 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                 or (role not in placed_ram_roles and RAM_ROLE_DEFAULT_REGION[role] == reg.name)
             ]
             sec_names: list[str] = []
-            rendered: list[str] = []
+            entries: list[tuple[Any, ...]] = []
             for role in reg_roles:
                 sec_names.append(f".{role}")
-                rendered.extend(
-                    _emit_ram_role_section(
-                        role,
-                        reg.name,
-                        None,
-                        _align_val(role, ram_role_default_align[role]),
-                        _fsym_starts(role),
-                        _fsym_ends(role),
-                        rom_role_lma.get(role),
-                    )
-                )
-            _register_ram_unit(reg_idx, 0, reg, sec_names, rendered)
+                entries.append(("role", role, None, rom_role_lma.get(role)))
+            _register_ram_unit(reg_idx, 0, reg, sec_names, entries)
         else:
             # _is_golden_default_ram_layout returns True whenever reg_groups is empty,
             # so reg_groups is guaranteed non-empty here.
@@ -3053,51 +3068,28 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
             unit_seq = 0
             slot0_uid: int | None = None
             if float_slot == 0:
-                f_secs, f_lines = _render_floating_roles(reg, reg_floating, reg_groups[0].address)
-                slot0_uid = _register_ram_unit(reg_idx, unit_seq, reg, f_secs, f_lines)
+                f_secs, f_entries = _build_floating_entries(reg_floating, reg_groups[0].address)
+                slot0_uid = _register_ram_unit(reg_idx, unit_seq, reg, f_secs, f_entries, is_slot0=True)
                 unit_seq += 1
 
             for grp_idx, grp in enumerate(reg_groups):
                 g_secs: list[str] = []
-                g_lines: list[str] = []
+                g_entries: list[tuple[Any, ...]] = []
                 for item_idx, item in enumerate(grp.items):
                     vma = grp.address if item_idx == 0 else None
                     if item.kind == "role":
                         g_secs.append(f".{item.name}")
-                        g_lines.extend(
-                            _emit_ram_role_section(
-                                item.name,
-                                reg.name,
-                                vma,
-                                _align_val(item.name, ram_role_default_align[item.name]),
-                                _fsym_starts(item.name),
-                                _fsym_ends(item.name),
-                                rom_role_lma.get(item.name),
-                            )
-                        )
+                        g_entries.append(("role", item.name, vma, rom_role_lma.get(item.name)))
                     else:
                         assert item.placement is not None
-                        align = item.placement.align if item.placement.align is not None else 4
                         g_secs.append(_custom_output_section_name(item.placement.section))
-                        g_lines.extend(
-                            _emit_custom_section(
-                                item.placement,
-                                reg,
-                                vma,
-                                rom_ram_targets,
-                                rom_sources,
-                                custom_fsymbols,
-                                _pad_fill_lines(),
-                                _pad_align_lines(align),
-                                custom_ram_lma.get(item.name),
-                            )
-                        )
+                        g_entries.append(("custom", item.placement, vma, custom_ram_lma.get(item.name)))
                 if float_slot == grp_idx + 1:
                     next_anchor = reg_groups[grp_idx + 1].address if (grp_idx + 1) < len(reg_groups) else None
-                    f_secs, f_lines = _render_floating_roles(reg, reg_floating, next_anchor)
+                    f_secs, f_entries = _build_floating_entries(reg_floating, next_anchor)
                     g_secs.extend(f_secs)
-                    g_lines.extend(f_lines)
-                gid = _register_ram_unit(reg_idx, unit_seq, reg, g_secs, g_lines)
+                    g_entries.extend(f_entries)
+                gid = _register_ram_unit(reg_idx, unit_seq, reg, g_secs, g_entries)
                 unit_seq += 1
                 if slot0_uid is not None:
                     # Slot-0 floating sections must be emitted before any anchored group in this region.
@@ -3136,6 +3128,41 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
     if lma_order_errors:
         raise RlinkParseError(lma_order_errors)
 
+    # When CFLASH tail is deferred (no early flush before the trailing -rom follower), ensure
+    # unplaced AT > CFLASH RAM units are emitted after last_cflash_rom_follower so their LMAs
+    # can chain cleanly off LOADADDR(last_cflash_rom_follower) without forward references.
+    explicit_slot0_uids: set[int] = set()
+    if defer_cflash_tail and not cpp_tables_emitted and last_cflash_rom_follower is not None:
+        follower_loc = unit_of_sec.get(last_cflash_rom_follower)
+        if follower_loc is not None:
+            follower_uid = follower_loc[0]
+
+            def _depends_on(src_uid: int, target_uid: int) -> bool:
+                seen: set[int] = set()
+                stack = list(unit_deps[src_uid])
+                while stack:
+                    cur = stack.pop()
+                    if cur == target_uid:
+                        return True
+                    if cur not in seen:
+                        seen.add(cur)
+                        stack.extend(unit_deps[cur])
+                return False
+
+            for uid, (_, _, reg, _, _, is_slot0, has_unplaced_cflash) in enumerate(ram_units):
+                if not has_unplaced_cflash or uid == follower_uid:
+                    continue
+                if is_slot0 and _depends_on(follower_uid, uid):
+                    # Slot-0 floating sections in this region can be emitted after follower_uid
+                    # by chaining explicit VMAs from reg.origin instead of relying on region cursor.
+                    for other_uid, (_, _, other_reg, _, _, _, _) in enumerate(ram_units):
+                        if other_reg.name == reg.name:
+                            unit_deps[other_uid].discard(uid)
+                    explicit_slot0_uids.add(uid)
+                    unit_deps[uid].add(follower_uid)
+                elif not _depends_on(follower_uid, uid):
+                    unit_deps[uid].add(follower_uid)
+
     # Kahn's topological sort with min-heap keyed by original (reg_idx, unit_seq)
     # so unconstrained layouts emit in exact legacy region/address order.
     dependents: dict[int, list[int]] = {uid: [] for uid in range(len(ram_units))}
@@ -3146,7 +3173,7 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
             dependents[dep].append(uid)
 
     ready: list[tuple[int, int, int]] = []
-    for uid, (reg_idx, unit_seq, _, _, _) in enumerate(ram_units):
+    for uid, (reg_idx, unit_seq, _, _, _, _, _) in enumerate(ram_units):
         if in_degree[uid] == 0:
             heapq.heappush(ready, (reg_idx, unit_seq, uid))
 
@@ -3157,7 +3184,7 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
         for nxt in dependents[uid]:
             in_degree[nxt] -= 1
             if in_degree[nxt] == 0:
-                nxt_reg_idx, nxt_seq, _, _, _ = ram_units[nxt]
+                nxt_reg_idx, nxt_seq, _, _, _, _, _ = ram_units[nxt]
                 heapq.heappush(ready, (nxt_reg_idx, nxt_seq, nxt))
 
     if len(ordered_uids) != len(ram_units):
@@ -3182,20 +3209,129 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                 break
         raise RlinkParseError(cycle_diag)
 
+    # Track the CFLASH LMA chain tail whenever the final CFLASH group has a trailing -rom
+    # follower (whose explicit AT(...) does not advance CFLASH's LMA cursor).
+    cflash_lma_tail: str | None = (
+        ".eh_frame" if (last_cflash_rom_follower is not None and cpp_tables_emitted) else None
+    )
+
     emitted_cluster_header = False
     for uid in ordered_uids:
-        _, _, reg, _, rendered = ram_units[uid]
+        _, _, reg, _, entries, _, _ = ram_units[uid]
         if reg.name == "CLUSTER_RAM" and not emitted_cluster_header:
             lines.append("  /* Shared multi-PE Cluster RAM sections */")
             emitted_cluster_header = True
-        lines.extend(rendered)
+        chain_vma = uid in explicit_slot0_uids
+        prev_vma_sec: str | None = None
+        for entry in entries:
+            kind = entry[0]
+            if kind == "role":
+                _, role_name, vma_addr, lma_expr = entry
+                align = _align_val(role_name, ram_role_default_align[role_name])
+                out_sec_name = f".{role_name}"
+                eff_vma: int | str | None = vma_addr
+                if chain_vma:
+                    eff_vma = (
+                        reg.origin
+                        if prev_vma_sec is None
+                        else f"ALIGN(ADDR({prev_vma_sec}) + SIZEOF({prev_vma_sec}), {align})"
+                    )
+                    prev_vma_sec = out_sec_name
+                eff_lma = lma_expr
+                if (
+                    last_cflash_rom_follower is not None
+                    and eff_lma is None
+                    and role_name in {"data", "shared_data"}
+                    and cflash_lma_tail is not None
+                ):
+                    eff_lma = f"ALIGN(LOADADDR({cflash_lma_tail}) + SIZEOF({cflash_lma_tail}), {align})"
+                    cflash_lma_tail = out_sec_name
+                lines.extend(
+                    _emit_ram_role_section(
+                        role_name,
+                        reg.name,
+                        eff_vma,
+                        align,
+                        _fsym_starts(role_name),
+                        _fsym_ends(role_name),
+                        eff_lma,
+                    )
+                )
+                if out_sec_name == last_cflash_rom_follower and not cpp_tables_emitted:
+                    cflash_lma_tail = last_cflash_rom_follower
+            elif kind == "custom":
+                _, pl, vma_addr, lma_expr = entry
+                align = pl.align if pl.align is not None else 4
+                out_sec_name = _custom_output_section_name(pl.section)
+                eff_lma = lma_expr
+                if (
+                    last_cflash_rom_follower is not None
+                    and eff_lma is None
+                    and pl.section.lower() in rom_ram_targets
+                    and cflash_lma_tail is not None
+                ):
+                    eff_lma = f"ALIGN(LOADADDR({cflash_lma_tail}) + SIZEOF({cflash_lma_tail}), {align})"
+                    cflash_lma_tail = out_sec_name
+                lines.extend(
+                    _emit_custom_section(
+                        pl,
+                        reg,
+                        vma_addr,
+                        rom_ram_targets,
+                        rom_sources,
+                        custom_fsymbols,
+                        _pad_fill_lines(),
+                        _pad_align_lines(align),
+                        eff_lma,
+                    )
+                )
+                if out_sec_name == last_cflash_rom_follower and not cpp_tables_emitted:
+                    cflash_lma_tail = last_cflash_rom_follower
+            else:
+                _, next_anchor, last_sec = entry
+                lines.append(
+                    f'  ASSERT(ADDR({last_sec}) + SIZEOF({last_sec}) <= 0x{next_anchor:08X}, '
+                    f'"{reg.name} floating sections overflow into 0x{next_anchor:08X}")'
+                )
+                lines.append("")
 
+    if defer_cflash_tail:
+        tail_anchor = cflash_lma_tail or last_cflash_rom_follower
+        for role in remaining_cflash_roles:
+            role_align_val = _align_val(role, rom_role_default_align[role])
+            vma_expr = (
+                f"ALIGN(LOADADDR({tail_anchor}) + SIZEOF({tail_anchor}), {role_align_val})"
+                if tail_anchor is not None
+                else None
+            )
+            _emit_rom_role(role, vma_expr)
+            tail_anchor = None
+        if not cpp_tables_emitted:
+            first_vma = (
+                f"ALIGN(LOADADDR({tail_anchor}) + SIZEOF({tail_anchor}), 4)"
+                if tail_anchor is not None
+                else None
+            )
+            lines.extend(_emit_cpp_runtime_tables(first_vma))
+            cpp_tables_emitted = True
+
+    unmatched_anchor = (
+        cflash_lma_tail
+        if (last_cflash_rom_follower is not None and not defer_cflash_tail and cflash_lma_tail is not None)
+        else None
+    )
     for sec_name in unmatched_fsymbols:
         stem = _fsymbol_stem(sec_name)
         out_name = sec_name if sec_name.startswith(".") else f".{sec_name}"
+        addr_clause = (
+            f" ALIGN(LOADADDR({unmatched_anchor}) + SIZEOF({unmatched_anchor}), 4)"
+            if unmatched_anchor is not None
+            else ""
+        )
+        unmatched_anchor = None
         lines.extend(
             [
-                f"  {out_name} : ALIGN(4)",
+                f"  {out_name}{addr_clause} : ALIGN(4)",
                 "  {",
                 *_pad_fill_lines(),
                 f"    PROVIDE(__s.{stem} = .);",
