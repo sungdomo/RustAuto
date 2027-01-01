@@ -233,10 +233,13 @@ pub fn parse_csplus_project(
         source_files: source_files.into_iter().collect(),
         excluded_patterns: excluded_patterns.into_iter().collect(),
         include_paths: include_paths.into_iter().collect(),
+        external_includes: Vec::new(),
+        approved_external_roots: Vec::new(),
         macros: macros.into_iter().collect(),
         raw_flags,
         linker_script,
         linked_resources: Vec::new(),
+        linked_files_to_copy: Vec::new(),
         warnings,
     })
 }

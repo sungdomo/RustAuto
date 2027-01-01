@@ -307,6 +307,7 @@ cargo rustauto-new migrated-e2 --from-ide /path/to/e2studio-project --ide e2stud
 | `--from-ide <PATH>` | Source vendor IDE project directory (`.project`/`.cproject`) or CS+ `.mtpj` file (read-only; never modified) |
 | `--ide <KIND>` | Override IDE auto-detection: `auto` (default), `ads`, `hightec`, `e2studio`, or `csplus` |
 | `--config <NAME>` | Build configuration / build mode to extract from multi-configuration projects |
+| `--allow-external-root <DIR>` | Approve an external host directory outside the source project root for sibling SDK includes, external linker scripts, and Eclipse linked resources (repeatable) |
 | `--dry-run` | Preview detected target, CPU, and migration warnings without writing files to `<DEST>` |
 | `-t, --target` / `--cpu` | Override detected MCU-to-target mapping when a derivative string is ambiguous or custom |
 

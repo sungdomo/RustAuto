@@ -247,3 +247,120 @@ fn cli_imports_vendor_ide_projects_and_emits_warnings_and_report() {
     assert!(dest.join("debug_csplus.mtpj").is_file());
     assert!(dest.join("IMPORT_REPORT.md").is_file());
 }
+
+#[test]
+fn cli_rejects_incompatible_flags_with_from_ide_and_supports_allow_external_root() {
+    let base_guard =
+        PrivateTempDir::new_with_suffix("cargo_rustauto_new_cli_test", "ide_ext_cli").unwrap();
+    let base = base_guard.path();
+
+    let ws = base.join("ws");
+    let src = ws.join("ads_app");
+    let shared_inc = ws.join("shared/inc");
+    let hal = ws.join("hal");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(&shared_inc).unwrap();
+    fs::create_dir_all(&hal).unwrap();
+    fs::write(shared_inc.join("sdk.h"), "#define SDK_VAL 7\n").unwrap();
+    fs::write(hal.join("hal.c"), "int hal_fn(void) { return 3; }\n").unwrap();
+    fs::write(
+        src.join("src/main.c"),
+        "#include \"sdk.h\"\nint main(void) { return SDK_VAL; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>CliExtAds</name>
+  <natures><nature>com.infineon.aurix.buildsystem.aurixnature</nature></natures>
+  <linkedResources>
+    <link><name>hal</name><type>2</type><locationURI>PARENT-1-PROJECT_LOC/hal</locationURI></link>
+  </linkedResources>
+</projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+    <toolChain><option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+      <tool id="cc"><option id="inc" valueType="includePath"><listOptionValue value="../shared/inc"/></option></tool>
+    </toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+
+    // 1. --from-ide + --template nostd exits non-zero before writing files
+    let bad_tpl_dest = base.join("bad-tpl");
+    let bad_tpl_out = Command::new(new_bin())
+        .args([
+            bad_tpl_dest.to_str().unwrap(),
+            "--from-ide",
+            src.to_str().unwrap(),
+            "--template",
+            "nostd",
+            "--allow-missing-prefix",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_tpl_out.status.success());
+    assert!(!bad_tpl_dest.exists());
+    let bad_tpl_err = String::from_utf8_lossy(&bad_tpl_out.stderr);
+    assert!(bad_tpl_err.contains("--template"), "stderr={bad_tpl_err}");
+
+    // 2. --from-ide + --vendor-crates exits non-zero before writing files
+    let bad_vc_dest = base.join("bad-vc");
+    let bad_vc_out = Command::new(new_bin())
+        .args([
+            bad_vc_dest.to_str().unwrap(),
+            "--from-ide",
+            src.to_str().unwrap(),
+            "--vendor-crates",
+            "--allow-missing-prefix",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_vc_out.status.success());
+    assert!(!bad_vc_dest.exists());
+    let bad_vc_err = String::from_utf8_lossy(&bad_vc_out.stderr);
+    assert!(
+        bad_vc_err.contains("--vendor-crates"),
+        "stderr={bad_vc_err}"
+    );
+
+    // 3. --from-ide with --allow-external-root succeeds and vendors external + linked files
+    let ok_dest = base.join("ok-ext");
+    let ok_out = Command::new(new_bin())
+        .args([
+            ok_dest.to_str().unwrap(),
+            "--from-ide",
+            src.to_str().unwrap(),
+            "--allow-external-root",
+            ws.to_str().unwrap(),
+            "--allow-missing-prefix",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(
+        ok_dest
+            .join("imported/external/ws/shared/inc/sdk.h")
+            .is_file()
+    );
+    assert!(ok_dest.join("imported/linked/hal/hal.c").is_file());
+    let report = fs::read_to_string(ok_dest.join("IMPORT_REPORT.md")).unwrap();
+    assert!(
+        report.contains("Copied (`imported/linked/hal`)"),
+        "{report}"
+    );
+}

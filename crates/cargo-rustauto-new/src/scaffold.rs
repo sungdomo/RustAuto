@@ -1134,12 +1134,20 @@ fn scaffold_imported_project_with_context<F>(
 where
     F: Fn(&str) -> Option<OsString>,
 {
-    let mut prepared = ide_import::prepare_import(
+    if cfg.vendor_crates {
+        return Err(
+            "--vendor-crates is not supported with --from-ide (IDE imports generate a standalone CMake + Cargo workspace; omit --vendor-crates)"
+                .to_string(),
+        );
+    }
+
+    let mut prepared = ide_import::prepare_import_with_roots(
         from_ide,
         cfg.ide,
         cfg.config.as_deref(),
         cfg.target.as_deref(),
         cfg.cpu.as_deref(),
+        &cfg.allow_external_roots,
     )?;
     let target = prepared.target;
     let cpu = prepared.cpu;
