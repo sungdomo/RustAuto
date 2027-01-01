@@ -7,7 +7,7 @@ use rustauto_size::{
     evaluate_diff_budgets, load_profile_regions, merge_region_budget, parse_budget_json,
     parse_max_delta_spec, parse_max_usage_spec, parse_size_report_json, render_csv_with_options,
     render_diff_csv, render_diff_json, render_diff_table, render_json_with_options,
-    render_table_with_options,
+    render_table_with_options, validate_region_filters,
 };
 use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, discover_repo_root, print_arg_error,
@@ -66,7 +66,8 @@ tool, and CI budget gate for TriCore (EM_TRICORE) and RH850 (EM_V800) binaries.
 
 Arguments:
   <elf32>                       Path to ELF32 executable or object (use '--' before paths starting with '-')
-  diff <old> <new>              Compare baseline <old> (ELF32 or prior JSON report) against <new> ELF32
+  diff <old> <new>              Compare baseline <old> (ELF32 or unfiltered JSON snapshot) against <new> ELF32;
+                                diff tables show both Cap % (capacity change) and Growth % (relative growth)
 
 Options:
   --script <path>               GNU linker script (.x / .ld) defining MEMORY regions
@@ -75,16 +76,21 @@ Options:
                                  tricore-tc4xx-illd, tricore-tc4xx-ram-hil,
                                  tricore-tc4xx-ram-hil-std, rh850-u2x)
   --targets-json <path>         Override path to bsp/common/ld/targets.json for profile fallback
-  --baseline <path>             Compare against baseline ELF32 binary or prior rustauto-size JSON report
+  --baseline <path>             Compare against baseline ELF32 binary or unfiltered JSON snapshot
+                                (partial JSON snapshots with snapshot_filters.is_partial=true are rejected)
   --sections                    Include per-section VMA and LMA breakdown under each region
   --symbols                     Include per-symbol (.symtab) attribution or symbol deltas
-  --top <N>                     Limit displayed symbols to the top <N> entries
-  --region <NAME>               Filter output to a specific memory region (repeatable)
+  --top <N>                     Limit displayed symbols to the top <N> entries (1..=i64::MAX)
+  --region <NAME>               Filter output to a specific memory region (repeatable; exits 1 on
+                                unknown region and prints both filtered and overall totals in tables)
   --max-usage <REGION>:<LIMIT>  Fail if region exceeds <BYTES> (e.g. 64K, 2M) or <PCT>% (repeatable)
-  --max-delta <REGION>:<LIMIT>  Fail if region grows more than <BYTES> or <PCT>% vs baseline (repeatable)
-  --budget <file.json>          Load JSON region budget manifest
-  --json                        Emit deterministic JSON report to stdout
-  --csv                         Emit deterministic CSV report to stdout
+  --max-delta <REGION>:<LIMIT>  Fail if region grows more than <BYTES> or <PCT>% relative growth vs baseline (repeatable)
+  --budget <file.json>          Load JSON region budget manifest (fails closed with exit 1 if
+                                max_delta_bytes or max_delta_percent is set without --baseline or diff)
+  --json                        Emit deterministic JSON report to stdout (single-ELF JSON includes
+                                snapshot_filters; partial snapshots with is_partial=true are rejected as baselines)
+  --csv                         Emit deterministic CSV report to stdout (region diff CSV includes
+                                both delta_percent capacity change and growth_percent relative growth)
   --json-out <path>             Write deterministic JSON report to <path>
   --csv-out <path>              Write deterministic CSV report to <path>
   -h, --help                    Print this help message and exit 0
@@ -92,12 +98,15 @@ Options:
 
 Exit codes:
   0  Report succeeded and all configured region budgets passed (or --help / --version)
-  1  Budget breach, I/O error, ELF validation error, linker-script or JSON parse error
+  1  Budget/delta breach, unenforced delta budget without baseline, unknown --region filter,
+     partial baseline snapshot, I/O error, ELF validation error, linker-script or JSON parse error
   2  Invalid command-line arguments
 
 Budget schema (--budget <file.json>):
   regions          {\"<REGION>\": u64 | \"<BYTES|PCT>\" | {\"max_bytes\"?: u64, \"max_percent\"?: f64, \"max_delta_bytes\"?: u64, \"max_delta_percent\"?: f64}}
   fail_on_unmapped bool         Fail if any SHF_ALLOC section does not map to a declared region
+  Note: max_delta_* rules require --baseline <path> or diff <old> <new> (single-ELF mode exits 1);
+        max_delta_percent evaluates relative growth (Growth % / growth_percent).
 "
 }
 
@@ -227,6 +236,12 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
                 })?;
                 if n == 0 {
                     return Err("invalid --top value '0': must be >= 1".to_string());
+                }
+                if i64::try_from(n).is_err() {
+                    return Err(format!(
+                        "invalid --top value '{raw}': must be <= {}",
+                        i64::MAX
+                    ));
                 }
                 top = Some(n);
             }
@@ -535,6 +550,11 @@ fn main() {
         }
 
         let diff = compute_diff(&baseline_report, &report);
+        let available_regions: Vec<&str> = diff.regions.iter().map(|r| r.name.as_str()).collect();
+        if let Err(e) = validate_region_filters(&cli.regions, &available_regions) {
+            eprintln!("{TOOL_NAME}: {e}");
+            process::exit(EXIT_ERROR);
+        }
         let eval = evaluate_diff_budgets(&report, &diff, &budget_cfg);
         let opts = RenderOptions {
             show_sections: cli.sections,
@@ -620,6 +640,16 @@ fn main() {
         );
         eprintln!("{TOOL_NAME}: warning: {msg}");
         warnings.push(msg);
+    }
+
+    let available_regions: Vec<&str> = report
+        .regions
+        .iter()
+        .map(|r| r.region.name.as_str())
+        .collect();
+    if let Err(e) = validate_region_filters(&cli.regions, &available_regions) {
+        eprintln!("{TOOL_NAME}: {e}");
+        process::exit(EXIT_ERROR);
     }
 
     let eval = evaluate_budgets(&report, &budget_cfg);
@@ -773,6 +803,31 @@ mod tests {
         );
         // --top 0 is rejected
         assert!(parse_cli_args(&s(&["fw.elf", "--symbols", "--top", "0"])).is_err());
+        // --top > i64::MAX is rejected (prevents signed wrap in JSON snapshot_filters)
+        let over_i64 = (i64::MAX as u128 + 1).to_string();
+        assert!(
+            parse_cli_args(&s(&["fw.elf", "--symbols", "--top", &over_i64])).is_err(),
+            "expected --top {over_i64} to be rejected"
+        );
+    }
+
+    #[test]
+    fn help_text_documents_fail_closed_and_diff_growth_behaviors() {
+        let help = help_text();
+        assert!(
+            help.contains("Cap %") && help.contains("Growth %"),
+            "{help}"
+        );
+        assert!(help.contains("growth_percent"), "{help}");
+        assert!(help.contains("is_partial"), "{help}");
+        assert!(
+            help.contains("unknown --region") || help.contains("unknown region"),
+            "{help}"
+        );
+        assert!(
+            help.contains("max_delta_bytes") && help.contains("without --baseline"),
+            "{help}"
+        );
     }
 
     #[test]

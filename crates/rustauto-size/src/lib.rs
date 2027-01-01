@@ -364,8 +364,9 @@ fn parse_json_region_budget(region: &str, val: &JsonValue) -> Result<RegionBudge
     }
 }
 
-/// Evaluate `report` against `budget`, naming every violating or unknown region.
-pub fn evaluate_budgets(report: &MemoryUsageReport, budget: &BudgetConfig) -> BudgetEvaluation {
+/// Evaluate static usage budgets (`max_bytes`, `max_percent`, `fail_on_unmapped`)
+/// against `report`, naming every violating or unknown region.
+fn evaluate_static_budgets(report: &MemoryUsageReport, budget: &BudgetConfig) -> BudgetEvaluation {
     let mut violations = Vec::new();
 
     if budget.fail_on_unmapped && !report.unmapped_sections.is_empty() {
@@ -428,6 +429,34 @@ pub fn evaluate_budgets(report: &MemoryUsageReport, budget: &BudgetConfig) -> Bu
         passed: violations.is_empty(),
         violations,
     }
+}
+
+/// Evaluate `report` against `budget` in single-ELF mode (without a baseline),
+/// failing closed if any region specifies `max_delta_bytes` or `max_delta_percent`.
+pub fn evaluate_budgets(report: &MemoryUsageReport, budget: &BudgetConfig) -> BudgetEvaluation {
+    let mut eval = evaluate_static_budgets(report, budget);
+
+    for (region_name, limit) in &budget.regions {
+        let mut delta_keys = Vec::new();
+        if limit.max_delta_bytes.is_some() {
+            delta_keys.push("max_delta_bytes");
+        }
+        if limit.max_delta_percent.is_some() {
+            delta_keys.push("max_delta_percent");
+        }
+        if !delta_keys.is_empty() {
+            eval.violations.push(BudgetViolation {
+                region: region_name.clone(),
+                message: format!(
+                    "region '{region_name}' defines {} without a baseline; supply --baseline <path> or use 'diff <old> <new>'",
+                    delta_keys.join(" and ")
+                ),
+            });
+        }
+    }
+
+    eval.passed = eval.violations.is_empty();
+    eval
 }
 
 /// Resolve board profile `MEMORY` regions from `bsp/common/ld/targets.json`
@@ -550,12 +579,20 @@ fn round_pct_2(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
 }
 
-fn format_signed_bytes(delta: i64) -> String {
+fn format_signed_bytes_i128(delta: i128) -> String {
     if delta > 0 {
         format!("+{delta}")
     } else {
         format!("{delta}")
     }
+}
+
+fn format_signed_bytes(delta: i64) -> String {
+    format_signed_bytes_i128(i128::from(delta))
+}
+
+fn signed_byte_delta(old_bytes: u64, new_bytes: u64) -> i128 {
+    i128::from(new_bytes) - i128::from(old_bytes)
 }
 
 fn format_signed_pct(delta: f64) -> String {
@@ -580,6 +617,28 @@ impl RenderOptions {
     fn matches_region(&self, region_name: &str) -> bool {
         self.regions.is_empty() || self.regions.iter().any(|r| r == region_name)
     }
+}
+
+/// Validate that every requested `--region` filter exists in `available_regions`.
+/// Returns an error naming unknown region(s) and listing all available regions.
+pub fn validate_region_filters(
+    requested: &[String],
+    available_regions: &[&str],
+) -> Result<(), String> {
+    let mut unknown = Vec::new();
+    for req in requested {
+        if !available_regions.contains(&req.as_str()) && !unknown.contains(req) {
+            unknown.push(req.clone());
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(format!(
+            "unknown --region filter(s): {} (available regions: {})",
+            unknown.join(", "),
+            available_regions.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 fn parse_hex_or_u64(val: &JsonValue, field: &str) -> Result<u64, String> {
@@ -633,6 +692,29 @@ pub fn parse_size_report_json(raw: &str) -> Result<MemoryUsageReport, String> {
         return Err(format!(
             "baseline JSON has unexpected tool '{tool}' (expected 'rustauto-size')"
         ));
+    }
+
+    if let Some(sf_val) = obj.get("snapshot_filters") {
+        let Some(sf_obj) = sf_val.as_object() else {
+            return Err(format!(
+                "baseline JSON 'snapshot_filters' must be an object, got {}",
+                sf_val.type_name()
+            ));
+        };
+        if let Some(is_partial_val) = sf_obj.get("is_partial") {
+            let Some(is_partial) = is_partial_val.as_bool() else {
+                return Err(format!(
+                    "baseline JSON 'snapshot_filters.is_partial' must be a boolean, got {}",
+                    is_partial_val.type_name()
+                ));
+            };
+            if is_partial {
+                return Err(
+                    "baseline JSON is a partial snapshot (filtered by --region or truncated by --top) and cannot be used as a diff baseline; regenerate an unfiltered snapshot without --region or --top"
+                        .to_string(),
+                );
+            }
+        }
     }
 
     let arch_s = obj
@@ -922,10 +1004,31 @@ impl DiffStatus {
     }
 }
 
+/// Memory class of a region used to keep flash and RAM totals separate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionMemoryClass {
+    Flash,
+    Ram,
+    Other,
+}
+
+impl RegionMemoryClass {
+    fn from_region(region: &MemoryRegion) -> Self {
+        if region.is_flash_like() {
+            Self::Flash
+        } else if region.is_ram_like() {
+            Self::Ram
+        } else {
+            Self::Other
+        }
+    }
+}
+
 /// Per-region delta between baseline and current builds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegionDiff {
     pub name: String,
+    pub memory_class: RegionMemoryClass,
     pub total_bytes: u64,
     pub old_used_bytes: u64,
     pub new_used_bytes: u64,
@@ -1035,8 +1138,13 @@ pub fn compute_diff(baseline: &MemoryUsageReport, current: &MemoryUsageReport) -
             None
         };
 
+        let memory_class = new_r
+            .or(old_r)
+            .map(|r| RegionMemoryClass::from_region(&r.region))
+            .unwrap_or(RegionMemoryClass::Other);
         region_diffs.push(RegionDiff {
             name: name.to_string(),
+            memory_class,
             total_bytes,
             old_used_bytes,
             new_used_bytes,
@@ -1216,11 +1324,11 @@ pub fn evaluate_diff_budgets(
     diff: &DiffReport,
     budget: &BudgetConfig,
 ) -> BudgetEvaluation {
-    let mut eval = evaluate_budgets(current, budget);
+    let mut eval = evaluate_static_budgets(current, budget);
 
     for (region_name, limit) in &budget.regions {
         let Some(rd) = diff.regions.iter().find(|r| r.name == *region_name) else {
-            // Unknown region already reported by evaluate_budgets above.
+            // Unknown region already reported by evaluate_static_budgets above.
             continue;
         };
 
@@ -1245,7 +1353,7 @@ pub fn evaluate_diff_budgets(
                     eval.violations.push(BudgetViolation {
                         region: region_name.clone(),
                         message: format!(
-                            "region '{region_name}' exceeds percentage delta budget: +{:.2}% > +{:.2}% ({} B -> {} B)",
+                            "region '{region_name}' exceeds percentage delta budget (relative growth): +{:.2}% > +{:.2}% ({} B -> {} B)",
                             growth_pct, max_delta_pct, rd.old_used_bytes, rd.new_used_bytes
                         ),
                     });
@@ -1254,7 +1362,7 @@ pub fn evaluate_diff_budgets(
                     eval.violations.push(BudgetViolation {
                         region: region_name.clone(),
                         message: format!(
-                            "region '{region_name}' grew from 0 B to {} B (exceeds percentage delta budget +{:.2}%)",
+                            "region '{region_name}' grew from 0 B to {} B (relative growth n/a; exceeds percentage delta budget +{:.2}%)",
                             rd.new_used_bytes, max_delta_pct
                         ),
                     });
@@ -1342,11 +1450,32 @@ pub fn render_table_with_options(
         }
     }
 
-    let _ = writeln!(
-        out,
-        "Totals: flash={} B, ram={} B",
-        report.total_flash_used, report.total_ram_used
-    );
+    if opts.regions.is_empty() {
+        let _ = writeln!(
+            out,
+            "Totals: flash={} B, ram={} B",
+            report.total_flash_used, report.total_ram_used
+        );
+    } else {
+        let filtered_flash = filtered_regions
+            .iter()
+            .filter(|r| r.region.is_flash_like())
+            .fold(0u64, |acc, r| acc.saturating_add(r.used_bytes));
+        let filtered_ram = filtered_regions
+            .iter()
+            .filter(|r| !r.region.is_flash_like() && r.region.is_ram_like())
+            .fold(0u64, |acc, r| acc.saturating_add(r.used_bytes));
+        let _ = writeln!(
+            out,
+            "Filtered totals: flash={} B, ram={} B",
+            filtered_flash, filtered_ram
+        );
+        let _ = writeln!(
+            out,
+            "Overall totals: flash={} B, ram={} B",
+            report.total_flash_used, report.total_ram_used
+        );
+    }
 
     if opts.show_symbols {
         let any_syms = filtered_regions.iter().any(|r| !r.symbols.is_empty());
@@ -1516,10 +1645,44 @@ pub fn render_json_with_options(
         JsonValue::Array(violations_json),
     );
 
-    let regions_json: Vec<JsonValue> = report
+    let filtered_regions: Vec<&RegionUsage> = report
         .regions
         .iter()
         .filter(|r| opts.matches_region(&r.region.name))
+        .collect();
+    let any_region_omitted = filtered_regions.len() < report.regions.len();
+    let any_symbol_truncated = opts.show_symbols
+        && opts
+            .top
+            .is_some_and(|top| filtered_regions.iter().any(|r| r.symbols.len() > top));
+    let is_partial = any_region_omitted || any_symbol_truncated;
+
+    let mut snapshot_filters = BTreeMap::new();
+    if !opts.regions.is_empty() {
+        snapshot_filters.insert(
+            "regions".to_string(),
+            JsonValue::Array(
+                opts.regions
+                    .iter()
+                    .map(|r| JsonValue::String(r.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(top) = opts.top {
+        snapshot_filters.insert(
+            "top".to_string(),
+            JsonValue::Number(i64::try_from(top).unwrap_or(i64::MAX)),
+        );
+    }
+    snapshot_filters.insert("is_partial".to_string(), JsonValue::Bool(is_partial));
+    root.insert(
+        "snapshot_filters".to_string(),
+        JsonValue::Object(snapshot_filters),
+    );
+
+    let regions_json: Vec<JsonValue> = filtered_regions
+        .into_iter()
         .map(|r| {
             let mut m = BTreeMap::new();
             m.insert("name".to_string(), JsonValue::String(r.region.name.clone()));
@@ -1795,36 +1958,78 @@ pub fn render_diff_table(
 
     let _ = writeln!(
         out,
-        "{:<name_w$}  {:>10}  {:>10}  {:>10}  {:>10}  {:>8}",
-        "Region", "Old (B)", "New (B)", "Delta (B)", "Total (B)", "Delta %"
+        "{:<name_w$}  {:>10}  {:>10}  {:>10}  {:>10}  {:>8}  {:>9}",
+        "Region", "Old (B)", "New (B)", "Delta (B)", "Total (B)", "Cap %", "Growth %"
     );
     let _ = writeln!(
         out,
-        "{:-<name_w$}  {:-<10}  {:-<10}  {:-<10}  {:-<10}  {:-<8}",
-        "", "", "", "", "", ""
+        "{:-<name_w$}  {:-<10}  {:-<10}  {:-<10}  {:-<10}  {:-<8}  {:-<9}",
+        "", "", "", "", "", "", ""
     );
 
     for r in &filtered_regions {
+        let growth_str = match r.growth_percent {
+            Some(g) => format_signed_pct(g),
+            None => "n/a".to_string(),
+        };
         let _ = writeln!(
             out,
-            "{:<name_w$}  {:>10}  {:>10}  {:>10}  {:>10}  {:>8}",
+            "{:<name_w$}  {:>10}  {:>10}  {:>10}  {:>10}  {:>8}  {:>9}",
             r.name,
             r.old_used_bytes,
             r.new_used_bytes,
             format_signed_bytes(r.delta_bytes),
             r.total_bytes,
-            format_signed_pct(r.delta_percent)
+            format_signed_pct(r.delta_percent),
+            growth_str
         );
     }
 
-    let _ = writeln!(
-        out,
-        "Totals: flash={} B ({} B), ram={} B ({} B)",
-        diff.total_flash_new,
-        format_signed_bytes(diff.total_flash_delta),
-        diff.total_ram_new,
-        format_signed_bytes(diff.total_ram_delta)
-    );
+    if opts.regions.is_empty() {
+        let _ = writeln!(
+            out,
+            "Totals: flash={} B ({} B), ram={} B ({} B)",
+            diff.total_flash_new,
+            format_signed_bytes(diff.total_flash_delta),
+            diff.total_ram_new,
+            format_signed_bytes(diff.total_ram_delta)
+        );
+    } else {
+        let filtered_flash_old = filtered_regions
+            .iter()
+            .filter(|r| r.memory_class == RegionMemoryClass::Flash)
+            .fold(0u64, |acc, r| acc.saturating_add(r.old_used_bytes));
+        let filtered_flash_new = filtered_regions
+            .iter()
+            .filter(|r| r.memory_class == RegionMemoryClass::Flash)
+            .fold(0u64, |acc, r| acc.saturating_add(r.new_used_bytes));
+        let filtered_flash_delta = signed_byte_delta(filtered_flash_old, filtered_flash_new);
+        let filtered_ram_old = filtered_regions
+            .iter()
+            .filter(|r| r.memory_class == RegionMemoryClass::Ram)
+            .fold(0u64, |acc, r| acc.saturating_add(r.old_used_bytes));
+        let filtered_ram_new = filtered_regions
+            .iter()
+            .filter(|r| r.memory_class == RegionMemoryClass::Ram)
+            .fold(0u64, |acc, r| acc.saturating_add(r.new_used_bytes));
+        let filtered_ram_delta = signed_byte_delta(filtered_ram_old, filtered_ram_new);
+        let _ = writeln!(
+            out,
+            "Filtered totals: flash={} B ({} B), ram={} B ({} B)",
+            filtered_flash_new,
+            format_signed_bytes_i128(filtered_flash_delta),
+            filtered_ram_new,
+            format_signed_bytes_i128(filtered_ram_delta)
+        );
+        let _ = writeln!(
+            out,
+            "Overall totals: flash={} B ({} B), ram={} B ({} B)",
+            diff.total_flash_new,
+            format_signed_bytes(diff.total_flash_delta),
+            diff.total_ram_new,
+            format_signed_bytes(diff.total_ram_delta)
+        );
+    }
 
     if opts.show_sections {
         let filtered_secs: Vec<&SectionDiff> = diff
@@ -2184,12 +2389,16 @@ pub fn render_diff_csv(diff: &DiffReport, opts: &RenderOptions) -> String {
         }
     } else {
         out.push_str(
-            "region,old_bytes,new_bytes,delta_bytes,total_bytes,old_percent,new_percent,delta_percent\n",
+            "region,old_bytes,new_bytes,delta_bytes,total_bytes,old_percent,new_percent,delta_percent,growth_percent\n",
         );
         for r in diff.regions.iter().filter(|r| opts.matches_region(&r.name)) {
+            let growth_str = match r.growth_percent {
+                Some(g) => format!("{g:.2}"),
+                None => String::new(),
+            };
             let _ = writeln!(
                 out,
-                "{},{},{},{},{},{:.2},{:.2},{:.2}",
+                "{},{},{},{},{},{:.2},{:.2},{:.2},{}",
                 csv_escape(&r.name),
                 r.old_used_bytes,
                 r.new_used_bytes,
@@ -2197,7 +2406,8 @@ pub fn render_diff_csv(diff: &DiffReport, opts: &RenderOptions) -> String {
                 r.total_bytes,
                 r.old_percent,
                 r.new_percent,
-                r.delta_percent
+                r.delta_percent,
+                growth_str
             );
         }
     }
@@ -2412,6 +2622,316 @@ mod tests {
                 "region,attributes,origin,used_bytes,total_bytes,free_bytes,used_percent\n",
                 "'+FLASH,'  =rx,0x80000000,16,1024,1008,1.56\n",
             )
+        );
+    }
+
+    fn sample_report(pflash_used: u64, dspr_used: u64, sym_count: usize) -> MemoryUsageReport {
+        let symbols: Vec<SymbolPlacement> = (0..sym_count)
+            .map(|i| SymbolPlacement {
+                name: format!("fn_{i}"),
+                kind: SymbolKind::Func,
+                section: ".text".to_string(),
+                placement: PlacementKind::Vma,
+                addr: 0x8000_0000 + (i as u64) * 64,
+                size: 64,
+                file: None,
+                aliases: Vec::new(),
+            })
+            .collect();
+
+        MemoryUsageReport {
+            arch: Architecture::TriCore,
+            entry: 0x8000_0000,
+            has_symtab: sym_count > 0,
+            regions: vec![
+                RegionUsage {
+                    region: MemoryRegion {
+                        name: "PFLASH0".to_string(),
+                        origin: 0x8000_0000,
+                        length: 65536,
+                        attributes: "rx".to_string(),
+                    },
+                    used_bytes: pflash_used,
+                    free_bytes: 65536u64.saturating_sub(pflash_used),
+                    overflow_bytes: pflash_used.saturating_sub(65536),
+                    used_percent: (pflash_used as f64 / 65536.0) * 100.0,
+                    sections: Vec::new(),
+                    symbols,
+                },
+                RegionUsage {
+                    region: MemoryRegion {
+                        name: "DSPR0".to_string(),
+                        origin: 0x7000_0000,
+                        length: 16384,
+                        attributes: "rw".to_string(),
+                    },
+                    used_bytes: dspr_used,
+                    free_bytes: 16384u64.saturating_sub(dspr_used),
+                    overflow_bytes: dspr_used.saturating_sub(16384),
+                    used_percent: (dspr_used as f64 / 16384.0) * 100.0,
+                    sections: Vec::new(),
+                    symbols: Vec::new(),
+                },
+            ],
+            unmapped_sections: Vec::new(),
+            unmapped_symbols: Vec::new(),
+            total_flash_used: pflash_used,
+            total_ram_used: dspr_used,
+        }
+    }
+
+    #[test]
+    fn evaluate_budgets_fails_closed_when_delta_rules_lack_baseline() {
+        let report = sample_report(4096, 1024, 0);
+        let cfg = parse_budget_json(
+            r#"{
+                "regions": {
+                    "PFLASH0": { "max_bytes": 65536, "max_delta_bytes": "4K" },
+                    "DSPR0": { "max_delta_percent": 5.0 }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let eval = evaluate_budgets(&report, &cfg);
+        assert!(!eval.passed);
+        assert_eq!(eval.violations.len(), 2);
+        assert!(
+            eval.violations.iter().any(|v| {
+                v.region == "PFLASH0"
+                    && v.message.contains("max_delta_bytes")
+                    && v.message.contains("--baseline")
+            }),
+            "{:?}",
+            eval.violations
+        );
+        assert!(
+            eval.violations.iter().any(|v| {
+                v.region == "DSPR0"
+                    && v.message.contains("max_delta_percent")
+                    && v.message.contains("diff <old> <new>")
+            }),
+            "{:?}",
+            eval.violations
+        );
+    }
+
+    #[test]
+    fn diff_table_csv_and_budget_messages_expose_cap_and_growth_percent() {
+        let old = sample_report(1000, 0, 0);
+        let new = sample_report(1500, 256, 0);
+        let diff = compute_diff(&old, &new);
+
+        let table = render_diff_table(
+            &diff,
+            "old.elf",
+            "new.elf",
+            "memory.x",
+            &RenderOptions::default(),
+            None,
+        );
+        assert!(
+            table.contains("Cap %") && table.contains("Growth %"),
+            "{table}"
+        );
+        assert!(table.contains("+50.00%"), "{table}");
+        assert!(table.contains("n/a"), "{table}");
+
+        let csv = render_diff_csv(&diff, &RenderOptions::default());
+        assert!(
+            csv.starts_with(
+                "region,old_bytes,new_bytes,delta_bytes,total_bytes,old_percent,new_percent,delta_percent,growth_percent\n"
+            ),
+            "{csv}"
+        );
+        assert!(
+            csv.contains("PFLASH0,1000,1500,500,65536,1.53,2.29,0.76,50.00\n"),
+            "{csv}"
+        );
+        assert!(
+            csv.contains("DSPR0,0,256,256,16384,0.00,1.56,1.56,\n"),
+            "{csv}"
+        );
+
+        let cfg = parse_budget_json(
+            r#"{"regions": {"PFLASH0": {"max_delta_percent": 10.0}, "DSPR0": {"max_delta_percent": 10.0}}}"#,
+        )
+        .unwrap();
+        let eval = evaluate_diff_budgets(&new, &diff, &cfg);
+        assert!(!eval.passed);
+        assert!(
+            eval.violations
+                .iter()
+                .any(|v| v.region == "PFLASH0" && v.message.contains("relative growth")),
+            "{:?}",
+            eval.violations
+        );
+        assert!(
+            eval.violations
+                .iter()
+                .any(|v| v.region == "DSPR0" && v.message.contains("relative growth n/a")),
+            "{:?}",
+            eval.violations
+        );
+    }
+
+    #[test]
+    fn json_snapshot_filters_reject_partial_and_accept_unfiltered_or_legacy() {
+        let report = sample_report(4096, 1024, 4);
+        let eval = BudgetEvaluation {
+            passed: true,
+            violations: Vec::new(),
+        };
+
+        // Unfiltered JSON has snapshot_filters.is_partial == false and parses cleanly.
+        let full_json = render_json_with_options(
+            &report,
+            "memory.x",
+            &RenderOptions {
+                show_symbols: true,
+                ..RenderOptions::default()
+            },
+            &eval,
+        );
+        assert!(full_json.contains("\"snapshot_filters\""), "{full_json}");
+        assert!(full_json.contains("\"is_partial\": false"), "{full_json}");
+        assert!(parse_size_report_json(&full_json).is_ok());
+
+        // Region-filtered JSON sets is_partial == true and is rejected.
+        let region_filtered = render_json_with_options(
+            &report,
+            "memory.x",
+            &RenderOptions {
+                regions: vec!["PFLASH0".to_string()],
+                ..RenderOptions::default()
+            },
+            &eval,
+        );
+        assert!(
+            region_filtered.contains("\"is_partial\": true"),
+            "{region_filtered}"
+        );
+        let err = parse_size_report_json(&region_filtered).unwrap_err();
+        assert!(
+            err.contains("partial snapshot") && err.contains("--region") && err.contains("--top"),
+            "{err}"
+        );
+
+        // Top-truncated JSON sets is_partial == true and is rejected.
+        let top_truncated = render_json_with_options(
+            &report,
+            "memory.x",
+            &RenderOptions {
+                show_symbols: true,
+                top: Some(2),
+                ..RenderOptions::default()
+            },
+            &eval,
+        );
+        assert!(
+            top_truncated.contains("\"is_partial\": true"),
+            "{top_truncated}"
+        );
+        assert!(parse_size_report_json(&top_truncated).is_err());
+
+        // Legacy JSON without snapshot_filters remains accepted.
+        let legacy_json = r#"{
+            "tool": "rustauto-size",
+            "arch": "tricore",
+            "entry": "0x80000000",
+            "regions": [
+                { "name": "PFLASH0", "attributes": "rx", "origin": "0x80000000", "total_bytes": 65536, "used_bytes": 4096 }
+            ]
+        }"#;
+        assert!(parse_size_report_json(legacy_json).is_ok());
+    }
+
+    #[test]
+    fn validate_region_filters_reports_unknown_and_lists_available() {
+        assert!(validate_region_filters(&[], &["PFLASH0", "DSPR0"]).is_ok());
+        assert!(validate_region_filters(&["PFLASH0".to_string()], &["PFLASH0", "DSPR0"]).is_ok());
+        let err =
+            validate_region_filters(&["BOGUS".to_string()], &["PFLASH0", "DSPR0"]).unwrap_err();
+        assert!(
+            err.contains("BOGUS") && err.contains("PFLASH0") && err.contains("DSPR0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn render_json_clamps_oversized_top_without_negative_wrap() {
+        let report = sample_report(4096, 1024, 2);
+        let eval = BudgetEvaluation {
+            passed: true,
+            violations: Vec::new(),
+        };
+        let json = render_json_with_options(
+            &report,
+            "memory.x",
+            &RenderOptions {
+                top: Some(usize::MAX),
+                ..RenderOptions::default()
+            },
+            &eval,
+        );
+        assert!(
+            !json.contains("\"top\": -"),
+            "oversized top must not wrap negative: {json}"
+        );
+        let expected = format!("\"top\": {}", i64::try_from(usize::MAX).unwrap_or(i64::MAX));
+        assert!(json.contains(&expected), "expected {expected} in:\n{json}");
+    }
+
+    #[test]
+    fn render_diff_table_separates_filtered_flash_and_ram_totals_without_overflow() {
+        let old = sample_report(1000, 200, 0);
+        let new = sample_report(1500, 500, 0);
+        let diff = compute_diff(&old, &new);
+
+        let mixed_table = render_diff_table(
+            &diff,
+            "old.elf",
+            "new.elf",
+            "memory.x",
+            &RenderOptions {
+                regions: vec!["PFLASH0".to_string(), "DSPR0".to_string()],
+                ..RenderOptions::default()
+            },
+            None,
+        );
+        assert!(
+            mixed_table.contains("Filtered totals: flash=1500 B (+500 B), ram=500 B (+300 B)"),
+            "{mixed_table}"
+        );
+
+        let flash_only = render_diff_table(
+            &diff,
+            "old.elf",
+            "new.elf",
+            "memory.x",
+            &RenderOptions {
+                regions: vec!["PFLASH0".to_string()],
+                ..RenderOptions::default()
+            },
+            None,
+        );
+        assert!(
+            flash_only.contains("Filtered totals: flash=1500 B (+500 B), ram=0 B (0 B)"),
+            "{flash_only}"
+        );
+        assert!(
+            flash_only.contains("Overall totals: flash=1500 B (+500 B), ram=500 B (+300 B)"),
+            "{flash_only}"
+        );
+
+        // Verify i128 signed delta handles full u64 range without wrapping.
+        assert_eq!(
+            format_signed_bytes_i128(signed_byte_delta(0, u64::MAX)),
+            format!("+{}", u64::MAX)
+        );
+        assert_eq!(
+            format_signed_bytes_i128(signed_byte_delta(u64::MAX, 0)),
+            format!("-{}", u64::MAX)
         );
     }
 }

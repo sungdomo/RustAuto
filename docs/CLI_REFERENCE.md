@@ -896,12 +896,12 @@ rustauto-size diff <old> <new> [OPTIONS]
 | `--sections` | Include per-section VMA and LMA breakdown grouped under each memory region (or section deltas in diff mode) |
 | `--symbols` | Include per-symbol (`.symtab` `STT_FUNC` / `STT_OBJECT` + `STT_FILE` unit names) attribution grouped by region, or symbol deltas (`added`, `removed`, `grown`, `shrunk`) in diff mode |
 | `--top <N>` | Limit displayed symbols to the top `<N>` entries (per region in single-ELF mode, or overall in diff mode) |
-| `--region <NAME>` | Filter output to one or more specific memory regions (repeatable) |
+| `--region <NAME>` | Filter output to one or more specific memory regions (repeatable; exits with code `1` and lists available regions if any name is unknown, and displays both filtered and overall totals in tables) |
 | `--max-usage <REGION>:<LIMIT>` | Fail if region usage exceeds `<BYTES>` (supports `K`/`M`/`G` suffixes) or `<PCT>%` (repeatable) |
-| `--max-delta <REGION>:<LIMIT>` | Fail if region grows more than `<BYTES>` (e.g. `4K`, `+4096`) or `<PCT>%` relative to `--baseline` / `diff` (repeatable) |
-| `--budget <file.json>` | Load JSON region budget manifest (supports both static limits and delta growth limits) |
-| `--json` | Emit deterministic JSON report to stdout |
-| `--csv` | Emit deterministic CSV report to stdout |
+| `--max-delta <REGION>:<LIMIT>` | Fail if region grows more than `<BYTES>` (e.g. `4K`, `+4096`) or `<PCT>%` relative growth vs `--baseline` / `diff` (repeatable) |
+| `--budget <file.json>` | Load JSON region budget manifest (supports both static limits and delta growth limits; fails closed with exit code `1` if `max_delta_bytes` or `max_delta_percent` is configured without `--baseline` / `diff`) |
+| `--json` | Emit deterministic JSON report to stdout (single-ELF reports include `snapshot_filters` metadata `{regions?, top?, is_partial}`; partial snapshots with `is_partial: true` are rejected as diff baselines) |
+| `--csv` | Emit deterministic CSV report to stdout (region diff CSV includes both `delta_percent` capacity change and `growth_percent` relative growth) |
 | `--json-out <path>` | Write deterministic JSON report to `<path>` |
 | `--csv-out <path>` | Write deterministic CSV report to `<path>` |
 | `-h`, `--help` | Print help message and exit `0` |
@@ -925,12 +925,16 @@ rustauto-size diff <old> <new> [OPTIONS]
 }
 ```
 
+- `max_delta_bytes` and `max_delta_percent` require `--baseline <path>` or `diff <old> <new>`. Running single-ELF mode with delta rules in `--budget` records a violation for each affected region and exits with code `1`.
+- `max_delta_percent` evaluates relative growth (`delta_bytes / old_used_bytes * 100`, matching the `Growth %` column in diff tables and `growth_percent` in diff JSON/CSV; `Cap %` / `delta_percent` shows capacity percentage-point change).
+- Single-ELF JSON reports emit a `snapshot_filters` object (`{"is_partial": false}` when unfiltered, plus `regions` and/or `top` when set). Passing a partial snapshot (`is_partial: true`, produced when `--region` omits regions or `--symbols --top` truncates symbols) to `--baseline` or `diff` fails with exit code `1`; unfiltered snapshots (including legacy reports without `snapshot_filters`) continue to work.
+
 ### Exit Codes
 
 | Code | Meaning |
 | :---: | :--- |
 | `0` | Report succeeded and all configured region budgets passed (or `--help` / `--version` displayed) |
-| `1` | Budget or delta breach, file I/O error, ELF validation error, linker-script or JSON parse error |
+| `1` | Budget or delta breach, unenforced delta budget without baseline, unknown `--region` filter, partial baseline snapshot, file I/O error, ELF validation error, linker-script or JSON parse error |
 | `2` | Invalid command-line arguments |
 
 ### Offline Examples

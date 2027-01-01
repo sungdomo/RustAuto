@@ -859,3 +859,375 @@ fn stripped_elf_warns_and_falls_back_gracefully() {
     assert!(String::from_utf8_lossy(&diff_out.stderr).contains("no .symtab"));
     assert!(String::from_utf8_lossy(&diff_out.stdout).contains("rustauto-size diff"));
 }
+
+#[test]
+fn budget_manifest_delta_limits_fail_closed_without_baseline() {
+    let td = PrivateTempDir::new("rustauto-size-delta-no-base").unwrap();
+    let v1 = td.path().join("v1.elf");
+    let budget = td.path().join("budget.json");
+    fs::write(&v1, build_tricore_symbols_v1()).unwrap();
+    fs::write(
+        &budget,
+        r#"{
+            "regions": {
+                "PFLASH0": { "max_bytes": 2097152, "max_delta_bytes": "4K" },
+                "DSPR0": { "max_delta_percent": 5.0 }
+            }
+        }"#,
+    )
+    .unwrap();
+    let script = repo_root().join("bsp/tricore-tc3xx/memory.x");
+
+    let out = Command::new(BIN)
+        .args([
+            v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--budget",
+            budget.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stderr.contains("PFLASH0")
+            && stderr.contains("max_delta_bytes")
+            && stderr.contains("--baseline"),
+        "stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("DSPR0") && stderr.contains("max_delta_percent"),
+        "stderr={stderr}"
+    );
+    assert!(stdout.contains("Budget status: FAIL"), "stdout={stdout}");
+}
+
+#[test]
+fn diff_table_and_region_csv_show_cap_and_growth_percent() {
+    let td = PrivateTempDir::new("rustauto-size-growth-cols").unwrap();
+    let v1 = td.path().join("v1.elf");
+    let v2 = td.path().join("v2.elf");
+    fs::write(&v1, build_tricore_symbols_v1()).unwrap();
+    fs::write(&v2, build_tricore_symbols_v2()).unwrap();
+    let script = repo_root().join("bsp/tricore-tc3xx/memory.x");
+
+    // Table output from `diff` must include both Cap % and Growth % columns.
+    let table_out = Command::new(BIN)
+        .args([
+            "diff",
+            v1.to_str().unwrap(),
+            v2.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(table_out.status.code(), Some(0));
+    let table = String::from_utf8_lossy(&table_out.stdout);
+    assert!(
+        table.contains("Cap %") && table.contains("Growth %"),
+        "expected Cap % and Growth % headers in:\n{table}"
+    );
+    // PFLASH0 grew from 4352 B to 6656 B (+52.94% relative growth).
+    assert!(
+        table.contains("+52.94%"),
+        "expected +52.94% Growth % in:\n{table}"
+    );
+
+    // Region-level CSV output from `--baseline ... --csv` must include delta_percent,growth_percent.
+    let csv_out = Command::new(BIN)
+        .args([
+            v2.to_str().unwrap(),
+            "--baseline",
+            v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--csv",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(csv_out.status.code(), Some(0));
+    let csv = String::from_utf8_lossy(&csv_out.stdout);
+    assert!(
+        csv.starts_with(
+            "region,old_bytes,new_bytes,delta_bytes,total_bytes,old_percent,new_percent,delta_percent,growth_percent\n"
+        ),
+        "unexpected CSV header:\n{csv}"
+    );
+    assert!(
+        csv.contains("PFLASH0,4352,6656,2304,3145728,0.14,0.21,0.07,52.94\n"),
+        "expected PFLASH0 row with delta_percent and growth_percent:\n{csv}"
+    );
+}
+
+#[test]
+fn partial_json_snapshots_are_rejected_as_baselines_while_unfiltered_and_legacy_succeed() {
+    let td = PrivateTempDir::new("rustauto-size-partial-snap").unwrap();
+    let v1 = td.path().join("v1.elf");
+    let v2 = td.path().join("v2.elf");
+    let region_filtered_json = td.path().join("region_filtered.json");
+    let top_truncated_json = td.path().join("top_truncated.json");
+    let full_json = td.path().join("full.json");
+    let legacy_json = td.path().join("legacy.json");
+    fs::write(&v1, build_tricore_symbols_v1()).unwrap();
+    fs::write(&v2, build_tricore_symbols_v2()).unwrap();
+    let script = repo_root().join("bsp/tricore-tc3xx/memory.x");
+
+    // 1. Region-filtered JSON sets is_partial: true and is rejected by --baseline and diff.
+    let gen_region = Command::new(BIN)
+        .args([
+            v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--region",
+            "PFLASH0",
+            "--json-out",
+            region_filtered_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(gen_region.status.code(), Some(0));
+    let reg_text = fs::read_to_string(&region_filtered_json).unwrap();
+    assert!(reg_text.contains("\"snapshot_filters\""), "{reg_text}");
+    assert!(reg_text.contains("\"is_partial\": true"), "{reg_text}");
+
+    let reject_baseline = Command::new(BIN)
+        .args([
+            v2.to_str().unwrap(),
+            "--baseline",
+            region_filtered_json.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(reject_baseline.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&reject_baseline.stderr).contains("partial snapshot"),
+        "stderr={}",
+        String::from_utf8_lossy(&reject_baseline.stderr)
+    );
+
+    // 2. Top-truncated JSON sets is_partial: true and is rejected by diff.
+    let gen_top = Command::new(BIN)
+        .args([
+            v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--symbols",
+            "--top",
+            "2",
+            "--json-out",
+            top_truncated_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(gen_top.status.code(), Some(0));
+    let top_text = fs::read_to_string(&top_truncated_json).unwrap();
+    assert!(top_text.contains("\"is_partial\": true"), "{top_text}");
+
+    let reject_diff = Command::new(BIN)
+        .args([
+            "diff",
+            top_truncated_json.to_str().unwrap(),
+            v2.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(reject_diff.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&reject_diff.stderr).contains("partial snapshot"),
+        "stderr={}",
+        String::from_utf8_lossy(&reject_diff.stderr)
+    );
+
+    // 3. Unfiltered JSON with snapshot_filters.is_partial == false succeeds.
+    let gen_full = Command::new(BIN)
+        .args([
+            v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--sections",
+            "--symbols",
+            "--json-out",
+            full_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(gen_full.status.code(), Some(0));
+    let full_text = fs::read_to_string(&full_json).unwrap();
+    assert!(full_text.contains("\"is_partial\": false"), "{full_text}");
+
+    let ok_full = Command::new(BIN)
+        .args([
+            "diff",
+            full_json.to_str().unwrap(),
+            v2.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_full.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ok_full.stderr)
+    );
+
+    // 4. Legacy unfiltered JSON omitting snapshot_filters continues to succeed.
+    fs::write(
+        &legacy_json,
+        r#"{
+            "tool": "rustauto-size",
+            "arch": "tricore",
+            "entry": "0x80000000",
+            "regions": [
+                { "name": "PFLASH0", "attributes": "rx", "origin": "0x80000000", "total_bytes": 3145728, "used_bytes": 4352 },
+                { "name": "DSPR0", "attributes": "rw", "origin": "0x70000000", "total_bytes": 245760, "used_bytes": 768 }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let ok_legacy = Command::new(BIN)
+        .args([
+            v2.to_str().unwrap(),
+            "--baseline",
+            legacy_json.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_legacy.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ok_legacy.stderr)
+    );
+}
+
+#[test]
+fn unknown_region_filter_fails_in_single_and_diff_modes_and_valid_filter_shows_both_totals() {
+    let td = PrivateTempDir::new("rustauto-size-region-val").unwrap();
+    let v1 = td.path().join("v1.elf");
+    let v2 = td.path().join("v2.elf");
+    fs::write(&v1, build_tricore_symbols_v1()).unwrap();
+    fs::write(&v2, build_tricore_symbols_v2()).unwrap();
+    let script = repo_root().join("bsp/tricore-tc3xx/memory.x");
+
+    // Unknown --region in single-ELF mode -> exit 1 with available regions listed.
+    let bad_single = Command::new(BIN)
+        .args([
+            v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--region",
+            "NO_SUCH_REGION",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_single.status.code(), Some(1));
+    let single_err = String::from_utf8_lossy(&bad_single.stderr);
+    assert!(
+        single_err.contains("NO_SUCH_REGION")
+            && single_err.contains("PFLASH0")
+            && single_err.contains("DSPR0"),
+        "stderr={single_err}"
+    );
+
+    // Unknown --region in diff mode -> exit 1 with available regions listed.
+    let bad_diff = Command::new(BIN)
+        .args([
+            "diff",
+            v1.to_str().unwrap(),
+            v2.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--region",
+            "NO_SUCH_REGION",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_diff.status.code(), Some(1));
+    let diff_err = String::from_utf8_lossy(&bad_diff.stderr);
+    assert!(
+        diff_err.contains("NO_SUCH_REGION")
+            && diff_err.contains("PFLASH0")
+            && diff_err.contains("DSPR0"),
+        "stderr={diff_err}"
+    );
+
+    // Valid --region in single-ELF mode prints both Filtered totals and Overall totals.
+    let ok_single = Command::new(BIN)
+        .args([
+            v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--region",
+            "PFLASH0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ok_single.status.code(), Some(0));
+    let single_out = String::from_utf8_lossy(&ok_single.stdout);
+    assert!(
+        single_out.contains("Filtered totals: flash=4352 B, ram=0 B"),
+        "stdout={single_out}"
+    );
+    assert!(
+        single_out.contains("Overall totals: flash=4352 B, ram=768 B"),
+        "stdout={single_out}"
+    );
+
+    // Valid --region in diff mode prints both Filtered totals and Overall totals
+    // without mixing flash and RAM memory classes.
+    let ok_diff = Command::new(BIN)
+        .args([
+            "diff",
+            v1.to_str().unwrap(),
+            v2.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--region",
+            "PFLASH0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ok_diff.status.code(), Some(0));
+    let diff_out = String::from_utf8_lossy(&ok_diff.stdout);
+    assert!(
+        diff_out.contains("Filtered totals: flash=6656 B (+2304 B), ram=0 B (0 B)"),
+        "stdout={diff_out}"
+    );
+    assert!(
+        diff_out.contains("Overall totals: flash=6656 B (+2304 B), ram=768 B (0 B)"),
+        "stdout={diff_out}"
+    );
+
+    // Selecting both flash and RAM regions keeps their filtered totals separate.
+    let mixed_diff = Command::new(BIN)
+        .args([
+            "diff",
+            v1.to_str().unwrap(),
+            v2.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--region",
+            "PFLASH0",
+            "--region",
+            "DSPR0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(mixed_diff.status.code(), Some(0));
+    let mixed_out = String::from_utf8_lossy(&mixed_diff.stdout);
+    assert!(
+        mixed_out.contains("Filtered totals: flash=6656 B (+2304 B), ram=768 B (0 B)"),
+        "stdout={mixed_out}"
+    );
+}
