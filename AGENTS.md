@@ -74,8 +74,13 @@ Builds out-of-tree LLVM 22 and stage-1 `rustc` (if not already built), provision
 ```bash
 make build-llvm
 make build-rustc
-cargo install --locked --root build/ffi-tools bindgen-cli --version 0.72.1
-cargo install --locked --root build/ffi-tools cbindgen --version 0.29.2
+(
+  cd /tmp
+  RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/../lib" \
+    cargo install --locked --root "$OLDPWD/build/ffi-tools" --version 0.72.1 bindgen-cli
+  RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/../lib" \
+    cargo install --locked --root "$OLDPWD/build/ffi-tools" --version 0.29.2 cbindgen
+)
 make LLC=build/llvm-rustc/bin/llc \
      build-sysroot build-atomic64 build-rh850-hal build-tricore-hal \
      build-c-runtime build-safety-tools install-toolchain
