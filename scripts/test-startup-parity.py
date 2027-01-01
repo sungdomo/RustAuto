@@ -686,6 +686,16 @@ def verify_static_contracts(root: Path) -> None:
             assert shared_noinit_m.group(2) == "CLUSTER_RAM", (
                 f"{spec['path']}: RH850 .shared_noinit must be placed in CLUSTER_RAM, not {shared_noinit_m.group(2)}"
             )
+            assert re.search(
+                r"^\s*__CRAM_NOINIT_BEGIN\s*=\s*__NOINIT_BEGIN\s*;",
+                cleaned,
+                re.M,
+            ), f"{spec['path']}: missing __CRAM_NOINIT_BEGIN = __NOINIT_BEGIN;"
+            assert re.search(
+                r"^\s*__CRAM_NOINIT_END\s*=\s*__SHARED_NOINIT_END\s*;",
+                cleaned,
+                re.M,
+            ), f"{spec['path']}: missing __CRAM_NOINIT_END = __SHARED_NOINIT_END;"
             shared_bss_m = re.search(
                 r"\.shared_bss\s*\(\s*NOLOAD\s*\)\s*:\s*ALIGN\s*\([^)]*\)\s*\{([^}]*)\}",
                 cleaned,
@@ -1190,6 +1200,9 @@ def verify_static_contracts(root: Path) -> None:
     for required in (
         ".macro rh850_init_lockstep_regs",
         ".macro rh850_zero_local_ram_ecc",
+        ".macro rh850_zero_range",
+        ".macro rh850_zero_cluster_ram_ecc",
+        ".macro rh850_zero_cluster1_ram_ecc",
         ".macro rh850_init_base_regs",
         ".macro rh850_copy_data",
         ".macro rh850_init_shared_ram",
@@ -1216,6 +1229,49 @@ def verify_static_contracts(root: Path) -> None:
         "jarl [r6], r31",
     ):
         assert required in rh_startup_txt, f"bsp/common/rh850_startup.inc missing: {required}"
+
+    # Verify Cluster RAM ECC zeroing gates on RESF (0xFF980800) so warm resets preserve noinit ranges.
+    cram_macro_m = re.search(
+        r"^\.macro\s+rh850_zero_cluster_ram_ecc\b(.*?)^\.endm\b",
+        rh_startup_txt,
+        re.M | re.S,
+    )
+    assert cram_macro_m is not None, "bsp/common/rh850_startup.inc: missing rh850_zero_cluster_ram_ecc macro"
+    cram_macro = cram_macro_m.group(1)
+    for req in (
+        "mov 0xFF980800, r6",
+        "ld.w 0[r6], r6",
+        "cmp 0, r6",
+        "andi 0x0200, r6, r6",
+        "rh850_zero_range __CRAM_BEGIN, __CRAM_NOINIT_BEGIN",
+        "rh850_zero_range __CRAM_NOINIT_END, __CRAM_END",
+        "rh850_zero_range __CRAM_BEGIN, __CRAM_END",
+        "syncm",
+    ):
+        assert req in cram_macro, (
+            f"bsp/common/rh850_startup.inc: rh850_zero_cluster_ram_ecc missing `{req}`"
+        )
+
+    cram1_macro_m = re.search(
+        r"^\.macro\s+rh850_zero_cluster1_ram_ecc\b(.*?)^\.endm\b",
+        rh_startup_txt,
+        re.M | re.S,
+    )
+    assert cram1_macro_m is not None, "bsp/common/rh850_startup.inc: missing rh850_zero_cluster1_ram_ecc macro"
+    cram1_macro = cram1_macro_m.group(1)
+    for req in (
+        "mov 0xFF980800, r6",
+        "ld.w 0[r6], r6",
+        "cmp 0, r6",
+        "andi 0x0200, r6, r6",
+        "rh850_zero_range __CRAM1_BEGIN, __CLUSTER1_NOINIT_BEGIN",
+        "rh850_zero_range __CLUSTER1_NOINIT_END, __CRAM1_END",
+        "rh850_zero_range __CRAM1_BEGIN, __CRAM1_END",
+        "syncm",
+    ):
+        assert req in cram1_macro, (
+            f"bsp/common/rh850_startup.inc: rh850_zero_cluster1_ram_ecc missing `{req}`"
+        )
 
     for rel_path, _cpu, entry_sym, has_lram_ecc in RH850_STARTUPS:
         src = (root / rel_path).read_text(encoding="utf-8")
@@ -1654,6 +1710,30 @@ def run_self_test() -> None:
                 "bsp/tricore-tc4xx/ram-hil-std.x",
                 "  .copy_sec : ALIGN(4)\n  {\n    __copy_table = .;\n    LONG(-1); LONG(-1); LONG(-1);\n  } > DSPR0_DATA\n",
                 "",
+            ),
+            (
+                "drop_rh850_cram_noinit_symbols",
+                "bsp/rh850-u2x/memory.x",
+                "  __CRAM_NOINIT_BEGIN = __NOINIT_BEGIN;\n  __CRAM_NOINIT_END   = __SHARED_NOINIT_END;\n",
+                "",
+            ),
+            (
+                "drop_rh850_cluster_ram_resf_gate",
+                "bsp/common/rh850_startup.inc",
+                "\tmov 0xFF980800, r6\n\tld.w 0[r6], r6\n\tcmp 0, r6\n\tbe .Lcram_ecc_cold_\\@\n\tandi 0x0200, r6, r6\n\tcmp 0, r6\n\tbne .Lcram_ecc_cold_\\@",
+                "",
+            ),
+            (
+                "drop_rh850_cluster_ram_noinit_split",
+                "bsp/common/rh850_startup.inc",
+                "\trh850_zero_range __CRAM_BEGIN, __CRAM_NOINIT_BEGIN\n\trh850_zero_range __CRAM_NOINIT_END, __CRAM_END",
+                "\trh850_zero_range __CRAM_BEGIN, __CRAM_END",
+            ),
+            (
+                "drop_rh850_cluster1_ram_noinit_split",
+                "bsp/common/rh850_startup.inc",
+                "\trh850_zero_range __CRAM1_BEGIN, __CLUSTER1_NOINIT_BEGIN\n\trh850_zero_range __CLUSTER1_NOINIT_END, __CRAM1_END",
+                "\trh850_zero_range __CRAM1_BEGIN, __CRAM1_END",
             ),
         ]
 

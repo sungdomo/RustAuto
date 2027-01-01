@@ -8,8 +8,12 @@
 /// Place one or more initialized `static` items into a global per-PE Local RAM
 /// view (`PE0_LRAM..PE3_LRAM`) `.data_peN` section with `CFLASH` LMA.
 ///
-/// PE0 copies `.data_pe0..3` from `CFLASH` into `PE0_LRAM..PE3_LRAM` via
-/// `rh850_init_multicore_ram` before releasing secondary PEs.
+/// PE0 initializes only `PE0_LRAM` (`.data_pe0` / `.bss_pe0`) and
+/// `CLUSTER1_RAM` via `rh850_init_multicore_ram` before releasing secondary PEs.
+/// PE1 through PE3 each run `rh850_zero_local_ram_ecc` and `rh850_init_pe_ram`
+/// after release to initialize their own `.data_pe1..3` sections; any shared
+/// state prepared by PE0 before release belongs in `CLUSTER_RAM` or
+/// `CLUSTER1_RAM`.
 ///
 /// # Example
 /// ```ignore
@@ -28,8 +32,11 @@ macro_rules! pe_lram_data {
 /// Place one or more zero-initialized `static` items into a global per-PE Local
 /// RAM view (`PE0_LRAM..PE3_LRAM`) `.bss_peN` section.
 ///
-/// PE0 zeroes `.bss_pe0..3` via `rh850_init_multicore_ram` before releasing
-/// secondary PEs.
+/// PE0 initializes only `PE0_LRAM` (`.data_pe0` / `.bss_pe0`) and
+/// `CLUSTER1_RAM` via `rh850_init_multicore_ram` before releasing secondary PEs.
+/// PE1 through PE3 each run `rh850_zero_local_ram_ecc` and `rh850_init_pe_ram`
+/// after release to zero their own `.bss_pe1..3` sections; any shared state
+/// prepared by PE0 before release belongs in `CLUSTER_RAM` or `CLUSTER1_RAM`.
 ///
 /// # Example
 /// ```ignore

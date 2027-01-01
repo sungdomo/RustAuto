@@ -436,6 +436,10 @@ class TestMulticoreLinkerLayout(unittest.TestCase):
         sections: list[tuple[str, int, int, bytes, int]] = [
             (".vectortable", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x00" * 64, 512),
             (".text._start", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x90" * 32, 4),
+            (".shared_data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, b"\x44" * 24, 4),
+            (".shared_bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 32, 4),
+            (".noinit", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 16, 4),
+            (".shared_noinit", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 20, 4),
             (".cluster1_data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, b"\x77" * 32, 4),
             (".cluster1_bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 48, 4),
             (".cluster1_noinit", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 16, 4),
@@ -463,8 +467,20 @@ class TestMulticoreLinkerLayout(unittest.TestCase):
 
             elf = elf32_util.parse_elf32_bytes(elf_path.read_bytes(), path=str(elf_path))
             syms = elf.symbols()
+            self.assertEqual(syms["__CRAM_BEGIN"], 0xFE000000)
+            self.assertEqual(syms["__CRAM_END"], 0xFE060000)
+            self.assertEqual(syms["__CRAM_NOINIT_BEGIN"], syms["__NOINIT_BEGIN"])
+            self.assertEqual(syms["__CRAM_NOINIT_END"], syms["__SHARED_NOINIT_END"])
+            self.assertLess(syms["__CRAM_BEGIN"], syms["__CRAM_NOINIT_BEGIN"])
+            self.assertLess(syms["__NOINIT_BEGIN"], syms["__NOINIT_END"])
+            self.assertEqual(syms["__NOINIT_END"], syms["__SHARED_NOINIT_BEGIN"])
+            self.assertLess(syms["__SHARED_NOINIT_BEGIN"], syms["__CRAM_NOINIT_END"])
+            self.assertLess(syms["__CRAM_NOINIT_END"], syms["__CRAM_END"])
             self.assertEqual(syms["__CRAM1_BEGIN"], 0xFE100000)
             self.assertEqual(syms["__CRAM1_END"], 0xFE160000)
+            self.assertLess(syms["__CRAM1_BEGIN"], syms["__CLUSTER1_NOINIT_BEGIN"])
+            self.assertLess(syms["__CLUSTER1_NOINIT_BEGIN"], syms["__CLUSTER1_NOINIT_END"])
+            self.assertLess(syms["__CLUSTER1_NOINIT_END"], syms["__CRAM1_END"])
 
             expected_pe_bases = (0xFDC00000, 0xFDA00000, 0xFD800000, 0xFD600000)
             local_ram_used = syms["__LOCAL_RAM_USED"]
@@ -538,6 +554,61 @@ class TestMulticoreLinkerLayout(unittest.TestCase):
             init_call = f"rh850_init_pe_ram __DATA_PE{pe}_LMA, __DATA_PE{pe}_BEGIN, __DATA_PE{pe}_END, __BSS_PE{pe}_BEGIN, __BSS_PE{pe}_END"
             self.assertIn(init_call, blk, msg=f".Lpe{pe} missing {init_call}")
             self.assertLess(blk.index("rh850_copy_data"), blk.index(init_call))
+
+    def test_rh850_warm_reset_noinit_preservation_and_placement_docs(self) -> None:
+        inc = (ROOT / "bsp/common/rh850_startup.inc").read_text(encoding="utf-8")
+        cram_macro = inc[
+            inc.index(".macro rh850_zero_cluster_ram_ecc") : inc.index(".macro rh850_zero_cluster1_ram_ecc")
+        ]
+        cram1_macro = inc[
+            inc.index(".macro rh850_zero_cluster1_ram_ecc") : inc.index(".macro rh850_init_base_regs")
+        ]
+
+        for name, body, noinit_begin, noinit_end, ram_begin, ram_end in (
+            (
+                "rh850_zero_cluster_ram_ecc",
+                cram_macro,
+                "__CRAM_NOINIT_BEGIN",
+                "__CRAM_NOINIT_END",
+                "__CRAM_BEGIN",
+                "__CRAM_END",
+            ),
+            (
+                "rh850_zero_cluster1_ram_ecc",
+                cram1_macro,
+                "__CLUSTER1_NOINIT_BEGIN",
+                "__CLUSTER1_NOINIT_END",
+                "__CRAM1_BEGIN",
+                "__CRAM1_END",
+            ),
+        ):
+            for req in (
+                "mov 0xFF980800, r6",
+                "ld.w 0[r6], r6",
+                "cmp 0, r6",
+                "andi 0x0200, r6, r6",
+                f"rh850_zero_range {ram_begin}, {noinit_begin}",
+                f"rh850_zero_range {noinit_end}, {ram_end}",
+                f"rh850_zero_range {ram_begin}, {ram_end}",
+                "syncm",
+            ):
+                self.assertIn(req, body, msg=f"{name} missing `{req}`")
+
+        # Verify pe_lram_data! and pe_lram_bss! docs accurately reflect secondary-PE self-init.
+        placement = (ROOT / "crates/rustauto-rh850/src/placement.rs").read_text(encoding="utf-8")
+        data_doc = placement[placement.index("/// Place one or more initialized") : placement.index("macro_rules! pe_lram_data")]
+        bss_doc = placement[placement.index("/// Place one or more zero-initialized") : placement.index("macro_rules! pe_lram_bss")]
+        for label, doc in (("pe_lram_data!", data_doc), ("pe_lram_bss!", bss_doc)):
+            self.assertNotIn("PE0 copies `.data_pe0..3`", doc, msg=f"{label} doc still claims PE0 copies .data_pe0..3")
+            self.assertNotIn("PE0 zeroes `.bss_pe0..3`", doc, msg=f"{label} doc still claims PE0 zeroes .bss_pe0..3")
+            for expected in (
+                "PE0 initializes only `PE0_LRAM`",
+                "`CLUSTER1_RAM`",
+                "rh850_zero_local_ram_ecc",
+                "rh850_init_pe_ram",
+                "`CLUSTER_RAM`",
+            ):
+                self.assertIn(expected, doc, msg=f"{label} doc missing `{expected}`")
 
     def test_hal_placement_macros_compile_clean_and_emit_expected_sections(self) -> None:
         rustc = shutil.which("rustc")
