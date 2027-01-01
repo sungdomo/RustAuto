@@ -1230,7 +1230,8 @@ def verify_static_contracts(root: Path) -> None:
     ):
         assert required in rh_startup_txt, f"bsp/common/rh850_startup.inc missing: {required}"
 
-    # Verify Cluster RAM ECC zeroing gates on RESF (0xFF980800) so warm resets preserve noinit ranges.
+    # Verify Cluster RAM ECC zeroing gates on RESF (0xFF980800) with explicit retention-safe allowlist
+    # (only SWRESF/WDTA0RF bits 0..1; any other bit such as PORF/LVD/DeepSTOP fails safe to full ECC zeroing).
     cram_macro_m = re.search(
         r"^\.macro\s+rh850_zero_cluster_ram_ecc\b(.*?)^\.endm\b",
         rh_startup_txt,
@@ -1239,10 +1240,12 @@ def verify_static_contracts(root: Path) -> None:
     assert cram_macro_m is not None, "bsp/common/rh850_startup.inc: missing rh850_zero_cluster_ram_ecc macro"
     cram_macro = cram_macro_m.group(1)
     for req in (
+        "RESFC.PORFC",
         "mov 0xFF980800, r6",
         "ld.w 0[r6], r6",
         "cmp 0, r6",
-        "andi 0x0200, r6, r6",
+        "mov 0xFFFFFFFC, r7",
+        "and r7, r6",
         "rh850_zero_range __CRAM_BEGIN, __CRAM_NOINIT_BEGIN",
         "rh850_zero_range __CRAM_NOINIT_END, __CRAM_END",
         "rh850_zero_range __CRAM_BEGIN, __CRAM_END",
@@ -1263,7 +1266,8 @@ def verify_static_contracts(root: Path) -> None:
         "mov 0xFF980800, r6",
         "ld.w 0[r6], r6",
         "cmp 0, r6",
-        "andi 0x0200, r6, r6",
+        "mov 0xFFFFFFFC, r7",
+        "and r7, r6",
         "rh850_zero_range __CRAM1_BEGIN, __CLUSTER1_NOINIT_BEGIN",
         "rh850_zero_range __CLUSTER1_NOINIT_END, __CRAM1_END",
         "rh850_zero_range __CRAM1_BEGIN, __CRAM1_END",
@@ -1720,7 +1724,7 @@ def run_self_test() -> None:
             (
                 "drop_rh850_cluster_ram_resf_gate",
                 "bsp/common/rh850_startup.inc",
-                "\tmov 0xFF980800, r6\n\tld.w 0[r6], r6\n\tcmp 0, r6\n\tbe .Lcram_ecc_cold_\\@\n\tandi 0x0200, r6, r6\n\tcmp 0, r6\n\tbne .Lcram_ecc_cold_\\@",
+                "\tmov 0xFF980800, r6\n\tld.w 0[r6], r6\n\tcmp 0, r6\n\tbe .Lcram_ecc_cold_\\@\n\tmov 0xFFFFFFFC, r7\n\tand r7, r6\n\tcmp 0, r6\n\tbne .Lcram_ecc_cold_\\@",
                 "",
             ),
             (

@@ -586,13 +586,15 @@ class TestMulticoreLinkerLayout(unittest.TestCase):
                 "mov 0xFF980800, r6",
                 "ld.w 0[r6], r6",
                 "cmp 0, r6",
-                "andi 0x0200, r6, r6",
+                "mov 0xFFFFFFFC, r7",
+                "and r7, r6",
                 f"rh850_zero_range {ram_begin}, {noinit_begin}",
                 f"rh850_zero_range {noinit_end}, {ram_end}",
                 f"rh850_zero_range {ram_begin}, {ram_end}",
                 "syncm",
             ):
                 self.assertIn(req, body, msg=f"{name} missing `{req}`")
+        self.assertIn("RESFC.PORFC", cram_macro, msg="rh850_zero_cluster_ram_ecc missing sticky PORF caveat")
 
         # Verify pe_lram_data! and pe_lram_bss! docs accurately reflect secondary-PE self-init.
         placement = (ROOT / "crates/rustauto-rh850/src/placement.rs").read_text(encoding="utf-8")
