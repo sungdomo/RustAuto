@@ -4128,6 +4128,30 @@ fn scaffolds_svd_views_gdb_trap_decoders_and_vendor_sfr_views_across_all_cpu_pro
             gdbinit.contains("exec(compile("),
             "{tag}: .gdbinit must load rustauto_gdb.py safely for paths with spaces"
         );
+        assert!(
+            gdbinit.contains("if $argc > 1"),
+            "{tag}: .gdbinit must validate extra arguments in rustauto-connect"
+        );
+        assert!(
+            gdbinit.contains("set tcp connect-timeout 1"),
+            "{tag}: .gdbinit must cap initial auto-connect TCP timeout"
+        );
+        let env_pos = gdbinit
+            .find("(\"RUSTAUTO_PREFIX\", \"RUSTAUTO_TOOLCHAIN_DIR\")")
+            .expect("missing RUSTAUTO_PREFIX discovery");
+        let fd_pos = gdbinit
+            .find("\"/proc/self/fd\"")
+            .expect("missing /proc/self/fd discovery");
+        let which_pos = gdbinit
+            .find("shutil.which(_tool)")
+            .expect("missing PATH toolchain discovery");
+        let cwd_pos = gdbinit
+            .find("_add_walk(os.getcwd())")
+            .expect("missing CWD fallback discovery");
+        assert!(
+            env_pos < fd_pos && fd_pos < which_pos && which_pos < cwd_pos,
+            "{tag}: .gdbinit must check trusted toolchain/script paths before CWD/ELF walks"
+        );
         for sym in trap_syms {
             assert!(
                 gdbinit.contains(&format!("break {sym}")),

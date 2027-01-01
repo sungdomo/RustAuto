@@ -240,7 +240,7 @@ pub fn render_gdbinit(
     };
     let trap_bps = trap_breakpoints(target)
         .iter()
-        .map(|sym| format!("  break {sym}"))
+        .map(|sym| format!("    break {sym}"))
         .collect::<Vec<_>>()
         .join("\n");
     let gdb_helper = escape_quoted(&resolved_gdb_helper_path(assets));
@@ -261,14 +261,18 @@ document rustauto-regs
 end
 
 define rustauto-connect
-  if $argc == 1
-    target remote $arg0
+  if $argc > 1
+    printf "Usage: rustauto-connect [host:port]\n"
   else
-    target remote localhost:{port}
-  end
-  break {entry_sym}
-  break _halt
+    if $argc == 1
+      target remote $arg0
+    else
+      target remote localhost:{port}
+    end
+    break {entry_sym}
+    break _halt
 {trap_bps}
+  end
 end
 document rustauto-connect
 Connect (or reconnect) to the remote GDB server (default: localhost:{port}) and set entry/trap breakpoints.
@@ -289,7 +293,7 @@ import shutil
 
 
 def _rustauto_find_helper():
-    _candidates = ["{gdb_helper}", "bsp/common/rustauto_gdb.py"]
+    _candidates = ["{gdb_helper}"]
     _seen = set()
 
     def _add_walk(start_dir):
@@ -307,17 +311,16 @@ def _rustauto_find_helper():
                 break
             cur = parent
 
-    _add_walk(os.getcwd())
+    # 1. Explicit toolchain environment prefixes (after resolved scaffold helper).
+    for _env_key in ("RUSTAUTO_PREFIX", "RUSTAUTO_TOOLCHAIN_DIR"):
+        _prefix = os.environ.get(_env_key, "").strip()
+        if _prefix:
+            _candidates.append(
+                os.path.join(_prefix, "share", "rustauto", "bsp", "common", "rustauto_gdb.py")
+            )
+            _candidates.append(os.path.join(_prefix, "bsp", "common", "rustauto_gdb.py"))
 
-    try:
-        _prog = gdb.current_progspace()
-        _prog_file = _prog.filename if _prog is not None else None
-        if _prog_file:
-            _add_walk(os.path.dirname(os.path.abspath(_prog_file)))
-            _add_walk(os.path.dirname(os.path.realpath(_prog_file)))
-    except Exception:
-        pass
-
+    # 2. Sourced .gdbinit directory upward walk.
     try:
         if os.path.isdir("/proc/self/fd"):
             for _fd in os.listdir("/proc/self/fd"):
@@ -355,14 +358,7 @@ def _rustauto_find_helper():
     except Exception:
         pass
 
-    for _env_key in ("RUSTAUTO_PREFIX", "RUSTAUTO_TOOLCHAIN_DIR"):
-        _prefix = os.environ.get(_env_key, "").strip()
-        if _prefix:
-            _candidates.append(
-                os.path.join(_prefix, "share", "rustauto", "bsp", "common", "rustauto_gdb.py")
-            )
-            _candidates.append(os.path.join(_prefix, "bsp", "common", "rustauto_gdb.py"))
-
+    # 3. Toolchain prefixes discovered via rust-gdb / rustc on PATH.
     for _tool in ("rust-gdb", "rustc"):
         _bin = shutil.which(_tool)
         if _bin:
@@ -372,6 +368,18 @@ def _rustauto_find_helper():
                     os.path.join(_prefix, "share", "rustauto", "bsp", "common", "rustauto_gdb.py")
                 )
                 _candidates.append(os.path.join(_prefix, "bsp", "common", "rustauto_gdb.py"))
+
+    # 4. Fallback: walk upward from loaded ELF directory and CWD.
+    try:
+        _prog = gdb.current_progspace()
+        _prog_file = _prog.filename if _prog is not None else None
+        if _prog_file:
+            _add_walk(os.path.dirname(os.path.abspath(_prog_file)))
+            _add_walk(os.path.dirname(os.path.realpath(_prog_file)))
+    except Exception:
+        pass
+
+    _add_walk(os.getcwd())
 
     for _path in _candidates:
         if _path and os.path.isfile(_path):
@@ -391,6 +399,15 @@ end
 python
 import gdb
 
+_prev_timeout = None
+_had_timeout = False
+try:
+    _prev_timeout = gdb.parameter("tcp connect-timeout")
+    _had_timeout = True
+    gdb.execute("set tcp connect-timeout 1")
+except gdb.error:
+    pass
+
 try:
     gdb.execute("rustauto-connect")
 except gdb.error as _err:
@@ -401,6 +418,13 @@ except gdb.error as _err:
         + "         All RustAuto commands and pretty-printers remain loaded.\n"
         + "         Start the GDB server and run 'rustauto-connect' (or 'rustauto-connect host:port').\n"
     )
+finally:
+    if _had_timeout:
+        try:
+            _restore = "unlimited" if _prev_timeout is None else str(_prev_timeout)
+            gdb.execute("set tcp connect-timeout " + _restore)
+        except gdb.error:
+            pass
 end
 "#,
         triple = target.triple,

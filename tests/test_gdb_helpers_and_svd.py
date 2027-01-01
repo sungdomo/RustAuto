@@ -207,11 +207,21 @@ class TestCheckedInBspDebugFiles(unittest.TestCase):
             gdbinit = (REPO_ROOT / "bsp" / subdir / ".gdbinit").read_text(encoding="utf-8")
             regs_pos = gdbinit.index("define rustauto-regs")
             connect_pos = gdbinit.index("define rustauto-connect")
-            helper_pos = gdbinit.index("bsp/common/rustauto_gdb.py")
+            helper_pos = gdbinit.index("def _rustauto_find_helper():")
             auto_connect_pos = gdbinit.index('gdb.execute("rustauto-connect")')
             self.assertLess(regs_pos, connect_pos)
             self.assertLess(connect_pos, helper_pos)
             self.assertLess(helper_pos, auto_connect_pos)
+            self.assertIn("if $argc > 1", gdbinit)
+            self.assertIn('set tcp connect-timeout 1', gdbinit)
+            # Trusted locations must be checked before CWD/ELF upward walks.
+            env_pos = gdbinit.index('("RUSTAUTO_PREFIX", "RUSTAUTO_TOOLCHAIN_DIR")')
+            fd_pos = gdbinit.index('"/proc/self/fd"')
+            which_pos = gdbinit.index('shutil.which(_tool)')
+            cwd_pos = gdbinit.index("_add_walk(os.getcwd())")
+            self.assertLess(env_pos, fd_pos)
+            self.assertLess(fd_pos, which_pos)
+            self.assertLess(which_pos, cwd_pos)
             for sym in trap_syms:
                 self.assertIn(f"break {sym}", gdbinit)
 
@@ -1150,7 +1160,10 @@ class TestOfflineGdbInitExecution(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"{bsp_subdir} failed:\n{combined}")
             self.assertIn(f"localhost:{expected_port}", combined)
             self.assertIn("rustauto-connect", combined)
-            self.assertIn("Loaded decoders: rustauto-csa, rustauto-trap, rustauto-exc, rustauto-watch", combined)
+            self.assertIn(
+                "Loaded decoders: rustauto-csa, rustauto-trap, rustauto-exc, rustauto-watch",
+                combined,
+            )
             self.assertIn("rustauto-cxx", combined)
             self.assertNotIn("Undefined command", combined)
 
@@ -1249,14 +1262,18 @@ class TestOfflineGdbInitExecution(unittest.TestCase):
             elf_dir = elf_repo / "target" / "debug"
             elf_dir.mkdir(parents=True)
             dummy_elf = elf_dir / "firmware.elf"
-            shutil.copy2("/bin/true", dummy_elf)
+            cc_bin = shutil.which("cc") or shutil.which("gcc")
+            if cc_bin is not None:
+                stub_c = tmp / "stub.c"
+                stub_c.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+                subprocess.run([cc_bin, "-o", str(dummy_elf), str(stub_c)], check=True)
+            else:
+                shutil.copy2(sys.executable, dummy_elf)
             res_elf = subprocess.run(
                 [
                     gdb_bin,
                     "-nx",
                     "-batch",
-                    "-ex",
-                    "set tcp connect-timeout 1",
                     "-x",
                     str(isolated_init),
                     "-ex",
@@ -1272,6 +1289,86 @@ class TestOfflineGdbInitExecution(unittest.TestCase):
             self.assertEqual(res_elf.returncode, 0, out_elf)
             self.assertIn("Loaded decoders: rustauto-csa", out_elf)
             self.assertNotIn("Undefined command", out_elf)
+
+            # 4. Trusted toolchain/script locations take precedence over a CWD decoy helper
+            decoy_cwd = tmp / "untrusted_cwd"
+            (decoy_cwd / "bsp" / "common").mkdir(parents=True)
+            (decoy_cwd / "bsp" / "common" / "rustauto_gdb.py").write_text(
+                'print("HIJACKED_FROM_CWD")\n', encoding="utf-8"
+            )
+            # 4a. RUSTAUTO_PREFIX beats CWD decoy
+            res_prec_env = subprocess.run(
+                [
+                    gdb_bin,
+                    "-nx",
+                    "-batch",
+                    "-x",
+                    str(isolated_init),
+                    "-ex",
+                    "help rustauto-csa",
+                ],
+                cwd=str(decoy_cwd),
+                env=self._clean_env({"RUSTAUTO_PREFIX": str(prefix)}),
+                capture_output=True,
+                text=True,
+            )
+            out_prec_env = res_prec_env.stdout + "\n" + res_prec_env.stderr
+            self.assertEqual(res_prec_env.returncode, 0, out_prec_env)
+            self.assertNotIn("HIJACKED_FROM_CWD", out_prec_env)
+            self.assertIn("Loaded decoders: rustauto-csa", out_prec_env)
+
+            # 4b. Sourced .gdbinit directory beats CWD decoy
+            res_prec_init = subprocess.run(
+                [
+                    gdb_bin,
+                    "-nx",
+                    "-batch",
+                    "-x",
+                    str(REPO_ROOT / "bsp" / "tricore-tc4xx" / ".gdbinit"),
+                    "-ex",
+                    "help rustauto-csa",
+                ],
+                cwd=str(decoy_cwd),
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+            )
+            out_prec_init = res_prec_init.stdout + "\n" + res_prec_init.stderr
+            self.assertEqual(res_prec_init.returncode, 0, out_prec_init)
+            self.assertNotIn("HIJACKED_FROM_CWD", out_prec_init)
+            self.assertIn("Loaded decoders: rustauto-csa", out_prec_init)
+
+    def test_rustauto_connect_extra_args_prints_usage_and_restores_timeout(self) -> None:
+        gdb_bin = _find_gdb_binary()
+        if gdb_bin is None:
+            self.skipTest("gdb / gdb-multiarch not available")
+
+        res = subprocess.run(
+            [
+                gdb_bin,
+                "-nx",
+                "-batch",
+                "-ex",
+                "set tcp connect-timeout 7",
+                "-x",
+                str(REPO_ROOT / "bsp" / "tricore-tc4xx" / ".gdbinit"),
+                "-ex",
+                (
+                    "python import gdb; "
+                    'print("RESTORED_TIMEOUT=" + str(gdb.parameter("tcp connect-timeout")))'
+                ),
+                "-ex",
+                "rustauto-connect 127.0.0.1:2331 extra_arg",
+            ],
+            cwd="/tmp",
+            env=self._clean_env(),
+            capture_output=True,
+            text=True,
+        )
+        combined = res.stdout + "\n" + res.stderr
+        self.assertEqual(res.returncode, 0, combined)
+        self.assertIn("RESTORED_TIMEOUT=7", combined)
+        self.assertIn("Usage: rustauto-connect [host:port]", combined)
 
     def test_rustauto_connect_attaches_and_sets_breakpoints(self) -> None:
         gdb_bin = _find_gdb_binary()
