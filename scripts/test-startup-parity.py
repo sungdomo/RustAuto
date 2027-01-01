@@ -968,12 +968,11 @@ def verify_static_contracts(root: Path) -> None:
             stub_pat = (
                 rf"^{re.escape(handler)}:\s*\n"
                 rf"\s*mov\s+d14,\s*{idx}\s*\n"
-                rf"\s*debug\s*\n"
                 rf"\s*j\s+{re.escape(default_target)}\b"
             )
             assert re.search(stub_pat, tc_trap_txt, re.M), (
-                f"tricore_traptab.inc: {handler} must load class {idx} into d14, execute debug, "
-                f"and jump to {default_target}"
+                f"tricore_traptab.inc: {handler} must load class {idx} into d14 "
+                f"and jump directly to {default_target}"
             )
 
     # 2b-ii. Verify shared TriCore default weak interrupt vector table include (.inttab_tc0).
@@ -1550,8 +1549,20 @@ def run_self_test() -> None:
             (
                 "collapse_tricore_trap_stub",
                 "bsp/common/tricore_traptab.inc",
-                "_trap_class4_bus:\n\tmov d14, 4\n\tdebug\n\tj _default_trap_handler",
+                "_trap_class4_bus:\n\tmov d14, 4\n\tj _default_trap_handler",
                 "_trap_class4_bus:\n\tj _default_trap_handler",
+            ),
+            (
+                "inject_tricore_trap_stub_debug",
+                "bsp/common/tricore_traptab.inc",
+                "_trap_class4_bus:\n\tmov d14, 4\n\tj _default_trap_handler",
+                "_trap_class4_bus:\n\tmov d14, 4\n\tdebug\n\tj _default_trap_handler",
+            ),
+            (
+                "inject_tricore_hv_trap_stub_debug",
+                "bsp/common/tricore_traptab.inc",
+                "_hv_trap_class4:\n\tmov d14, 4\n\tj _default_hv_trap_handler",
+                "_hv_trap_class4:\n\tmov d14, 4\n\tdebug\n\tj _default_hv_trap_handler",
             ),
             (
                 "drop_tc3xx_halt_debug",
