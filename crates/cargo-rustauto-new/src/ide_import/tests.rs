@@ -303,6 +303,7 @@ fn imports_ads_project_with_lsl_translation_exclusions_and_report() {
         from_ide: Some(src.clone()),
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
 
@@ -419,6 +420,7 @@ fn imports_hightec_multiconfig_with_config_selection_and_gnu_ld() {
         from_ide: Some(src),
         ide: VendorIde::Auto,
         config: Some("Release".to_string()),
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
 
@@ -498,6 +500,7 @@ fn imports_e2studio_and_csplus_rh850_projects_with_sub_translation() {
         from_ide: Some(e2_src),
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     let e2_summary = scaffold_project(&e2_cfg).expect("e2 studio import should succeed");
@@ -565,6 +568,7 @@ fn imports_e2studio_and_csplus_rh850_projects_with_sub_translation() {
         from_ide: Some(mtpj),
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     let cs_summary = scaffold_project(&cs_cfg).expect("CS+ import should succeed");
@@ -606,6 +610,7 @@ fn dry_run_writes_no_files_and_path_traversal_is_rejected() {
         from_ide: Some(src),
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: true,
     };
     let summary = scaffold_project(&dry_cfg).expect("dry-run should succeed");
@@ -695,6 +700,8 @@ fn rejects_symlink_sources_and_linker_scripts() {
         source_files: vec!["src/leak.c".to_string()],
         excluded_patterns: Vec::new(),
         include_paths: Vec::new(),
+        external_includes: Vec::new(),
+        approved_external_roots: Vec::new(),
         macros: Vec::new(),
         raw_flags: Vec::new(),
         linker_script: Some(LinkerScriptInfo {
@@ -706,6 +713,7 @@ fn rejects_symlink_sources_and_linker_scripts() {
             translation_command: None,
         }),
         linked_resources: Vec::new(),
+        linked_files_to_copy: Vec::new(),
         warnings: Vec::new(),
     };
 
@@ -809,4 +817,1155 @@ fn eclipse_boolean_option_does_not_overwrite_detected_mcu() {
     .unwrap();
     let proj = parse_vendor_project(&src, VendorIde::Ads, None).expect("parse should succeed");
     assert_eq!(proj.detected_mcu.as_deref(), Some("TC377TP"));
+}
+
+#[test]
+fn cli_validates_external_roots_and_rejects_incompatible_flags_with_from_ide() {
+    let parsed = parse_cli_args(&svec(&[
+        "my-imported",
+        "--from-ide",
+        "/tmp/ads_proj",
+        "--template",
+        "cmake-cpp",
+        "--allow-external-root",
+        "/tmp/sdk_a",
+        "--allow-external-root",
+        "/tmp/sdk_b",
+    ]))
+    .expect("--template cmake-cpp and repeatable --allow-external-root should succeed");
+    let CliAction::Run(cfg) = parsed else {
+        panic!("expected CliAction::Run");
+    };
+    assert_eq!(cfg.template, TemplateKind::CmakeCpp);
+    assert_eq!(
+        cfg.allow_external_roots,
+        vec![PathBuf::from("/tmp/sdk_a"), PathBuf::from("/tmp/sdk_b")]
+    );
+
+    // --allow-external-root without --from-ide must fail
+    let err_no_ide =
+        parse_cli_args(&svec(&["my-app", "--allow-external-root", "/tmp/sdk"])).unwrap_err();
+    assert!(
+        err_no_ide.contains("--allow-external-root") && err_no_ide.contains("--from-ide"),
+        "unexpected err: {err_no_ide}"
+    );
+
+    // --template nostd with --from-ide must fail
+    let err_tpl = parse_cli_args(&svec(&[
+        "my-app",
+        "--from-ide",
+        "/tmp/ads_proj",
+        "--template",
+        "nostd",
+    ]))
+    .unwrap_err();
+    assert!(
+        err_tpl.contains("--template") && err_tpl.contains("--from-ide"),
+        "unexpected err: {err_tpl}"
+    );
+
+    // --vendor-crates with --from-ide must fail
+    let err_vendor = parse_cli_args(&svec(&[
+        "my-app",
+        "--from-ide",
+        "/tmp/ads_proj",
+        "--vendor-crates",
+    ]))
+    .unwrap_err();
+    assert!(
+        err_vendor.contains("--vendor-crates") && err_vendor.contains("--from-ide"),
+        "unexpected err: {err_vendor}"
+    );
+}
+
+#[test]
+fn eclipse_external_includes_linker_and_linked_resources_require_and_honor_approval() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "ext_eclipse").unwrap();
+    let workspace = tmp.path().join("vendor_ws");
+    let src = workspace.join("app_proj");
+    let shared_inc = workspace.join("shared/inc");
+    let illd_dir = workspace.join("iLLD");
+    let hal_dir = workspace.join("hal");
+
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(&shared_inc).unwrap();
+    fs::create_dir_all(&illd_dir).unwrap();
+    fs::create_dir_all(hal_dir.join("inc")).unwrap();
+    fs::create_dir_all(hal_dir.join("tests")).unwrap();
+
+    fs::write(shared_inc.join("shared_cfg.h"), "#define SHARED_OK 1\n").unwrap();
+    fs::write(
+        illd_dir.join("tc37x_ext.lsl"),
+        r#"
+memory pflash0 {
+    mau = 8;
+    size = 2M;
+    type = rom;
+    map (dest=bus:spe:fpi_bus, dest_offset=0x80000000, size=2M);
+}
+memory dspr0 {
+    mau = 8;
+    size = 240K;
+    type = ram;
+    map (dest=bus:spe:fpi_bus, dest_offset=0x70000000, size=240K);
+}
+section_layout :vtc:linear {
+    group code (ordered, run_addr=mem:pflash0) { select ".text*"; }
+    group data (ordered, run_addr=mem:dspr0) { select ".bss*"; }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(hal_dir.join("inc/hal_gpio.h"), "int hal_init(void);\n").unwrap();
+    fs::write(
+        hal_dir.join("hal_gpio.c"),
+        "#include \"hal_gpio.h\"\nint hal_init(void) { return 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        hal_dir.join("tests/hal_test.c"),
+        "int hal_test(void) { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("src/main.c"),
+        "#include \"shared_cfg.h\"\n#include \"hal_gpio.h\"\nint main(void) { return SHARED_OK + hal_init(); }\n",
+    )
+    .unwrap();
+
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>ExtAdsApp</name>
+  <natures><nature>com.infineon.aurix.buildsystem.aurixnature</nature></natures>
+  <linkedResources>
+    <link>
+      <name>hal</name>
+      <type>2</type>
+      <locationURI>PARENT-1-PROJECT_LOC/hal</locationURI>
+    </link>
+  </linkedResources>
+</projectDescription>
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="ads.debug">
+      <storageModule moduleId="cdtBuildSystem">
+        <configuration name="Debug" id="ads.debug">
+          <sourceEntries>
+            <entry kind="sourcePath" name="" excluding="hal/tests/"/>
+          </sourceEntries>
+          <toolChain id="com.infineon.aurix.toolchain">
+            <option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+            <tool id="cc">
+              <option id="inc" valueType="includePath">
+                <listOptionValue value="../shared/inc"/>
+              </option>
+            </tool>
+            <tool id="ld">
+              <option id="lsl" superClass="com.tasking.tricore.linker.lsl" value="../iLLD/tc37x_ext.lsl"/>
+            </tool>
+          </toolChain>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>
+"#,
+    )
+    .unwrap();
+
+    // 1. Default import without --allow-external-root must fail with actionable hint
+    let default_err = parse_vendor_project(&src, VendorIde::Ads, None).unwrap_err();
+    assert!(
+        default_err.contains("../shared/inc")
+            && default_err.contains("path traversal")
+            && default_err.contains("--allow-external-root"),
+        "unexpected default_err: {default_err}"
+    );
+
+    // 2. With --allow-external-root pointing to vendor_ws, full import succeeds
+    let dest = tmp.path().join("migrated-ext");
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src.clone()),
+        ide: VendorIde::Auto,
+        config: None,
+        allow_external_roots: vec![workspace.clone()],
+        dry_run: false,
+    };
+    let summary = scaffold_project(&cfg).expect("approved external root import should succeed");
+    assert!(!summary.dry_run);
+
+    // External header, external linker script, and linked HAL sources/headers are vendored
+    assert!(
+        dest.join("imported/external/vendor_ws/shared/inc/shared_cfg.h")
+            .is_file()
+    );
+    assert!(dest.join("linker/tc37x_ext.lsl").is_file());
+    assert!(dest.join("imported/linked/hal/hal_gpio.c").is_file());
+    assert!(dest.join("imported/linked/hal/inc/hal_gpio.h").is_file());
+    // Excluded linked file must not be copied or compiled
+    assert!(!dest.join("imported/linked/hal/tests/hal_test.c").exists());
+
+    let cmake = fs::read_to_string(dest.join("CMakeLists.txt")).unwrap();
+    assert!(cmake.contains("imported/src/main.c"), "{cmake}");
+    assert!(cmake.contains("imported/linked/hal/hal_gpio.c"), "{cmake}");
+    assert!(!cmake.contains("hal_test.c"), "{cmake}");
+    assert!(
+        cmake.contains("${CMAKE_CURRENT_SOURCE_DIR}/imported/external/vendor_ws/shared/inc"),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("${CMAKE_CURRENT_SOURCE_DIR}/imported/linked/hal/inc"),
+        "{cmake}"
+    );
+    // No host absolute path to vendor_ws in CMakeLists.txt
+    assert!(
+        !cmake.contains(&workspace.display().to_string()),
+        "CMakeLists.txt must not leak host absolute paths: {cmake}"
+    );
+
+    let report = fs::read_to_string(dest.join("IMPORT_REPORT.md")).unwrap();
+    assert!(
+        report.contains("Copied (`imported/linked/hal`)"),
+        "{report}"
+    );
+    assert!(!report.contains("| Resolved |"), "{report}");
+    // Source and external directories remain untouched
+    assert!(!src.join("CMakeLists.txt").exists());
+    assert!(!workspace.join("CMakeLists.txt").exists());
+}
+
+#[test]
+fn unapproved_eclipse_linked_resource_is_skipped_with_warning_and_accurate_report() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "unapproved_link").unwrap();
+    let workspace = tmp.path().join("ws");
+    let src = workspace.join("proj");
+    let hal = workspace.join("hal");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(&hal).unwrap();
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(hal.join("driver.c"), "int drv(void) { return 1; }\n").unwrap();
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>UnapprovedLinkApp</name>
+  <natures><nature>com.infineon.aurix.buildsystem.aurixnature</nature></natures>
+  <linkedResources>
+    <link>
+      <name>hal</name>
+      <type>2</type>
+      <locationURI>PARENT-1-PROJECT_LOC/hal</locationURI>
+    </link>
+  </linkedResources>
+</projectDescription>
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+    <toolChain><option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/></toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+
+    let dest = tmp.path().join("dest-unapproved");
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src),
+        ide: VendorIde::Auto,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    let summary = scaffold_project(&cfg).expect("import should succeed while skipping link");
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|w| w.contains("hal") && w.contains("--allow-external-root")),
+        "expected warning for unapproved link: {:?}",
+        summary.warnings
+    );
+    assert!(!dest.join("imported/linked/hal").exists());
+
+    let cmake = fs::read_to_string(dest.join("CMakeLists.txt")).unwrap();
+    assert!(!cmake.contains("driver.c"), "{cmake}");
+
+    let report = fs::read_to_string(dest.join("IMPORT_REPORT.md")).unwrap();
+    assert!(
+        report.contains("Skipped (approval required)"),
+        "expected Skipped (approval required) in report: {report}"
+    );
+    assert!(!report.contains("| Resolved |"), "{report}");
+    assert!(
+        !report.contains(&workspace.display().to_string()),
+        "IMPORT_REPORT.md should not disclose host canonical path: {report}"
+    );
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .all(|w| !w.contains(&workspace.display().to_string())),
+        "warnings should not disclose host canonical path: {:?}",
+        summary.warnings
+    );
+}
+
+#[test]
+fn csplus_external_include_and_linker_script_fail_by_default_and_succeed_with_approval() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "csplus_ext").unwrap();
+    let ws = tmp.path().join("rh850_ws");
+    let src = ws.join("app");
+    let shared_inc = ws.join("shared/inc");
+    let sdk_ld = ws.join("sdk");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(&shared_inc).unwrap();
+    fs::create_dir_all(&sdk_ld).unwrap();
+
+    fs::write(shared_inc.join("board.h"), "#define BOARD_REV 2\n").unwrap();
+    fs::write(
+        src.join("src/app.c"),
+        "#include \"board.h\"\nint main(void) { return BOARD_REV; }\n",
+    )
+    .unwrap();
+    fs::write(
+        sdk_ld.join("ext_rlink.sub"),
+        "-start=.text,.rodata/00000000,.data,.bss/FDE00000\n-entry=_start\n",
+    )
+    .unwrap();
+    let mtpj = src.join("App.mtpj");
+    fs::write(
+        &mtpj,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<MicomToolCommonProjectFile Version="1.00">
+  <Project Name="App">
+    <Device>R7F702544</Device>
+    <Files><File Path="src\app.c" /></Files>
+    <BuildMode Name="DefaultBuild" Active="true">
+      <IncludePath>..\shared\inc</IncludePath>
+      <SubCommandFile>..\sdk\ext_rlink.sub</SubCommandFile>
+    </BuildMode>
+  </Project>
+</MicomToolCommonProjectFile>
+"#,
+    )
+    .unwrap();
+
+    let err = parse_vendor_project(&mtpj, VendorIde::CsPlus, None).unwrap_err();
+    assert!(
+        err.contains("../shared/inc")
+            && err.contains("path traversal")
+            && err.contains("--allow-external-root"),
+        "unexpected err: {err}"
+    );
+
+    let dest = tmp.path().join("csplus-migrated");
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(mtpj),
+        ide: VendorIde::Auto,
+        config: None,
+        allow_external_roots: vec![ws.clone()],
+        dry_run: false,
+    };
+    scaffold_project(&cfg).expect("CS+ import with approved root should succeed");
+    assert!(
+        dest.join("imported/external/rh850_ws/shared/inc/board.h")
+            .is_file()
+    );
+    assert!(dest.join("linker/ext_rlink.sub").is_file());
+    let cmake = fs::read_to_string(dest.join("CMakeLists.txt")).unwrap();
+    assert!(
+        cmake.contains("${CMAKE_CURRENT_SOURCE_DIR}/imported/external/rh850_ws/shared/inc"),
+        "{cmake}"
+    );
+    assert!(!cmake.contains(&ws.display().to_string()), "{cmake}");
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlinks_inside_approved_external_roots_and_linked_resources() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "ext_symlink").unwrap();
+    let secret = tmp.path().join("secret.h");
+    fs::write(&secret, "#define SECRET 1\n").unwrap();
+
+    let ws = tmp.path().join("ws");
+    let src = ws.join("proj");
+    let shared_inc = ws.join("shared/inc");
+    let hal = ws.join("hal");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(&shared_inc).unwrap();
+    fs::create_dir_all(&hal).unwrap();
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    symlink(&secret, shared_inc.join("leak.h")).unwrap();
+
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+    <toolChain><option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+      <tool id="cc"><option id="inc" valueType="includePath"><listOptionValue value="../shared/inc"/></option></tool>
+    </toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+
+    let dest = tmp.path().join("dest_sym");
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src.clone()),
+        ide: VendorIde::Ads,
+        config: None,
+        allow_external_roots: vec![ws.clone()],
+        dry_run: false,
+    };
+    let err = scaffold_project(&cfg).unwrap_err();
+    assert!(err.contains("symlink"), "unexpected err: {err}");
+
+    // Symlink inside linked resource directory must also be rejected
+    fs::remove_file(shared_inc.join("leak.h")).unwrap();
+    symlink(&secret, hal.join("leak_hal.h")).unwrap();
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>SymLinkHal</name>
+  <linkedResources>
+    <link><name>hal</name><type>2</type><locationURI>PARENT-1-PROJECT_LOC/hal</locationURI></link>
+  </linkedResources>
+</projectDescription>"#,
+    )
+    .unwrap();
+    let link_err = parse_vendor_project_with_roots(&src, VendorIde::Ads, None, &[ws]).unwrap_err();
+    assert!(
+        link_err.contains("symlink"),
+        "unexpected link_err: {link_err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlink_traversal_outside_root_and_collapsed_dotdot_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "sym_bypass").unwrap();
+    let ws = tmp.path().join("ws");
+    let src = ws.join("proj");
+    let approved_ext = tmp.path().join("approved_ext");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(approved_ext.join("inc")).unwrap();
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(approved_ext.join("inc/ext.h"), "#define EXT 1\n").unwrap();
+
+    // Case 1: ../sym_to_ext/inc where sym_to_ext (outside approved_ext) -> approved_ext
+    symlink(&approved_ext, ws.join("sym_to_ext")).unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+    <toolChain><option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+      <tool id="cc"><option id="inc" valueType="includePath"><listOptionValue value="../sym_to_ext/inc"/></option></tool>
+    </toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+    let err1 = parse_vendor_project_with_roots(
+        &src,
+        VendorIde::Ads,
+        None,
+        std::slice::from_ref(&approved_ext),
+    )
+    .unwrap_err();
+    assert!(
+        err1.contains("symlink"),
+        "expected symlink rejection for ../sym_to_ext/inc, got: {err1}"
+    );
+
+    // Case 2: sym_in_proj/../inc where lexical normalization would collapse sym_in_proj/..
+    fs::create_dir_all(src.join("inc")).unwrap();
+    symlink(&approved_ext, src.join("sym_in_proj")).unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+    <toolChain><option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+      <tool id="cc"><option id="inc" valueType="includePath"><listOptionValue value="sym_in_proj/../approved_ext/inc"/></option></tool>
+    </toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+    let err2 = parse_vendor_project_with_roots(
+        &src,
+        VendorIde::Ads,
+        None,
+        std::slice::from_ref(&approved_ext),
+    )
+    .unwrap_err();
+    assert!(
+        err2.contains("symlink"),
+        "expected symlink rejection for sym_in_proj/../approved_ext/inc, got: {err2}"
+    );
+
+    // Case 3: linked resource traversing a symlink outside approved root
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+    <toolChain><option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/></toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>SymLinkTraverse</name>
+  <linkedResources>
+    <link><name>ext_inc</name><type>2</type><locationURI>PARENT-1-PROJECT_LOC/sym_to_ext/inc</locationURI></link>
+  </linkedResources>
+</projectDescription>"#,
+    )
+    .unwrap();
+    let err3 =
+        parse_vendor_project_with_roots(&src, VendorIde::Ads, None, &[approved_ext]).unwrap_err();
+    assert!(
+        err3.contains("symlink"),
+        "expected symlink rejection for linked resource via sym_to_ext, got: {err3}"
+    );
+}
+
+#[test]
+fn linked_resource_status_is_skipped_when_excluded_non_code_or_empty_dir() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "linked_skipped").unwrap();
+    let ws = tmp.path().join("ws");
+    let src = ws.join("proj");
+    let ext = ws.join("ext");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(ext.join("empty_dir")).unwrap();
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(ext.join("excluded.c"), "int ex(void) { return 0; }\n").unwrap();
+    fs::write(ext.join("notes.txt"), "plain text\n").unwrap();
+
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>SkippedLinksApp</name>
+  <natures><nature>com.infineon.aurix.buildsystem.aurixnature</nature></natures>
+  <linkedResources>
+    <link><name>excluded.c</name><type>1</type><locationURI>PARENT-1-PROJECT_LOC/ext/excluded.c</locationURI></link>
+    <link><name>notes.txt</name><type>1</type><locationURI>PARENT-1-PROJECT_LOC/ext/notes.txt</locationURI></link>
+    <link><name>empty_dir</name><type>2</type><locationURI>PARENT-1-PROJECT_LOC/ext/empty_dir</locationURI></link>
+  </linkedResources>
+</projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <sourceEntries><entry kind="sourcePath" name="" excluding="excluded.c"/></sourceEntries>
+    <toolChain><option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/></toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+
+    let dest = tmp.path().join("dest_skipped");
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src),
+        ide: VendorIde::Ads,
+        config: None,
+        allow_external_roots: vec![ws],
+        dry_run: false,
+    };
+    scaffold_project(&cfg).expect("import should succeed");
+    let report = fs::read_to_string(dest.join("IMPORT_REPORT.md")).unwrap();
+    assert!(
+        report.contains("Skipped (excluded by project filter)"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Skipped (not a C/C++/asm source or header file)"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Skipped (no importable source or header files)"),
+        "{report}"
+    );
+    assert!(!report.contains("Copied ("), "{report}");
+}
+
+#[test]
+fn rejects_duplicate_linked_resource_names_and_copy_collisions() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "collisions").unwrap();
+    let ws = tmp.path().join("ws");
+    let src = ws.join("proj");
+    let ext = ws.join("ext");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(ext.join("a")).unwrap();
+    fs::create_dir_all(ext.join("b")).unwrap();
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(ext.join("a/foo.c"), "int a(void) { return 1; }\n").unwrap();
+    fs::write(ext.join("b/foo.c"), "int b(void) { return 2; }\n").unwrap();
+
+    // Case 1: duplicate <link> name
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>DupLinkApp</name>
+  <linkedResources>
+    <link><name>hal</name><type>2</type><locationURI>PARENT-1-PROJECT_LOC/ext/a</locationURI></link>
+    <link><name>hal</name><type>2</type><locationURI>PARENT-1-PROJECT_LOC/ext/b</locationURI></link>
+  </linkedResources>
+</projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+    <toolChain><option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/></toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+    let dup_err =
+        parse_vendor_project_with_roots(&src, VendorIde::Ads, None, std::slice::from_ref(&ws))
+            .unwrap_err();
+    assert!(
+        dup_err.contains("duplicate Eclipse linked resource"),
+        "unexpected dup_err: {dup_err}"
+    );
+
+    // Case 2: source_root/external/ws/ext/a/hdr.h collides with external include ../ext/a
+    fs::create_dir_all(src.join("external/ws/ext/a")).unwrap();
+    fs::write(src.join("external/ws/ext/a/hdr.h"), "#define LOCAL 1\n").unwrap();
+    fs::write(ext.join("a/hdr.h"), "#define EXTERNAL 2\n").unwrap();
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription><name>CollideApp</name></projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+    <toolChain><option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+      <tool id="cc"><option id="inc" valueType="includePath"><listOptionValue value="../ext/a"/></option></tool>
+    </toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+
+    let dest = tmp.path().join("dest_collide");
+    let cfg = CliConfig {
+        project_dir: dest,
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src),
+        ide: VendorIde::Ads,
+        config: None,
+        allow_external_roots: vec![ws],
+        dry_run: false,
+    };
+    let collide_err = scaffold_project(&cfg).unwrap_err();
+    assert!(
+        collide_err.contains("destination collision"),
+        "unexpected collide_err: {collide_err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn allows_symlinked_mount_ancestor_for_external_root_absolute_paths_and_linked_resources() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "sym_mount").unwrap();
+    let real_mount = tmp.path().join("real_mount");
+    let sym_mount = tmp.path().join("sym_mount");
+    let real_ws = real_mount.join("workspace");
+    let real_proj = real_ws.join("proj");
+    let real_sdk = real_ws.join("sdk");
+    fs::create_dir_all(real_proj.join("src")).unwrap();
+    fs::create_dir_all(real_sdk.join("inc")).unwrap();
+    fs::create_dir_all(real_sdk.join("linked_src")).unwrap();
+    fs::write(
+        real_proj.join("src/main.c"),
+        "int main(void) { return 0; }\n",
+    )
+    .unwrap();
+    fs::write(real_sdk.join("inc/sdk.h"), "#define SDK_OK 1\n").unwrap();
+    fs::write(
+        real_sdk.join("linked_src/drv.c"),
+        "int drv(void) { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        real_sdk.join("app.ld"),
+        "SECTIONS { .text : { *(.text) } }\n",
+    )
+    .unwrap();
+
+    // Simulate macOS /tmp -> /private/tmp or Linux /work -> /mnt/data/work
+    symlink(&real_mount, &sym_mount).unwrap();
+
+    let sym_ws = sym_mount.join("workspace");
+    let sym_proj = sym_ws.join("proj");
+    let sym_sdk = sym_ws.join("sdk");
+    let abs_inc = sym_sdk.join("inc");
+    let abs_ld = sym_sdk.join("app.ld");
+    let abs_linked = sym_sdk.join("linked_src");
+
+    fs::write(
+        real_proj.join(".project"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>MountSymlinkApp</name>
+  <natures><nature>com.infineon.aurix.buildsystem.aurixnature</nature></natures>
+  <linkedResources>
+    <link><name>sdk_drv</name><type>2</type><location>{}</location></link>
+  </linkedResources>
+</projectDescription>"#,
+            abs_linked.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        real_proj.join(".cproject"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+    <toolChain><option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+      <tool id="cc"><option id="inc" valueType="includePath">
+        <listOptionValue value="../sdk/inc"/>
+        <listOptionValue value="{}"/>
+      </option></tool>
+      <tool id="com.tasking.tricore.linker" superClass="com.tasking.tricore.linker">
+        <option id="lsl" superClass="com.tasking.tricore.linker.lsl" value="{}"/>
+      </tool>
+    </toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+            abs_inc.display(),
+            abs_ld.display()
+        ),
+    )
+    .unwrap();
+
+    let dest = tmp.path().join("dest_mount");
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(sym_proj.clone()),
+        ide: VendorIde::Ads,
+        config: None,
+        allow_external_roots: vec![sym_sdk.clone()],
+        dry_run: false,
+    };
+    scaffold_project(&cfg).expect("import via symlinked mount ancestor should succeed");
+    assert!(dest.join("imported/external/sdk/inc/sdk.h").is_file());
+    assert!(dest.join("imported/linked/sdk_drv/drv.c").is_file());
+    assert!(dest.join("linker/app.ld").is_file());
+
+    // Symlink strictly *inside* the approved root must still be rejected even with symlinked mount
+    symlink(real_sdk.join("inc"), real_sdk.join("sym_sub")).unwrap();
+    let bad_abs_inc = sym_sdk.join("sym_sub").join("..").join("inc");
+    fs::write(
+        real_proj.join(".cproject"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+    <toolChain><option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+      <tool id="cc"><option id="inc" valueType="includePath">
+        <listOptionValue value="{}"/>
+      </option></tool>
+    </toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+            bad_abs_inc.display()
+        ),
+    )
+    .unwrap();
+    let err = parse_vendor_project_with_roots(
+        &sym_proj,
+        VendorIde::Ads,
+        None,
+        std::slice::from_ref(&sym_sdk),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("symlink"),
+        "expected symlink rejection inside approved root, got: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_relative_linker_script_traversing_intermediate_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "ld_sym_dir").unwrap();
+    let ws = tmp.path().join("ws");
+    let src = ws.join("proj");
+    let ext = ws.join("approved_ext");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(&ext).unwrap();
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(ext.join("app.ld"), "SECTIONS { .text : { *(.text) } }\n").unwrap();
+
+    // proj/sym_dir -> ../approved_ext (intermediate symlink passing validate_safe_relative_path)
+    symlink(&ext, src.join("sym_dir")).unwrap();
+
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>LdSymDirApp</name>
+  <natures><nature>com.infineon.aurix.buildsystem.aurixnature</nature></natures>
+</projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+    <toolChain><option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+      <tool id="com.tasking.tricore.linker" superClass="com.tasking.tricore.linker">
+        <option id="lsl" superClass="com.tasking.tricore.linker.lsl" value="sym_dir/app.ld"/>
+      </tool>
+    </toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+
+    let err =
+        parse_vendor_project_with_roots(&src, VendorIde::Ads, None, std::slice::from_ref(&ext))
+            .unwrap_err();
+    assert!(
+        err.contains("symlink"),
+        "expected parse_vendor_project_with_roots to reject sym_dir/app.ld, got: {err}"
+    );
+
+    // Defense in depth: direct process_linker_script call must also reject sym_dir/app.ld
+    let canon_ext = fs::canonicalize(&ext).unwrap();
+    let assets = ResolvedAssets {
+        prefix_dir: tmp.path().to_path_buf(),
+        bsp_dir: tmp.path().join("bsp"),
+        cmake_dir: tmp.path().join("cmake"),
+        crates_dir: tmp.path().join("crates"),
+    };
+    let mut prepared = PreparedImport {
+        project: ImportedProject {
+            ide: VendorIde::Ads,
+            project_name: "LdSymDirApp".to_string(),
+            source_root: src.clone(),
+            selected_config: "Debug".to_string(),
+            available_configs: vec!["Debug".to_string()],
+            detected_mcu: Some("TC377TP".to_string()),
+            source_files: vec!["src/main.c".to_string()],
+            include_paths: Vec::new(),
+            macros: Vec::new(),
+            raw_flags: Vec::new(),
+            excluded_patterns: Vec::new(),
+            linker_script: Some(LinkerScriptInfo {
+                raw_reference: "sym_dir/app.ld".to_string(),
+                source_path: Some(src.join("sym_dir/app.ld")),
+                kind: LinkerScriptKind::GnuLd,
+                copied_rel_path: None,
+                translated_ld_rel_path: None,
+                translation_command: None,
+            }),
+            linked_resources: Vec::new(),
+            approved_external_roots: vec![canon_ext],
+            external_includes: Vec::new(),
+            linked_files_to_copy: Vec::new(),
+            warnings: Vec::new(),
+        },
+        flags: FlagTranslationResult::default(),
+        pragma_findings: Vec::new(),
+        target: rustauto_targets::catalog::lookup_target("tricore-tc162-unknown-none-eabi")
+            .unwrap(),
+        cpu: "tc37x",
+    };
+    let mut written = Vec::new();
+    let err2 =
+        process_linker_script(&mut prepared, tmp.path(), &assets, true, &mut written).unwrap_err();
+    assert!(
+        err2.contains("symlink"),
+        "expected process_linker_script to reject sym_dir/app.ld, got: {err2}"
+    );
+}
+
+#[test]
+fn rejects_linked_resource_shadowing_local_source_file() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "linked_shadow").unwrap();
+    let ws = tmp.path().join("ws");
+    let src = ws.join("proj");
+    let ext = ws.join("ext");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(src.join("linked/hal")).unwrap();
+    fs::create_dir_all(ext.join("hal")).unwrap();
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        src.join("linked/hal/foo.c"),
+        "int local_foo(void) { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(ext.join("hal/foo.c"), "int ext_foo(void) { return 2; }\n").unwrap();
+
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>ShadowApp</name>
+  <linkedResources>
+    <link><name>hal</name><type>2</type><locationURI>PARENT-1-PROJECT_LOC/ext/hal</locationURI></link>
+  </linkedResources>
+</projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <sourceEntries><entry kind="sourcePath" name=""/></sourceEntries>
+    <toolChain><option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/></toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+
+    let dest = tmp.path().join("dest_shadow");
+    let cfg = CliConfig {
+        project_dir: dest,
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src),
+        ide: VendorIde::Ads,
+        config: None,
+        allow_external_roots: vec![ext],
+        dry_run: false,
+    };
+    let err = scaffold_project(&cfg).unwrap_err();
+    assert!(
+        err.contains("destination collision"),
+        "expected destination collision when linked resource shadows local source file, got: {err}"
+    );
+}
+
+#[test]
+fn missing_linked_resource_does_not_disclose_canonical_host_path() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "missing_link").unwrap();
+    let ws = tmp.path().join("ws");
+    let src = ws.join("proj");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>MissingLinkApp</name>
+  <linkedResources>
+    <link><name>missing_drv</name><type>1</type><locationURI>PARENT-1-PROJECT_LOC/missing_sdk/drv.c</locationURI></link>
+  </linkedResources>
+</projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug">
+    <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+    <toolChain><option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/></toolChain>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+    let canon_ws_str = canon_ws.display().to_string();
+    let project = parse_vendor_project(&src, VendorIde::Ads, None).unwrap();
+    assert_eq!(project.linked_resources.len(), 1);
+    assert_eq!(
+        project.linked_resources[0].status,
+        LinkedResourceStatus::Missing("PARENT-1-PROJECT_LOC/missing_sdk/drv.c".to_string())
+    );
+    for w in &project.warnings {
+        assert!(
+            !w.message.contains(&canon_ws_str),
+            "warning must not disclose canonical host path: {}",
+            w.message
+        );
+    }
+
+    let dest = tmp.path().join("dest_missing");
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src),
+        ide: VendorIde::Ads,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    scaffold_project(&cfg).unwrap();
+    let report = fs::read_to_string(dest.join("IMPORT_REPORT.md")).unwrap();
+    assert!(
+        report.contains("Missing (`PARENT-1-PROJECT_LOC/missing_sdk/drv.c`)"),
+        "{report}"
+    );
+    assert!(
+        !report.contains(&canon_ws_str),
+        "IMPORT_REPORT.md must not disclose canonical host path: {report}"
+    );
 }

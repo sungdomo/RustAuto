@@ -126,6 +126,7 @@ cargo-rustauto-new <PATH> [OPTIONS]
 | `--from-ide <PATH>` | Import an existing vendor IDE project directory (`.project`/`.cproject`) or Renesas CS+ `.mtpj` file into a hybrid CMake + Cargo RustAuto workspace |
 | `--ide <KIND>` | Vendor IDE format for `--from-ide`: `auto` (default), `ads`, `hightec`, `e2studio`, or `csplus` |
 | `--config <NAME>` | Build configuration name to select from a multi-configuration vendor IDE project (requires `--from-ide`) |
+| `--allow-external-root <DIR>` | Approve an external host directory outside the source project root for vendoring sibling includes, external linker scripts, and Eclipse linked resources (repeatable; requires `--from-ide`) |
 | `--dry-run` | Preview vendor IDE import results, target mapping, and warnings without writing files to `<PATH>` (requires `--from-ide`) |
 | `--force` | Allow scaffolding into a non-empty directory and overwriting existing files |
 | `-h`, `--help` | Print help message and exit `0` |

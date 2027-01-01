@@ -145,6 +145,7 @@ fn scaffolds_tc3xx_silicon_nostd_project_without_qemu_defaults() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     let summary = scaffold_project(&cfg).unwrap();
@@ -201,6 +202,7 @@ fn scaffolds_rh850_c_ffi_with_prefix_and_vendor_crates() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     let summary = scaffold_project(&cfg).unwrap();
@@ -278,6 +280,7 @@ fn scaffolds_all_ten_targets_and_four_templates_with_zero_parent_relative_paths(
                 from_ide: None,
                 ide: VendorIde::Auto,
                 config: None,
+                allow_external_roots: Vec::new(),
                 dry_run: false,
             };
             let summary = scaffold_project(&cfg).unwrap();
@@ -320,6 +323,7 @@ fn refuses_non_empty_directory_without_force_and_allows_with_force() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     let err = scaffold_project(&cfg).unwrap_err();
@@ -353,6 +357,7 @@ fn rejects_mismatched_template_and_target_or_invalid_cpu() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     assert!(resolve_target_and_cpu(&cfg).is_err());
@@ -392,6 +397,7 @@ fn scaffolds_cmake_cpp_and_ram_hil_and_ccrh_configs() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     scaffold_project(&cfg_cmake).unwrap();
@@ -436,6 +442,7 @@ fn scaffolds_cmake_cpp_and_ram_hil_and_ccrh_configs() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     scaffold_project(&cfg_hil).unwrap();
@@ -463,6 +470,7 @@ fn scaffolds_cmake_cpp_and_ram_hil_and_ccrh_configs() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     scaffold_project(&cfg_std).unwrap();
@@ -506,6 +514,7 @@ fn rejects_control_characters_in_prefix_env_and_rustup_toolchain() {
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         };
         let err = scaffold_project(&cfg_prefix).unwrap_err();
@@ -534,6 +543,7 @@ fn rejects_control_characters_in_prefix_env_and_rustup_toolchain() {
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         };
         let err = scaffold_project(&cfg_tc).unwrap_err();
@@ -565,6 +575,7 @@ fn rejects_control_characters_in_prefix_env_and_rustup_toolchain() {
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         };
         let bad_env_val = OsString::from(format!("/tmp/rustauto-prefix{bad_suffix}"));
@@ -602,6 +613,7 @@ fn rejects_control_characters_in_prefix_env_and_rustup_toolchain() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     let err = scaffold_project_with_env(&cfg_home, |k| {
@@ -829,6 +841,7 @@ fn scaffolds_valid_paths_with_spaces_and_quotes() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     scaffold_project(&cfg).unwrap();
@@ -894,6 +907,7 @@ fn scaffolds_rust_toolchain_toml_for_all_templates() {
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         };
         scaffold_project(&cfg).unwrap();
@@ -938,6 +952,7 @@ fn renders_cpu_flag_in_tricore_qemu_runner_and_respects_cpu_override() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     let summary = scaffold_project(&cfg).unwrap();
@@ -972,6 +987,7 @@ fn rh850_defaults_to_silicon_omits_runner_and_rejects_qemu() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     let summary = scaffold_project(&cfg_default).unwrap();
@@ -1018,6 +1034,7 @@ fn renders_template_appropriate_next_steps() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -1049,6 +1066,7 @@ fn renders_template_appropriate_next_steps() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -1078,6 +1096,7 @@ fn renders_template_appropriate_next_steps() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -1168,6 +1187,7 @@ fn validates_json_and_prelaunch_task_wiring_across_all_templates_and_architectur
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         };
         scaffold_project(&cfg).unwrap();
@@ -1395,6 +1415,7 @@ fn scaffolds_clang_tidy_for_c_and_cpp_templates_and_cmake_integration() {
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         };
         scaffold_project(&cfg).unwrap();
@@ -1441,6 +1462,7 @@ fn scaffolds_pls_ude_and_winidea_and_supports_debuggers_filtering() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -1528,6 +1550,7 @@ fn detects_versioned_rustup_toolchain_from_build_metadata_and_respects_override(
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -1561,6 +1584,7 @@ fn detects_versioned_rustup_toolchain_from_build_metadata_and_respects_override(
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -1591,6 +1615,7 @@ fn detects_versioned_rustup_toolchain_from_build_metadata_and_respects_override(
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -1819,6 +1844,7 @@ fn scaffolded_nostd_and_c_ffi_projects_pass_safety_check_release_and_debug() {
                     from_ide: None,
                     ide: VendorIde::Auto,
                     config: None,
+                    allow_external_roots: Vec::new(),
                     dry_run: false,
                 };
                 scaffold_project(&cfg).unwrap();
@@ -1932,6 +1958,7 @@ fn std_templates_do_not_add_nostd_safety_release_flags() {
                 from_ide: None,
                 ide: VendorIde::Auto,
                 config: None,
+                allow_external_roots: Vec::new(),
                 dry_run: false,
             };
             scaffold_project(&cfg).unwrap();
@@ -2126,6 +2153,7 @@ fn generated_bsp_build_rs_uses_result_and_passes_clippy_lints() {
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         };
         scaffold_project(&cfg).unwrap();
@@ -2234,6 +2262,7 @@ fn fails_closed_on_missing_prefix_and_supports_allow_missing_prefix() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     let err_cli =
@@ -2356,6 +2385,7 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -2391,6 +2421,7 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -2423,6 +2454,7 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -2454,6 +2486,7 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -2486,6 +2519,7 @@ fn silicon_scaffolds_wire_bmhd_and_rh850_opbt_while_qemu_and_ram_hil_omit_them()
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -2576,6 +2610,7 @@ fn bsp_and_c_ffi_build_rs_pass_parent_and_common_include_paths_and_share_llvm_mc
                 from_ide: None,
                 ide: VendorIde::Auto,
                 config: None,
+                allow_external_roots: Vec::new(),
                 dry_run: false,
             };
             scaffold_project(&cfg).unwrap();
@@ -2686,6 +2721,7 @@ fn bsp_and_c_ffi_build_rs_pass_parent_and_common_include_paths_and_share_llvm_mc
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         })
         .unwrap();
@@ -2797,6 +2833,7 @@ fn generated_c_ffi_build_rs_passes_clippy_lints() {
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         })
         .unwrap();
@@ -3095,6 +3132,7 @@ fn silicon_tricore_scaffolds_align_bmhd_stad_with_pflash_start_origin() {
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         })
         .unwrap();
@@ -3382,6 +3420,7 @@ fn scaffolds_tc39x_silicon_and_rh850_ccrh_end_to_end_debugger_configs() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -3427,6 +3466,7 @@ fn scaffolds_tc39x_silicon_and_rh850_ccrh_end_to_end_debugger_configs() {
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         })
         .unwrap();
@@ -3502,6 +3542,7 @@ fn scaffold_templates_wire_rustauto_image_in_cmake_and_vscode_tasks() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -3552,6 +3593,7 @@ fn scaffold_templates_wire_rustauto_image_in_cmake_and_vscode_tasks() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -3600,6 +3642,7 @@ fn test_scaffold_autosar_swc_tricore_and_rh850() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -3807,6 +3850,7 @@ fn test_scaffold_autosar_swc_tricore_and_rh850() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -3926,6 +3970,7 @@ fn scaffolds_rh850_iss_with_csplus_and_e2studio_templates_and_runner() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -3951,6 +3996,7 @@ fn scaffolds_rh850_iss_with_csplus_and_e2studio_templates_and_runner() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -3982,6 +4028,7 @@ fn scaffolds_rh850_iss_with_csplus_and_e2studio_templates_and_runner() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap_err();
@@ -4008,6 +4055,7 @@ fn scaffolds_rh850_iss_with_csplus_and_e2studio_templates_and_runner() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -4084,6 +4132,7 @@ fn scaffolds_svd_views_gdb_trap_decoders_and_vendor_sfr_views_across_all_cpu_pro
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         })
         .unwrap();
@@ -4875,6 +4924,7 @@ fn multicore_template_cli_parsing_and_std_target_rejection() {
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         };
         let err = resolve_target_and_cpu(&bad_cfg).unwrap_err();
@@ -4912,6 +4962,7 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     let tc_summary = scaffold_project(&tc_cfg).unwrap();
@@ -4981,6 +5032,7 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     };
     let rh_summary = scaffold_project(&rh_cfg).unwrap();
@@ -5109,6 +5161,7 @@ fn scaffolds_smp_multicore_tricore_and_rh850_and_validates_cores_limits() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -5180,6 +5233,7 @@ fn scaffolds_smp_multicore_tricore_and_rh850_and_validates_cores_limits() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -5242,6 +5296,7 @@ fn scaffolds_smp_multicore_tricore_and_rh850_and_validates_cores_limits() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -5270,6 +5325,7 @@ fn scaffolds_smp_multicore_tricore_and_rh850_and_validates_cores_limits() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap_err();
@@ -5295,6 +5351,7 @@ fn scaffolds_smp_multicore_tricore_and_rh850_and_validates_cores_limits() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap_err();
@@ -5578,6 +5635,7 @@ fn vscode_settings_and_written_files_match_exact_snapshots_across_all_templates(
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         })
         .unwrap_or_else(|e| panic!("{dir_name}: scaffold failed: {e}"));
@@ -5670,6 +5728,7 @@ fn scaffolds_workspace_single_core_and_multicore_with_board_modes_and_vendor_cra
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -5803,6 +5862,7 @@ fn scaffolds_workspace_single_core_and_multicore_with_board_modes_and_vendor_cra
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -5881,6 +5941,7 @@ fn scaffolds_workspace_single_core_and_multicore_with_board_modes_and_vendor_cra
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
@@ -5919,6 +5980,7 @@ fn workspace_scaffold_runs_host_cargo_test_without_target_flag() {
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         })
         .unwrap();
@@ -6012,6 +6074,7 @@ fn scaffolded_cargo_configs_enable_print_memory_usage_by_default() {
             from_ide: None,
             ide: VendorIde::Auto,
             config: None,
+            allow_external_roots: Vec::new(),
             dry_run: false,
         })
         .unwrap();
@@ -6071,6 +6134,7 @@ fn generated_gdbinit_loads_helpers_and_printers_offline_from_tmp() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();

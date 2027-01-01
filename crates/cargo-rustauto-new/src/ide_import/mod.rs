@@ -14,7 +14,7 @@ use crate::scaffold::{
 use flags::{FlagTranslationResult, translate_vendor_flags};
 use rustauto_targets::Architecture;
 use rustauto_targets::catalog::CatalogTarget;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -100,7 +100,9 @@ pub struct LinkerScriptInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkedResourceStatus {
-    Resolved,
+    Copied(String),
+    SkippedApprovalRequired(String),
+    Skipped(String),
     Missing(String),
     Unresolved(String),
 }
@@ -112,6 +114,19 @@ pub struct LinkedResource {
     pub resolved_path: Option<PathBuf>,
     pub is_dir: bool,
     pub status: LinkedResourceStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalInclude {
+    pub raw_reference: String,
+    pub source_dir: PathBuf,
+    pub dest_rel_under_imported: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedCopyFile {
+    pub source_path: PathBuf,
+    pub dest_rel_under_imported: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,10 +155,13 @@ pub struct ImportedProject {
     pub source_files: Vec<String>,
     pub excluded_patterns: Vec<String>,
     pub include_paths: Vec<String>,
+    pub external_includes: Vec<ExternalInclude>,
+    pub approved_external_roots: Vec<PathBuf>,
     pub macros: Vec<String>,
     pub raw_flags: Vec<String>,
     pub linker_script: Option<LinkerScriptInfo>,
     pub linked_resources: Vec<LinkedResource>,
+    pub linked_files_to_copy: Vec<LinkedCopyFile>,
     pub warnings: Vec<ImportWarning>,
 }
 
@@ -243,6 +261,17 @@ pub fn parse_vendor_project(
     requested_ide: VendorIde,
     requested_config: Option<&str>,
 ) -> Result<ImportedProject, String> {
+    parse_vendor_project_with_roots(from_ide, requested_ide, requested_config, &[])
+}
+
+/// Parses a vendor IDE project from `--from-ide <PATH>` with optional approved
+/// external host roots (`--allow-external-root`) without modifying any files.
+pub fn parse_vendor_project_with_roots(
+    from_ide: &Path,
+    requested_ide: VendorIde,
+    requested_config: Option<&str>,
+    allow_external_roots: &[PathBuf],
+) -> Result<ImportedProject, String> {
     validate_no_control_chars_path("--from-ide", from_ide)?;
     if let Some(cfg) = requested_config {
         validate_no_control_chars_str("--config", cfg)?;
@@ -255,33 +284,689 @@ pub fn parse_vendor_project(
         ));
     }
 
+    let approved_roots = resolve_approved_external_roots(allow_external_roots)?;
+
     let resolved_ide = resolve_input_kind(from_ide, requested_ide)?;
-    let project = match resolved_ide {
+    let mut project = match resolved_ide {
         InputKind::CsPlusFile(mtpj) => csplus::parse_csplus_project(&mtpj, requested_config)?,
         InputKind::EclipseDir(dir, ide) => {
             eclipse::parse_eclipse_project(&dir, ide, requested_config)?
         }
     };
 
-    // Validate all extracted paths for control chars / traversal safety
+    let canon_source_root = fs::canonicalize(&project.source_root).map_err(|e| {
+        format!(
+            "failed to canonicalize source root '{}': {e}",
+            project.source_root.display()
+        )
+    })?;
+    project.approved_external_roots = approved_roots
+        .iter()
+        .map(|r| r.canon_path.clone())
+        .collect();
+
+    // Validate all extracted source paths for control chars / traversal safety
     for src in &project.source_files {
         validate_safe_relative_path(src)?;
     }
+
+    // Validate include paths, resolving parent/absolute paths against source_root
+    // and approved external roots.
+    let mut resolved_include_paths: BTreeSet<String> = BTreeSet::new();
+    let mut external_includes_seen: BTreeSet<String> = BTreeSet::new();
+    let mut external_includes: Vec<ExternalInclude> = Vec::new();
     for inc in &project.include_paths {
-        validate_safe_relative_path(inc)?;
+        validate_no_control_chars_str("include path", inc)?;
+        if validate_safe_relative_path(inc).is_ok() {
+            resolved_include_paths.insert(inc.clone());
+            continue;
+        }
+        match resolve_path_within_approved_roots(inc, &canon_source_root, &approved_roots)? {
+            ApprovedTarget::InsideSourceRoot { rel_path, .. } => {
+                if !rel_path.is_empty() {
+                    resolved_include_paths.insert(rel_path);
+                }
+            }
+            ApprovedTarget::InsideExternalRoot {
+                canon_path,
+                root_slug,
+                rel_in_root,
+            } => {
+                if !canon_path.is_dir() {
+                    return Err(format!(
+                        "approved external include path '{}' ('{}') is not a directory",
+                        inc,
+                        canon_path.display()
+                    ));
+                }
+                let dest_rel = if rel_in_root.is_empty() {
+                    format!("external/{root_slug}")
+                } else {
+                    format!("external/{root_slug}/{rel_in_root}")
+                };
+                validate_safe_relative_path(&dest_rel)?;
+                resolved_include_paths.insert(dest_rel.clone());
+                if external_includes_seen.insert(dest_rel.clone()) {
+                    external_includes.push(ExternalInclude {
+                        raw_reference: inc.clone(),
+                        source_dir: canon_path,
+                        dest_rel_under_imported: dest_rel,
+                    });
+                }
+            }
+        }
     }
+
     for m in &project.macros {
         validate_no_control_chars_str("preprocessor macro", m)?;
     }
     for f in &project.raw_flags {
         validate_no_control_chars_str("compiler/linker flag", f)?;
     }
-    if let Some(ref ld) = project.linker_script {
+
+    // Validate linker script, allowing parent/absolute paths only when they resolve
+    // inside source_root or an approved external root.
+    if let Some(ref mut ld) = project.linker_script {
         validate_no_control_chars_str("linker script", &ld.raw_reference)?;
-        validate_safe_relative_path(&ld.raw_reference)?;
+        if validate_safe_relative_path(&ld.raw_reference).is_ok() {
+            ensure_no_symlinks_relative_if_exists(
+                &canon_source_root,
+                Path::new(&ld.raw_reference),
+                &ld.raw_reference,
+            )?;
+        } else {
+            match resolve_path_within_approved_roots(
+                &ld.raw_reference,
+                &canon_source_root,
+                &approved_roots,
+            )? {
+                ApprovedTarget::InsideSourceRoot { canon_path, .. }
+                | ApprovedTarget::InsideExternalRoot { canon_path, .. } => {
+                    if !canon_path.is_file() {
+                        return Err(format!(
+                            "approved external linker script '{}' ('{}') is not a regular file",
+                            ld.raw_reference,
+                            canon_path.display()
+                        ));
+                    }
+                    ld.source_path = Some(canon_path);
+                }
+            }
+        }
     }
 
+    // Process Eclipse linked resources: vendor those inside source_root or an approved
+    // external root into imported/linked/<name>/, and skip unapproved external links
+    // with a warning rather than aborting or falsely marking them as Resolved.
+    let mut source_files_set: BTreeSet<String> = project.source_files.iter().cloned().collect();
+    let mut linked_files_to_copy: Vec<LinkedCopyFile> = Vec::new();
+    let mut seen_link_names: BTreeSet<String> = BTreeSet::new();
+    let excluded_patterns = project.excluded_patterns.clone();
+
+    for lr in &mut project.linked_resources {
+        validate_no_control_chars_str("linked resource name", &lr.name)?;
+        let norm_name = normalize_rel_path(&lr.name);
+        if norm_name.is_empty() {
+            return Err(format!(
+                "unsafe linked resource name '{}' (path traversal rejected)",
+                lr.name
+            ));
+        }
+        validate_safe_relative_path(&norm_name)?;
+        if !seen_link_names.insert(norm_name.clone()) {
+            return Err(format!(
+                "duplicate Eclipse linked resource name '{}' (collides under imported/linked/{norm_name})",
+                lr.name
+            ));
+        }
+
+        match &lr.status {
+            LinkedResourceStatus::Missing(_) | LinkedResourceStatus::Unresolved(_) => continue,
+            LinkedResourceStatus::Copied(_)
+            | LinkedResourceStatus::SkippedApprovalRequired(_)
+            | LinkedResourceStatus::Skipped(_) => {}
+        }
+
+        let Some(raw_target) = lr.resolved_path.clone() else {
+            continue;
+        };
+        validate_no_control_chars_path("linked resource path", &raw_target)?;
+
+        let meta = match fs::symlink_metadata(&raw_target) {
+            Ok(m) => m,
+            Err(_) => {
+                lr.status = LinkedResourceStatus::Missing(lr.raw_location.clone());
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlinked linked resource '{}' -> '{}' (symlinks are rejected for safety)",
+                lr.name,
+                raw_target.display()
+            ));
+        }
+
+        let canon_target = fs::canonicalize(&raw_target).map_err(|e| {
+            format!(
+                "failed to canonicalize linked resource '{}' ('{}'): {e}",
+                lr.name,
+                raw_target.display()
+            )
+        })?;
+
+        let matched_root_canon = if canon_target.starts_with(&canon_source_root) {
+            Some(canon_source_root.as_path())
+        } else {
+            approved_roots
+                .iter()
+                .find(|r| canon_target.starts_with(&r.canon_path))
+                .map(|r| r.canon_path.as_path())
+        };
+
+        let Some(matched_root_canon) = matched_root_canon else {
+            lr.status = LinkedResourceStatus::SkippedApprovalRequired(lr.raw_location.clone());
+            project.warnings.push(ImportWarning {
+                category: "linked-resource".to_string(),
+                message: format!(
+                    "Skipped Eclipse linked resource '{}' pointing outside project root ('{}')",
+                    lr.name, lr.raw_location
+                ),
+                remediation: "Re-run with --allow-external-root <DIR> pointing to the external directory to vendor this linked resource.".to_string(),
+            });
+            continue;
+        };
+
+        if let Ok(rel_from_source) = raw_target.strip_prefix(&canon_source_root) {
+            ensure_no_symlinks_relative(
+                &canon_source_root,
+                rel_from_source,
+                &lr.raw_location,
+                false,
+            )?;
+        }
+        ensure_no_symlinks_within_root(&raw_target, matched_root_canon, &lr.raw_location)?;
+
+        let before_count = linked_files_to_copy.len();
+        let mut skip_reason: Option<&'static str> = None;
+
+        if canon_target.is_dir() {
+            collect_linked_dir_entries(
+                &norm_name,
+                &canon_target,
+                &canon_target,
+                &excluded_patterns,
+                &mut source_files_set,
+                &mut resolved_include_paths,
+                &mut linked_files_to_copy,
+            )?;
+            if linked_files_to_copy.len() == before_count {
+                skip_reason = Some("no importable source or header files");
+            }
+        } else if canon_target.is_file() {
+            if eclipse::is_excluded(&norm_name, &excluded_patterns) {
+                skip_reason = Some("excluded by project filter");
+            } else {
+                let dest_rel = format!("linked/{norm_name}");
+                validate_safe_relative_path(&dest_rel)?;
+                if is_source_file_ext(&canon_target) {
+                    source_files_set.insert(dest_rel.clone());
+                    linked_files_to_copy.push(LinkedCopyFile {
+                        source_path: canon_target.clone(),
+                        dest_rel_under_imported: dest_rel,
+                    });
+                } else if is_header_file_ext(&canon_target) {
+                    if let Some(parent) = Path::new(&dest_rel).parent() {
+                        let parent_rel = normalize_rel_path(&parent.to_string_lossy());
+                        if !parent_rel.is_empty() {
+                            resolved_include_paths.insert(parent_rel);
+                        }
+                    }
+                    linked_files_to_copy.push(LinkedCopyFile {
+                        source_path: canon_target.clone(),
+                        dest_rel_under_imported: dest_rel,
+                    });
+                } else {
+                    skip_reason = Some("not a C/C++/asm source or header file");
+                }
+            }
+        } else {
+            skip_reason = Some("not a regular file or directory");
+        }
+
+        lr.resolved_path = Some(canon_target);
+        if linked_files_to_copy.len() > before_count {
+            lr.status = LinkedResourceStatus::Copied(format!("imported/linked/{norm_name}"));
+        } else {
+            lr.status = LinkedResourceStatus::Skipped(
+                skip_reason
+                    .unwrap_or("no importable source or header files")
+                    .to_string(),
+            );
+        }
+    }
+
+    project.source_files = source_files_set.into_iter().collect();
+    project.include_paths = resolved_include_paths.into_iter().collect();
+    project.external_includes = external_includes;
+    project.linked_files_to_copy = linked_files_to_copy;
+
     Ok(project)
+}
+
+struct ApprovedExternalRoot {
+    canon_path: PathBuf,
+    slug: String,
+}
+
+enum ApprovedTarget {
+    InsideSourceRoot {
+        canon_path: PathBuf,
+        rel_path: String,
+    },
+    InsideExternalRoot {
+        canon_path: PathBuf,
+        root_slug: String,
+        rel_in_root: String,
+    },
+}
+
+fn sanitize_external_root_slug(path: &Path) -> String {
+    let raw = path.file_name().and_then(|s| s.to_str()).unwrap_or("root");
+    let mut slug = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            slug.push(ch);
+        } else {
+            slug.push('_');
+        }
+    }
+    let trimmed = slug.trim_matches('_');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "root".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn resolve_approved_external_roots(
+    raw_roots: &[PathBuf],
+) -> Result<Vec<ApprovedExternalRoot>, String> {
+    let mut resolved: Vec<ApprovedExternalRoot> = Vec::new();
+    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_slugs: BTreeSet<String> = BTreeSet::new();
+
+    for raw in raw_roots {
+        validate_no_control_chars_path("--allow-external-root", raw)?;
+        let meta = fs::symlink_metadata(raw).map_err(|e| {
+            format!(
+                "approved external root '{}' is not accessible: {e}",
+                raw.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlinked --allow-external-root '{}' (symlinks are rejected for safety)",
+                raw.display()
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "approved external root '{}' is not a directory",
+                raw.display()
+            ));
+        }
+        let canon = fs::canonicalize(raw).map_err(|e| {
+            format!(
+                "failed to canonicalize --allow-external-root '{}': {e}",
+                raw.display()
+            )
+        })?;
+        if !seen_paths.insert(canon.clone()) {
+            continue;
+        }
+        let base_slug = sanitize_external_root_slug(&canon);
+        let mut slug = base_slug.clone();
+        let mut suffix = 2usize;
+        while !seen_slugs.insert(slug.clone()) {
+            slug = format!("{base_slug}_{suffix}");
+            suffix += 1;
+        }
+        resolved.push(ApprovedExternalRoot {
+            canon_path: canon,
+            slug,
+        });
+    }
+
+    Ok(resolved)
+}
+
+fn ensure_no_symlinks_relative(
+    base_canon: &Path,
+    rel: &Path,
+    raw_display: &str,
+    missing_as_traversal: bool,
+) -> Result<PathBuf, String> {
+    let mut cur = base_canon.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cur.pop() {
+                    return Err(format!(
+                        "unsafe path '{raw_display}' escapes project root (path traversal rejected); pass --allow-external-root <DIR> to approve an external directory"
+                    ));
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "refusing symlinked path component '{}' in '{raw_display}' (symlinks are rejected for safety)",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && missing_as_traversal => {
+                        return Err(format!(
+                            "unsafe path '{raw_display}' escapes project root (path traversal rejected); pass --allow-external-root <DIR> to approve an external directory"
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to inspect path component '{}': {e}",
+                            cur.display()
+                        ));
+                    }
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "unsafe path '{raw_display}' (expected relative path)"
+                ));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn ensure_no_symlinks_relative_if_exists(
+    base_canon: &Path,
+    rel: &Path,
+    raw_display: &str,
+) -> Result<(), String> {
+    let mut cur = base_canon.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cur.pop() {
+                    return Err(format!(
+                        "unsafe path '{raw_display}' escapes project root (path traversal rejected)"
+                    ));
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "refusing symlinked path component '{}' in '{raw_display}' (symlinks are rejected for safety)",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to inspect path component '{}': {e}",
+                            cur.display()
+                        ));
+                    }
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "unsafe path '{raw_display}' (expected relative path)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_symlinks_within_root(
+    candidate: &Path,
+    matched_root_canon: &Path,
+    raw_display: &str,
+) -> Result<(), String> {
+    let components: Vec<Component<'_>> = candidate.components().collect();
+    let mut prefix = PathBuf::new();
+    let mut matched_idx: Option<usize> = None;
+
+    for (idx, comp) in components.iter().enumerate() {
+        prefix.push(comp.as_os_str());
+        if matches!(comp, Component::Prefix(_))
+            && matches!(components.get(idx + 1), Some(Component::RootDir))
+        {
+            continue;
+        }
+        if let Ok(canon_prefix) = fs::canonicalize(&prefix)
+            && canon_prefix.starts_with(matched_root_canon)
+        {
+            if canon_prefix != matched_root_canon {
+                return Err(format!(
+                    "refusing symlinked path '{raw_display}' (enters approved root via symlink)"
+                ));
+            }
+            let meta = fs::symlink_metadata(&prefix).map_err(|e| {
+                format!(
+                    "failed to inspect path component '{}': {e}",
+                    prefix.display()
+                )
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlinked path component '{}' in '{raw_display}' (symlinks are rejected for safety)",
+                    prefix.display()
+                ));
+            }
+            matched_idx = Some(idx);
+            break;
+        }
+    }
+
+    let Some(root_idx) = matched_idx else {
+        return Err(format!(
+            "refusing symlinked path '{raw_display}' (symlinks are rejected for safety)"
+        ));
+    };
+
+    let mut cur = matched_root_canon.to_path_buf();
+    for comp in &components[root_idx + 1..] {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cur.pop() || !cur.starts_with(matched_root_canon) {
+                    return Err(format!(
+                        "unsafe path '{raw_display}' traverses outside approved root (path traversal rejected)"
+                    ));
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = fs::symlink_metadata(&cur).map_err(|e| {
+                    format!("failed to inspect path component '{}': {e}", cur.display())
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing symlinked path component '{}' in '{raw_display}' (symlinks are rejected for safety)",
+                        cur.display()
+                    ));
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!("unsafe path '{raw_display}'"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_path_within_approved_roots(
+    raw: &str,
+    canon_source_root: &Path,
+    approved_roots: &[ApprovedExternalRoot],
+) -> Result<ApprovedTarget, String> {
+    let trimmed = raw.trim();
+    let raw_path = Path::new(trimmed);
+    let is_abs = raw_path.is_absolute();
+
+    let candidate = if is_abs {
+        let abs_path = raw_path.to_path_buf();
+        if let Ok(meta) = fs::symlink_metadata(&abs_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "refusing symlinked path '{raw}' (symlinks are rejected for safety)"
+            ));
+        }
+        abs_path
+    } else {
+        ensure_no_symlinks_relative(canon_source_root, raw_path, raw, true)?
+    };
+
+    let canon_target = fs::canonicalize(&candidate).map_err(|_| {
+        format!(
+            "unsafe path '{raw}' escapes project root (path traversal rejected); pass --allow-external-root <DIR> to approve an external directory"
+        )
+    })?;
+
+    if canon_target.starts_with(canon_source_root) {
+        if is_abs {
+            ensure_no_symlinks_within_root(&candidate, canon_source_root, raw)?;
+        }
+        let rel_path = {
+            let rel = canon_target
+                .strip_prefix(canon_source_root)
+                .map_err(|_| format!("failed to compute relative path for '{raw}'"))?;
+            normalize_rel_path(&rel.to_string_lossy())
+        };
+        return Ok(ApprovedTarget::InsideSourceRoot {
+            canon_path: canon_target,
+            rel_path,
+        });
+    }
+
+    for root in approved_roots {
+        if canon_target.starts_with(&root.canon_path) {
+            if is_abs {
+                ensure_no_symlinks_within_root(&candidate, &root.canon_path, raw)?;
+            }
+            let rel_in_root = {
+                let rel = canon_target
+                    .strip_prefix(&root.canon_path)
+                    .map_err(|_| format!("failed to compute relative path for '{raw}'"))?;
+                normalize_rel_path(&rel.to_string_lossy())
+            };
+            return Ok(ApprovedTarget::InsideExternalRoot {
+                canon_path: canon_target,
+                root_slug: root.slug.clone(),
+                rel_in_root,
+            });
+        }
+    }
+
+    Err(format!(
+        "unsafe path '{raw}' escapes project root (path traversal rejected); pass --allow-external-root <DIR> to approve an external directory"
+    ))
+}
+
+fn collect_linked_dir_entries(
+    link_name: &str,
+    base_dir: &Path,
+    dir: &Path,
+    exclusions: &[String],
+    source_files: &mut BTreeSet<String>,
+    include_paths: &mut BTreeSet<String>,
+    copy_files: &mut Vec<LinkedCopyFile>,
+) -> Result<(), String> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read linked directory '{}': {e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("failed to read entry in '{}': {e}", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.')
+            || matches!(
+                name_str.as_ref(),
+                "Debug" | "Release" | "Default" | "build" | "target" | "__pycache__"
+            )
+        {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("failed to inspect linked path '{}': {e}", path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(format!(
+                "refusing symlinked path '{}' inside linked resource '{}' (symlinks are rejected for safety)",
+                path.display(),
+                link_name
+            ));
+        }
+
+        let sub_rel = path
+            .strip_prefix(base_dir)
+            .map_err(|e| format!("failed to compute relative path: {e}"))?;
+        let sub_rel_str = normalize_rel_path(&sub_rel.to_string_lossy());
+        let eclipse_rel = format!("{link_name}/{sub_rel_str}");
+        if eclipse::is_excluded(&eclipse_rel, exclusions) {
+            continue;
+        }
+
+        if ft.is_dir() {
+            collect_linked_dir_entries(
+                link_name,
+                base_dir,
+                &path,
+                exclusions,
+                source_files,
+                include_paths,
+                copy_files,
+            )?;
+        } else if ft.is_file() {
+            let dest_rel = format!("linked/{link_name}/{sub_rel_str}");
+            validate_safe_relative_path(&dest_rel)?;
+            if is_source_file_ext(&path) {
+                source_files.insert(dest_rel.clone());
+                copy_files.push(LinkedCopyFile {
+                    source_path: path,
+                    dest_rel_under_imported: dest_rel,
+                });
+            } else if is_header_file_ext(&path) {
+                if let Some(parent) = Path::new(&dest_rel).parent() {
+                    let parent_rel = normalize_rel_path(&parent.to_string_lossy());
+                    if !parent_rel.is_empty() {
+                        include_paths.insert(parent_rel);
+                    }
+                }
+                copy_files.push(LinkedCopyFile {
+                    source_path: path,
+                    dest_rel_under_imported: dest_rel,
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 enum InputKind {
@@ -391,7 +1076,32 @@ pub fn prepare_import(
     cli_target: Option<&str>,
     cli_cpu: Option<&str>,
 ) -> Result<PreparedImport, String> {
-    let mut project = parse_vendor_project(from_ide, requested_ide, requested_config)?;
+    prepare_import_with_roots(
+        from_ide,
+        requested_ide,
+        requested_config,
+        cli_target,
+        cli_cpu,
+        &[],
+    )
+}
+
+/// Prepares the full import plan with optional approved external roots
+/// (`--allow-external-root`) without writing any files.
+pub fn prepare_import_with_roots(
+    from_ide: &Path,
+    requested_ide: VendorIde,
+    requested_config: Option<&str>,
+    cli_target: Option<&str>,
+    cli_cpu: Option<&str>,
+    allow_external_roots: &[PathBuf],
+) -> Result<PreparedImport, String> {
+    let mut project = parse_vendor_project_with_roots(
+        from_ide,
+        requested_ide,
+        requested_config,
+        allow_external_roots,
+    )?;
     let resolved =
         mcu::resolve_imported_target_and_cpu(project.detected_mcu.as_deref(), cli_target, cli_cpu)?;
     let flags = translate_vendor_flags(project.ide, &project.raw_flags);
@@ -407,7 +1117,16 @@ pub fn prepare_import(
         });
     }
 
-    let pragma_findings = scan_vendor_pragmas(&project.source_root, &project.source_files);
+    let mut pragma_findings = scan_vendor_pragmas(&project.source_root, &project.source_files);
+    for linked in &project.linked_files_to_copy {
+        if is_source_file_ext(&linked.source_path) {
+            scan_file_for_pragmas(
+                &linked.source_path,
+                &linked.dest_rel_under_imported,
+                &mut pragma_findings,
+            );
+        }
+    }
     if !pragma_findings.is_empty() {
         project.warnings.push(ImportWarning {
             category: "vendor-pragma".to_string(),
@@ -434,50 +1153,54 @@ pub fn scan_vendor_pragmas(source_root: &Path, source_files: &[String]) -> Vec<P
     let mut findings = Vec::new();
     for rel in source_files {
         let full = source_root.join(rel);
-        let Ok(content) = fs::read_to_string(&full) else {
-            continue;
-        };
-        for (idx, line) in content.lines().enumerate() {
-            let trimmed = line.trim();
-            let line_no = idx + 1;
-            if trimmed.starts_with("#pragma") {
-                let rest = trimmed.trim_start_matches("#pragma").trim();
-                let lower = rest.to_ascii_lowercase();
-                if lower.starts_with("section")
-                    || lower.starts_with("align")
-                    || lower.starts_with("interrupt")
-                    || lower.starts_with("inline_asm")
-                    || lower.starts_with("rambss")
-                    || lower.starts_with("far")
-                    || lower.starts_with("near")
-                    || lower.starts_with("protect")
-                    || lower.starts_with("optimize")
-                    || lower.starts_with("noinline")
-                {
+        scan_file_for_pragmas(&full, rel, &mut findings);
+    }
+    findings
+}
+
+fn scan_file_for_pragmas(full: &Path, display_rel: &str, findings: &mut Vec<PragmaFinding>) {
+    let Ok(content) = fs::read_to_string(full) else {
+        return;
+    };
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        let line_no = idx + 1;
+        if trimmed.starts_with("#pragma") {
+            let rest = trimmed.trim_start_matches("#pragma").trim();
+            let lower = rest.to_ascii_lowercase();
+            if lower.starts_with("section")
+                || lower.starts_with("align")
+                || lower.starts_with("interrupt")
+                || lower.starts_with("inline_asm")
+                || lower.starts_with("rambss")
+                || lower.starts_with("far")
+                || lower.starts_with("near")
+                || lower.starts_with("protect")
+                || lower.starts_with("optimize")
+                || lower.starts_with("noinline")
+            {
+                findings.push(PragmaFinding {
+                    file: display_rel.to_string(),
+                    line: line_no,
+                    directive: trimmed.to_string(),
+                    note: "Replace vendor #pragma with Clang __attribute__((section(...))), __attribute__((aligned(...))), or standard C11/C++17 constructs.".to_string(),
+                });
+            }
+        } else if !trimmed.starts_with("//") && !trimmed.starts_with("/*") {
+            for kw in ["__interrupt", "__far", "__near", "__at(", "__sfr", "__asm("] {
+                if trimmed.contains(kw) {
                     findings.push(PragmaFinding {
-                        file: rel.clone(),
+                        file: display_rel.to_string(),
                         line: line_no,
-                        directive: trimmed.to_string(),
-                        note: "Replace vendor #pragma with Clang __attribute__((section(...))), __attribute__((aligned(...))), or standard C11/C++17 constructs.".to_string(),
+                        directive: kw.to_string(),
+                        note: format!(
+                            "Vendor extension '{kw}' requires manual porting to Clang attributes or inline assembly."
+                        ),
                     });
-                }
-            } else if !trimmed.starts_with("//") && !trimmed.starts_with("/*") {
-                for kw in ["__interrupt", "__far", "__near", "__at(", "__sfr", "__asm("] {
-                    if trimmed.contains(kw) {
-                        findings.push(PragmaFinding {
-                            file: rel.clone(),
-                            line: line_no,
-                            directive: kw.to_string(),
-                            note: format!(
-                                "Vendor extension '{kw}' requires manual porting to Clang attributes or inline assembly."
-                            ),
-                        });
-                    }
                 }
             }
         }
     }
-    findings
 }
 
 /// Copies imported source files and headers into `<DEST>/imported/` without
@@ -495,9 +1218,19 @@ pub fn copy_imported_sources(
         )
     })?;
 
+    let linked_dest_rels: BTreeSet<&str> = project
+        .linked_files_to_copy
+        .iter()
+        .map(|f| f.dest_rel_under_imported.as_str())
+        .collect();
+
     let mut files_to_copy: BTreeSet<String> = BTreeSet::new();
     for src in &project.source_files {
-        files_to_copy.insert(src.clone());
+        if !linked_dest_rels.contains(src.as_str())
+            || fs::symlink_metadata(project.source_root.join(src)).is_ok()
+        {
+            files_to_copy.insert(src.clone());
+        }
     }
 
     // Also copy header files under source_root (and declared include paths) so
@@ -514,6 +1247,8 @@ pub fn copy_imported_sources(
             project.source_root.display()
         )
     })?;
+
+    let mut written_dests: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
 
     for rel in files_to_copy {
         validate_safe_relative_path(&rel)?;
@@ -549,6 +1284,14 @@ pub fn copy_imported_sources(
             ));
         }
         let dst_path = imported_dir.join(&rel);
+        if let Some(prev_src) = written_dests.get(&dst_path) {
+            if prev_src != &canon_src {
+                return Err(format!(
+                    "destination collision at 'imported/{rel}': multiple source files map to the same imported path"
+                ));
+            }
+            continue;
+        }
         if let Some(parent) = dst_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
@@ -560,9 +1303,194 @@ pub fn copy_imported_sources(
                 dst_path.display()
             )
         })?;
+        written_dests.insert(dst_path.clone(), canon_src);
         written.push(dst_path);
     }
 
+    // Copy approved external include headers into imported/external/...
+    for ext_inc in &project.external_includes {
+        validate_safe_relative_path(&ext_inc.dest_rel_under_imported)?;
+        let canon_dir = fs::canonicalize(&ext_inc.source_dir).map_err(|e| {
+            format!(
+                "failed to canonicalize external include directory '{}': {e}",
+                ext_inc.source_dir.display()
+            )
+        })?;
+        if !is_within_allowed_roots(&canon_dir, &canon_root, &project.approved_external_roots) {
+            return Err(format!(
+                "unsafe external include directory '{}' resolves outside approved roots (path traversal rejected)",
+                ext_inc.raw_reference
+            ));
+        }
+        let dst_inc_dir = imported_dir.join(&ext_inc.dest_rel_under_imported);
+        fs::create_dir_all(&dst_inc_dir).map_err(|e| {
+            format!(
+                "failed to create external include directory '{}': {e}",
+                dst_inc_dir.display()
+            )
+        })?;
+        let mut ext_headers: Vec<(PathBuf, String)> = Vec::new();
+        collect_external_headers_strict(&canon_dir, &canon_dir, &mut ext_headers)?;
+        for (src_hdr, sub_rel) in ext_headers {
+            validate_safe_relative_path(&sub_rel)?;
+            let canon_hdr = fs::canonicalize(&src_hdr).map_err(|e| {
+                format!(
+                    "failed to canonicalize external header '{}': {e}",
+                    src_hdr.display()
+                )
+            })?;
+            if !is_within_allowed_roots(&canon_hdr, &canon_root, &project.approved_external_roots) {
+                return Err(format!(
+                    "unsafe external header '{}' resolves outside approved roots (path traversal rejected)",
+                    src_hdr.display()
+                ));
+            }
+            let dst_hdr = dst_inc_dir.join(&sub_rel);
+            if let Some(prev_src) = written_dests.get(&dst_hdr) {
+                if prev_src != &canon_hdr {
+                    return Err(format!(
+                        "destination collision at 'imported/{}/{sub_rel}': external include header collides with an existing imported file",
+                        ext_inc.dest_rel_under_imported
+                    ));
+                }
+                continue;
+            }
+            if let Some(parent) = dst_hdr.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("failed to create directory '{}': {e}", parent.display())
+                })?;
+            }
+            fs::copy(&canon_hdr, &dst_hdr).map_err(|e| {
+                format!(
+                    "failed to copy external header '{}' -> '{}': {e}",
+                    src_hdr.display(),
+                    dst_hdr.display()
+                )
+            })?;
+            written_dests.insert(dst_hdr.clone(), canon_hdr);
+            written.push(dst_hdr);
+        }
+    }
+
+    // Copy approved Eclipse linked resource sources and headers into imported/linked/<name>/
+    for linked in &project.linked_files_to_copy {
+        validate_safe_relative_path(&linked.dest_rel_under_imported)?;
+        let meta = fs::symlink_metadata(&linked.source_path).map_err(|e| {
+            format!(
+                "failed to inspect linked resource file '{}': {e}",
+                linked.source_path.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to copy symlink '{}' (symlinks are rejected for safety)",
+                linked.source_path.display()
+            ));
+        }
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let canon_src = fs::canonicalize(&linked.source_path).map_err(|e| {
+            format!(
+                "failed to canonicalize linked resource file '{}': {e}",
+                linked.source_path.display()
+            )
+        })?;
+        if !is_within_allowed_roots(&canon_src, &canon_root, &project.approved_external_roots) {
+            return Err(format!(
+                "unsafe linked resource file '{}' resolves outside approved roots (path traversal rejected)",
+                linked.source_path.display()
+            ));
+        }
+        let dst_path = imported_dir.join(&linked.dest_rel_under_imported);
+        if let Some(prev_src) = written_dests.get(&dst_path) {
+            if prev_src != &canon_src {
+                return Err(format!(
+                    "destination collision at 'imported/{}': linked resource file collides with an existing imported file",
+                    linked.dest_rel_under_imported
+                ));
+            }
+            continue;
+        }
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+        }
+        fs::copy(&canon_src, &dst_path).map_err(|e| {
+            format!(
+                "failed to copy linked file '{}' -> '{}': {e}",
+                linked.source_path.display(),
+                dst_path.display()
+            )
+        })?;
+        written_dests.insert(dst_path.clone(), canon_src);
+        written.push(dst_path);
+    }
+
+    Ok(())
+}
+
+fn is_within_allowed_roots(
+    canon_path: &Path,
+    canon_source_root: &Path,
+    approved_external_roots: &[PathBuf],
+) -> bool {
+    canon_path.starts_with(canon_source_root)
+        || approved_external_roots
+            .iter()
+            .any(|root| canon_path.starts_with(root))
+}
+
+fn collect_external_headers_strict(
+    base_dir: &Path,
+    dir: &Path,
+    out: &mut Vec<(PathBuf, String)>,
+) -> Result<(), String> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| {
+            format!(
+                "failed to read external include directory '{}': {e}",
+                dir.display()
+            )
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("failed to read entry in '{}': {e}", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.')
+            || matches!(
+                name_str.as_ref(),
+                "Debug" | "Release" | "Default" | "build" | "target" | "__pycache__"
+            )
+        {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            format!(
+                "failed to inspect external include entry '{}': {e}",
+                path.display()
+            )
+        })?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(format!(
+                "refusing symlinked path '{}' inside approved external root (symlinks are rejected for safety)",
+                path.display()
+            ));
+        }
+        if ft.is_dir() {
+            collect_external_headers_strict(base_dir, &path, out)?;
+        } else if ft.is_file() && is_header_file_ext(&path) {
+            let rel = path
+                .strip_prefix(base_dir)
+                .map_err(|e| format!("failed to compute relative path: {e}"))?;
+            out.push((path.clone(), normalize_rel_path(&rel.to_string_lossy())));
+        }
+    }
     Ok(())
 }
 
@@ -642,7 +1570,9 @@ pub fn process_linker_script(
     };
 
     validate_no_control_chars_str("linker script", &info.raw_reference)?;
-    validate_safe_relative_path(&info.raw_reference)?;
+    if info.source_path.is_none() {
+        validate_safe_relative_path(&info.raw_reference)?;
+    }
 
     let file_name = Path::new(&info.raw_reference)
         .file_name()
@@ -706,11 +1636,31 @@ pub fn process_linker_script(
             src_path.display()
         )
     })?;
-    if !canon_src.starts_with(&canon_root) {
+    let matched_root = if canon_src.starts_with(&canon_root) {
+        Some(canon_root.as_path())
+    } else {
+        prepared
+            .project
+            .approved_external_roots
+            .iter()
+            .find(|root| canon_src.starts_with(root))
+            .map(PathBuf::as_path)
+    };
+    let Some(matched_root) = matched_root else {
         return Err(format!(
-            "unsafe linker script '{}' resolves outside source root (path traversal rejected)",
+            "unsafe linker script '{}' resolves outside source root (path traversal rejected); pass --allow-external-root <DIR> to approve an external directory",
             info.raw_reference
         ));
+    };
+    if validate_safe_relative_path(&info.raw_reference).is_ok() {
+        ensure_no_symlinks_relative(
+            &canon_root,
+            Path::new(&info.raw_reference),
+            &info.raw_reference,
+            false,
+        )?;
+    } else {
+        ensure_no_symlinks_within_root(&src_path, matched_root, &info.raw_reference)?;
     }
 
     if !dry_run {
@@ -985,9 +1935,13 @@ pub fn render_import_report(prepared: &PreparedImport, package_name: &str) -> St
         out.push_str("| :--- | :--- | :--- |\n");
         for lr in &p.linked_resources {
             let status_str = match &lr.status {
-                LinkedResourceStatus::Resolved => "Resolved".to_string(),
+                LinkedResourceStatus::Copied(dest) => format!("Copied (`{dest}`)"),
+                LinkedResourceStatus::SkippedApprovalRequired(_) => {
+                    "Skipped (approval required)".to_string()
+                }
+                LinkedResourceStatus::Skipped(reason) => format!("Skipped ({reason})"),
                 LinkedResourceStatus::Missing(d) => format!("Missing (`{d}`)"),
-                LinkedResourceStatus::Unresolved(d) => format!("Unresolved variable (`{d}`)"),
+                LinkedResourceStatus::Unresolved(d) => format!("Unresolved (`{d}`)"),
             };
             out.push_str(&format!(
                 "| `{}` | `{}` | {} |\n",

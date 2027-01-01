@@ -245,6 +245,7 @@ pub struct CliConfig {
     pub from_ide: Option<PathBuf>,
     pub ide: VendorIde,
     pub config: Option<String>,
+    pub allow_external_roots: Vec<PathBuf>,
     pub dry_run: bool,
 }
 
@@ -295,6 +296,7 @@ Options:
       --from-ide <PATH>           Import an existing vendor IDE project directory (.project/.cproject) or CS+ .mtpj file
       --ide <KIND>                Vendor IDE format for --from-ide: auto, ads, hightec, e2studio, csplus (default: auto)
       --config <NAME>             Build configuration name to import from a multi-configuration vendor project
+      --allow-external-root <DIR> Approve an external host directory outside the source project root for --from-ide (repeatable)
       --dry-run                   Preview vendor IDE import results and warnings without writing files to <PATH>
       --force                     Allow scaffolding into a non-empty directory / overwriting files
   -h, --help                      Print this help message
@@ -316,6 +318,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
     let mut package_name: Option<String> = None;
     let mut target: Option<String> = None;
     let mut template = TemplateKind::NoStd;
+    let mut template_explicit = false;
     let mut board: Option<BoardMode> = None;
     let mut cpu: Option<String> = None;
     let mut cores: Option<usize> = None;
@@ -329,6 +332,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
     let mut ide = VendorIde::Auto;
     let mut ide_explicit = false;
     let mut config: Option<String> = None;
+    let mut allow_external_roots: Vec<PathBuf> = Vec::new();
     let mut dry_run = false;
 
     while let Some(token) = parser.next_token() {
@@ -354,6 +358,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
             } => {
                 let val = parser.take_value("--template", inline_value, Some("<kind>"))?;
                 template = TemplateKind::parse(val)?;
+                template_explicit = true;
             }
             ArgToken::Flag {
                 name: "--board",
@@ -443,6 +448,14 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                 config = Some(val.to_string());
             }
             ArgToken::Flag {
+                name: "--allow-external-root",
+                inline_value,
+            } => {
+                let val =
+                    parser.take_value("--allow-external-root", inline_value, Some("<dir>"))?;
+                allow_external_roots.push(PathBuf::from(val));
+            }
+            ArgToken::Flag {
                 name: "--dry-run",
                 inline_value,
             } => {
@@ -479,9 +492,26 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
         if config.is_some() {
             return Err("--config requires --from-ide <PATH>".to_string());
         }
+        if !allow_external_roots.is_empty() {
+            return Err("--allow-external-root requires --from-ide <PATH>".to_string());
+        }
         if dry_run {
             return Err("--dry-run requires --from-ide <PATH>".to_string());
         }
+    } else {
+        if vendor_crates {
+            return Err(
+                "--vendor-crates is not supported with --from-ide (IDE imports generate a standalone CMake + Cargo workspace; omit --vendor-crates)"
+                    .to_string(),
+            );
+        }
+        if template_explicit && template != TemplateKind::CmakeCpp {
+            return Err(format!(
+                "--template {} is not supported with --from-ide (IDE imports only support --template cmake-cpp or omitting --template)",
+                template.as_str()
+            ));
+        }
+        template = TemplateKind::CmakeCpp;
     }
 
     Ok(CliAction::Run(Box::new(CliConfig {
@@ -501,6 +531,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
         from_ide,
         ide,
         config,
+        allow_external_roots,
         dry_run,
     })))
 }

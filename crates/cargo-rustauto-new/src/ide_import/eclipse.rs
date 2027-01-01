@@ -87,7 +87,9 @@ pub fn parse_eclipse_project(
             let is_dir = link_type == "2";
             let (status, resolved_path) = resolve_eclipse_link(src_dir, raw_loc);
             match &status {
-                LinkedResourceStatus::Resolved => {}
+                LinkedResourceStatus::Copied(_)
+                | LinkedResourceStatus::SkippedApprovalRequired(_)
+                | LinkedResourceStatus::Skipped(_) => {}
                 LinkedResourceStatus::Missing(detail) => {
                     warnings.push(ImportWarning {
                         category: "linked-resource".to_string(),
@@ -359,10 +361,13 @@ pub fn parse_eclipse_project(
         source_files: source_files.into_iter().collect(),
         excluded_patterns: all_exclusions.into_iter().collect(),
         include_paths: include_paths.into_iter().collect(),
+        external_includes: Vec::new(),
+        approved_external_roots: Vec::new(),
         macros: macros.into_iter().collect(),
         raw_flags,
         linker_script,
         linked_resources,
+        linked_files_to_copy: Vec::new(),
         warnings,
     })
 }
@@ -436,13 +441,14 @@ fn resolve_eclipse_link(src_dir: &Path, raw: &str) -> (LinkedResourceStatus, Opt
         );
     }
 
+    let canon_src_dir = fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
     let candidate = if let Some(rest) = trimmed.strip_prefix("PROJECT_LOC/") {
-        src_dir.join(rest)
+        canon_src_dir.join(rest)
     } else if let Some(rest) = trimmed.strip_prefix("PARENT-") {
         if let Some((num_str, tail)) = rest.split_once("-PROJECT_LOC/")
             && let Ok(levels) = num_str.parse::<usize>()
         {
-            let mut base = src_dir.to_path_buf();
+            let mut base = canon_src_dir;
             for _ in 0..levels {
                 if let Some(parent) = base.parent() {
                     base = parent.to_path_buf();
@@ -457,16 +463,16 @@ fn resolve_eclipse_link(src_dir: &Path, raw: &str) -> (LinkedResourceStatus, Opt
     } else if trimmed.contains("_LOC") || trimmed.contains("${") {
         return (LinkedResourceStatus::Unresolved(trimmed), None);
     } else {
-        src_dir.join(&trimmed)
+        canon_src_dir.join(&trimmed)
     };
 
-    if candidate.exists() {
-        (LinkedResourceStatus::Resolved, Some(candidate))
-    } else {
+    if fs::symlink_metadata(&candidate).is_ok() {
         (
-            LinkedResourceStatus::Missing(candidate.display().to_string()),
+            LinkedResourceStatus::SkippedApprovalRequired(trimmed),
             Some(candidate),
         )
+    } else {
+        (LinkedResourceStatus::Missing(trimmed), Some(candidate))
     }
 }
 
@@ -515,7 +521,7 @@ fn collect_eclipse_sources(
     Ok(())
 }
 
-fn is_excluded(rel_path: &str, exclusions: &[String]) -> bool {
+pub(crate) fn is_excluded(rel_path: &str, exclusions: &[String]) -> bool {
     for pat in exclusions {
         let p = pat.trim_end_matches('/');
         if p.is_empty() {
