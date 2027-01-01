@@ -902,7 +902,7 @@ fn cli_end_to_end_transforms_hash_and_external_signer_stdin_and_file() {
     let idx = b.add_text_section(".text", 0x8000_0010, SHF_ALLOC | SHF_EXECINSTR, &code);
     b.add_symbol(SymbolSpec {
         name: "__fw_version".to_string(),
-        st_value: 0xA000_0000,
+        st_value: 0x8000_0000,
         st_size: 4,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
@@ -910,7 +910,7 @@ fn cli_end_to_end_transforms_hash_and_external_signer_stdin_and_file() {
     });
     b.add_symbol(SymbolSpec {
         name: "__fw_sha256".to_string(),
-        st_value: 0xA000_00A0,
+        st_value: 0x8000_00A0,
         st_size: 32,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
@@ -918,7 +918,7 @@ fn cli_end_to_end_transforms_hash_and_external_signer_stdin_and_file() {
     });
     b.add_symbol(SymbolSpec {
         name: "__fw_sig".to_string(),
-        st_value: 0xA000_00C0,
+        st_value: 0x8000_00C0,
         st_size: 64,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
@@ -1150,4 +1150,136 @@ elif mode == "fail":
     for flag in ["--remap", "--align", "--patch", "--hash", "--sign"] {
         assert!(help_text.contains(flag), "missing {flag} in --help");
     }
+}
+
+#[test]
+fn cli_remapped_symbol_targets_validate_window_overlaps_and_chained_boundaries() {
+    use rustauto_image::sha256;
+
+    let td = PrivateTempDir::new("rustauto-image-remap-cli").unwrap();
+    let code = vec![0x33u8; 0x100];
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x8000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+    let idx = b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+    for (name, addr, size) in [
+        ("__fw_version", 0x8000_0010u32, 4u32),
+        ("__app_crc32", 0x8000_007C, 4),
+        ("__app_sha256", 0x8000_0080, 32),
+        ("__app_sig", 0x8000_00A0, 64),
+        ("__straddle", 0x8000_00FE, 4),
+    ] {
+        b.add_symbol(SymbolSpec {
+            name: name.to_string(),
+            st_value: addr,
+            st_size: size,
+            st_info: (STB_GLOBAL << 4) | 1,
+            st_other: 0,
+            st_shndx: idx,
+        });
+    }
+    let elf_path = td.path().join("app.elf");
+    fs::write(&elf_path, b.build()).unwrap();
+
+    let signer_script = td.path().join("sign.py");
+    fs::write(
+        &signer_script,
+        "import sys\n_ = sys.stdin.buffer.read()\nsys.stdout.buffer.write(bytes([0xA5]) * 64)\n",
+    )
+    .unwrap();
+
+    // 1. Flagship workflow with --remap +0x20000000 and --range 0xA0000000..0xA0000100 exits 0.
+    let hex_out = td.path().join("release.hex");
+    let out = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--remap",
+            "+0x20000000",
+            "--range",
+            "0xA0000000..0xA0000100",
+            "--patch",
+            "symbol=__fw_version,bytes=01020304",
+            "--crc",
+            "profile=ieee,range=0xA0000000..0xA000007C,symbol=__app_crc32,endian=little",
+            "--hash",
+            "algo=sha256,range=0xA0000000..0xA0000080,symbol=__app_sha256",
+            "--sign",
+            &format!(
+                "range=0xA0000000..0xA00000A0,symbol=__app_sig,cmd=python3,arg={},sig-len=64,input=digest,handoff=stdin",
+                signer_script.display()
+            ),
+            "--hex",
+            &hex_out.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"regions\":1"), "{stdout}");
+    assert!(stdout.contains("\"target\":\"0xa0000010\""), "{stdout}");
+    assert!(stdout.contains("\"target\":\"0xa000007c\""), "{stdout}");
+    assert!(stdout.contains("\"target\":\"0xa0000080\""), "{stdout}");
+    assert!(stdout.contains("\"target\":\"0xa00000a0\""), "{stdout}");
+
+    let dec = decode_ihex(&fs::read_to_string(&hex_out).unwrap()).unwrap();
+    assert_eq!(dec.regions.len(), 1);
+    assert_eq!(dec.regions[0].start, 0xA000_0000);
+    assert_eq!(&dec.regions[0].data[0x10..0x14], &[0x01, 0x02, 0x03, 0x04]);
+    let expected_crc = ieee802_3_crc32(&dec.regions[0].data[0x00..0x7C]);
+    assert_eq!(
+        &dec.regions[0].data[0x7C..0x80],
+        &expected_crc.to_le_bytes()
+    );
+    let expected_hash = sha256(&dec.regions[0].data[0x00..0x80]);
+    assert_eq!(&dec.regions[0].data[0x80..0xA0], &expected_hash);
+    assert_eq!(&dec.regions[0].data[0xA0..0xE0], &[0xA5u8; 64]);
+
+    // 2. Self-overlapping CRC over remapped __app_crc32 exits 1 with symbol + remapped address.
+    let overlap_out = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--remap",
+            "+0x20000000",
+            "--crc",
+            "profile=ieee,range=0xA0000000..0xA0000100,symbol=__app_crc32,endian=little",
+            "--hex",
+            &td.path().join("overlap.hex").display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(overlap_out.status.code(), Some(1));
+    let overlap_err = String::from_utf8_lossy(&overlap_out.stderr);
+    assert!(
+        overlap_err.contains("__app_crc32")
+            && overlap_err.contains("0xa000007c..0xa0000080")
+            && overlap_err.contains("overlaps CRC input range"),
+        "{overlap_err}"
+    );
+
+    // 3. Chained Offset + Range boundary straddling exits 1.
+    let straddle_out = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--remap",
+            "+0x20000000",
+            "--remap",
+            "0xA0000080..0xA0000100->0xA0020080",
+            "--patch",
+            "symbol=__straddle,bytes=01020304",
+            "--hex",
+            &td.path().join("straddle.hex").display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(straddle_out.status.code(), Some(1));
+    let straddle_err = String::from_utf8_lossy(&straddle_out.stderr);
+    assert!(
+        straddle_err.contains("__straddle") && straddle_err.contains("straddles remap range"),
+        "{straddle_err}"
+    );
 }

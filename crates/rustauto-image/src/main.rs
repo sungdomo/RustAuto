@@ -2393,4 +2393,162 @@ mod tests {
         let synced = fs::read_to_string(&a2l_out).unwrap();
         assert!(synced.contains("ECU_ADDRESS 0x70000504"), "{synced}");
     }
+
+    #[test]
+    fn remaps_symbol_targets_across_patch_crc_hash_sign_and_validates_window_and_overlaps() {
+        use rustauto_elf::test_support::{
+            Elf32Builder, ProgramHeaderSpec, SHF_ALLOC, STB_GLOBAL, SymbolSpec,
+        };
+        use rustauto_elf::{EM_TRICORE, ET_EXEC, SHF_EXECINSTR};
+        use rustauto_image::{decode_ihex, sha256};
+        use rustauto_targets::temp_fs::PrivateTempDir;
+
+        let tmp = PrivateTempDir::new("rustauto-image-remap-syms").unwrap();
+        let elf_path = tmp.path().join("app.elf");
+        let hex_path = tmp.path().join("out.hex");
+        let signer_script = tmp.path().join("sign.py");
+
+        fs::write(
+            &signer_script,
+            "import sys\n_ = sys.stdin.buffer.read()\nsys.stdout.buffer.write(bytes([0x5A]) * 64)\n",
+        )
+        .unwrap();
+
+        let code = vec![0x22u8; 0x100];
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+        let idx = b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+        for (name, addr, size) in [
+            ("__fw_version", 0x8000_0010u32, 4u32),
+            ("__app_crc32", 0x8000_007C, 4),
+            ("__app_sha256", 0x8000_0080, 32),
+            ("__app_sig", 0x8000_00A0, 64),
+            ("__straddle", 0x8000_00FE, 4),
+        ] {
+            b.add_symbol(SymbolSpec {
+                name: name.to_string(),
+                st_value: addr,
+                st_size: size,
+                st_info: (STB_GLOBAL << 4) | 1,
+                st_other: 0,
+                st_shndx: idx,
+            });
+        }
+        fs::write(&elf_path, b.build()).unwrap();
+
+        // 1. Offset remap +0x20000000 with --range 0xA0000000..0xA0000100 succeeds and creates no stray 0x8000xxxx regions.
+        let sign_arg = format!(
+            "range=0xA0000000..0xA00000A0,symbol=__app_sig,cmd=python3,arg={},sig-len=64,input=digest,handoff=stdin",
+            signer_script.display()
+        );
+        let ParseOutcome::Run(cfg) = parse_args(&to_vec(&[
+            elf_path.to_str().unwrap(),
+            "--remap",
+            "+0x20000000",
+            "--range",
+            "0xA0000000..0xA0000100",
+            "--patch",
+            "symbol=__fw_version,bytes=01020304",
+            "--crc",
+            "profile=ieee,range=0xA0000000..0xA000007C,symbol=__app_crc32,endian=little",
+            "--hash",
+            "algo=sha256,range=0xA0000000..0xA0000080,symbol=__app_sha256",
+            "--sign",
+            &sign_arg,
+            "--hex",
+            hex_path.to_str().unwrap(),
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+        run(&cfg).unwrap();
+
+        let decoded = decode_ihex(&fs::read_to_string(&hex_path).unwrap()).unwrap();
+        assert_eq!(decoded.regions.len(), 1);
+        assert_eq!(decoded.regions[0].start, 0xA000_0000);
+        assert_eq!(decoded.regions[0].data.len(), 0x100);
+        assert_eq!(
+            &decoded.regions[0].data[0x10..0x14],
+            &[0x01, 0x02, 0x03, 0x04]
+        );
+        let expected_hash = sha256(&decoded.regions[0].data[0x00..0x80]);
+        assert_eq!(&decoded.regions[0].data[0x80..0xA0], &expected_hash);
+        assert_eq!(&decoded.regions[0].data[0xA0..0xE0], &[0x5Au8; 64]);
+
+        // 2. Self-overlapping CRC range over remapped __app_crc32 fails without writing output.
+        let bad_hex = tmp.path().join("bad_overlap.hex");
+        let ParseOutcome::Run(overlap_cfg) = parse_args(&to_vec(&[
+            elf_path.to_str().unwrap(),
+            "--remap",
+            "+0x20000000",
+            "--crc",
+            "profile=ieee,range=0xA0000000..0xA0000080,symbol=__app_crc32,endian=little",
+            "--hex",
+            bad_hex.to_str().unwrap(),
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+        let overlap_err = run(&overlap_cfg).unwrap_err();
+        assert!(
+            overlap_err.contains("__app_crc32")
+                && overlap_err.contains("0xa000007c..0xa0000080")
+                && overlap_err.contains("overlaps CRC input range"),
+            "{overlap_err}"
+        );
+        assert!(!bad_hex.exists());
+
+        // 3. Chained Offset + Range remap relocates wholly-inside symbols and rejects straddling ones.
+        let chained_hex = tmp.path().join("chained.hex");
+        let ParseOutcome::Run(chained_cfg) = parse_args(&to_vec(&[
+            elf_path.to_str().unwrap(),
+            "--remap",
+            "+0x20000000",
+            "--remap",
+            "0xA0000080..0xA0000100->0xA0020080",
+            "--patch",
+            "symbol=__fw_version,bytes=AABBCCDD",
+            "--hash",
+            "algo=sha256,range=0xA0000000..0xA0000080,symbol=__app_sha256",
+            "--hex",
+            chained_hex.to_str().unwrap(),
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+        run(&chained_cfg).unwrap();
+        let chained_dec = decode_ihex(&fs::read_to_string(&chained_hex).unwrap()).unwrap();
+        assert_eq!(chained_dec.regions.len(), 2);
+        assert_eq!(chained_dec.regions[0].start, 0xA000_0000);
+        assert_eq!(
+            &chained_dec.regions[0].data[0x10..0x14],
+            &[0xAA, 0xBB, 0xCC, 0xDD]
+        );
+        assert_eq!(chained_dec.regions[1].start, 0xA002_0080);
+        let chained_hash = sha256(&chained_dec.regions[0].data[0x00..0x80]);
+        assert_eq!(&chained_dec.regions[1].data[0x00..0x20], &chained_hash);
+
+        let straddle_hex = tmp.path().join("straddle.hex");
+        let ParseOutcome::Run(straddle_cfg) = parse_args(&to_vec(&[
+            elf_path.to_str().unwrap(),
+            "--remap",
+            "+0x20000000",
+            "--remap",
+            "0xA0000080..0xA0000100->0xA0020080",
+            "--patch",
+            "symbol=__straddle,bytes=01020304",
+            "--hex",
+            straddle_hex.to_str().unwrap(),
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+        let straddle_err = run(&straddle_cfg).unwrap_err();
+        assert!(
+            straddle_err.contains("__straddle") && straddle_err.contains("straddles remap range"),
+            "{straddle_err}"
+        );
+        assert!(!straddle_hex.exists());
+    }
 }
