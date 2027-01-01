@@ -80,38 +80,6 @@
 .Lecc_done_\@:
 .endm
 
-.macro rh850_zero_cluster_ram_ecc
-	/* Zero-initialize shared Cluster RAM (__CRAM_BEGIN..__CRAM_END) on PE0 for ECC safety
-	 * before .shared_data copy, heap use, and secondary PE release.
-	 */
-	mov __CRAM_BEGIN, r7
-	mov __CRAM_END, r8
-.Lcram_ecc_loop_\@:
-	cmp r8, r7
-	bnl .Lcram_ecc_done_\@
-	st.w r0, 0[r7]
-	addi 4, r7, r7
-	jr .Lcram_ecc_loop_\@
-.Lcram_ecc_done_\@:
-	syncm
-.endm
-
-.macro rh850_zero_cluster1_ram_ecc
-	/* Zero-initialize secondary shared Cluster RAM (__CRAM1_BEGIN..__CRAM1_END) on PE0
-	 * for ECC safety before .cluster1_data copy and secondary PE release.
-	 */
-	mov __CRAM1_BEGIN, r7
-	mov __CRAM1_END, r8
-.Lcram1_ecc_loop_\@:
-	cmp r8, r7
-	bnl .Lcram1_ecc_done_\@
-	st.w r0, 0[r7]
-	addi 4, r7, r7
-	jr .Lcram1_ecc_loop_\@
-.Lcram1_ecc_done_\@:
-	syncm
-.endm
-
 .macro rh850_copy_range lma_sym, begin_sym, end_sym
 	/* Copy 4-byte aligned words from lma_sym into [begin_sym, end_sym). */
 	mov \lma_sym, r6
@@ -139,6 +107,75 @@
 	addi 4, r7, r7
 	jr .Lzero_range_loop_\@
 .Lzero_range_done_\@:
+.endm
+
+.macro rh850_zero_cluster_ram_ecc
+	/* Zero-initialize shared Cluster RAM (__CRAM_BEGIN..__CRAM_END) on PE0 for ECC safety
+	 * before .shared_data copy, heap use, and secondary PE release.
+	 *
+	 * Inspect RESF (0xFF98_0800; matches bsp/rh850-u2x/rh850-u2x.svd — verify this
+	 * address and bit layout against the target RH850/U2x derivative Hardware User's
+	 * Manual when porting):
+	 *   - Warm reset (retention-safe allowlist): RESF != 0 and (RESF & ~0x0003) == 0,
+	 *     i.e. ONLY SWRESF (bit 0 = 0x0001) and/or WDTA0RF (bit 1 = 0x0002) are set.
+	 *     Preserve .noinit and .shared_noinit (__CRAM_NOINIT_BEGIN..__CRAM_NOINIT_END)
+	 *     by zeroing only the surrounding subranges.
+	 *   - Cold / non-retention reset (fail-safe): RESF == 0 (e.g. debugger/simulator)
+	 *     or any other RESF bit set — including PORF (bit 9 = 0x0200), LVD/brownout,
+	 *     DeepSTOP, or derivative-specific power-loss flags — zeroes the full
+	 *     CLUSTER_RAM range to initialize ECC check bits.
+	 *
+	 * Sticky RESF.PORF caveat: on real RH850/U2x silicon, RESF.PORF stays latched
+	 * across subsequent warm resets (SWRES/WDTA0) until software clears it via
+	 * RESFC.PORFC. Because startup intentionally does not clear RESF (so application
+	 * code can inspect the reset reason), startup fails safe to full ECC zeroing
+	 * unless application firmware clears RESFC.PORFC after cold boot.
+	 */
+	mov 0xFF980800, r6
+	ld.w 0[r6], r6
+	cmp 0, r6
+	be .Lcram_ecc_cold_\@
+	mov 0xFFFFFFFC, r7
+	and r7, r6
+	cmp 0, r6
+	bne .Lcram_ecc_cold_\@
+	rh850_zero_range __CRAM_BEGIN, __CRAM_NOINIT_BEGIN
+	rh850_zero_range __CRAM_NOINIT_END, __CRAM_END
+	jr .Lcram_ecc_done_\@
+.Lcram_ecc_cold_\@:
+	rh850_zero_range __CRAM_BEGIN, __CRAM_END
+.Lcram_ecc_done_\@:
+	syncm
+.endm
+
+.macro rh850_zero_cluster1_ram_ecc
+	/* Zero-initialize secondary shared Cluster RAM (__CRAM1_BEGIN..__CRAM1_END) on PE0
+	 * for ECC safety before .cluster1_data copy and secondary PE release.
+	 *
+	 * Uses the same RESF (0xFF98_0800) retention-safe warm-reset allowlist as
+	 * rh850_zero_cluster_ram_ecc (see sticky RESF.PORF / RESFC.PORFC and derivative
+	 * check notes above):
+	 *   - Warm reset (RESF != 0 and only SWRESF/WDTA0RF bits 0..1 set): preserve
+	 *     .cluster1_noinit (__CLUSTER1_NOINIT_BEGIN..__CLUSTER1_NOINIT_END) by zeroing
+	 *     only the surrounding subranges.
+	 *   - Cold / non-retention reset (RESF == 0 or any other bit set, including PORF,
+	 *     LVD/brownout, or DeepSTOP): zero the full CLUSTER1_RAM range for ECC safety.
+	 */
+	mov 0xFF980800, r6
+	ld.w 0[r6], r6
+	cmp 0, r6
+	be .Lcram1_ecc_cold_\@
+	mov 0xFFFFFFFC, r7
+	and r7, r6
+	cmp 0, r6
+	bne .Lcram1_ecc_cold_\@
+	rh850_zero_range __CRAM1_BEGIN, __CLUSTER1_NOINIT_BEGIN
+	rh850_zero_range __CLUSTER1_NOINIT_END, __CRAM1_END
+	jr .Lcram1_ecc_done_\@
+.Lcram1_ecc_cold_\@:
+	rh850_zero_range __CRAM1_BEGIN, __CRAM1_END
+.Lcram1_ecc_done_\@:
+	syncm
 .endm
 
 .macro rh850_init_base_regs
