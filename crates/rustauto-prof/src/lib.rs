@@ -82,6 +82,16 @@ impl SpanEvent {
         self.end_cycles.saturating_sub(self.start_cycles)
     }
 
+    /// Return elapsed cycles if this span did not overflow and `end_cycles >= start_cycles`,
+    /// or `None` when [`SPAN_FLAG_OVERFLOW`] is set or the counter wrapped/regressed.
+    pub fn checked_duration_cycles(&self) -> Option<u64> {
+        if self.overflowed() || self.end_cycles < self.start_cycles {
+            None
+        } else {
+            Some(self.end_cycles - self.start_cycles)
+        }
+    }
+
     pub fn overflowed(&self) -> bool {
         (self.flags & SPAN_FLAG_OVERFLOW) != 0
     }
@@ -355,6 +365,7 @@ pub fn analyze_trace(
 ) -> ProfileReport {
     struct AddrAcc {
         first_seen: usize,
+        calls: u64,
         durations: Vec<u64>,
         total_cycles: u64,
         total_instructions: u64,
@@ -364,6 +375,7 @@ pub fn analyze_trace(
     struct Acc {
         first_seen: usize,
         address: u32,
+        calls: u64,
         durations: Vec<u64>,
         total_cycles: u64,
         total_instructions: u64,
@@ -374,22 +386,26 @@ pub fn analyze_trace(
     let mut overflow_spans = 0u64;
 
     for (idx, span) in trace.spans.iter().enumerate() {
-        if span.overflowed() {
-            overflow_spans += 1;
-        }
-        let dur = span.duration_cycles();
         let entry = by_addr.entry(span.func_addr).or_insert_with(|| AddrAcc {
             first_seen: idx,
+            calls: 0,
             durations: Vec::new(),
             total_cycles: 0,
             total_instructions: 0,
             overflow_count: 0,
         });
-        entry.durations.push(dur);
-        entry.total_cycles = entry.total_cycles.saturating_add(dur);
-        entry.total_instructions = entry.total_instructions.saturating_add(span.instructions);
-        if span.overflowed() {
-            entry.overflow_count += 1;
+        entry.calls += 1;
+        match span.checked_duration_cycles() {
+            Some(dur) => {
+                entry.durations.push(dur);
+                entry.total_cycles = entry.total_cycles.saturating_add(dur);
+                entry.total_instructions =
+                    entry.total_instructions.saturating_add(span.instructions);
+            }
+            None => {
+                overflow_spans += 1;
+                entry.overflow_count += 1;
+            }
         }
     }
 
@@ -401,6 +417,7 @@ pub fn analyze_trace(
                 v.insert(Acc {
                     first_seen: addr_acc.first_seen,
                     address: addr,
+                    calls: addr_acc.calls,
                     durations: addr_acc.durations,
                     total_cycles: addr_acc.total_cycles,
                     total_instructions: addr_acc.total_instructions,
@@ -413,6 +430,7 @@ pub fn analyze_trace(
                     acc.first_seen = addr_acc.first_seen;
                     acc.address = addr;
                 }
+                acc.calls += addr_acc.calls;
                 acc.durations.append(&mut addr_acc.durations);
                 acc.total_cycles = acc.total_cycles.saturating_add(addr_acc.total_cycles);
                 acc.total_instructions = acc
@@ -427,11 +445,11 @@ pub fn analyze_trace(
         .into_iter()
         .map(|(name, mut acc)| {
             acc.durations.sort_unstable();
-            let calls = acc.durations.len() as u64;
+            let valid_calls = acc.durations.len() as u64;
             let min_cycles = *acc.durations.first().unwrap_or(&0);
             let max_cycles = *acc.durations.last().unwrap_or(&0);
-            let mean_cycles = if calls > 0 {
-                acc.total_cycles as f64 / calls as f64
+            let mean_cycles = if valid_calls > 0 {
+                acc.total_cycles as f64 / valid_calls as f64
             } else {
                 0.0
             };
@@ -444,7 +462,7 @@ pub fn analyze_trace(
             FunctionStats {
                 name: name.into_owned(),
                 address: acc.address,
-                calls,
+                calls: acc.calls,
                 total_cycles: acc.total_cycles,
                 min_cycles,
                 mean_cycles,
@@ -504,6 +522,9 @@ fn compute_percentile(sorted: &[u64], pct: usize) -> u64 {
 /// Accepts either:
 /// - Structured object: `{"functions": {"fn_a": 1000}, "max_dropped": 0, "fail_on_overflow": true, "allow_missing": false}`
 /// - Flat map shorthand: `{"fn_a": 1000, "fn_b": 2500}`
+///
+/// `fail_on_overflow` defaults to `true` (fail-closed) for both flat and structured
+/// budgets unless the structured budget explicitly sets `"fail_on_overflow": false`.
 pub fn parse_budget_json(input: &str) -> Result<BudgetConfig, String> {
     let root = parse_json(input)?;
     let JsonValue::Object(obj) = root else {
@@ -518,7 +539,7 @@ pub fn parse_budget_json(input: &str) -> Result<BudgetConfig, String> {
 
     let mut functions = BTreeMap::new();
     let mut max_dropped = None;
-    let mut fail_on_overflow = false;
+    let mut fail_on_overflow = true;
     let mut allow_missing = false;
 
     if is_structured {
@@ -903,23 +924,35 @@ pub fn format_chrome_trace(
             let name = resolve_cow(resolver, span.func_addr);
             escape_json_string(name.as_ref())
         });
-        let dur_cyc = span.duration_cycles();
         let ts_us = cycles_to_us(span.start_cycles);
-        let dur_us = cycles_to_us(dur_cyc);
-        let _ = writeln!(
-            out,
-            "    {{\"name\": {}, \"cat\": \"function\", \"ph\": \"X\", \"ts\": {:.3}, \"dur\": {:.3}, \"pid\": 1, \"tid\": {}, \"args\": {{\"addr\": \"0x{:08x}\", \"cycles\": {}, \"instructions\": {}, \"depth\": {}, \"overflow\": {}}}}}{}",
-            escaped_name,
-            ts_us,
-            dur_us,
-            span.core_id,
-            span.func_addr,
-            dur_cyc,
-            span.instructions,
-            span.depth,
-            span.overflowed(),
-            comma
-        );
+        if let Some(dur_cyc) = span.checked_duration_cycles() {
+            let dur_us = cycles_to_us(dur_cyc);
+            let _ = writeln!(
+                out,
+                "    {{\"name\": {}, \"cat\": \"function\", \"ph\": \"X\", \"ts\": {:.3}, \"dur\": {:.3}, \"pid\": 1, \"tid\": {}, \"args\": {{\"addr\": \"0x{:08x}\", \"cycles\": {}, \"instructions\": {}, \"depth\": {}, \"overflow\": false}}}}{}",
+                escaped_name,
+                ts_us,
+                dur_us,
+                span.core_id,
+                span.func_addr,
+                dur_cyc,
+                span.instructions,
+                span.depth,
+                comma
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "    {{\"name\": {}, \"cat\": \"function\", \"ph\": \"i\", \"s\": \"t\", \"ts\": {:.3}, \"pid\": 1, \"tid\": {}, \"args\": {{\"addr\": \"0x{:08x}\", \"cycles\": null, \"instructions\": {}, \"depth\": {}, \"overflow\": true}}}}{}",
+                escaped_name,
+                ts_us,
+                span.core_id,
+                span.func_addr,
+                span.instructions,
+                span.depth,
+                comma
+            );
+        }
     }
 
     out.push_str("  ]\n");
@@ -931,7 +964,9 @@ pub fn format_chrome_trace(
 pub fn format_folded_stacks(trace: &ParsedTrace, resolver: Option<&SymbolResolver>) -> String {
     let mut by_core: BTreeMap<u16, Vec<SpanEvent>> = BTreeMap::new();
     for &span in &trace.spans {
-        by_core.entry(span.core_id).or_default().push(span);
+        if span.checked_duration_cycles().is_some() {
+            by_core.entry(span.core_id).or_default().push(span);
+        }
     }
 
     let mut folded: BTreeMap<String, u64> = BTreeMap::new();
@@ -983,7 +1018,9 @@ pub fn format_folded_stacks(trace: &ParsedTrace, resolver: Option<&SymbolResolve
                 }
             }
 
-            let dur = span.duration_cycles();
+            let Some(dur) = span.checked_duration_cycles() else {
+                continue;
+            };
             if let Some(parent) = stack.last_mut() {
                 parent.self_cycles = parent.self_cycles.saturating_sub(dur);
             }
@@ -1326,11 +1363,258 @@ mod tests {
         assert_eq!(f.address, 0x8000_0124);
         assert_eq!(f.calls, 3);
         assert_eq!(f.min_cycles, 100);
-        assert_eq!(f.max_cycles, 300);
-        assert_eq!(f.total_cycles, 550);
-        assert_eq!(f.total_instructions, 350);
+        assert_eq!(f.max_cycles, 150);
+        assert_eq!(f.total_cycles, 250);
+        assert_eq!(f.total_instructions, 150);
         assert_eq!(f.overflow_count, 1);
         assert_eq!(report.overflow_spans, 1);
+    }
+
+    #[test]
+    fn overflowed_spans_are_excluded_from_wcet_stats_and_ipc() {
+        let elf = build_sample_elf();
+        let resolver = SymbolResolver::from_elf32(&elf).unwrap();
+
+        let trace = ParsedTrace {
+            header: TraceHeader {
+                version: TRACE_VERSION,
+                flags: HEADER_FLAG_HAS_INSTRUCTIONS | HEADER_FLAG_OVERFLOW_SEEN,
+                arch: TraceArch::TriCore,
+                cpu_hz: 300_000_000,
+                record_count: 4,
+                dropped_count: 0,
+                record_size: SPAN_RECORD_SIZE as u32,
+            },
+            spans: vec![
+                SpanEvent {
+                    func_addr: 0x8000_0100,
+                    caller_addr: 0,
+                    start_cycles: 100,
+                    end_cycles: 300,
+                    instructions: 150,
+                    core_id: 0,
+                    depth: 0,
+                    flags: 0,
+                },
+                // Wrapped TriCore CCNT span with SPAN_FLAG_OVERFLOW
+                SpanEvent {
+                    func_addr: 0x8000_0100,
+                    caller_addr: 0,
+                    start_cycles: 0x7fff_ff00,
+                    end_cycles: 0x0000_0100,
+                    instructions: 0,
+                    core_id: 0,
+                    depth: 0,
+                    flags: SPAN_FLAG_OVERFLOW,
+                },
+                // Unflagged regressed span must also be excluded
+                SpanEvent {
+                    func_addr: 0x8000_0100,
+                    caller_addr: 0,
+                    start_cycles: 500,
+                    end_cycles: 400,
+                    instructions: 999,
+                    core_id: 0,
+                    depth: 0,
+                    flags: 0,
+                },
+                SpanEvent {
+                    func_addr: 0x8000_0100,
+                    caller_addr: 0,
+                    start_cycles: 1000,
+                    end_cycles: 1400,
+                    instructions: 450,
+                    core_id: 0,
+                    depth: 0,
+                    flags: 0,
+                },
+            ],
+        };
+
+        let report = analyze_trace(&trace, Some(&resolver), SortKey::Max);
+        assert_eq!(report.overflow_spans, 2);
+        assert_eq!(report.functions.len(), 1);
+        let f = &report.functions[0];
+        assert_eq!(f.name, "control_loop");
+        assert_eq!(f.calls, 4);
+        assert_eq!(f.overflow_count, 2);
+        assert_eq!(f.min_cycles, 200);
+        assert_eq!(f.max_cycles, 400);
+        assert_eq!(f.p99_cycles, 400);
+        assert_eq!(f.total_cycles, 600);
+        assert!(
+            (f.mean_cycles - 300.0).abs() < 1e-9,
+            "mean={}",
+            f.mean_cycles
+        );
+        assert_eq!(f.total_instructions, 600);
+        assert!((f.ipc.unwrap() - 1.0).abs() < 1e-9, "ipc={:?}", f.ipc);
+    }
+
+    #[test]
+    fn budget_defaults_fail_closed_on_overflow_and_allows_explicit_opt_out() {
+        let elf = build_sample_elf();
+        let resolver = SymbolResolver::from_elf32(&elf).unwrap();
+
+        let trace = ParsedTrace {
+            header: TraceHeader {
+                version: TRACE_VERSION,
+                flags: HEADER_FLAG_OVERFLOW_SEEN,
+                arch: TraceArch::TriCore,
+                cpu_hz: 300_000_000,
+                record_count: 2,
+                dropped_count: 0,
+                record_size: SPAN_RECORD_SIZE as u32,
+            },
+            spans: vec![
+                SpanEvent {
+                    func_addr: 0x8000_0100,
+                    caller_addr: 0,
+                    start_cycles: 100,
+                    end_cycles: 180,
+                    instructions: 60,
+                    core_id: 0,
+                    depth: 0,
+                    flags: 0,
+                },
+                SpanEvent {
+                    func_addr: 0x8000_0100,
+                    caller_addr: 0,
+                    start_cycles: 0x7fff_ff00,
+                    end_cycles: 0x0000_0100,
+                    instructions: 0,
+                    core_id: 0,
+                    depth: 0,
+                    flags: SPAN_FLAG_OVERFLOW,
+                },
+            ],
+        };
+
+        let report = analyze_trace(&trace, Some(&resolver), SortKey::Max);
+        assert_eq!(report.functions[0].max_cycles, 80);
+        assert_eq!(report.overflow_spans, 1);
+
+        // Flat budget map defaults to fail_on_overflow = true.
+        let flat = parse_budget_json(r#"{"control_loop": 100}"#).unwrap();
+        assert!(flat.fail_on_overflow);
+        let flat_res = evaluate_budget(&report, &flat);
+        assert!(!flat_res.passed);
+        assert_eq!(flat_res.violations.len(), 1);
+        assert_eq!(flat_res.violations[0].kind, "overflow_spans");
+        assert_eq!(flat_res.violations[0].observed, 1);
+
+        // Structured budget without fail_on_overflow also defaults to true.
+        let structured_default =
+            parse_budget_json(r#"{"functions": {"control_loop": 100}, "max_dropped": 0}"#).unwrap();
+        assert!(structured_default.fail_on_overflow);
+        let structured_default_res = evaluate_budget(&report, &structured_default);
+        assert!(!structured_default_res.passed);
+        assert_eq!(structured_default_res.violations[0].kind, "overflow_spans");
+
+        // Explicit opt-out allows passing while still excluding overflowed durations from WCET.
+        let opt_out =
+            parse_budget_json(r#"{"functions": {"control_loop": 100}, "fail_on_overflow": false}"#)
+                .unwrap();
+        assert!(!opt_out.fail_on_overflow);
+        let opt_out_res = evaluate_budget(&report, &opt_out);
+        assert!(opt_out_res.passed);
+        assert!(opt_out_res.violations.is_empty());
+        assert_eq!(report.functions[0].min_cycles, 80);
+        assert_eq!(report.functions[0].max_cycles, 80);
+    }
+
+    #[test]
+    fn folded_stacks_and_chrome_trace_handle_wrapped_spans_safely() {
+        let elf = build_sample_elf();
+        let resolver = SymbolResolver::from_elf32(&elf).unwrap();
+
+        let trace = ParsedTrace {
+            header: TraceHeader {
+                version: TRACE_VERSION,
+                flags: HEADER_FLAG_OVERFLOW_SEEN,
+                arch: TraceArch::TriCore,
+                cpu_hz: 300_000_000,
+                record_count: 3,
+                dropped_count: 0,
+                record_size: SPAN_RECORD_SIZE as u32,
+            },
+            spans: vec![
+                // Valid outer frame: 500 cycles
+                SpanEvent {
+                    func_addr: 0x8000_0100,
+                    caller_addr: 0,
+                    start_cycles: 1000,
+                    end_cycles: 1500,
+                    instructions: 400,
+                    core_id: 0,
+                    depth: 0,
+                    flags: 0,
+                },
+                // Valid inner frame: 200 cycles
+                SpanEvent {
+                    func_addr: 0x8000_0200,
+                    caller_addr: 0x8000_0100,
+                    start_cycles: 1100,
+                    end_cycles: 1300,
+                    instructions: 180,
+                    core_id: 0,
+                    depth: 1,
+                    flags: 0,
+                },
+                // Wrapped inner frame: must be skipped in folded stacks and omitted dur in Chrome Trace
+                SpanEvent {
+                    func_addr: 0x8000_0200,
+                    caller_addr: 0x8000_0100,
+                    start_cycles: 0x7fff_ff00,
+                    end_cycles: 0x0000_0100,
+                    instructions: 0,
+                    core_id: 0,
+                    depth: 1,
+                    flags: SPAN_FLAG_OVERFLOW,
+                },
+            ],
+        };
+
+        // Folded stacks must keep outer self=300 and inner self=200 without corruption.
+        let folded = format_folded_stacks(&trace, Some(&resolver));
+        assert_eq!(folded, "control_loop 300\ncontrol_loop;pid_step 200\n");
+
+        // Chrome Trace must emit valid JSON, with an instant event ("ph": "i") and no "dur" for the wrapped span.
+        let chrome = format_chrome_trace(&trace, Some(&resolver), None);
+        let parsed = parse_json(&chrome).unwrap();
+        let JsonValue::Object(root) = parsed else {
+            panic!("expected Chrome Trace root object");
+        };
+        let Some(JsonValue::Array(events)) = root.get("traceEvents") else {
+            panic!("expected traceEvents array");
+        };
+        assert_eq!(events.len(), 3);
+
+        let mut complete_count = 0usize;
+        let mut overflow_instant_count = 0usize;
+        for ev in events {
+            let JsonValue::Object(map) = ev else {
+                panic!("expected event object");
+            };
+            let ph = map.get("ph").and_then(JsonValue::as_str).unwrap();
+            let Some(JsonValue::Object(args)) = map.get("args") else {
+                panic!("expected args object");
+            };
+            let ovf = args.get("overflow").and_then(JsonValue::as_bool).unwrap();
+            if ovf {
+                overflow_instant_count += 1;
+                assert_eq!(ph, "i");
+                assert!(map.get("dur").is_none(), "overflow event must omit dur");
+                assert_eq!(args.get("cycles"), Some(&JsonValue::Null));
+            } else {
+                complete_count += 1;
+                assert_eq!(ph, "X");
+                assert!(map.get("dur").is_some());
+                assert!(args.get("cycles").and_then(JsonValue::as_u64).is_some());
+            }
+        }
+        assert_eq!(complete_count, 2);
+        assert_eq!(overflow_instant_count, 1);
     }
 
     #[test]

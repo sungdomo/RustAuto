@@ -731,6 +731,97 @@ fn cli_reassemble_chunks_combines_valid_rapr_and_rejects_truncated_or_bad_magic(
 }
 
 #[test]
+fn cli_check_fails_closed_on_wrapped_tricore_ccnt_trace_by_default() {
+    use rustauto_profile::timing::{SPAN_FLAG_OVERFLOW, SpanRecord};
+
+    let td = PrivateTempDir::new("rustauto-prof-overflow-e2e").unwrap();
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    let text = b.add_text(0x8000_0000, SHF_EXECINSTR, &[0u8; 0x300]);
+    b.add_func_symbol("control_loop", 0x8000_0100, 0x80, text);
+    let elf_path = td.path().join("ecu.elf");
+    fs::write(&elf_path, b.build()).unwrap();
+
+    let ring: SpanRingBuffer<8> = SpanRingBuffer::new(TraceArch::TriCore, 300_000_000);
+    assert!(ring.record_span(SpanRecord {
+        func_addr: 0x8000_0100,
+        caller_addr: 0,
+        start_cycles: 0x7fff_ff00,
+        end_cycles: 0x0000_0100,
+        instructions: 0,
+        core_id: 0,
+        depth: 0,
+        flags: SPAN_FLAG_OVERFLOW,
+        reserved: 0,
+    }));
+    let mut trace_bytes = vec![0u8; ring.buffer_size()];
+    ring.write_buffer(&mut trace_bytes).unwrap();
+    let trace_path = td.path().join("wrapped.rapr");
+    fs::write(&trace_path, trace_bytes).unwrap();
+
+    // Flat 100-cycle budget must fail closed with exit code 1 and overflow_spans violation.
+    let flat_budget = td.path().join("flat.json");
+    fs::write(&flat_budget, r#"{"control_loop": 100}"#).unwrap();
+    let fail_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "check",
+            trace_path.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--budget",
+            flat_budget.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        fail_out.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let fail_stdout = String::from_utf8(fail_out.stdout).unwrap();
+    assert!(fail_stdout.contains("\"passed\": false"), "{fail_stdout}");
+    assert!(
+        fail_stdout.contains("\"kind\": \"overflow_spans\""),
+        "{fail_stdout}"
+    );
+    assert!(
+        fail_stdout.contains("\"overflow_spans\": 1"),
+        "{fail_stdout}"
+    );
+
+    // Explicit opt-out via "fail_on_overflow": false exits 0.
+    let opt_out_budget = td.path().join("opt_out.json");
+    fs::write(
+        &opt_out_budget,
+        r#"{"functions": {"control_loop": 100}, "fail_on_overflow": false}"#,
+    )
+    .unwrap();
+    let pass_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "check",
+            trace_path.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--budget",
+            opt_out_budget.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pass_stdout = String::from_utf8(pass_out.stdout).unwrap();
+    assert!(pass_stdout.contains("\"passed\": true"), "{pass_stdout}");
+}
+
+#[test]
 fn cli_check_fails_closed_on_missing_symbols_with_elf_hint_and_supports_opt_out() {
     let td = PrivateTempDir::new("rustauto-prof-missing-syms").unwrap();
     let (elf_path, trace_path) = write_test_fixtures(td.path());

@@ -25,6 +25,11 @@ bringup-ecm-default = []
 bringup-mpu-default = []
 # Convenience feature enabling RH850/U2x safety bring-up (ECM initialization).
 bringup-safety = ["bringup-ecm-default"]
+# Enable `rustauto_profile::timing::CycleSource` adapters backed by RH850 64-bit `TSCOUNTH:TSCOUNTL`/`PEID`.
+profile = ["dep:rustauto-profile"]
+
+[dependencies]
+rustauto-profile = { path = "../rustauto-profile", optional = true }
 
 [lib]
 crate-type = ["rlib"]

@@ -179,6 +179,10 @@ pub trait PmuRegs {
     fn write_icnt(&mut self, val: u32);
     /// Synchronize the instruction pipeline (`isync`).
     fn isync(&mut self);
+    /// Read the current CPU core identifier (`CORE_ID & 0x7`). Defaults to `0`.
+    fn read_core_id(&mut self) -> u16 {
+        0
+    }
 }
 
 /// Typed TriCore PMU controller parameterized over a [`PmuRegs`] backend.
@@ -197,6 +201,12 @@ impl<R: PmuRegs> PmuController<R> {
     #[inline(always)]
     pub const fn regs(&self) -> &R {
         &self.regs
+    }
+
+    /// Mutably borrow the underlying register backend.
+    #[inline(always)]
+    pub fn regs_mut(&mut self) -> &mut R {
+        &mut self.regs
     }
 
     /// Consume the controller and return the underlying register backend.
@@ -267,6 +277,111 @@ impl<R: PmuRegs> PmuController<R> {
         self.regs.isync();
         CounterReading::from_raw(self.regs.read_icnt())
     }
+
+    /// Read the current CPU core identifier (`CORE_ID & 0x7`).
+    #[inline]
+    pub fn core_id(&mut self) -> u16 {
+        self.regs.read_core_id()
+    }
+}
+
+/// [`rustauto_profile::timing::CycleSource`] adapter backed by a [`PmuController`]
+/// over any [`PmuRegs`] implementation.
+///
+/// Reads 31-bit `CCNT` and `ICNT` values without executing privileged `mtcr`
+/// counter resets, reports sticky overflow (`CCNT.SO || ICNT.SO`), and forwards
+/// the active core identifier (`CORE_ID & 0x7`).
+#[cfg(feature = "profile")]
+pub struct PmuCycleSource<R: PmuRegs> {
+    controller: core::cell::RefCell<PmuController<R>>,
+}
+
+#[cfg(feature = "profile")]
+impl<R: PmuRegs> PmuCycleSource<R> {
+    /// Wrap a [`PmuRegs`] backend as a [`rustauto_profile::timing::CycleSource`].
+    #[inline(always)]
+    pub const fn new(regs: R) -> Self {
+        Self {
+            controller: core::cell::RefCell::new(PmuController::new(regs)),
+        }
+    }
+
+    /// Execute `f` with mutable access to the underlying [`PmuRegs`] backend.
+    #[inline]
+    pub fn with_regs_mut<T>(&self, f: impl FnOnce(&mut R) -> T) -> T {
+        let mut ctrl = self.controller.borrow_mut();
+        f(ctrl.regs_mut())
+    }
+
+    /// Consume this adapter and return the underlying [`PmuRegs`] backend.
+    #[inline(always)]
+    pub fn into_inner(self) -> R {
+        self.controller.into_inner().into_inner()
+    }
+}
+
+#[cfg(feature = "profile")]
+impl<R: PmuRegs> rustauto_profile::timing::CycleSource for PmuCycleSource<R> {
+    #[inline]
+    fn read_cycles(&self) -> u64 {
+        u64::from(self.controller.borrow_mut().read_cycles().value)
+    }
+
+    #[inline]
+    fn read_instructions(&self) -> u64 {
+        u64::from(self.controller.borrow_mut().read_instructions().value)
+    }
+
+    #[inline]
+    fn overflowed(&self) -> bool {
+        self.controller.borrow_mut().snapshot().any_overflowed()
+    }
+
+    #[inline]
+    fn core_id(&self) -> u16 {
+        self.controller.borrow_mut().core_id()
+    }
+}
+
+/// Zero-sized hardware [`rustauto_profile::timing::CycleSource`] backed by
+/// TriCore `CCNT`, `ICNT`, and `CORE_ID` CSFRs.
+///
+/// Safe to construct in `static` items and pass directly to
+/// `SpanRingBuffer::enter_span`. Never executes privileged `mtcr` writes.
+#[cfg(all(feature = "profile", not(test)))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PmuClock;
+
+#[cfg(all(feature = "profile", not(test)))]
+impl PmuClock {
+    /// Create a new TriCore hardware PMU clock adapter.
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(all(feature = "profile", not(test)))]
+impl rustauto_profile::timing::CycleSource for PmuClock {
+    #[inline]
+    fn read_cycles(&self) -> u64 {
+        u64::from(read_cycles().value)
+    }
+
+    #[inline]
+    fn read_instructions(&self) -> u64 {
+        u64::from(read_instructions().value)
+    }
+
+    #[inline]
+    fn overflowed(&self) -> bool {
+        snapshot().any_overflowed()
+    }
+
+    #[inline]
+    fn core_id(&self) -> u16 {
+        PmuController::new(HardwarePmu).core_id()
+    }
 }
 
 /// Zero-sized hardware PMU backend using TriCore `mfcr`, `mtcr`, and `isync`.
@@ -314,6 +429,12 @@ impl PmuRegs for HardwarePmu {
     #[inline(always)]
     fn isync(&mut self) {
         isync();
+    }
+
+    #[inline(always)]
+    fn read_core_id(&mut self) -> u16 {
+        // SAFETY: `CORE_ID` (`0xFE1C`) is a read-only core identification CSFR.
+        (unsafe { mfcr::<{ csfr::CORE_ID }>() } & 0x7) as u16
     }
 }
 
@@ -408,6 +529,7 @@ mod tests {
         cctrl: u32,
         ccnt: u32,
         icnt: u32,
+        core_id: u16,
         ops: [Option<RegOp>; 32],
         op_len: usize,
     }
@@ -418,6 +540,7 @@ mod tests {
                 cctrl,
                 ccnt,
                 icnt,
+                core_id: 0,
                 ops: [None; 32],
                 op_len: 0,
             }
@@ -461,6 +584,9 @@ mod tests {
         }
         fn isync(&mut self) {
             self.push(RegOp::Isync);
+        }
+        fn read_core_id(&mut self) -> u16 {
+            self.core_id & 0x7
         }
     }
 
@@ -580,5 +706,77 @@ mod tests {
         assert_eq!(r.value, 0x1234_5678);
         assert!(r.overflowed);
         assert_eq!(r.to_raw(), raw);
+    }
+
+    #[cfg(feature = "profile")]
+    #[test]
+    fn pmu_cycle_source_reports_cycles_instructions_overflow_and_core_id() {
+        use rustauto_profile::timing::{
+            CycleSource, SPAN_RECORD_SIZE, SpanRecord, SpanRingBuffer, TRACE_HEADER_SIZE, TraceArch,
+        };
+
+        let mut regs = MockPmuRegs::new(CCTRL_CE_MASK, 1000, 800);
+        regs.core_id = 3;
+        let clock = PmuCycleSource::new(regs);
+
+        assert_eq!(clock.read_cycles(), 1000);
+        assert_eq!(clock.read_instructions(), 800);
+        assert!(!clock.overflowed());
+        assert_eq!(clock.core_id(), 3);
+
+        // Verify no privileged write ops occurred during CycleSource reads.
+        clock.with_regs_mut(|r| {
+            for op in r.log().iter().flatten() {
+                assert!(
+                    !matches!(
+                        op,
+                        RegOp::WriteCctrl(_) | RegOp::WriteCcnt(_) | RegOp::WriteIcnt(_)
+                    ),
+                    "CycleSource must not execute mtcr writes: {op:?}"
+                );
+            }
+            r.op_len = 0;
+        });
+
+        // Integrate directly with SpanRingBuffer::enter_span (normal + overflowed span).
+        let ring: SpanRingBuffer<4> = SpanRingBuffer::new(TraceArch::TriCore, 300_000_000);
+        {
+            let _guard = ring.enter_span(0x8000_1000, &clock);
+            clock.with_regs_mut(|r| {
+                r.ccnt = 1350;
+                r.icnt = 1100;
+            });
+        }
+        {
+            let _guard = ring.enter_span(0x8000_2000, &clock);
+            clock.with_regs_mut(|r| {
+                r.ccnt = COUNTER_OVERFLOW_MASK | 0x0000_0040;
+                r.icnt = 1200;
+            });
+        }
+
+        let mut buf = [0u8; TRACE_HEADER_SIZE + 2 * SPAN_RECORD_SIZE];
+        let written = ring.write_buffer(&mut buf).unwrap();
+        assert_eq!(written, buf.len());
+
+        let ok_rec = SpanRecord::from_le_bytes(
+            buf[TRACE_HEADER_SIZE..TRACE_HEADER_SIZE + SPAN_RECORD_SIZE]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(ok_rec.core_id, 3);
+        assert!(!ok_rec.overflowed());
+        assert_eq!(ok_rec.checked_duration_cycles(), Some(350));
+        assert_eq!(ok_rec.instructions, 300);
+
+        let ovf_rec = SpanRecord::from_le_bytes(
+            buf[TRACE_HEADER_SIZE + SPAN_RECORD_SIZE..]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(ovf_rec.core_id, 3);
+        assert!(ovf_rec.overflowed());
+        assert_eq!(ovf_rec.checked_duration_cycles(), None);
+        assert_eq!(ovf_rec.instructions, 0);
     }
 }

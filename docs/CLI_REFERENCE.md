@@ -1046,6 +1046,9 @@ Accepts either a flat map of function names to maximum allowed WCET cycles (`{"c
 }
 ```
 
+- **Fail-closed overflow default**: `fail_on_overflow` defaults to `true` for both flat budget maps and structured budgets. Any trace containing spans with `SPAN_FLAG_OVERFLOW` (or wrapped timestamps where `end_cycles < start_cycles`) triggers an `overflow_spans` violation and causes `rustauto-prof check` to exit `1` unless the structured budget explicitly sets `"fail_on_overflow": false`.
+- **Overflow exclusion**: Overflowed spans are excluded from `min_cycles`, `mean_cycles`, `p99_cycles`, `max_cycles`, `total_cycles`, and `ipc` calculations—as well as folded flamegraph self-cycle accounting and Chrome Trace duration intervals—while still being counted in `calls`, `overflow_count`, and `overflow_spans`.
+
 By default, symbol matching **fails closed**: any budgeted function absent from the trace records a `missing_symbol` violation and exits with code `1`. If `--elf <PATH>` is omitted while non-hex function names are missing, the diagnostic appends a hint suggesting `--elf <PATH>` (raw hex address keys such as `"0x80001000"` work without `--elf`). For partial scenario traces against a shared ECU budget file, opt out by passing `--allow-missing-symbols` or setting `"allow_missing": true` in the structured budget JSON. Both table and JSON outputs (`budget_check.matched_functions` and `budget_check.missing_functions`) report how many configured budget entries matched the trace. When a budget check fails under `--format folded` or `--format chrome-trace`, `stdout` remains strictly valid folded stacks or Chrome Trace JSON and the violation summary is written to `stderr`.
 
 ### Exit Codes
@@ -1053,7 +1056,7 @@ By default, symbol matching **fails closed**: any budgeted function absent from 
 | Code | Meaning |
 | :---: | :--- |
 | `0` | Capture, analysis, and optional `--budget` check passed (or `--help` / `--version` displayed) |
-| `1` | Capture/trace/ELF/budget parse error, RAM-window/bounds rejection, I/O error, or `--budget` threshold violation |
+| `1` | Capture/trace/ELF/budget parse error, RAM-window/bounds rejection, I/O error, or `--budget` threshold/overflow violation |
 | `2` | Invalid command-line arguments |
 
 ### Examples

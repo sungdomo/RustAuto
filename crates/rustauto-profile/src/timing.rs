@@ -107,6 +107,17 @@ impl SpanRecord {
         self.end_cycles.saturating_sub(self.start_cycles)
     }
 
+    /// Return elapsed cycles if this span did not overflow and `end_cycles >= start_cycles`,
+    /// or `None` when [`SPAN_FLAG_OVERFLOW`] is set or the counter wrapped/regressed.
+    #[inline(always)]
+    pub const fn checked_duration_cycles(&self) -> Option<u64> {
+        if self.overflowed() || self.end_cycles < self.start_cycles {
+            None
+        } else {
+            Some(self.end_cycles - self.start_cycles)
+        }
+    }
+
     /// Serialize this span into a 40-byte little-endian record.
     #[inline]
     pub const fn to_le_bytes(&self) -> [u8; SPAN_RECORD_SIZE] {
@@ -1342,5 +1353,48 @@ mod tests {
             assert!(ring.record_span(make_test_span(900 + k)));
         }
         assert_eq!(ring.len(), 24);
+    }
+
+    #[test]
+    fn checked_duration_cycles_rejects_overflow_and_wrapped_timestamps() {
+        let valid = SpanRecord {
+            start_cycles: 1000,
+            end_cycles: 1450,
+            flags: 0,
+            ..SpanRecord::EMPTY
+        };
+        assert_eq!(valid.checked_duration_cycles(), Some(450));
+
+        let zero_len = SpanRecord {
+            start_cycles: 1000,
+            end_cycles: 1000,
+            flags: 0,
+            ..SpanRecord::EMPTY
+        };
+        assert_eq!(zero_len.checked_duration_cycles(), Some(0));
+
+        let flagged = SpanRecord {
+            start_cycles: 1000,
+            end_cycles: 1450,
+            flags: SPAN_FLAG_OVERFLOW,
+            ..SpanRecord::EMPTY
+        };
+        assert_eq!(flagged.checked_duration_cycles(), None);
+
+        let wrapped = SpanRecord {
+            start_cycles: 0x7fff_ff00,
+            end_cycles: 0x0000_0100,
+            flags: 0,
+            ..SpanRecord::EMPTY
+        };
+        assert_eq!(wrapped.checked_duration_cycles(), None);
+
+        let wrapped_and_flagged = SpanRecord {
+            start_cycles: 0x7fff_ff00,
+            end_cycles: 0x0000_0100,
+            flags: SPAN_FLAG_OVERFLOW,
+            ..SpanRecord::EMPTY
+        };
+        assert_eq!(wrapped_and_flagged.checked_duration_cycles(), None);
     }
 }
