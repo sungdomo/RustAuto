@@ -294,6 +294,18 @@ fn run(cfg: &CliConfig) -> Result<bool, String> {
         if cfg.in_place {
             for file_out in &output.files {
                 if file_out.modified {
+                    let meta = fs::symlink_metadata(&file_out.path).map_err(|e| {
+                        format!(
+                            "failed to inspect {} before in-place write: {e}",
+                            file_out.path.display()
+                        )
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing to overwrite symbolic link in place: {}",
+                            file_out.path.display()
+                        ));
+                    }
                     write_file(&file_out.path, file_out.content.as_bytes())?;
                 }
             }

@@ -518,3 +518,59 @@ fn cli_rejects_missing_and_cyclic_includes() {
     assert!(cyc_err.contains("b.a2l:1:"), "stderr: {cyc_err}");
     assert!(cyc_err.contains("cyclic /include"), "stderr: {cyc_err}");
 }
+
+#[test]
+fn cli_rejects_include_traversal_and_symlinks_without_modifying_outside_files() {
+    let tmp = PrivateTempDir::new("rustauto-a2l-sec-cli").unwrap();
+    let elf = tmp.path().join("ecu.elf");
+    fs::write(&elf, build_fixture_elf(EM_TRICORE)).unwrap();
+
+    let outside_content = r#"/begin MEASUREMENT OutsideSpeed ""
+  UWORD NO_COMPU_METHOD 1 0 0 300
+  ECU_ADDRESS 0x00000000
+  SYMBOL_LINK "g_speed" 0
+/end MEASUREMENT
+"#;
+    let outside = tmp.path().join("outside.a2l");
+    fs::write(&outside, outside_content).unwrap();
+
+    let project_dir = tmp.path().join("project");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    // 1. Path traversal via ../ must be rejected and leave outside.a2l untouched
+    let trav_root = project_dir.join("trav.a2l");
+    fs::write(&trav_root, "/include \"../outside.a2l\"\n").unwrap();
+    let trav = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf.to_str().unwrap(),
+            "--a2l",
+            trav_root.to_str().unwrap(),
+            "--in-place",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(trav.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&outside).unwrap(), outside_content);
+
+    // 2. Symlink include must be rejected and leave outside.a2l untouched
+    #[cfg(unix)]
+    {
+        let link = project_dir.join("link.a2l");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let sym_root = project_dir.join("sym.a2l");
+        fs::write(&sym_root, "/include \"link.a2l\"\n").unwrap();
+        let sym = Command::new(bin_path())
+            .args([
+                "--elf",
+                elf.to_str().unwrap(),
+                "--a2l",
+                sym_root.to_str().unwrap(),
+                "--in-place",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(sym.status.code(), Some(1));
+        assert_eq!(fs::read_to_string(&outside).unwrap(), outside_content);
+    }
+}

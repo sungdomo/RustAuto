@@ -28,6 +28,7 @@ pub enum A2lBlockKind {
     Measurement,
     Characteristic,
     AxisPts,
+    RecordLayout,
 }
 
 impl A2lBlockKind {
@@ -37,6 +38,7 @@ impl A2lBlockKind {
             Self::Measurement => "MEASUREMENT",
             Self::Characteristic => "CHARACTERISTIC",
             Self::AxisPts => "AXIS_PTS",
+            Self::RecordLayout => "RECORD_LAYOUT",
         }
     }
 }
@@ -105,8 +107,12 @@ pub struct A2lBlock {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordLayoutInfo {
     pub name: String,
+    pub line: usize,
     pub fnc_values_datatype: Option<String>,
+    pub fnc_values_dt_token_idx: Option<usize>,
     pub axis_pts_x_datatype: Option<String>,
+    pub axis_pts_x_dt_token_idx: Option<usize>,
+    pub body_tokens: Vec<String>,
 }
 
 /// Parsed representation of an ASAP2 (`.a2l`) file.
@@ -114,6 +120,7 @@ pub struct RecordLayoutInfo {
 pub struct ParsedA2l {
     pub blocks: Vec<A2lBlock>,
     pub record_layouts: BTreeMap<String, RecordLayoutInfo>,
+    pub duplicate_record_layouts: Vec<RecordLayoutInfo>,
     pub includes: Vec<IncludeDirective>,
 }
 
@@ -136,6 +143,7 @@ pub fn parse_a2l(source: &str) -> Result<ParsedA2l, String> {
     let tokens = tokenize(source)?;
     let mut blocks = Vec::new();
     let mut record_layouts = BTreeMap::new();
+    let mut duplicate_record_layouts = Vec::new();
     let mut includes = Vec::new();
 
     let mut i = 0usize;
@@ -191,7 +199,11 @@ pub fn parse_a2l(source: &str) -> Result<ParsedA2l, String> {
                 }
                 "RECORD_LAYOUT" => {
                     let (layout, next_i) = parse_record_layout(&tokens, i + 2, block_line)?;
-                    record_layouts.insert(layout.name.clone(), layout);
+                    if record_layouts.contains_key(&layout.name) {
+                        duplicate_record_layouts.push(layout);
+                    } else {
+                        record_layouts.insert(layout.name.clone(), layout);
+                    }
                     i = next_i;
                     continue;
                 }
@@ -212,6 +224,7 @@ pub fn parse_a2l(source: &str) -> Result<ParsedA2l, String> {
     Ok(ParsedA2l {
         blocks,
         record_layouts,
+        duplicate_record_layouts,
         includes,
     })
 }
@@ -562,6 +575,12 @@ fn parse_block_optional_fields(
                 *i = (*i + 2).min(tokens.len());
                 return Ok(end_offset);
             }
+            if tok.raw == "/include" {
+                return Err(format!(
+                    "line {}: '/include' directive inside {block_tag} block is not supported",
+                    tok.line
+                ));
+            }
             if tok.raw == "/begin" {
                 let nested_tag = tokens.get(*i + 1).map_or("<unknown>", |t| t.raw.as_str());
                 *i = skip_block(tokens, *i + 2, nested_tag, tok.line)?;
@@ -684,41 +703,71 @@ fn parse_record_layout(
     }
     let name = tokens[start_idx].raw.clone();
     let mut fnc_values_datatype = None;
+    let mut fnc_values_dt_token_idx = None;
     let mut axis_pts_x_datatype = None;
+    let mut axis_pts_x_dt_token_idx = None;
+    let mut body_tokens = Vec::new();
+    let mut nested_depth = 0usize;
 
     let mut i = start_idx + 1;
     while i < tokens.len() {
         if tokens[i].kind == TokenKind::Word {
-            if tokens[i].raw == "/end" {
-                return Ok((
-                    RecordLayoutInfo {
-                        name,
-                        fnc_values_datatype,
-                        axis_pts_x_datatype,
-                    },
-                    (i + 2).min(tokens.len()),
+            if tokens[i].raw == "/include" {
+                return Err(format!(
+                    "line {}: '/include' directive inside RECORD_LAYOUT block is not supported",
+                    tokens[i].line
                 ));
             }
-            if tokens[i].raw == "/begin" {
-                let nested = tokens.get(i + 1).map_or("<unknown>", |t| t.raw.as_str());
-                i = skip_block(tokens, i + 2, nested, tokens[i].line)?;
+            if tokens[i].raw == "/end" {
+                if nested_depth == 0 {
+                    return Ok((
+                        RecordLayoutInfo {
+                            name,
+                            line: block_line,
+                            fnc_values_datatype,
+                            fnc_values_dt_token_idx,
+                            axis_pts_x_datatype,
+                            axis_pts_x_dt_token_idx,
+                            body_tokens,
+                        },
+                        (i + 2).min(tokens.len()),
+                    ));
+                }
+                nested_depth -= 1;
+                body_tokens.push(tokens[i].raw.clone());
+                if let Some(tag_tok) = tokens.get(i + 1) {
+                    body_tokens.push(tag_tok.raw.clone());
+                }
+                i = (i + 2).min(tokens.len());
                 continue;
             }
-            if tokens[i].raw == "FNC_VALUES"
+            if tokens[i].raw == "/begin" {
+                nested_depth += 1;
+                body_tokens.push(tokens[i].raw.clone());
+                if let Some(tag_tok) = tokens.get(i + 1) {
+                    body_tokens.push(tag_tok.raw.clone());
+                }
+                i = (i + 2).min(tokens.len());
+                continue;
+            }
+            if nested_depth == 0
+                && tokens[i].raw == "FNC_VALUES"
+                && fnc_values_datatype.is_none()
                 && let Some(dt) = tokens.get(i + 2)
             {
                 fnc_values_datatype = Some(dt.raw.clone());
-                i += 3;
-                continue;
+                fnc_values_dt_token_idx = Some(body_tokens.len() + 2);
             }
-            if tokens[i].raw == "AXIS_PTS_X"
+            if nested_depth == 0
+                && tokens[i].raw == "AXIS_PTS_X"
+                && axis_pts_x_datatype.is_none()
                 && let Some(dt) = tokens.get(i + 2)
             {
                 axis_pts_x_datatype = Some(dt.raw.clone());
-                i += 3;
-                continue;
+                axis_pts_x_dt_token_idx = Some(body_tokens.len() + 2);
             }
         }
+        body_tokens.push(tokens[i].raw.clone());
         i += 1;
     }
 
@@ -831,5 +880,46 @@ mod tests {
 
         assert!(parse_a2l("/include").is_err());
         assert!(parse_a2l("/include \"\"").is_err());
+    }
+
+    #[test]
+    fn captures_record_layout_tokens_and_rejects_include_inside_blocks() {
+        let src = r#"/begin PROJECT P ""
+  /begin MODULE M ""
+    /begin RECORD_LAYOUT RL_CURVE
+      NO_AXIS_PTS_X 1 UWORD
+      AXIS_PTS_X 2 UWORD INDEX_INCR DIRECT
+      FNC_VALUES 3 FLOAT32_IEEE COLUMN_DIR DIRECT
+      ALIGNMENT_WORD 2
+    /end RECORD_LAYOUT
+  /end MODULE
+/end PROJECT
+"#;
+        let parsed = parse_a2l(src).unwrap();
+        let rl = parsed.record_layouts.get("RL_CURVE").unwrap();
+        assert_eq!(rl.line, 3);
+        assert_eq!(rl.axis_pts_x_datatype.as_deref(), Some("UWORD"));
+        assert_eq!(rl.fnc_values_datatype.as_deref(), Some("FLOAT32_IEEE"));
+        assert_eq!(rl.body_tokens[rl.axis_pts_x_dt_token_idx.unwrap()], "UWORD");
+        assert_eq!(
+            rl.body_tokens[rl.fnc_values_dt_token_idx.unwrap()],
+            "FLOAT32_IEEE"
+        );
+        assert!(rl.body_tokens.contains(&"ALIGNMENT_WORD".to_string()));
+
+        let bad_meas = r#"/begin MEASUREMENT Bad ""
+  UWORD NO_COMPU_METHOD 1 0 0 10
+  /include "nested.a2l"
+/end MEASUREMENT
+"#;
+        let err = parse_a2l(bad_meas).unwrap_err();
+        assert!(err.contains("line 3:"), "err: {err}");
+        assert!(err.contains("/include"), "err: {err}");
+
+        let bad_rl = r#"/begin RECORD_LAYOUT Bad
+  /include "nested.a2l"
+/end RECORD_LAYOUT
+"#;
+        assert!(parse_a2l(bad_rl).is_err());
     }
 }
