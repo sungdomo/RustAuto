@@ -1040,12 +1040,15 @@ Accepts either a flat map of function names to maximum allowed WCET cycles (`{"c
 }
 ```
 
+- **Fail-closed overflow default**: `fail_on_overflow` defaults to `true` for both flat budget maps and structured budgets. Any trace containing spans with `SPAN_FLAG_OVERFLOW` (or wrapped timestamps where `end_cycles < start_cycles`) triggers an `overflow_spans` violation and causes `rustauto-prof check` to exit `1` unless the structured budget explicitly sets `"fail_on_overflow": false`.
+- **Overflow exclusion**: Overflowed spans are excluded from `min_cycles`, `mean_cycles`, `p99_cycles`, `max_cycles`, `total_cycles`, and `ipc` calculations—as well as folded flamegraph self-cycle accounting and Chrome Trace duration intervals—while still being counted in `calls`, `overflow_count`, and `overflow_spans`.
+
 ### Exit Codes
 
 | Code | Meaning |
 | :---: | :--- |
 | `0` | Capture, analysis, and optional `--budget` check passed (or `--help` / `--version` displayed) |
-| `1` | Capture/trace/ELF/budget parse error, RAM-window/bounds rejection, I/O error, or `--budget` threshold violation |
+| `1` | Capture/trace/ELF/budget parse error, RAM-window/bounds rejection, I/O error, or `--budget` threshold/overflow violation |
 | `2` | Invalid command-line arguments |
 
 ### Examples

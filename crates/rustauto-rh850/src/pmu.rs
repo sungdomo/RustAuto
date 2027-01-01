@@ -211,6 +211,10 @@ pub trait PmuRegs {
     fn write_pmctrl(&mut self, channel: EventChannel, val: u32);
     /// Synchronize the instruction pipeline (`syncp`).
     fn syncp(&mut self);
+    /// Read the current Processor Element identifier (`PEID & 0x7`). Defaults to `0`.
+    fn read_pe_id(&mut self) -> u16 {
+        0
+    }
 }
 
 /// Typed RH850 PMU controller parameterized over a [`PmuRegs`] backend.
@@ -229,6 +233,12 @@ impl<R: PmuRegs> PmuController<R> {
     #[inline(always)]
     pub const fn regs(&self) -> &R {
         &self.regs
+    }
+
+    /// Mutably borrow the underlying register backend.
+    #[inline(always)]
+    pub fn regs_mut(&mut self) -> &mut R {
+        &mut self.regs
     }
 
     /// Consume the controller and return the underlying register backend.
@@ -350,6 +360,158 @@ impl<R: PmuRegs> PmuController<R> {
         }
         PmuSnapshot { cycles, events }
     }
+
+    /// Read a single core event counter channel (`PMCOUNTn` + `PMCTRLn`).
+    #[inline]
+    pub fn read_event(&mut self, channel: EventChannel) -> EventCounterReading {
+        let count = self.regs.read_pmcount(channel);
+        let ctrl = self.regs.read_pmctrl(channel);
+        EventCounterReading::from_raw(count, ctrl)
+    }
+
+    /// Read the current Processor Element identifier (`PEID & 0x7`).
+    #[inline]
+    pub fn pe_id(&mut self) -> u16 {
+        self.regs.read_pe_id()
+    }
+}
+
+/// [`rustauto_profile::timing::CycleSource`] adapter backed by a [`PmuController`]
+/// over any [`PmuRegs`] implementation.
+///
+/// Reports coherent 64-bit `TSCOUNTH:TSCOUNTL` cycles and `PEID`, with an
+/// optional core event counter channel (`EventChannel`) for retired instruction
+/// counts and overflow detection.
+#[cfg(feature = "profile")]
+pub struct PmuCycleSource<R: PmuRegs> {
+    controller: core::cell::RefCell<PmuController<R>>,
+    instruction_channel: Option<EventChannel>,
+}
+
+#[cfg(feature = "profile")]
+impl<R: PmuRegs> PmuCycleSource<R> {
+    /// Wrap a [`PmuRegs`] backend as a cycle-only [`rustauto_profile::timing::CycleSource`].
+    #[inline(always)]
+    pub const fn new(regs: R) -> Self {
+        Self {
+            controller: core::cell::RefCell::new(PmuController::new(regs)),
+            instruction_channel: None,
+        }
+    }
+
+    /// Wrap a [`PmuRegs`] backend as a [`rustauto_profile::timing::CycleSource`]
+    /// using `channel` (`PMCOUNTn` / `PMCTRLn.OVF`) for instruction counts and
+    /// overflow reporting.
+    #[inline(always)]
+    pub const fn with_instruction_channel(regs: R, channel: EventChannel) -> Self {
+        Self {
+            controller: core::cell::RefCell::new(PmuController::new(regs)),
+            instruction_channel: Some(channel),
+        }
+    }
+
+    /// Execute `f` with mutable access to the underlying [`PmuRegs`] backend.
+    #[inline]
+    pub fn with_regs_mut<T>(&self, f: impl FnOnce(&mut R) -> T) -> T {
+        let mut ctrl = self.controller.borrow_mut();
+        f(ctrl.regs_mut())
+    }
+
+    /// Consume this adapter and return the underlying [`PmuRegs`] backend.
+    #[inline(always)]
+    pub fn into_inner(self) -> R {
+        self.controller.into_inner().into_inner()
+    }
+}
+
+#[cfg(feature = "profile")]
+impl<R: PmuRegs> rustauto_profile::timing::CycleSource for PmuCycleSource<R> {
+    #[inline]
+    fn read_cycles(&self) -> u64 {
+        self.controller.borrow_mut().read_cycles()
+    }
+
+    #[inline]
+    fn read_instructions(&self) -> u64 {
+        match self.instruction_channel {
+            Some(ch) => u64::from(self.controller.borrow_mut().read_event(ch).count),
+            None => 0,
+        }
+    }
+
+    #[inline]
+    fn overflowed(&self) -> bool {
+        match self.instruction_channel {
+            Some(ch) => self.controller.borrow_mut().read_event(ch).overflowed,
+            None => false,
+        }
+    }
+
+    #[inline]
+    fn core_id(&self) -> u16 {
+        self.controller.borrow_mut().pe_id()
+    }
+}
+
+/// Hardware [`rustauto_profile::timing::CycleSource`] backed by RH850 coherent
+/// 64-bit `TSCOUNTH:TSCOUNTL` and `PEID`, with an optional event channel for
+/// retired instruction counts.
+///
+/// Safe to construct in `static` items and pass directly to
+/// `SpanRingBuffer::enter_span`.
+#[cfg(all(feature = "profile", not(test)))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PmuClock {
+    instruction_channel: Option<EventChannel>,
+}
+
+#[cfg(all(feature = "profile", not(test)))]
+impl PmuClock {
+    /// Create a cycle-only RH850 hardware PMU clock adapter.
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self {
+            instruction_channel: None,
+        }
+    }
+
+    /// Create an RH850 hardware PMU clock adapter that reads retired instructions
+    /// and overflow status from `channel`.
+    #[inline(always)]
+    pub const fn with_instruction_channel(channel: EventChannel) -> Self {
+        Self {
+            instruction_channel: Some(channel),
+        }
+    }
+}
+
+#[cfg(all(feature = "profile", not(test)))]
+impl rustauto_profile::timing::CycleSource for PmuClock {
+    #[inline]
+    fn read_cycles(&self) -> u64 {
+        read_cycles()
+    }
+
+    #[inline]
+    fn read_instructions(&self) -> u64 {
+        match self.instruction_channel {
+            Some(ch) => u64::from(PmuController::new(HardwarePmu).read_event(ch).count),
+            None => 0,
+        }
+    }
+
+    #[inline]
+    fn overflowed(&self) -> bool {
+        match self.instruction_channel {
+            Some(ch) => PmuController::new(HardwarePmu).read_event(ch).overflowed,
+            None => false,
+        }
+    }
+
+    #[inline]
+    fn core_id(&self) -> u16 {
+        PmuController::new(HardwarePmu).pe_id()
+    }
 }
 
 /// Zero-sized hardware PMU backend using RH850 `stsr`/`ldsr` (`read_sr`/`write_sr`) and `syncp`.
@@ -449,6 +611,12 @@ impl PmuRegs for HardwarePmu {
     #[inline(always)]
     fn syncp(&mut self) {
         syncp();
+    }
+
+    #[inline(always)]
+    fn read_pe_id(&mut self) -> u16 {
+        // SAFETY: `PEID` (`SR0, 2`) identifies the executing RH850 Processor Element.
+        u16::from(unsafe { crate::smp::current_pe_id() })
     }
 }
 
@@ -595,6 +763,7 @@ mod tests {
         tscounth_idx: usize,
         pmcount: [u32; EVENT_CHANNEL_COUNT],
         pmctrl: [u32; EVENT_CHANNEL_COUNT],
+        pe_id: u16,
         ops: [Option<RegOp>; 32],
         op_len: usize,
     }
@@ -609,6 +778,7 @@ mod tests {
                 tscounth_idx: 0,
                 pmcount: [0; EVENT_CHANNEL_COUNT],
                 pmctrl: [0; EVENT_CHANNEL_COUNT],
+                pe_id: 0,
                 ops: [None; 32],
                 op_len: 0,
             }
@@ -674,6 +844,9 @@ mod tests {
         }
         fn syncp(&mut self) {
             self.push(RegOp::Syncp);
+        }
+        fn read_pe_id(&mut self) -> u16 {
+            self.pe_id & 0x7
         }
     }
 
@@ -767,5 +940,78 @@ mod tests {
         assert!(!delta.events[0].unwrap().overflowed);
         assert_eq!(delta.events[2].unwrap().count, None);
         assert!(delta.events[2].unwrap().overflowed);
+    }
+
+    #[cfg(feature = "profile")]
+    #[test]
+    fn pmu_cycle_source_reports_64bit_cycles_optional_events_and_pe_id() {
+        use rustauto_profile::timing::{
+            CycleSource, SPAN_RECORD_SIZE, SpanRecord, SpanRingBuffer, TRACE_HEADER_SIZE, TraceArch,
+        };
+
+        // 1. Cycle-only mode with torn-read retry and PEID reporting.
+        let mut regs = MockPmuRegs::new();
+        regs.tscounth_seq = [1, 2, 2, 2];
+        regs.tscountl_seq = [0xFFFF_FFFF, 0x0000_0010, 0, 0];
+        regs.pe_id = 2;
+        let cycle_only = PmuCycleSource::new(regs);
+
+        assert_eq!(cycle_only.read_cycles(), (2u64 << 32) | 0x10);
+        assert_eq!(cycle_only.read_instructions(), 0);
+        assert!(!cycle_only.overflowed());
+        assert_eq!(cycle_only.core_id(), 2);
+
+        // 2. Instruction-channel mode integrated with SpanRingBuffer::enter_span.
+        let mut ev_regs = MockPmuRegs::new();
+        ev_regs.tscounth_seq = [0x10; 4];
+        ev_regs.tscountl_seq = [0x1000; 4];
+        ev_regs.pmcount[EventChannel::Ch1.index()] = 500;
+        ev_regs.pe_id = 1;
+        let ev_clock = PmuCycleSource::with_instruction_channel(ev_regs, EventChannel::Ch1);
+
+        let ring: SpanRingBuffer<4> = SpanRingBuffer::new(TraceArch::Rh850, 400_000_000);
+        {
+            let _guard = ring.enter_span(0x0001_0000, &ev_clock);
+            ev_clock.with_regs_mut(|r| {
+                r.tscountl_seq = [0x1400; 4];
+                r.tscountl_idx = 0;
+                r.tscounth_idx = 0;
+                r.pmcount[EventChannel::Ch1.index()] = 850;
+            });
+        }
+        {
+            let _guard = ring.enter_span(0x0001_0200, &ev_clock);
+            ev_clock.with_regs_mut(|r| {
+                r.tscountl_seq = [0x1600; 4];
+                r.tscountl_idx = 0;
+                r.tscounth_idx = 0;
+                r.pmcount[EventChannel::Ch1.index()] = 900;
+                r.pmctrl[EventChannel::Ch1.index()] |= PMCTRL_OVF_MASK;
+            });
+        }
+
+        let mut buf = [0u8; TRACE_HEADER_SIZE + 2 * SPAN_RECORD_SIZE];
+        let written = ring.write_buffer(&mut buf).unwrap();
+        assert_eq!(written, buf.len());
+
+        let ok_rec = SpanRecord::from_le_bytes(
+            buf[TRACE_HEADER_SIZE..TRACE_HEADER_SIZE + SPAN_RECORD_SIZE]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(ok_rec.core_id, 1);
+        assert!(!ok_rec.overflowed());
+        assert_eq!(ok_rec.checked_duration_cycles(), Some(0x400));
+        assert_eq!(ok_rec.instructions, 350);
+
+        let ovf_rec = SpanRecord::from_le_bytes(
+            buf[TRACE_HEADER_SIZE + SPAN_RECORD_SIZE..]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(ovf_rec.core_id, 1);
+        assert!(ovf_rec.overflowed());
+        assert_eq!(ovf_rec.checked_duration_cycles(), None);
+        assert_eq!(ovf_rec.instructions, 0);
     }
 }

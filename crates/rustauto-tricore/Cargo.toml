@@ -27,6 +27,11 @@ bringup-mbist = []
 bringup-cache-default = []
 # Convenience feature enabling early SRAM ECC and default cache bring-up.
 bringup-safety = ["bringup-sram-ecc", "bringup-cache-default"]
+# Enable `rustauto_profile::timing::CycleSource` adapters backed by TriCore `CCNT`/`ICNT`/`CORE_ID`.
+profile = ["dep:rustauto-profile"]
+
+[dependencies]
+rustauto-profile = { path = "../rustauto-profile", optional = true }
 
 [lib]
 crate-type = ["rlib"]
