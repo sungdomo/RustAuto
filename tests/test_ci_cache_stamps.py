@@ -734,6 +734,71 @@ class TestCiCacheStamps(unittest.TestCase):
             msg="toolchain-cache restore-keys must not fall back across compiler keys",
         )
 
+        # Verify build-compiler installs patchelf and provisions pinned FFI tools matching install-toolchain.sh.
+        install_tc_text = (ROOT_DIR / "scripts/install-toolchain.sh").read_text(encoding="utf-8")
+        bindgen_ver_match = re.search(r'^BINDGEN_CLI_VERSION="([^"]+)"$', install_tc_text, re.MULTILINE)
+        cbindgen_ver_match = re.search(r'^CBINDGEN_VERSION="([^"]+)"$', install_tc_text, re.MULTILINE)
+        self.assertIsNotNone(bindgen_ver_match, msg="BINDGEN_CLI_VERSION missing in scripts/install-toolchain.sh")
+        self.assertIsNotNone(cbindgen_ver_match, msg="CBINDGEN_VERSION missing in scripts/install-toolchain.sh")
+        assert bindgen_ver_match is not None and cbindgen_ver_match is not None
+        bindgen_ver = bindgen_ver_match.group(1)
+        cbindgen_ver = cbindgen_ver_match.group(1)
+
+        build_compiler_start = ci_text.index("  build-compiler:")
+        validate_rustc_start = ci_text.index("  validate-rustc-isa:")
+        build_compiler_block = ci_text[build_compiler_start:validate_rustc_start]
+        apt_match = re.search(r"^\s*extra-apt-packages:\s*(.+)$", build_compiler_block, re.MULTILINE)
+        self.assertIsNotNone(apt_match, msg="extra-apt-packages missing in build-compiler")
+        assert apt_match is not None
+        self.assertIn(
+            "patchelf",
+            apt_match.group(1).split(),
+            msg="build-compiler must install patchelf for set_relocatable_rpath",
+        )
+
+        cc_cache_uses_match = re.search(
+            r"^\s*uses:\s*(actions/cache@[0-9a-f]{40})\b",
+            cc_action,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(cc_cache_uses_match, msg="Pinned actions/cache SHA missing in compiler-cache/action.yml")
+        assert cc_cache_uses_match is not None
+        pinned_cache_action = cc_cache_uses_match.group(1)
+
+        expected_ffi_key = f"rustauto-ffi-tools-v1-rust1.101.0-bindgen{bindgen_ver}-cbindgen{cbindgen_ver}"
+        expected_ffi_cache_step = (
+            "      - name: Cache Pinned FFI Tools (bindgen-cli & cbindgen)\n"
+            "        id: ffi-tools-cache\n"
+            "        if: steps.toolchain-cache.outputs.cache-hit != 'true'\n"
+            f"        uses: {pinned_cache_action} # v6.1.0\n"
+            "        with:\n"
+            "          path: build/ffi-tools\n"
+            f"          key: {expected_ffi_key}"
+        )
+        self.assertIn(
+            expected_ffi_cache_step,
+            build_compiler_block,
+            msg="build-compiler must cache build/ffi-tools with pinned actions/cache SHA and matching FFI versions",
+        )
+        expected_ffi_install_step = (
+            "      - name: Install Pinned FFI Tools (bindgen-cli & cbindgen)\n"
+            "        if: steps.toolchain-cache.outputs.cache-hit != 'true' && steps.ffi-tools-cache.outputs.cache-hit != 'true'\n"
+            "        run: |\n"
+            f"          cargo install --locked --root build/ffi-tools bindgen-cli --version {bindgen_ver}\n"
+            f"          cargo install --locked --root build/ffi-tools cbindgen --version {cbindgen_ver}"
+        )
+        self.assertIn(
+            expected_ffi_install_step,
+            build_compiler_block,
+            msg="build-compiler must install pinned bindgen-cli and cbindgen into build/ffi-tools on cache miss",
+        )
+
+        ffi_cache_idx = ci_text.index("id: ffi-tools-cache")
+        ffi_install_idx = ci_text.index("- name: Install Pinned FFI Tools (bindgen-cli & cbindgen)")
+        self.assertLess(tc_restore_idx, ffi_cache_idx)
+        self.assertLess(ffi_cache_idx, ffi_install_idx)
+        self.assertLess(ffi_install_idx, make_build_idx)
+
     def test_restored_downstream_caches_with_bundled_upstream_slices_trigger_zero_rebuilds(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rustauto-cache-bundled-") as td:
             ws = Path(td)

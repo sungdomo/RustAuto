@@ -105,7 +105,7 @@ jobs:
       - name: Install Build & Verification Dependencies
         uses: ./.github/actions/setup-llvm-rust
         with:
-          extra-apt-packages: gdb-multiarch qemu-system-misc cmake ninja-build git
+          extra-apt-packages: gdb-multiarch qemu-system-misc cmake ninja-build git patchelf
 
       - name: Free Runner Disk Space
         uses: ./.github/actions/free-runner-disk
@@ -133,6 +133,20 @@ jobs:
         uses: ./.github/actions/toolchain-cache
         with:
           mode: cache
+
+      - name: Cache Pinned FFI Tools (bindgen-cli & cbindgen)
+        id: ffi-tools-cache
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/ffi-tools
+          key: rustauto-ffi-tools-v1-rust1.101.0-bindgen0.72.1-cbindgen0.29.2
+
+      - name: Install Pinned FFI Tools (bindgen-cli & cbindgen)
+        if: steps.toolchain-cache.outputs.cache-hit != 'true' && steps.ffi-tools-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked --root build/ffi-tools bindgen-cli --version 0.72.1
+          cargo install --locked --root build/ffi-tools cbindgen --version 0.29.2
 
       - name: Build Shared Sysroot, C/C++ Runtime, Safety CLIs & Staged Toolchain
         if: steps.toolchain-cache.outputs.cache-hit != 'true'
