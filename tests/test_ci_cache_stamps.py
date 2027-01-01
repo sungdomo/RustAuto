@@ -657,6 +657,34 @@ class TestCiCacheStamps(unittest.TestCase):
             msg="All five compiler/qualification/packaging make steps should invoke parallel make -j\"$(nproc)\"",
         )
 
+        trigger_match = re.search(r"grep -qE '([^']+)'", ci_text)
+        self.assertIsNotNone(
+            trigger_match,
+            msg="Detect Qualification Trigger path filter regex missing in rustauto-ci.yml",
+        )
+        assert trigger_match is not None
+        trigger_re = re.compile(trigger_match.group(1))
+        for matched_path in (
+            "scripts/install-toolchain.sh",
+            "scripts/cache-stamps.py",
+            "scripts/rustauto_tools/compliance.py",
+            "scripts/rustauto_tools/__init__.py",
+            "scripts/nested/helper.sh",
+        ):
+            self.assertIsNotNone(
+                trigger_re.search(matched_path),
+                msg=f"Qualification trigger regex must match {matched_path}",
+            )
+        for skipped_path in (
+            "docs/README.md",
+            "scripts/README.md",
+            "scripts/__pycache__/compliance.cpython-312.pyc",
+        ):
+            self.assertIsNone(
+                trigger_re.search(skipped_path),
+                msg=f"Qualification trigger regex must not match {skipped_path}",
+            )
+
         tc_action = (ROOT_DIR / ".github/actions/toolchain-cache/action.yml").read_text(encoding="utf-8")
         self.assertNotIn(
             "github.run_id",
