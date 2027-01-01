@@ -975,7 +975,7 @@ rustauto-prof [report|check|capture] [TRACE] [OPTIONS]
 | Subcommand | Description |
 | :--- | :--- |
 | `report <TRACE>` | Analyze a `RAPR` v1 binary trace (or `--reassemble-chunks` input) and emit WCET tables/JSON, Chrome Trace JSON, and/or folded flamegraph stacks (default subcommand) |
-| `check <TRACE>` | Evaluate a `RAPR` v1 binary trace (or `--reassemble-chunks` input) against `--budget <FILE>` and exit with code `1` on any threshold violation |
+| `check <TRACE>` | Evaluate a `RAPR` v1 binary trace (or `--reassemble-chunks` input) against `--budget <FILE>` and exit with code `1` on any threshold or missing-symbol violation |
 | `capture --elf <PATH>` | Capture a live `RAPR` v1 trace from QEMU, a remote GDB-RSP server, or winIDEA, optionally save it to `--out <PATH>`, and chain directly into report exports and/or `--budget` gating |
 
 ### Input & Analysis Flags
@@ -986,11 +986,12 @@ rustauto-prof [report|check|capture] [TRACE] [OPTIONS]
 | `--trace <PATH>` | Input binary `RAPR` v1 trace dump file (alternative to positional `<TRACE>`) |
 | `--reassemble-chunks <PATH>` | Combine streamed `RAPR` v1 chunk files or a chunk directory in lexical order into a validated `RAPR` v1 trace before reporting or checking budgets (repeatable) |
 | `--elf <PATH>` | ELF32 binary for offline function symbol resolution via `rustauto-elf` (required for `capture`) |
-| `--format <FMT>` | Stdout format: `table` (default), `json`, `chrome-trace`, or `folded` |
+| `--format <FMT>` | Stdout format: `table` (default), `json`, `chrome-trace`, or `folded` (when a `--budget` check fails under `chrome-trace` or `folded`, `stdout` stays valid export data while a plain-text violation summary is written to `stderr`) |
 | `--json` | Shorthand for `--format json` |
 | `--chrome-trace <PATH>` | Write Chrome Trace Event JSON (Perfetto / `chrome://tracing`) to `<PATH>` |
 | `--folded <PATH>` | Write Brendan Gregg folded flamegraph stacks (`root;child;leaf <self_cycles>`) to `<PATH>` |
-| `--budget <PATH>` | Check WCET cycle limits, dropped spans, and PMU overflows against JSON budget file `<PATH>` |
+| `--budget <PATH>` | Check WCET cycle limits, dropped spans, PMU overflows, and missing budgeted symbols against JSON budget file `<PATH>` |
+| `--allow-missing-symbols` | Allow budgeted function symbols absent from the trace without failing the budget check (default: fail closed on missing symbols) |
 | `--cpu-hz <HZ>` | Override CPU clock frequency in Hz for Chrome Trace microsecond timestamps |
 | `--sort <KEY>` | Sort functions by `max` (default), `mean`, `p99`, `total`, `calls`, or `name` |
 | `-h`, `--help` | Print help message and exit `0` |
@@ -1036,9 +1037,12 @@ Accepts either a flat map of function names to maximum allowed WCET cycles (`{"c
     "pid_step": 1200
   },
   "max_dropped": 0,
-  "fail_on_overflow": true
+  "fail_on_overflow": true,
+  "allow_missing": false
 }
 ```
+
+By default, symbol matching **fails closed**: any budgeted function absent from the trace records a `missing_symbol` violation and exits with code `1`. If `--elf <PATH>` is omitted while non-hex function names are missing, the diagnostic appends a hint suggesting `--elf <PATH>` (raw hex address keys such as `"0x80001000"` work without `--elf`). For partial scenario traces against a shared ECU budget file, opt out by passing `--allow-missing-symbols` or setting `"allow_missing": true` in the structured budget JSON. Both table and JSON outputs (`budget_check.matched_functions` and `budget_check.missing_functions`) report how many configured budget entries matched the trace. When a budget check fails under `--format folded` or `--format chrome-trace`, `stdout` remains strictly valid folded stacks or Chrome Trace JSON and the violation summary is written to `stderr`.
 
 ### Exit Codes
 
@@ -1094,6 +1098,12 @@ rustauto-prof check capture.rapr \
   --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
   --budget wcet-budget.json \
   --json
+
+# Check a partial subsystem trace against a shared ECU budget file
+rustauto-prof check subsystem.rapr \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
+  --budget shared-ecu-budget.json \
+  --allow-missing-symbols
 ```
 
 ---

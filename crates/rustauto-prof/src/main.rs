@@ -7,8 +7,9 @@ use rustauto_capture::{
     resolve_target_profile_from_elf, validate_capture_bounds,
 };
 use rustauto_prof::{
-    SortKey, SymbolResolver, analyze_trace, evaluate_budget, format_chrome_trace,
-    format_folded_stacks, format_json, format_table, parse_budget_json, parse_trace,
+    SortKey, SymbolResolver, analyze_trace, evaluate_budget, format_budget_summary,
+    format_chrome_trace, format_folded_stacks, format_json, format_table, missing_elf_hint,
+    parse_budget_json, parse_trace,
 };
 use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error, print_version,
@@ -125,6 +126,7 @@ struct CliConfig {
     chrome_trace_out: Option<PathBuf>,
     folded_out: Option<PathBuf>,
     budget_path: Option<PathBuf>,
+    allow_missing_symbols: bool,
     cpu_hz_override: Option<u32>,
     sort: SortKey,
     capture: CaptureConfig,
@@ -159,6 +161,7 @@ Input & Analysis Options:
   --chrome-trace <PATH>     Write Chrome Trace Event JSON (Perfetto / chrome://tracing) to <PATH>.
   --folded <PATH>           Write folded flamegraph stacks to <PATH>.
   --budget <PATH>           Check WCET / dropped-span thresholds against JSON budget file <PATH>.
+  --allow-missing-symbols   Allow budgeted symbols absent from the trace without failing (default: strict).
   --cpu-hz <HZ>             Override CPU frequency in Hz for Chrome Trace microsecond timestamps.
   --sort <KEY>              Sort functions by: max (default), mean, p99, total, calls, or name.
 
@@ -202,6 +205,7 @@ where
     let mut chrome_trace_out: Option<PathBuf> = None;
     let mut folded_out: Option<PathBuf> = None;
     let mut budget_path: Option<PathBuf> = None;
+    let mut allow_missing_symbols = false;
     let mut cpu_hz_override: Option<u32> = None;
     let mut sort = SortKey::Max;
     let mut capture = CaptureConfig::default();
@@ -294,6 +298,13 @@ where
                     return Err("--budget path must not be empty".to_string());
                 }
                 budget_path = Some(PathBuf::from(val));
+            }
+            ArgToken::Flag {
+                name: "--allow-missing-symbols",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--allow-missing-symbols", inline_value)?;
+                allow_missing_symbols = true;
             }
             ArgToken::Flag {
                 name: "--cpu-hz",
@@ -585,6 +596,7 @@ where
         chrome_trace_out,
         folded_out,
         budget_path,
+        allow_missing_symbols,
         cpu_hz_override,
         sort,
         capture,
@@ -744,11 +756,13 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
     if let Some(budget_path) = &cfg.budget_path {
         let budget_text = fs::read_to_string(budget_path)
             .map_err(|e| format!("failed to read budget '{}': {e}", budget_path.display()))?;
-        let budget_cfg = parse_budget_json(&budget_text)?;
+        let mut budget_cfg = parse_budget_json(&budget_text)?;
+        budget_cfg.allow_missing |= cfg.allow_missing_symbols;
         let report_mut = report
             .as_mut()
             .expect("report must be computed when --budget is set");
-        let budget_res = evaluate_budget(report_mut, &budget_cfg);
+        let mut budget_res = evaluate_budget(report_mut, &budget_cfg);
+        budget_res.hint = missing_elf_hint(&budget_res, resolver.is_some());
         budget_failed = !budget_res.passed;
         report_mut.budget = Some(budget_res);
     }
@@ -794,6 +808,19 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
     print!("{stdout_payload}");
 
     if budget_failed {
+        if let Some(budget) = report.as_ref().and_then(|r| r.budget.as_ref()) {
+            match cfg.format {
+                OutputFormat::ChromeTrace | OutputFormat::Folded => {
+                    eprint!("{}", format_budget_summary(budget));
+                }
+                OutputFormat::Json => {
+                    if let Some(hint) = &budget.hint {
+                        eprintln!("Hint: {hint}");
+                    }
+                }
+                OutputFormat::Table => {}
+            }
+        }
         Ok(EXIT_ERROR)
     } else {
         Ok(EXIT_OK)
@@ -859,6 +886,35 @@ mod tests {
 
         let err = parse_args(&svec(&["check", "trace.bin"])).unwrap_err();
         assert!(err.contains("--budget"), "{err}");
+
+        assert!(!cfg.allow_missing_symbols);
+
+        let r_allow = parse_args(&svec(&[
+            "check",
+            "trace.bin",
+            "--budget",
+            "wcet.json",
+            "--allow-missing-symbols",
+        ]))
+        .unwrap();
+        let ParseOutcome::Run(cfg_allow) = r_allow else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg_allow.subcommand, Subcommand::Check);
+        assert!(cfg_allow.allow_missing_symbols);
+
+        let err_inline = parse_args(&svec(&[
+            "check",
+            "trace.bin",
+            "--budget",
+            "wcet.json",
+            "--allow-missing-symbols=true",
+        ]))
+        .unwrap_err();
+        assert!(
+            err_inline.contains("--allow-missing-symbols"),
+            "{err_inline}"
+        );
     }
 
     #[test]
