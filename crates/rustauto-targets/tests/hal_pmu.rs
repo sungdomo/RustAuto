@@ -12,16 +12,57 @@ fn has_clippy_driver() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-fn check_no_std_and_clippy(crate_name: &str, lib_rs: &std::path::Path, rlib: &std::path::Path) {
+fn build_rustauto_profile_rlib(out_dir: &std::path::Path) -> std::path::PathBuf {
+    let rlib = out_dir.join("librustauto_profile.rlib");
     let out = Command::new("rustc")
         .args([
             "--edition=2024",
-            &format!("--crate-name={crate_name}"),
-            "--crate-type=lib",
+            "--crate-name=rustauto_profile",
+            "--crate-type=rlib",
+            "--check-cfg",
+            "cfg(test)",
+            "--check-cfg",
+            r#"cfg(target_arch, values("tricore", "rh850"))"#,
             "-D",
             "warnings",
             "-o",
         ])
+        .arg(&rlib)
+        .arg(repo_root().join("crates/rustauto-profile/src/lib.rs"))
+        .output()
+        .expect("compile rustauto-profile rlib");
+    assert!(
+        out.status.success(),
+        "rustauto-profile rlib build failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    rlib
+}
+
+fn check_no_std_and_clippy(
+    crate_name: &str,
+    lib_rs: &std::path::Path,
+    rlib: &std::path::Path,
+    profile_rlib: Option<&std::path::Path>,
+) {
+    let mut rustc_cmd = Command::new("rustc");
+    rustc_cmd.args([
+        "--edition=2024",
+        &format!("--crate-name={crate_name}"),
+        "--crate-type=lib",
+        "--check-cfg",
+        "cfg(test)",
+        "--check-cfg",
+        r#"cfg(feature, values("profile"))"#,
+        "-D",
+        "warnings",
+    ]);
+    if let Some(profile_rlib) = profile_rlib {
+        rustc_cmd.args(["--cfg", r#"feature="profile""#, "--extern"]);
+        rustc_cmd.arg(format!("rustauto_profile={}", profile_rlib.display()));
+    }
+    let out = rustc_cmd
+        .arg("-o")
         .arg(rlib)
         .arg(lib_rs)
         .output()
@@ -33,16 +74,25 @@ fn check_no_std_and_clippy(crate_name: &str, lib_rs: &std::path::Path, rlib: &st
     );
 
     if has_clippy_driver() {
-        let clippy = Command::new("clippy-driver")
-            .args([
-                "--edition=2024",
-                &format!("--crate-name={crate_name}"),
-                "--crate-type=lib",
-                "-D",
-                "warnings",
-                "--emit=metadata",
-                "-o",
-            ])
+        let mut clippy_cmd = Command::new("clippy-driver");
+        clippy_cmd.args([
+            "--edition=2024",
+            &format!("--crate-name={crate_name}"),
+            "--crate-type=lib",
+            "--check-cfg",
+            "cfg(test)",
+            "--check-cfg",
+            r#"cfg(feature, values("profile"))"#,
+            "-D",
+            "warnings",
+            "--emit=metadata",
+        ]);
+        if let Some(profile_rlib) = profile_rlib {
+            clippy_cmd.args(["--cfg", r#"feature="profile""#, "--extern"]);
+            clippy_cmd.arg(format!("rustauto_profile={}", profile_rlib.display()));
+        }
+        let clippy = clippy_cmd
+            .arg("-o")
             .arg(rlib.with_extension("rmeta"))
             .arg(lib_rs)
             .output()
@@ -119,6 +169,9 @@ fn tricore_and_rh850_pmu_modules_compile_no_std_with_clippy() {
         );
     }
 
+    let profile_tmp = PrivateTempDir::new("rustauto_profile_rlib").expect("create temp dir");
+    let profile_rlib = build_rustauto_profile_rlib(profile_tmp.path());
+
     // TriCore PMU
     let tc_tmp = PrivateTempDir::new("rustauto_tricore_pmu").expect("create temp dir");
     fs::write(tc_tmp.path().join("pmu.rs"), &tc_pmu).expect("write tricore pmu.rs");
@@ -133,6 +186,8 @@ fn tricore_and_rh850_pmu_modules_compile_no_std_with_clippy() {
 
 /// Mock TriCore CSFR addresses.
 pub mod csfr {
+    /// CORE_ID.
+    pub const CORE_ID: u16 = 0xFE1C;
     /// CCTRL.
     pub const CCTRL: u16 = 0xFC00;
     /// CCNT.
@@ -165,7 +220,18 @@ pub mod pmu;
 "#,
     )
     .expect("write tricore lib.rs");
-    check_no_std_and_clippy("tc_pmu", &tc_lib, &tc_tmp.path().join("libtc_pmu.rlib"));
+    check_no_std_and_clippy(
+        "tc_pmu",
+        &tc_lib,
+        &tc_tmp.path().join("libtc_pmu.rlib"),
+        None,
+    );
+    check_no_std_and_clippy(
+        "tc_pmu_profile",
+        &tc_lib,
+        &tc_tmp.path().join("libtc_pmu_profile.rlib"),
+        Some(&profile_rlib),
+    );
 
     // RH850 PMU
     let rh_tmp = PrivateTempDir::new("rustauto_rh850_pmu").expect("create temp dir");
@@ -233,9 +299,32 @@ pub unsafe fn write_sr<const ID: u16>(_val: u32) {}
 #[inline(always)]
 pub fn syncp() {}
 
+/// Mock RH850 SMP helpers.
+pub mod smp {
+    /// Mock `current_pe_id`.
+    ///
+    /// # Safety
+    /// Host stub for compile-time verification.
+    #[inline(always)]
+    pub unsafe fn current_pe_id() -> u8 {
+        0
+    }
+}
+
 pub mod pmu;
 "#,
     )
     .expect("write rh850 lib.rs");
-    check_no_std_and_clippy("rh_pmu", &rh_lib, &rh_tmp.path().join("librh_pmu.rlib"));
+    check_no_std_and_clippy(
+        "rh_pmu",
+        &rh_lib,
+        &rh_tmp.path().join("librh_pmu.rlib"),
+        None,
+    );
+    check_no_std_and_clippy(
+        "rh_pmu_profile",
+        &rh_lib,
+        &rh_tmp.path().join("librh_pmu_profile.rlib"),
+        Some(&profile_rlib),
+    );
 }
