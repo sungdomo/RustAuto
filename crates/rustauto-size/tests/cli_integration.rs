@@ -1184,7 +1184,8 @@ fn unknown_region_filter_fails_in_single_and_diff_modes_and_valid_filter_shows_b
         "stdout={single_out}"
     );
 
-    // Valid --region in diff mode prints both Filtered totals and Overall totals.
+    // Valid --region in diff mode prints both Filtered totals and Overall totals
+    // without mixing flash and RAM memory classes.
     let ok_diff = Command::new(BIN)
         .args([
             "diff",
@@ -1200,11 +1201,33 @@ fn unknown_region_filter_fails_in_single_and_diff_modes_and_valid_filter_shows_b
     assert_eq!(ok_diff.status.code(), Some(0));
     let diff_out = String::from_utf8_lossy(&ok_diff.stdout);
     assert!(
-        diff_out.contains("Filtered totals (selected regions): old=4352 B, new=6656 B (+2304 B)"),
+        diff_out.contains("Filtered totals: flash=6656 B (+2304 B), ram=0 B (0 B)"),
         "stdout={diff_out}"
     );
     assert!(
         diff_out.contains("Overall totals: flash=6656 B (+2304 B), ram=768 B (0 B)"),
         "stdout={diff_out}"
+    );
+
+    // Selecting both flash and RAM regions keeps their filtered totals separate.
+    let mixed_diff = Command::new(BIN)
+        .args([
+            "diff",
+            v1.to_str().unwrap(),
+            v2.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--region",
+            "PFLASH0",
+            "--region",
+            "DSPR0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(mixed_diff.status.code(), Some(0));
+    let mixed_out = String::from_utf8_lossy(&mixed_diff.stdout);
+    assert!(
+        mixed_out.contains("Filtered totals: flash=6656 B (+2304 B), ram=768 B (0 B)"),
+        "stdout={mixed_out}"
     );
 }

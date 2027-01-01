@@ -579,12 +579,20 @@ fn round_pct_2(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
 }
 
-fn format_signed_bytes(delta: i64) -> String {
+fn format_signed_bytes_i128(delta: i128) -> String {
     if delta > 0 {
         format!("+{delta}")
     } else {
         format!("{delta}")
     }
+}
+
+fn format_signed_bytes(delta: i64) -> String {
+    format_signed_bytes_i128(i128::from(delta))
+}
+
+fn signed_byte_delta(old_bytes: u64, new_bytes: u64) -> i128 {
+    i128::from(new_bytes) - i128::from(old_bytes)
 }
 
 fn format_signed_pct(delta: f64) -> String {
@@ -996,10 +1004,31 @@ impl DiffStatus {
     }
 }
 
+/// Memory class of a region used to keep flash and RAM totals separate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionMemoryClass {
+    Flash,
+    Ram,
+    Other,
+}
+
+impl RegionMemoryClass {
+    fn from_region(region: &MemoryRegion) -> Self {
+        if region.is_flash_like() {
+            Self::Flash
+        } else if region.is_ram_like() {
+            Self::Ram
+        } else {
+            Self::Other
+        }
+    }
+}
+
 /// Per-region delta between baseline and current builds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegionDiff {
     pub name: String,
+    pub memory_class: RegionMemoryClass,
     pub total_bytes: u64,
     pub old_used_bytes: u64,
     pub new_used_bytes: u64,
@@ -1109,8 +1138,13 @@ pub fn compute_diff(baseline: &MemoryUsageReport, current: &MemoryUsageReport) -
             None
         };
 
+        let memory_class = new_r
+            .or(old_r)
+            .map(|r| RegionMemoryClass::from_region(&r.region))
+            .unwrap_or(RegionMemoryClass::Other);
         region_diffs.push(RegionDiff {
             name: name.to_string(),
+            memory_class,
             total_bytes,
             old_used_bytes,
             new_used_bytes,
@@ -1636,7 +1670,10 @@ pub fn render_json_with_options(
         );
     }
     if let Some(top) = opts.top {
-        snapshot_filters.insert("top".to_string(), JsonValue::Number(top as i64));
+        snapshot_filters.insert(
+            "top".to_string(),
+            JsonValue::Number(i64::try_from(top).unwrap_or(i64::MAX)),
+        );
     }
     snapshot_filters.insert("is_partial".to_string(), JsonValue::Bool(is_partial));
     root.insert(
@@ -1958,19 +1995,31 @@ pub fn render_diff_table(
             format_signed_bytes(diff.total_ram_delta)
         );
     } else {
-        let filtered_old = filtered_regions
+        let filtered_flash_old = filtered_regions
             .iter()
+            .filter(|r| r.memory_class == RegionMemoryClass::Flash)
             .fold(0u64, |acc, r| acc.saturating_add(r.old_used_bytes));
-        let filtered_new = filtered_regions
+        let filtered_flash_new = filtered_regions
             .iter()
+            .filter(|r| r.memory_class == RegionMemoryClass::Flash)
             .fold(0u64, |acc, r| acc.saturating_add(r.new_used_bytes));
-        let filtered_delta = filtered_new as i64 - filtered_old as i64;
+        let filtered_flash_delta = signed_byte_delta(filtered_flash_old, filtered_flash_new);
+        let filtered_ram_old = filtered_regions
+            .iter()
+            .filter(|r| r.memory_class == RegionMemoryClass::Ram)
+            .fold(0u64, |acc, r| acc.saturating_add(r.old_used_bytes));
+        let filtered_ram_new = filtered_regions
+            .iter()
+            .filter(|r| r.memory_class == RegionMemoryClass::Ram)
+            .fold(0u64, |acc, r| acc.saturating_add(r.new_used_bytes));
+        let filtered_ram_delta = signed_byte_delta(filtered_ram_old, filtered_ram_new);
         let _ = writeln!(
             out,
-            "Filtered totals (selected regions): old={} B, new={} B ({} B)",
-            filtered_old,
-            filtered_new,
-            format_signed_bytes(filtered_delta)
+            "Filtered totals: flash={} B ({} B), ram={} B ({} B)",
+            filtered_flash_new,
+            format_signed_bytes_i128(filtered_flash_delta),
+            filtered_ram_new,
+            format_signed_bytes_i128(filtered_ram_delta)
         );
         let _ = writeln!(
             out,
@@ -2806,6 +2855,83 @@ mod tests {
         assert!(
             err.contains("BOGUS") && err.contains("PFLASH0") && err.contains("DSPR0"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn render_json_clamps_oversized_top_without_negative_wrap() {
+        let report = sample_report(4096, 1024, 2);
+        let eval = BudgetEvaluation {
+            passed: true,
+            violations: Vec::new(),
+        };
+        let json = render_json_with_options(
+            &report,
+            "memory.x",
+            &RenderOptions {
+                top: Some(usize::MAX),
+                ..RenderOptions::default()
+            },
+            &eval,
+        );
+        assert!(
+            !json.contains("\"top\": -"),
+            "oversized top must not wrap negative: {json}"
+        );
+        let expected = format!("\"top\": {}", i64::try_from(usize::MAX).unwrap_or(i64::MAX));
+        assert!(json.contains(&expected), "expected {expected} in:\n{json}");
+    }
+
+    #[test]
+    fn render_diff_table_separates_filtered_flash_and_ram_totals_without_overflow() {
+        let old = sample_report(1000, 200, 0);
+        let new = sample_report(1500, 500, 0);
+        let diff = compute_diff(&old, &new);
+
+        let mixed_table = render_diff_table(
+            &diff,
+            "old.elf",
+            "new.elf",
+            "memory.x",
+            &RenderOptions {
+                regions: vec!["PFLASH0".to_string(), "DSPR0".to_string()],
+                ..RenderOptions::default()
+            },
+            None,
+        );
+        assert!(
+            mixed_table.contains("Filtered totals: flash=1500 B (+500 B), ram=500 B (+300 B)"),
+            "{mixed_table}"
+        );
+
+        let flash_only = render_diff_table(
+            &diff,
+            "old.elf",
+            "new.elf",
+            "memory.x",
+            &RenderOptions {
+                regions: vec!["PFLASH0".to_string()],
+                ..RenderOptions::default()
+            },
+            None,
+        );
+        assert!(
+            flash_only.contains("Filtered totals: flash=1500 B (+500 B), ram=0 B (0 B)"),
+            "{flash_only}"
+        );
+        assert!(
+            flash_only.contains("Overall totals: flash=1500 B (+500 B), ram=500 B (+300 B)"),
+            "{flash_only}"
+        );
+
+        // Verify i128 signed delta handles full u64 range without wrapping.
+        assert_eq!(
+            format_signed_bytes_i128(signed_byte_delta(0, u64::MAX)),
+            format!("+{}", u64::MAX)
+        );
+        assert_eq!(
+            format_signed_bytes_i128(signed_byte_delta(u64::MAX, 0)),
+            format!("-{}", u64::MAX)
         );
     }
 }
