@@ -657,7 +657,16 @@ class TestCiCacheStamps(unittest.TestCase):
             msg="All five compiler/qualification/packaging make steps should invoke parallel make -j\"$(nproc)\"",
         )
 
-        trigger_match = re.search(r"grep -qE '([^']+)'", ci_text)
+        trigger_step_match = re.search(
+            r"(?ms)^      - name: Detect Qualification Trigger\n(.*?)(?=^      - name:|^  \S|\Z)",
+            ci_text,
+        )
+        self.assertIsNotNone(
+            trigger_step_match,
+            msg="Detect Qualification Trigger step missing in rustauto-ci.yml",
+        )
+        assert trigger_step_match is not None
+        trigger_match = re.search(r"grep -qE '([^']+)'", trigger_step_match.group(1))
         self.assertIsNotNone(
             trigger_match,
             msg="Detect Qualification Trigger path filter regex missing in rustauto-ci.yml",
