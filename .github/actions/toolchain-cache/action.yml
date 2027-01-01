@@ -19,7 +19,7 @@ runs:
       shell: bash
       env:
         CACHE_MODE: ${{ inputs.mode }}
-        COMPILER_CACHE_KEY: rustauto-compiler-v8-llvm22.1.8-rust1.101.0-${{ hashFiles('patches/*.patch', 'llvm-targets/**', 'scripts/sync-upstream.sh', 'scripts/build-llvm.sh', 'scripts/build-rustc.sh') }}
+        COMPILER_CACHE_KEY: rustauto-compiler-v9-llvm22.1.8-rust1.101.0-${{ hashFiles('patches/*.patch', 'llvm-targets/**', 'scripts/sync-upstream.sh', 'scripts/build-llvm.sh', 'scripts/build-rustc.sh') }}
       run: |
         case "${CACHE_MODE}" in
           cache|save|restore) ;;

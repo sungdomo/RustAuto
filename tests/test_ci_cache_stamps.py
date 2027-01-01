@@ -710,11 +710,12 @@ class TestCiCacheStamps(unittest.TestCase):
 
         cc_action = (ROOT_DIR / ".github/actions/compiler-cache/action.yml").read_text(encoding="utf-8")
         for needle in (
-            "rustauto-compiler-v8-",
+            "rustauto-compiler-v9-",
             "'scripts/sync-upstream.sh'",
             "'upstream/llvm-project/compiler-rt/lib/builtins'",
             "'upstream/llvm-project/llvm/utils/lit'",
             "'upstream/rust/library'",
+            "'upstream/rust/src/etc'",
         ):
             self.assertIn(needle, cc_action)
 
