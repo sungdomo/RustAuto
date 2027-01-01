@@ -1388,7 +1388,20 @@ class TestOfflineGdbInitExecution(unittest.TestCase):
                 encoding="utf-8",
             )
             elf = tmp / "fw.elf"
-            subprocess.run([cc_bin, "-g", "-o", str(elf), str(c_src)], check=True)
+            subprocess.run(
+                [
+                    cc_bin,
+                    "-g",
+                    "-nostdlib",
+                    "-static",
+                    "-e",
+                    "rust_main",
+                    "-o",
+                    str(elf),
+                    str(c_src),
+                ],
+                check=True,
+            )
 
             server = _MockGdbRspServer()
             server.start()
