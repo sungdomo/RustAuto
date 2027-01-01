@@ -52,7 +52,7 @@ $(CARGO_C_FFI_ELFS): build/cargo-c-ffi/%/release/cargo-c-ffi-demo: $(STAMP_DIR)/
 	$(call BUILD_CARGO_DEMO_TARGET,cargo-c-ffi-demo,$*,cargo-c-ffi,if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000"; fi;)
 
 $(CARGO_MULTICORE_ELFS): build/cargo-multicore/%/release/cargo-multicore-demo: $(STAMP_DIR)/install-toolchain.stamp $(CARGO_MULTICORE_DEMO_SRCS) $(FORCE_PREREQ)
-	$(call BUILD_CARGO_DEMO_TARGET,cargo-multicore-demo,$*,cargo-multicore,case "$$t" in tricore-tc18-*) readelf -S "$$elf" | grep -q "\.dlmu_bss_tc0" && readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000" ;; tricore-*) readelf -S "$$elf" | grep -q "\.dlmu_bss_tc0" ;; rh850-*) readelf -S "$$elf" | grep -q "\.shared_bss" ;; esac;)
+	$(call BUILD_CARGO_DEMO_TARGET,cargo-multicore-demo,$*,cargo-multicore,if [ "$${t#tricore-tc18-}" != "$$t" ]; then readelf -S "$$elf" | grep -q "\.dlmu_bss_tc0" && readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000"; elif [ "$${t#tricore-}" != "$$t" ]; then readelf -S "$$elf" | grep -q "\.dlmu_bss_tc0"; else readelf -S "$$elf" | grep -q "\.shared_bss"; fi;)
 
 test-cargo-example: install-toolchain $(CARGO_EXAMPLE_ELFS) ## Verify turnkey standalone Cargo #![no_std] demo
 	@mkdir -p build/validation
