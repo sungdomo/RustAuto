@@ -1226,6 +1226,15 @@ if [ -n "$RUSTC_COMMIT_HASH" ] && [ -d "$RUSTC_SYSROOT/lib/rustlib/src/rust" ]; 
   set -- -iex "set substitute-path /rustc/$RUSTC_COMMIT_HASH $RUSTC_SYSROOT/lib/rustlib/src/rust" "$@"
 fi
 
+if [ -z "${RUSTAUTO_PREFIX:-}" ]; then
+  if [ -d "$(dirname -- "$DIR")/share/rustauto" ]; then
+    RUSTAUTO_PREFIX="$(dirname -- "$DIR")"
+  else
+    RUSTAUTO_PREFIX="$RUSTC_SYSROOT"
+  fi
+fi
+export RUSTAUTO_PREFIX
+
 PYTHONPATH="${PYTHONPATH:+${PYTHONPATH}:}$GDB_PYTHON_MODULE_DIRECTORY"
 export PYTHONPATH
 exec "$RUST_GDB" "$@"

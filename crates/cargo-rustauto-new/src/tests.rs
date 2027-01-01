@@ -4105,17 +4105,24 @@ fn scaffolds_svd_views_gdb_trap_decoders_and_vendor_sfr_views_across_all_cpu_pro
             );
         }
 
-        // 2. .gdbinit defines rustauto-regs BEFORE python helper load (graceful fallback)
+        // 2. .gdbinit defines rustauto-regs and rustauto-connect BEFORE python helper load,
+        //    and attempts non-fatal remote connection LAST.
         let gdbinit = fs::read_to_string(dest.join(".gdbinit")).unwrap();
         let regs_pos = gdbinit
             .find("define rustauto-regs")
             .expect("missing rustauto-regs");
+        let connect_pos = gdbinit
+            .find("define rustauto-connect")
+            .expect("missing rustauto-connect");
         let py_pos = gdbinit
             .find("bsp/common/rustauto_gdb.py")
             .expect("missing rustauto_gdb.py");
+        let auto_connect_pos = gdbinit
+            .find("gdb.execute(\"rustauto-connect\")")
+            .expect("missing non-fatal auto-connect");
         assert!(
-            regs_pos < py_pos,
-            "{tag}: rustauto-regs must be defined before Python helper loading"
+            regs_pos < connect_pos && connect_pos < py_pos && py_pos < auto_connect_pos,
+            "{tag}: .gdbinit ordering must be rustauto-regs -> rustauto-connect -> python helper -> non-fatal auto-connect"
         );
         assert!(
             gdbinit.contains("exec(compile("),
@@ -5991,4 +5998,105 @@ fn scaffolded_cargo_configs_enable_print_memory_usage_by_default() {
             "missing --print-memory-usage in {label} .cargo/config.toml:\n{cfg_toml}"
         );
     }
+}
+
+#[test]
+fn generated_gdbinit_loads_helpers_and_printers_offline_from_tmp() {
+    let gdb_bin = ["gdb-multiarch", "gdb"].into_iter().find(|bin| {
+        std::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    });
+    let Some(gdb_bin) = gdb_bin else {
+        return;
+    };
+
+    let root_guard =
+        PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "gdbinit_offline").unwrap();
+    let root = root_guard.path().to_path_buf();
+    let prefix = make_mock_prefix(&root);
+    // Copy the real rustauto_gdb.py into the mock prefix so GDB executes the full helper.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    fs::copy(
+        repo_root.join("bsp/common/rustauto_gdb.py"),
+        prefix.join("share/rustauto/bsp/common/rustauto_gdb.py"),
+    )
+    .unwrap();
+
+    let dest = root.join("offline-ecu");
+    scaffold_project(&CliConfig {
+        project_dir: dest.clone(),
+        package_name: Some("offline-ecu".to_string()),
+        target: Some("tricore-tc18-unknown-none-eabi".to_string()),
+        template: TemplateKind::NoStd,
+        board: Some(BoardMode::Silicon),
+        cpu: None,
+        cores: None,
+        prefix: Some(prefix),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        dry_run: false,
+    })
+    .unwrap();
+
+    let output = std::process::Command::new(gdb_bin)
+        .current_dir("/tmp")
+        .env_remove("RUSTAUTO_PREFIX")
+        .env_remove("RUSTAUTO_TOOLCHAIN_DIR")
+        .args([
+            "-nx",
+            "-batch",
+            "-ex",
+            "set tcp connect-timeout 1",
+            "-x",
+            dest.join(".gdbinit").to_str().unwrap(),
+            "-ex",
+            "help rustauto-regs",
+            "-ex",
+            "help rustauto-connect",
+            "-ex",
+            "help rustauto-csa",
+            "-ex",
+            "info pretty-printer",
+        ])
+        .output()
+        .expect("failed to run gdb");
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "offline gdb batch failed:\n{combined}"
+    );
+    assert!(
+        combined.contains("Loaded decoders: rustauto-csa"),
+        "missing helper banner:\n{combined}"
+    );
+    assert!(
+        combined.contains("rustauto-cxx"),
+        "missing C++17 pretty-printer:\n{combined}"
+    );
+    assert!(
+        combined.contains("rustauto-connect"),
+        "missing reconnect guidance:\n{combined}"
+    );
+    assert!(
+        !combined.contains("Undefined command"),
+        "command registration failed:\n{combined}"
+    );
 }
