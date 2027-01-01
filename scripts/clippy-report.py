@@ -90,7 +90,7 @@ CLIPPY_GROUP_MEMBERS: dict[str, frozenset[str]] = {
     "clippy::nursery": frozenset({"clippy::cognitive_complexity"}),
 }
 
-SKIP_SOURCE_DIRS = frozenset({"target", ".git", "build", "upstream", "__pycache__"})
+SKIP_SOURCE_DIRS = frozenset({"target", ".git", "build", "upstream", "vendor", "__pycache__"})
 
 ERROR_CODE_RE = re.compile(r"^E\d{4}$")
 
@@ -629,21 +629,265 @@ def scan_rust_suppressions_text(source_text: str, file_label: str) -> list[dict[
     return entries
 
 
-def discover_crate_rust_sources(manifest_path: str | None = None) -> list[Path]:
-    """Discover all .rs files belonging to the crate directory in deterministic sorted order."""
-    if manifest_path:
-        base_dir = Path(manifest_path).resolve().parent
-    else:
-        base_dir = Path.cwd().resolve()
+def _parse_cargo_package_filters(extra_args: list[str] | None) -> tuple[list[str], list[str], bool]:
+    """Parse Cargo package selection flags from --extra-arg values.
+
+    Returns (selected_packages, excluded_packages, select_all_workspace).
+    """
+    selected: list[str] = []
+    excluded: list[str] = []
+    select_all = False
+    if not extra_args:
+        return selected, excluded, select_all
+
+    def _pkg_name(raw: str) -> str:
+        spec = raw.strip()
+        if not spec:
+            return ""
+        if "#" in spec:
+            prefix, frag = spec.rsplit("#", 1)
+            frag_name = frag.split("@", 1)[0].split(":", 1)[0].strip()
+            if frag_name and not frag_name[0].isdigit():
+                return frag_name
+            tail = prefix.rstrip("/").rsplit("/", 1)[-1]
+            return tail.split("@", 1)[0].split(":", 1)[0].strip()
+        return spec.split("@", 1)[0].split(":", 1)[0].strip()
+
+    i = 0
+    while i < len(extra_args):
+        arg = extra_args[i]
+        if arg == "--":
+            break
+        if arg in ("--workspace", "--all"):
+            select_all = True
+            i += 1
+            continue
+        if arg in ("-p", "--package") and i + 1 < len(extra_args):
+            name = _pkg_name(extra_args[i + 1])
+            if name:
+                selected.append(name)
+            i += 2
+            continue
+        if arg.startswith("--package="):
+            name = _pkg_name(arg[len("--package=") :])
+            if name:
+                selected.append(name)
+            i += 1
+            continue
+        if arg.startswith("-p="):
+            name = _pkg_name(arg[3:])
+            if name:
+                selected.append(name)
+            i += 1
+            continue
+        if arg.startswith("-p") and len(arg) > 2:
+            name = _pkg_name(arg[2:])
+            if name:
+                selected.append(name)
+            i += 1
+            continue
+        if arg == "--exclude" and i + 1 < len(extra_args):
+            name = _pkg_name(extra_args[i + 1])
+            if name:
+                excluded.append(name)
+            i += 2
+            continue
+        if arg.startswith("--exclude="):
+            name = _pkg_name(arg[len("--exclude=") :])
+            if name:
+                excluded.append(name)
+            i += 1
+            continue
+        i += 1
+    return selected, excluded, select_all
+
+
+def _path_has_skipped_component(path: Path, base_dir: Path) -> bool:
+    resolved_path = path.resolve()
+    resolved_base = base_dir.resolve()
+    try:
+        rel_parts = resolved_path.relative_to(resolved_base).parts
+    except ValueError:
+        try:
+            rel_parts = Path(os.path.relpath(resolved_path, resolved_base)).parts
+        except ValueError:
+            rel_parts = resolved_path.parts
+    return any(part in SKIP_SOURCE_DIRS for part in rel_parts)
+
+
+def _expand_workspace_patterns(
+    ws_root: Path,
+    patterns: object,
+    *,
+    require_manifest: bool,
+) -> list[Path]:
+    """Expand Cargo workspace path/glob entries relative to ws_root."""
+    if not isinstance(patterns, list):
+        return []
+    resolved_root = ws_root.resolve()
+    matched: set[Path] = set()
+    for raw_pat in patterns:
+        if not isinstance(raw_pat, str):
+            continue
+        pat = raw_pat.strip()
+        if not pat:
+            continue
+        if pat in (".", "./"):
+            candidates = [resolved_root]
+        else:
+            cleaned = pat.rstrip("/")
+            if not cleaned or Path(cleaned).is_absolute():
+                continue
+            try:
+                candidates = list(resolved_root.glob(cleaned))
+            except (OSError, ValueError, NotImplementedError):
+                continue
+        for cand in candidates:
+            if not cand.is_dir():
+                continue
+            resolved_cand = cand.resolve()
+            if require_manifest:
+                if _path_has_skipped_component(resolved_cand, resolved_root):
+                    continue
+                if not (resolved_cand / "Cargo.toml").is_file():
+                    continue
+            matched.add(resolved_cand)
+    return sorted(matched, key=lambda p: str(p))
+
+
+def _is_excluded_dir(path: Path, excluded_dirs: set[Path]) -> bool:
+    return any(path == ex or path.is_relative_to(ex) for ex in excluded_dirs)
+
+
+def _read_package_name(crate_dir: Path) -> str | None:
+    manifest = crate_dir / "Cargo.toml"
+    if not manifest.is_file():
+        return None
+    try:
+        doc = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    pkg = doc.get("package")
+    if isinstance(pkg, dict) and isinstance(pkg.get("name"), str) and pkg["name"].strip():
+        return pkg["name"].strip()
+    return None
+
+
+def _resolve_workspace_scan_dirs(
+    ws_root: Path,
+    doc: dict[str, object],
+    extra_args: list[str] | None,
+) -> tuple[list[Path], set[Path], set[Path]]:
+    """Determine which workspace member directories to scan based on Cargo.toml and --extra-arg."""
+    ws = doc.get("workspace")
+    assert isinstance(ws, dict)
+    resolved_root = ws_root.resolve()
+    excluded_dirs = set(_expand_workspace_patterns(resolved_root, ws.get("exclude"), require_manifest=False))
+
+    member_dirs = [
+        d
+        for d in _expand_workspace_patterns(resolved_root, ws.get("members"), require_manifest=True)
+        if not _is_excluded_dir(d, excluded_dirs)
+    ]
+    has_root_pkg = isinstance(doc.get("package"), dict)
+    if has_root_pkg and resolved_root not in member_dirs:
+        member_dirs = sorted([*member_dirs, resolved_root], key=lambda p: str(p))
+
+    all_member_dirs = set(member_dirs)
+    pkg_name_to_dir: dict[str, Path] = {}
+    for mdir in member_dirs:
+        pkg_name = _read_package_name(mdir)
+        if pkg_name:
+            pkg_name_to_dir[pkg_name] = mdir
+
+    selected_pkgs, excluded_pkgs, select_all = _parse_cargo_package_filters(extra_args)
+    if selected_pkgs:
+        unknown_pkgs = list(dict.fromkeys(name for name in selected_pkgs if name not in pkg_name_to_dir))
+        if unknown_pkgs:
+            print(
+                f"WARNING: workspace package(s) not found in {resolved_root / 'Cargo.toml'}: "
+                f"{', '.join(unknown_pkgs)}",
+                file=sys.stderr,
+            )
+        target_dirs = sorted(
+            {pkg_name_to_dir[name] for name in selected_pkgs if name in pkg_name_to_dir},
+            key=lambda p: str(p),
+        )
+        return target_dirs, excluded_dirs, all_member_dirs
+
+    if select_all:
+        excluded_pkg_set = set(excluded_pkgs)
+        target_dirs = [
+            mdir for mdir in member_dirs if _read_package_name(mdir) not in excluded_pkg_set
+        ]
+        return target_dirs, excluded_dirs, all_member_dirs
+
+    default_members = ws.get("default-members")
+    if isinstance(default_members, list):
+        target_dirs = [
+            d
+            for d in _expand_workspace_patterns(resolved_root, default_members, require_manifest=True)
+            if not _is_excluded_dir(d, excluded_dirs)
+        ]
+        return target_dirs, excluded_dirs, all_member_dirs
+
+    if has_root_pkg:
+        return [resolved_root], excluded_dirs, all_member_dirs
+
+    return member_dirs, excluded_dirs, all_member_dirs
+
+
+def discover_crate_rust_sources(
+    manifest_path: str | None = None,
+    extra_args: list[str] | None = None,
+) -> list[Path]:
+    """Discover all .rs files belonging to the selected crate(s) in deterministic sorted order."""
+    toml_path = Path(manifest_path).resolve() if manifest_path else (Path.cwd().resolve() / "Cargo.toml")
+    base_dir = toml_path.parent
     if not base_dir.is_dir():
         return []
 
+    scan_dirs: list[Path] = [base_dir]
+    excluded_dirs: set[Path] = set()
+    all_member_dirs: set[Path] = set()
+
+    if toml_path.is_file():
+        try:
+            doc = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            doc = {}
+        if isinstance(doc.get("workspace"), dict):
+            scan_dirs, excluded_dirs, all_member_dirs = _resolve_workspace_scan_dirs(
+                base_dir,
+                doc,
+                extra_args,
+            )
+
     found: list[Path] = []
-    for root, dirs, files in os.walk(base_dir):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_SOURCE_DIRS)
-        for fname in sorted(files):
-            if fname.endswith(".rs"):
-                found.append(Path(root) / fname)
+    seen: set[Path] = set()
+    for scan_dir in scan_dirs:
+        if not scan_dir.is_dir():
+            continue
+        resolved_scan = scan_dir.resolve()
+        for root, dirs, files in os.walk(resolved_scan):
+            root_path = Path(root).resolve()
+            kept_dirs: list[str] = []
+            for d in sorted(dirs):
+                if d in SKIP_SOURCE_DIRS:
+                    continue
+                child = (root_path / d).resolve()
+                if _is_excluded_dir(child, excluded_dirs):
+                    continue
+                if child != resolved_scan and child in all_member_dirs:
+                    continue
+                kept_dirs.append(d)
+            dirs[:] = kept_dirs
+            for fname in sorted(files):
+                if fname.endswith(".rs"):
+                    fpath = (root_path / fname).resolve()
+                    if fpath not in seen:
+                        seen.add(fpath)
+                        found.append(fpath)
     found.sort(key=lambda p: str(p))
     return found
 
@@ -710,7 +954,7 @@ def _extract_toml_lints(table: dict[str, object], enabled: set[str]) -> None:
                 _apply_lint_setting(enabled, lint_name, raw_val["level"])
 
 
-def _find_workspace_lints(start_dir: Path) -> dict[str, object] | None:
+def _find_nearest_workspace(start_dir: Path) -> dict[str, object] | None:
     cur = start_dir.resolve()
     for parent in [cur, *cur.parents]:
         cand = parent / "Cargo.toml"
@@ -721,8 +965,31 @@ def _find_workspace_lints(start_dir: Path) -> dict[str, object] | None:
         except (OSError, tomllib.TOMLDecodeError):
             continue
         ws = doc.get("workspace")
-        if isinstance(ws, dict) and isinstance(ws.get("lints"), dict):
-            return ws["lints"]
+        if isinstance(ws, dict):
+            return ws
+    return None
+
+
+def _find_workspace_lints(start_dir: Path) -> dict[str, object] | None:
+    ws = _find_nearest_workspace(start_dir)
+    if ws is not None and isinstance(ws.get("lints"), dict):
+        return ws["lints"]
+    return None
+
+
+def _find_workspace_package(start_dir: Path) -> dict[str, object] | None:
+    ws = _find_nearest_workspace(start_dir)
+    if ws is not None and isinstance(ws.get("package"), dict):
+        return ws["package"]
+    return None
+
+
+def _parse_edition_year(raw_edition: object) -> int | None:
+    if not isinstance(raw_edition, str):
+        return None
+    stripped = raw_edition.strip()
+    if stripped.isascii() and stripped.isdigit():
+        return int(stripped)
     return None
 
 
@@ -776,18 +1043,17 @@ def _parse_cli_lint_flags(clippy_args: list[str], enabled: set[str]) -> None:
         i += 1
 
 
-def discover_enabled_lints(
-    manifest_path: str | None = None,
+def _discover_package_enabled_lints(
+    toml_path: Path,
+    *,
+    workspace_doc: dict[str, object] | None = None,
     source_files: list[Path] | None = None,
     clippy_args: list[str] | None = None,
 ) -> set[str]:
-    """Determine which Clippy and rustc lints are actively enabled for the crate.
-
-    Fails closed: restriction/pedantic lints are only marked enabled when explicitly
-    configured in Cargo.toml [lints.*], crate-root attributes, or --clippy-arg flags.
-    """
     enabled: set[str] = set(DEFAULT_RUSTC_LINTS) | set(DEFAULT_CLIPPY_LINTS)
-    toml_path = Path(manifest_path) if manifest_path else (Path.cwd() / "Cargo.toml")
+    ws_table = workspace_doc.get("workspace") if isinstance(workspace_doc, dict) else None
+    if not isinstance(ws_table, dict):
+        ws_table = None
 
     if toml_path.is_file():
         try:
@@ -795,13 +1061,30 @@ def discover_enabled_lints(
         except (OSError, tomllib.TOMLDecodeError):
             doc = {}
         pkg = doc.get("package")
-        if isinstance(pkg, dict) and str(pkg.get("edition", "")) >= "2024":
+        raw_edition: object = None
+        if isinstance(pkg, dict):
+            raw_edition = pkg.get("edition")
+            if isinstance(raw_edition, dict) and raw_edition.get("workspace") is True:
+                ws_pkg = (
+                    ws_table.get("package")
+                    if ws_table is not None
+                    else _find_workspace_package(toml_path.parent)
+                )
+                raw_edition = ws_pkg.get("edition") if isinstance(ws_pkg, dict) else None
+
+        edition_year = _parse_edition_year(raw_edition)
+        if edition_year is not None and edition_year >= 2024:
             enabled.add("unsafe_op_in_unsafe_fn")
+
         lints_table = doc.get("lints")
         if isinstance(lints_table, dict):
             if lints_table.get("workspace") is True:
-                ws_lints = _find_workspace_lints(toml_path.parent)
-                if ws_lints is not None:
+                ws_lints = (
+                    ws_table.get("lints")
+                    if ws_table is not None
+                    else _find_workspace_lints(toml_path.parent)
+                )
+                if isinstance(ws_lints, dict):
                     _extract_toml_lints(ws_lints, enabled)
             _extract_toml_lints(lints_table, enabled)
 
@@ -810,6 +1093,69 @@ def discover_enabled_lints(
     if clippy_args:
         _parse_cli_lint_flags(clippy_args, enabled)
     return enabled
+
+
+def discover_enabled_lints(
+    manifest_path: str | None = None,
+    source_files: list[Path] | None = None,
+    clippy_args: list[str] | None = None,
+    extra_args: list[str] | None = None,
+) -> set[str]:
+    """Determine which Clippy and rustc lints are actively enabled for the crate.
+
+    Fails closed: restriction/pedantic lints are only marked enabled when explicitly
+    configured in Cargo.toml [lints.*], crate-root attributes, or --clippy-arg flags.
+    For Cargo workspaces, evaluates each selected member package and returns the
+    intersection of their enabled lint sets so member-level omissions or overrides
+    cannot falsely report `pass`.
+    """
+    toml_path = Path(manifest_path).resolve() if manifest_path else (Path.cwd().resolve() / "Cargo.toml")
+
+    if toml_path.is_file():
+        try:
+            doc = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            doc = {}
+        if isinstance(doc.get("workspace"), dict):
+            target_dirs, _excluded_dirs, all_member_dirs = _resolve_workspace_scan_dirs(
+                toml_path.parent,
+                doc,
+                extra_args,
+            )
+            if not target_dirs:
+                return set()
+
+            resolved_sources = [(p, p.resolve()) for p in source_files] if source_files else []
+            per_member_enabled: list[set[str]] = []
+            for mdir in target_dirs:
+                nested_members = [
+                    other for other in all_member_dirs if other != mdir and other.is_relative_to(mdir)
+                ]
+                member_sources = (
+                    [
+                        orig
+                        for orig, resolved in resolved_sources
+                        if resolved.is_relative_to(mdir)
+                        and not any(resolved.is_relative_to(nested) for nested in nested_members)
+                    ]
+                    if source_files is not None
+                    else None
+                )
+                per_member_enabled.append(
+                    _discover_package_enabled_lints(
+                        mdir / "Cargo.toml",
+                        workspace_doc=doc,
+                        source_files=member_sources,
+                        clippy_args=clippy_args,
+                    )
+                )
+            return set.intersection(*per_member_enabled)
+
+    return _discover_package_enabled_lints(
+        toml_path,
+        source_files=source_files,
+        clippy_args=clippy_args,
+    )
 
 
 def build_sarif(
@@ -1347,7 +1693,11 @@ def main(argv: list[str] | None = None) -> int:
     hard_analysis_error = _is_compiler_or_parse_error(records) or (proc.returncode != 0 and not records)
 
     crate_dir = Path(args.manifest_path).resolve().parent if args.manifest_path else Path.cwd().resolve()
-    source_paths = discover_crate_rust_sources(args.manifest_path) if needs_compliance else []
+    source_paths = (
+        discover_crate_rust_sources(args.manifest_path, extra_args=args.extra_arg)
+        if needs_compliance
+        else []
+    )
     source_labels = [
         str(p.resolve().relative_to(crate_dir)) if p.resolve().is_relative_to(crate_dir) else str(p)
         for p in source_paths
@@ -1382,6 +1732,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.manifest_path,
                 source_files=source_paths,
                 clippy_args=args.clippy_arg,
+                extra_args=args.extra_arg,
             )
             matrix = build_compliance_matrix(
                 records,
