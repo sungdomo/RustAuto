@@ -10,10 +10,11 @@ pub mod parser;
 pub mod sync;
 
 pub use parser::{
-    A2lBlock, A2lBlockKind, AddressField, BitMaskField, DataTypeField, MatrixDimField, ParsedA2l,
-    RecordLayoutInfo, Span, SymbolLink, parse_a2l,
+    A2lBlock, A2lBlockKind, AddressField, BitMaskField, DataTypeField, IncludeDirective,
+    MatrixDimField, ParsedA2l, RecordLayoutInfo, Span, SymbolLink, parse_a2l,
 };
 pub use sync::{
-    A2lDataType, A2lDiagnostic, A2lSyncOptions, A2lSyncOutput, A2lSyncReport, DiagnosticKind,
-    DiagnosticSeverity, SymbolOrigin, sync_a2l_multi_elf, sync_a2l_str,
+    A2lDataType, A2lDiagnostic, A2lFileSyncOutput, A2lGraphSyncOutput, A2lSyncOptions,
+    A2lSyncOutput, A2lSyncReport, DiagnosticKind, DiagnosticSeverity, SymbolOrigin,
+    sync_a2l_file_multi_elf, sync_a2l_multi_elf, sync_a2l_str,
 };

@@ -269,3 +269,252 @@ fn cli_check_fails_on_tombstone_and_rh850_target() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("0xffffffff"), "stderr: {stderr}");
 }
+
+fn build_secondary_elf(machine: u16) -> Vec<u8> {
+    let mut abbrev = Vec::new();
+    push_abbrev(&mut abbrev, 1, 0x11, true, &[(0x03, 0x0e)]);
+    push_abbrev(
+        &mut abbrev,
+        2,
+        0x24,
+        false,
+        &[(0x03, 0x0e), (0x0b, 0x0b), (0x3e, 0x0b)],
+    );
+    push_abbrev(
+        &mut abbrev,
+        3,
+        0x34,
+        false,
+        &[(0x03, 0x0e), (0x49, 0x13), (0x02, 0x18)],
+    );
+    abbrev.push(0);
+
+    let mut strtab = vec![0u8];
+    let mut cu = Vec::new();
+    let hdr = 11u32;
+
+    let s = push_str(&mut strtab, "core1.c");
+    push_uleb(&mut cu, 1);
+    cu.extend_from_slice(&s.to_le_bytes());
+
+    let f32_off = hdr + cu.len() as u32;
+    let s = push_str(&mut strtab, "float");
+    push_uleb(&mut cu, 2);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.push(4);
+    cu.push(0x04); // float
+
+    let s = push_str(&mut strtab, "g_core1_torque");
+    push_uleb(&mut cu, 3);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.extend_from_slice(&f32_off.to_le_bytes());
+    push_expr_addr(&mut cu, 0x6000_0800);
+
+    cu.push(0);
+
+    let mut debug_info = Vec::new();
+    let unit_len = (2 + 4 + 1 + cu.len()) as u32;
+    debug_info.extend_from_slice(&unit_len.to_le_bytes());
+    debug_info.extend_from_slice(&4u16.to_le_bytes());
+    debug_info.extend_from_slice(&0u32.to_le_bytes());
+    debug_info.push(4);
+    debug_info.extend_from_slice(&cu);
+
+    let mut builder = Elf32Builder::new(ET_EXEC, machine);
+    builder
+        .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+        .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+        .add_section(SectionSpec::progbits(".debug_str", &strtab));
+    builder.build()
+}
+
+#[test]
+fn cli_include_graph_shared_layouts_multi_elf_and_output_guard() {
+    let tmp = PrivateTempDir::new("rustauto-a2l-include").unwrap();
+    let elf0 = tmp.path().join("core0.elf");
+    let elf1 = tmp.path().join("core1.elf");
+    let sub_dir = tmp.path().join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let root_a2l = tmp.path().join("root.a2l");
+    let child_a2l = sub_dir.join("child.a2l");
+    let single_out = tmp.path().join("single_out.a2l");
+
+    fs::write(&elf0, build_fixture_elf(EM_TRICORE)).unwrap();
+    fs::write(&elf1, build_secondary_elf(EM_TRICORE)).unwrap();
+
+    fs::write(
+        &root_a2l,
+        r#"/begin PROJECT ECU ""
+  /begin MODULE M ""
+    /begin RECORD_LAYOUT RL_U16
+      FNC_VALUES 1 UWORD COLUMN_DIR DIRECT
+    /end RECORD_LAYOUT
+
+    /begin RECORD_LAYOUT RL_F32
+      FNC_VALUES 1 FLOAT32_IEEE COLUMN_DIR DIRECT
+    /end RECORD_LAYOUT
+
+    /begin MEASUREMENT Speed ""
+      UWORD NO_COMPU_METHOD 1 0 0 300
+      ECU_ADDRESS 0x00000000
+      SYMBOL_LINK "g_speed" 0
+    /end MEASUREMENT
+
+    /include "sub/child.a2l"
+  /end MODULE
+/end PROJECT
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        &child_a2l,
+        r#"/begin CHARACTERISTIC Core1Torque ""
+  VALUE 0x00000000 RL_U16 0 NO_COMPU_METHOD -100 100
+  SYMBOL_LINK "g_core1_torque" 0
+/end CHARACTERISTIC
+"#,
+    )
+    .unwrap();
+
+    // 1. --check fails on drift inside included file and reports included file path
+    let chk = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf0.to_str().unwrap(),
+            "--elf",
+            elf1.to_str().unwrap(),
+            "--a2l",
+            root_a2l.to_str().unwrap(),
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(chk.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&chk.stderr);
+    assert!(stderr.contains("child.a2l"), "stderr: {stderr}");
+    assert!(stderr.contains("FLOAT32_IEEE"), "stderr: {stderr}");
+
+    // 2. --output <SINGLE_PATH> is rejected when include graph modifies multiple files
+    let bad_out = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf0.to_str().unwrap(),
+            "--elf",
+            elf1.to_str().unwrap(),
+            "--a2l",
+            root_a2l.to_str().unwrap(),
+            "--output",
+            single_out.to_str().unwrap(),
+            "--sync-types",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_out.status.code(), Some(1));
+    let bad_err = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(bad_err.contains("--in-place"), "stderr: {bad_err}");
+    assert!(!single_out.exists());
+
+    // 3. --in-place --sync-types updates both files atomically and records all ELFs in JSON
+    let sync = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf0.to_str().unwrap(),
+            "--elf",
+            elf1.to_str().unwrap(),
+            "--a2l",
+            root_a2l.to_str().unwrap(),
+            "--in-place",
+            "--sync-types",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sync.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    let json = parse_json(&String::from_utf8(sync.stdout).unwrap()).unwrap();
+    let obj = json.as_object().unwrap();
+    let elves = obj.get("elves").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(elves.len(), 2);
+    assert_eq!(
+        obj.get("updated_addresses").and_then(|v| v.as_i64()),
+        Some(2)
+    );
+    assert_eq!(obj.get("updated_types").and_then(|v| v.as_i64()), Some(1));
+
+    let root_after = fs::read_to_string(&root_a2l).unwrap();
+    let child_after = fs::read_to_string(&child_a2l).unwrap();
+    assert!(root_after.contains("ECU_ADDRESS 0x70000420"));
+    assert!(child_after.contains("VALUE 0x60000800 RL_F32"));
+
+    // 4. Subsequent --check exits 0
+    let recheck = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf0.to_str().unwrap(),
+            "--elf",
+            elf1.to_str().unwrap(),
+            "--a2l",
+            root_a2l.to_str().unwrap(),
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        recheck.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&recheck.stderr)
+    );
+}
+
+#[test]
+fn cli_rejects_missing_and_cyclic_includes() {
+    let tmp = PrivateTempDir::new("rustauto-a2l-inc-err").unwrap();
+    let elf = tmp.path().join("ecu.elf");
+    fs::write(&elf, build_fixture_elf(EM_TRICORE)).unwrap();
+
+    // Missing include
+    let missing_root = tmp.path().join("missing_root.a2l");
+    fs::write(
+        &missing_root,
+        "/begin PROJECT P \"\"\n  /include \"does_not_exist.a2l\"\n/end PROJECT\n",
+    )
+    .unwrap();
+    let out = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf.to_str().unwrap(),
+            "--a2l",
+            missing_root.to_str().unwrap(),
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("missing_root.a2l:2:"), "stderr: {stderr}");
+
+    // Cyclic include: a.a2l -> b.a2l -> a.a2l
+    let a = tmp.path().join("a.a2l");
+    let b = tmp.path().join("b.a2l");
+    fs::write(&a, "/include \"b.a2l\"\n").unwrap();
+    fs::write(&b, "/include \"a.a2l\"\n").unwrap();
+    let cyc = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf.to_str().unwrap(),
+            "--a2l",
+            a.to_str().unwrap(),
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cyc.status.code(), Some(1));
+    let cyc_err = String::from_utf8_lossy(&cyc.stderr);
+    assert!(cyc_err.contains("b.a2l:1:"), "stderr: {cyc_err}");
+    assert!(cyc_err.contains("cyclic /include"), "stderr: {cyc_err}");
+}

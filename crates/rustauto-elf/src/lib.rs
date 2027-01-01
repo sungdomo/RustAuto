@@ -12,7 +12,7 @@ pub mod test_support;
 pub mod dwarf;
 pub use dwarf::{
     BitfieldInfo, DWARF_TOMBSTONE_ADDR, DwarfDebugInfo, DwarfMember, DwarfResolveError,
-    DwarfVariable, ResolvedSymbol, ResolvedType, ScalarEncoding,
+    DwarfVariable, OffsetResolveOutcome, ResolvedSymbol, ResolvedType, ScalarEncoding,
 };
 
 pub mod memory;

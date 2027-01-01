@@ -208,6 +208,18 @@ pub struct ResolvedSymbol {
     pub bitfield: Option<BitfieldInfo>,
 }
 
+/// Outcome of resolving a non-zero byte offset relative to a base DWARF symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OffsetResolveOutcome {
+    /// Unambiguously resolved to a DWARF member or array element at the requested byte offset.
+    Resolved {
+        resolved_type: ResolvedType,
+        bitfield: Option<BitfieldInfo>,
+    },
+    /// The byte offset could not be unambiguously mapped to a single DWARF member or element.
+    Ambiguous(String),
+}
+
 /// Global/static variable entry parsed from DWARF `.debug_info`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DwarfVariable {
@@ -381,6 +393,15 @@ enum TypeNode {
     },
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedLocation {
+    trimmed: String,
+    address: u64,
+    cur_type: Option<usize>,
+    pending_array_dims: Option<(Option<usize>, Vec<u32>)>,
+    active_bitfield: Option<BitfieldInfo>,
+}
+
 /// Parsed DWARF v4/v5 debug database for an ELF32 binary.
 #[derive(Debug, Clone, Default)]
 pub struct DwarfDebugInfo {
@@ -467,6 +488,115 @@ impl DwarfDebugInfo {
     /// Resolve a symbol or member/array path expression (e.g. `g_rpm`, `g_ecu.motor.rpm`,
     /// `g_lut[3]`, `g_map[1][2]`, `g_ecu.sensors[1].flags.overtemp`, `ns::var`, or mangled linkage name).
     pub fn resolve_symbol(&self, expr: &str) -> Result<ResolvedSymbol, DwarfResolveError> {
+        let loc = self.resolve_symbol_location(expr)?;
+        let final_addr =
+            u32::try_from(loc.address).map_err(|_| DwarfResolveError::AddressOverflow {
+                expr: loc.trimmed.clone(),
+            })?;
+        let resolved_type = if let Some((elem_ref, remaining_dims)) = loc.pending_array_dims {
+            let elem_ty = self.resolve_type(elem_ref, 0);
+            let element_byte_size = elem_ty.byte_size().unwrap_or(0);
+            ResolvedType::Array {
+                element: Box::new(elem_ty),
+                dimensions: remaining_dims,
+                element_byte_size,
+            }
+        } else {
+            self.resolve_type(loc.cur_type, 0)
+        };
+
+        Ok(ResolvedSymbol {
+            address: final_addr,
+            resolved_type,
+            bitfield: loc.active_bitfield,
+        })
+    }
+
+    /// Resolve a symbol expression plus a signed byte offset (e.g. from ASAP2 `SYMBOL_LINK`).
+    ///
+    /// When `byte_offset == 0`, returns the base symbol type. When `byte_offset != 0`, attempts
+    /// to resolve the unambiguous DWARF member or array element at that byte offset, returning
+    /// [`OffsetResolveOutcome::Ambiguous`] if the offset lands in padding, a union overlap,
+    /// multiple bitfields sharing a storage unit, mid-scalar, negative, or out of bounds.
+    pub fn resolve_symbol_at_offset(
+        &self,
+        expr: &str,
+        byte_offset: i64,
+    ) -> Result<(u32, OffsetResolveOutcome), DwarfResolveError> {
+        let loc = self.resolve_symbol_location(expr)?;
+        let base_addr =
+            u32::try_from(loc.address).map_err(|_| DwarfResolveError::AddressOverflow {
+                expr: loc.trimmed.clone(),
+            })?;
+        let final_addr = i64::from(base_addr)
+            .checked_add(byte_offset)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| DwarfResolveError::AddressOverflow {
+                expr: loc.trimmed.clone(),
+            })?;
+
+        if byte_offset == 0 {
+            let resolved_type = if let Some((elem_ref, remaining_dims)) = loc.pending_array_dims {
+                let elem_ty = self.resolve_type(elem_ref, 0);
+                let element_byte_size = elem_ty.byte_size().unwrap_or(0);
+                ResolvedType::Array {
+                    element: Box::new(elem_ty),
+                    dimensions: remaining_dims,
+                    element_byte_size,
+                }
+            } else {
+                self.resolve_type(loc.cur_type, 0)
+            };
+            return Ok((
+                final_addr,
+                OffsetResolveOutcome::Resolved {
+                    resolved_type,
+                    bitfield: loc.active_bitfield,
+                },
+            ));
+        }
+
+        if byte_offset < 0 {
+            return Ok((
+                final_addr,
+                OffsetResolveOutcome::Ambiguous(format!(
+                    "negative byte offset {byte_offset} on '{}' cannot be mapped to a DWARF member",
+                    loc.trimmed
+                )),
+            ));
+        }
+
+        if loc.active_bitfield.is_some() {
+            return Ok((
+                final_addr,
+                OffsetResolveOutcome::Ambiguous(format!(
+                    "non-zero byte offset {byte_offset} on bitfield '{}' is ambiguous",
+                    loc.trimmed
+                )),
+            ));
+        }
+
+        let Ok(target_off) = u32::try_from(byte_offset) else {
+            return Ok((
+                final_addr,
+                OffsetResolveOutcome::Ambiguous(format!(
+                    "byte offset {byte_offset} on '{}' exceeds 32-bit offset range",
+                    loc.trimmed
+                )),
+            ));
+        };
+
+        let outcome = self.resolve_type_at_offset(
+            loc.cur_type,
+            loc.pending_array_dims,
+            target_off,
+            0,
+            &loc.trimmed,
+        );
+        Ok((final_addr, outcome))
+    }
+
+    fn resolve_symbol_location(&self, expr: &str) -> Result<ResolvedLocation, DwarfResolveError> {
         let trimmed = expr.trim();
         if trimmed.is_empty() {
             return Err(DwarfResolveError::InvalidExpression {
@@ -626,26 +756,185 @@ impl DwarfDebugInfo {
             }
         }
 
-        let final_addr = u32::try_from(addr).map_err(|_| DwarfResolveError::AddressOverflow {
-            expr: trimmed.to_string(),
-        })?;
-        let resolved_type = if let Some((elem_ref, remaining_dims)) = pending_array_dims {
-            let elem_ty = self.resolve_type(elem_ref, 0);
-            let element_byte_size = elem_ty.byte_size().unwrap_or(0);
-            ResolvedType::Array {
-                element: Box::new(elem_ty),
-                dimensions: remaining_dims,
-                element_byte_size,
-            }
-        } else {
-            self.resolve_type(cur_type, 0)
+        Ok(ResolvedLocation {
+            trimmed: trimmed.to_string(),
+            address: addr,
+            cur_type,
+            pending_array_dims,
+            active_bitfield,
+        })
+    }
+
+    fn resolve_type_at_offset(
+        &self,
+        type_off: Option<usize>,
+        pending_array_dims: Option<(Option<usize>, Vec<u32>)>,
+        remaining: u32,
+        depth: usize,
+        expr: &str,
+    ) -> OffsetResolveOutcome {
+        if depth > MAX_TYPE_DEPTH {
+            return OffsetResolveOutcome::Ambiguous(format!(
+                "DWARF type nesting depth exceeded while resolving offset on '{expr}'"
+            ));
+        }
+
+        if let Some((elem_ref, dims)) = pending_array_dims {
+            return self.resolve_array_at_offset(elem_ref, &dims, remaining, depth, expr);
+        }
+
+        let Some(off) = self.peel_qualifiers(type_off, depth) else {
+            return OffsetResolveOutcome::Ambiguous(format!(
+                "symbol '{expr}' has no DWARF type info to resolve byte offset"
+            ));
         };
 
-        Ok(ResolvedSymbol {
-            address: final_addr,
-            resolved_type,
-            bitfield: active_bitfield,
-        })
+        let Some(node) = self.types.get(&off) else {
+            return OffsetResolveOutcome::Ambiguous(format!(
+                "symbol '{expr}' references unknown DWARF type node"
+            ));
+        };
+
+        match node {
+            TypeNode::Array {
+                element,
+                dimensions,
+            } => {
+                if remaining == 0 {
+                    OffsetResolveOutcome::Resolved {
+                        resolved_type: self.resolve_type(Some(off), depth),
+                        bitfield: None,
+                    }
+                } else {
+                    self.resolve_array_at_offset(*element, dimensions, remaining, depth, expr)
+                }
+            }
+            TypeNode::Composite { name, members, .. } => {
+                let label = if name.is_empty() {
+                    "<anonymous struct/union>"
+                } else {
+                    name.as_str()
+                };
+                let mut matches: Vec<&DwarfMember> = Vec::new();
+                for member in members {
+                    let start = member.byte_offset;
+                    let size = self
+                        .type_byte_size(member.type_offset, depth + 1)
+                        .unwrap_or(0);
+                    let covers = remaining == start
+                        || (remaining > start
+                            && size > 0
+                            && remaining < start.saturating_add(size));
+                    if covers {
+                        matches.push(member);
+                    }
+                }
+                if matches.is_empty() {
+                    return OffsetResolveOutcome::Ambiguous(format!(
+                        "no DWARF member at relative byte offset {remaining} in '{label}' for '{expr}'"
+                    ));
+                }
+                if matches.len() > 1 {
+                    return OffsetResolveOutcome::Ambiguous(format!(
+                        "multiple DWARF members overlap at relative byte offset {remaining} in '{label}' for '{expr}'"
+                    ));
+                }
+                let member = matches[0];
+                let inner_rem = remaining - member.byte_offset;
+                if member.bitfield.is_some() {
+                    if inner_rem == 0 {
+                        return OffsetResolveOutcome::Resolved {
+                            resolved_type: self.resolve_type(member.type_offset, depth + 1),
+                            bitfield: member.bitfield,
+                        };
+                    }
+                    return OffsetResolveOutcome::Ambiguous(format!(
+                        "byte offset lands inside bitfield storage unit '{}' in '{label}' for '{expr}'",
+                        member.name
+                    ));
+                }
+                self.resolve_type_at_offset(member.type_offset, None, inner_rem, depth + 1, expr)
+            }
+            TypeNode::Base { .. } | TypeNode::Pointer { .. } | TypeNode::Enum { .. } => {
+                if remaining == 0 {
+                    OffsetResolveOutcome::Resolved {
+                        resolved_type: self.resolve_type(Some(off), depth),
+                        bitfield: None,
+                    }
+                } else {
+                    OffsetResolveOutcome::Ambiguous(format!(
+                        "byte offset falls inside scalar/pointer type on '{expr}'"
+                    ))
+                }
+            }
+            TypeNode::Qualifier { target } => {
+                self.resolve_type_at_offset(*target, None, remaining, depth + 1, expr)
+            }
+        }
+    }
+
+    fn resolve_array_at_offset(
+        &self,
+        elem_ref: Option<usize>,
+        dims: &[u32],
+        remaining: u32,
+        depth: usize,
+        expr: &str,
+    ) -> OffsetResolveOutcome {
+        if remaining == 0 {
+            let elem_ty = self.resolve_type(elem_ref, depth + 1);
+            let element_byte_size = elem_ty.byte_size().unwrap_or(0);
+            return OffsetResolveOutcome::Resolved {
+                resolved_type: ResolvedType::Array {
+                    element: Box::new(elem_ty),
+                    dimensions: dims.to_vec(),
+                    element_byte_size,
+                },
+                bitfield: None,
+            };
+        }
+        let Some(&first_dim) = dims.first() else {
+            return OffsetResolveOutcome::Ambiguous(format!(
+                "array '{expr}' has no known DWARF dimensions for byte offset resolution"
+            ));
+        };
+        let Some(elem_size) = self.type_byte_size(elem_ref, depth + 1) else {
+            return OffsetResolveOutcome::Ambiguous(format!(
+                "array element on '{expr}' has unknown byte size"
+            ));
+        };
+        let mut stride = u64::from(elem_size);
+        for &d in &dims[1..] {
+            let Some(next) = stride.checked_mul(u64::from(d)) else {
+                return OffsetResolveOutcome::Ambiguous(format!(
+                    "array stride overflow on '{expr}'"
+                ));
+            };
+            stride = next;
+        }
+        if stride == 0 {
+            return OffsetResolveOutcome::Ambiguous(format!(
+                "zero-sized array element on '{expr}'"
+            ));
+        }
+        let idx = u64::from(remaining) / stride;
+        let inner_rem = (u64::from(remaining) % stride) as u32;
+        if idx >= u64::from(first_dim) {
+            return OffsetResolveOutcome::Ambiguous(format!(
+                "byte offset exceeds array bounds on '{expr}'"
+            ));
+        }
+        if dims.len() == 1 {
+            self.resolve_type_at_offset(elem_ref, None, inner_rem, depth + 1, expr)
+        } else {
+            self.resolve_type_at_offset(
+                None,
+                Some((elem_ref, dims[1..].to_vec())),
+                inner_rem,
+                depth + 1,
+                expr,
+            )
+        }
     }
 
     fn lookup_variable(&self, name: &str) -> Option<&DwarfVariable> {
@@ -2628,5 +2917,286 @@ mod tests {
             .add_section(SectionSpec::progbits(".debug_abbrev", &udata_abbrev));
         let err = DwarfDebugInfo::parse_elf32(&b.build()).unwrap_err();
         assert!(err.contains("DW_FORM_ref_udata offset overflow"), "{err}");
+    }
+
+    #[test]
+    fn resolves_unambiguous_and_ambiguous_symbol_byte_offsets() {
+        let push_str = |strtab: &mut Vec<u8>, s: &str| -> u32 {
+            let off = strtab.len() as u32;
+            strtab.extend_from_slice(s.as_bytes());
+            strtab.push(0);
+            off
+        };
+        let mut abbrev = Vec::new();
+        push_abbrev(&mut abbrev, 1, 0x11, true, &[(DW_AT_NAME, DW_FORM_STRP)]);
+        push_abbrev(
+            &mut abbrev,
+            2,
+            DW_TAG_BASE_TYPE,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_BYTE_SIZE, DW_FORM_DATA1),
+                (DW_AT_ENCODING, DW_FORM_DATA1),
+            ],
+        );
+        push_abbrev(
+            &mut abbrev,
+            3,
+            DW_TAG_STRUCTURE_TYPE,
+            true,
+            &[(DW_AT_NAME, DW_FORM_STRP), (DW_AT_BYTE_SIZE, DW_FORM_DATA1)],
+        );
+        push_abbrev(
+            &mut abbrev,
+            4,
+            DW_TAG_MEMBER,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_DATA_MEMBER_LOCATION, DW_FORM_DATA1),
+            ],
+        );
+        push_abbrev(
+            &mut abbrev,
+            5,
+            DW_TAG_MEMBER,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_BIT_SIZE, DW_FORM_DATA1),
+                (DW_AT_DATA_BIT_OFFSET, DW_FORM_DATA1),
+            ],
+        );
+        push_abbrev(
+            &mut abbrev,
+            6,
+            DW_TAG_ARRAY_TYPE,
+            true,
+            &[(DW_AT_TYPE, DW_FORM_REF4)],
+        );
+        push_abbrev(
+            &mut abbrev,
+            7,
+            DW_TAG_SUBRANGE_TYPE,
+            false,
+            &[(DW_AT_COUNT, DW_FORM_DATA1)],
+        );
+        push_abbrev(
+            &mut abbrev,
+            8,
+            DW_TAG_VARIABLE,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_LOCATION, DW_FORM_EXPRLOC),
+            ],
+        );
+        push_abbrev(
+            &mut abbrev,
+            9,
+            DW_TAG_UNION_TYPE,
+            true,
+            &[(DW_AT_NAME, DW_FORM_STRP), (DW_AT_BYTE_SIZE, DW_FORM_DATA1)],
+        );
+        abbrev.push(0);
+
+        let mut strtab = vec![0u8];
+        let mut cu = Vec::new();
+        let hdr = 11u32;
+
+        let s = push_str(&mut strtab, "off.c");
+        push_uleb(&mut cu, 1);
+        cu.extend_from_slice(&s.to_le_bytes());
+
+        let u16_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "uint16_t");
+        push_uleb(&mut cu, 2);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(2);
+        cu.push(DW_ATE_UNSIGNED as u8);
+
+        let f32_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "float");
+        push_uleb(&mut cu, 2);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(4);
+        cu.push(DW_ATE_FLOAT as u8);
+
+        let u32_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "uint32_t");
+        push_uleb(&mut cu, 2);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(4);
+        cu.push(DW_ATE_UNSIGNED as u8);
+
+        // struct Layout { uint16_t a @0; (2B pad); float b @4; uint32_t bf1:1 @8, bf2:3 @8; uint32_t solo_bf:2 @12; }
+        let struct_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "Layout");
+        push_uleb(&mut cu, 3);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(16);
+
+        let s = push_str(&mut strtab, "a");
+        push_uleb(&mut cu, 4);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+        cu.push(0);
+
+        let s = push_str(&mut strtab, "b");
+        push_uleb(&mut cu, 4);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&f32_off.to_le_bytes());
+        cu.push(4);
+
+        let s = push_str(&mut strtab, "bf1");
+        push_uleb(&mut cu, 5);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&u32_off.to_le_bytes());
+        cu.push(1);
+        cu.push(64); // byte 8, bit 0
+
+        let s = push_str(&mut strtab, "bf2");
+        push_uleb(&mut cu, 5);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&u32_off.to_le_bytes());
+        cu.push(3);
+        cu.push(65); // byte 8, bit 1
+
+        let s = push_str(&mut strtab, "solo_bf");
+        push_uleb(&mut cu, 5);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&u32_off.to_le_bytes());
+        cu.push(2);
+        cu.push(98); // byte 12 (bit 96) + shift 2 => mask 0xC
+        cu.push(0);
+
+        // union U { uint32_t u; float f; }
+        let union_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "U");
+        push_uleb(&mut cu, 9);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(4);
+        let s = push_str(&mut strtab, "u");
+        push_uleb(&mut cu, 4);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&u32_off.to_le_bytes());
+        cu.push(0);
+        let s = push_str(&mut strtab, "f");
+        push_uleb(&mut cu, 4);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&f32_off.to_le_bytes());
+        cu.push(0);
+        cu.push(0);
+
+        // uint16_t[4]
+        let arr_off = hdr + cu.len() as u32;
+        push_uleb(&mut cu, 6);
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+        push_uleb(&mut cu, 7);
+        cu.push(4);
+        cu.push(0);
+
+        for (name, ty, addr) in [
+            ("g_layout", struct_off, 0x7000_0100u32),
+            ("g_union", union_off, 0x7000_0200),
+            ("g_arr", arr_off, 0x7000_0300),
+        ] {
+            let s = push_str(&mut strtab, name);
+            push_uleb(&mut cu, 8);
+            cu.extend_from_slice(&s.to_le_bytes());
+            cu.extend_from_slice(&ty.to_le_bytes());
+            push_expr_addr(&mut cu, addr);
+        }
+        cu.push(0);
+
+        let mut debug_info = Vec::new();
+        let unit_len = (2 + 4 + 1 + cu.len()) as u32;
+        debug_info.extend_from_slice(&unit_len.to_le_bytes());
+        debug_info.extend_from_slice(&4u16.to_le_bytes());
+        debug_info.extend_from_slice(&0u32.to_le_bytes());
+        debug_info.push(4);
+        debug_info.extend_from_slice(&cu);
+
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.add_section(SectionSpec::progbits(".debug_info", &debug_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+            .add_section(SectionSpec::progbits(".debug_str", &strtab));
+        let db = DwarfDebugInfo::parse_elf32(&b.build()).unwrap();
+
+        // Unambiguous struct member at offset 4 -> float
+        let (addr, out) = db.resolve_symbol_at_offset("g_layout", 4).unwrap();
+        assert_eq!(addr, 0x7000_0104);
+        assert_eq!(
+            out,
+            OffsetResolveOutcome::Resolved {
+                resolved_type: ResolvedType::Scalar {
+                    name: "float".to_string(),
+                    byte_size: 4,
+                    encoding: ScalarEncoding::Float,
+                },
+                bitfield: None,
+            }
+        );
+
+        // Unambiguous solo bitfield at offset 12 -> uint32_t with mask 0xC
+        let (addr, out) = db.resolve_symbol_at_offset("g_layout", 12).unwrap();
+        assert_eq!(addr, 0x7000_010C);
+        assert_eq!(
+            out,
+            OffsetResolveOutcome::Resolved {
+                resolved_type: ResolvedType::Scalar {
+                    name: "uint32_t".to_string(),
+                    byte_size: 4,
+                    encoding: ScalarEncoding::Unsigned,
+                },
+                bitfield: Some(BitfieldInfo {
+                    bit_size: 2,
+                    bit_shift: 2,
+                    bit_mask: 0xC,
+                }),
+            }
+        );
+
+        // Unambiguous array element at offset 4 -> g_arr[2] (uint16_t)
+        let (addr, out) = db.resolve_symbol_at_offset("g_arr", 4).unwrap();
+        assert_eq!(addr, 0x7000_0304);
+        assert!(matches!(
+            out,
+            OffsetResolveOutcome::Resolved {
+                resolved_type: ResolvedType::Scalar { byte_size: 2, .. },
+                bitfield: None,
+            }
+        ));
+
+        // Ambiguous cases: padding (2), mid-scalar (5), shared bitfield byte (8), negative (-4),
+        // union overlap (1), out-of-bounds array (16)
+        assert!(matches!(
+            db.resolve_symbol_at_offset("g_layout", 2).unwrap().1,
+            OffsetResolveOutcome::Ambiguous(_)
+        ));
+        assert!(matches!(
+            db.resolve_symbol_at_offset("g_layout", 5).unwrap().1,
+            OffsetResolveOutcome::Ambiguous(_)
+        ));
+        assert!(matches!(
+            db.resolve_symbol_at_offset("g_layout", 8).unwrap().1,
+            OffsetResolveOutcome::Ambiguous(_)
+        ));
+        assert!(matches!(
+            db.resolve_symbol_at_offset("g_layout", -4).unwrap().1,
+            OffsetResolveOutcome::Ambiguous(_)
+        ));
+        assert!(matches!(
+            db.resolve_symbol_at_offset("g_union", 1).unwrap().1,
+            OffsetResolveOutcome::Ambiguous(_)
+        ));
+        assert!(matches!(
+            db.resolve_symbol_at_offset("g_arr", 16).unwrap().1,
+            OffsetResolveOutcome::Ambiguous(_)
+        ));
     }
 }

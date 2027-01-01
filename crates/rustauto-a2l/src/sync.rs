@@ -1,12 +1,14 @@
 //! ASAP2 synchronization, DWARF type verification, and deterministic span rewriting.
 
-use crate::parser::{A2lBlock, A2lBlockKind, ParsedA2l, Span, parse_a2l};
+use crate::parser::{A2lBlock, A2lBlockKind, ParsedA2l, RecordLayoutInfo, Span, parse_a2l};
 use rustauto_elf::{
-    DWARF_TOMBSTONE_ADDR, DwarfDebugInfo, DwarfResolveError, ResolvedSymbol, ResolvedType,
-    ScalarEncoding, parse_elf32, parse_elf32_sections, parse_elf32_symbols,
+    DWARF_TOMBSTONE_ADDR, DwarfDebugInfo, DwarfResolveError, OffsetResolveOutcome, ResolvedSymbol,
+    ResolvedType, ScalarEncoding, parse_elf32, parse_elf32_sections, parse_elf32_symbols,
 };
 use rustauto_targets::json::JsonValue;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// Standard ASAP2 scalar data types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +132,7 @@ pub enum DiagnosticKind {
     MatrixDimMismatch,
     BitMaskMismatch,
     InvalidExpression,
+    AmbiguousOffset,
 }
 
 impl DiagnosticKind {
@@ -143,11 +146,12 @@ impl DiagnosticKind {
             Self::MatrixDimMismatch => "matrix_dim_mismatch",
             Self::BitMaskMismatch => "bit_mask_mismatch",
             Self::InvalidExpression => "invalid_expression",
+            Self::AmbiguousOffset => "ambiguous_offset",
         }
     }
 }
 
-/// Actionable diagnostic tied to a specific A2L block and line number.
+/// Actionable diagnostic tied to a specific A2L block, file, and line number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct A2lDiagnostic {
     pub severity: DiagnosticSeverity,
@@ -155,6 +159,7 @@ pub struct A2lDiagnostic {
     pub block_kind: A2lBlockKind,
     pub block_name: String,
     pub symbol: String,
+    pub file: Option<PathBuf>,
     pub line: usize,
     pub message: String,
 }
@@ -276,6 +281,12 @@ impl A2lSyncReport {
                     JsonValue::String(d.block_name.clone()),
                 );
                 m.insert("symbol".to_string(), JsonValue::String(d.symbol.clone()));
+                if let Some(ref file) = d.file {
+                    m.insert(
+                        "file".to_string(),
+                        JsonValue::String(file.display().to_string()),
+                    );
+                }
                 m.insert("line".to_string(), JsonValue::Number(d.line as i64));
                 m.insert("message".to_string(), JsonValue::String(d.message.clone()));
                 JsonValue::Object(m)
@@ -293,10 +304,31 @@ pub struct A2lSyncOutput {
     pub report: A2lSyncReport,
 }
 
+/// Per-file synchronized content produced by [`sync_a2l_file_multi_elf`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A2lFileSyncOutput {
+    pub path: PathBuf,
+    pub content: String,
+    pub modified: bool,
+}
+
+/// Multi-file include-graph output produced by [`sync_a2l_file_multi_elf`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct A2lGraphSyncOutput {
+    pub files: Vec<A2lFileSyncOutput>,
+    pub report: A2lSyncReport,
+}
+
 #[derive(Debug, Clone)]
 struct SpanEdit {
     span: Span,
     replacement: String,
+}
+
+struct LoadedA2lFile {
+    path: PathBuf,
+    source: String,
+    parsed: ParsedA2l,
 }
 
 struct LoadedElf {
@@ -344,20 +376,177 @@ pub fn sync_a2l_multi_elf(
     }
 
     let parsed = parse_a2l(a2l_source)?;
-    run_sync(&elves, &parsed, a2l_source, options)
+    let mut report = empty_report();
+    let (content, _modified) = sync_single_file(
+        &elves,
+        &parsed,
+        a2l_source,
+        None,
+        &parsed.record_layouts,
+        options,
+        &mut report,
+    )?;
+    Ok(A2lSyncOutput { content, report })
+}
+
+/// Synchronize or verify a root `.a2l` file and its recursive `/include` graph against one or more
+/// ELF32 binaries (searched in order).
+///
+/// Included files are resolved relative to their parent file in deterministic DFS order, cycles
+/// and missing include targets are rejected with explicit file and line diagnostics, and
+/// `RECORD_LAYOUT` definitions are shared across the entire include graph.
+pub fn sync_a2l_file_multi_elf(
+    elf_inputs: &[&[u8]],
+    root_a2l_path: &Path,
+    options: &A2lSyncOptions,
+) -> Result<A2lGraphSyncOutput, String> {
+    if elf_inputs.is_empty() {
+        return Err("at least one ELF32 input is required for A2L synchronization".to_string());
+    }
+    let mut elves = Vec::with_capacity(elf_inputs.len());
+    for bytes in elf_inputs {
+        elves.push(LoadedElf::from_bytes(bytes)?);
+    }
+
+    let loaded_files = load_include_graph(root_a2l_path)?;
+
+    let mut shared_layouts: BTreeMap<String, RecordLayoutInfo> = BTreeMap::new();
+    for file in &loaded_files {
+        for (name, layout) in &file.parsed.record_layouts {
+            shared_layouts
+                .entry(name.clone())
+                .or_insert_with(|| layout.clone());
+        }
+    }
+
+    let mut report = empty_report();
+    let mut files = Vec::with_capacity(loaded_files.len());
+    for loaded in loaded_files {
+        let (content, modified) = sync_single_file(
+            &elves,
+            &loaded.parsed,
+            &loaded.source,
+            Some(&loaded.path),
+            &shared_layouts,
+            options,
+            &mut report,
+        )?;
+        files.push(A2lFileSyncOutput {
+            path: loaded.path,
+            content,
+            modified,
+        });
+    }
+
+    Ok(A2lGraphSyncOutput { files, report })
+}
+
+fn empty_report() -> A2lSyncReport {
+    A2lSyncReport {
+        total_blocks: 0,
+        resolved_blocks: 0,
+        resolved_via_dwarf: 0,
+        resolved_via_symtab: 0,
+        updated_addresses: 0,
+        updated_types: 0,
+        missing_symbols: 0,
+        dead_stripped_symbols: 0,
+        type_mismatches: 0,
+        address_drifts: 0,
+        diagnostics: Vec::new(),
+    }
+}
+
+fn load_include_graph(root_path: &Path) -> Result<Vec<LoadedA2lFile>, String> {
+    let root_canonical = fs::canonicalize(root_path)
+        .map_err(|e| format!("failed to read A2L {}: {e}", root_path.display()))?;
+    let mut active_stack = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut loaded = Vec::new();
+    load_include_recursive(
+        root_path,
+        root_canonical,
+        &mut active_stack,
+        &mut visited,
+        &mut loaded,
+    )?;
+    Ok(loaded)
+}
+
+fn load_include_recursive(
+    display_path: &Path,
+    canonical_path: PathBuf,
+    active_stack: &mut Vec<PathBuf>,
+    visited: &mut BTreeSet<PathBuf>,
+    loaded: &mut Vec<LoadedA2lFile>,
+) -> Result<(), String> {
+    let source = fs::read_to_string(display_path)
+        .map_err(|e| format!("failed to read A2L {}: {e}", display_path.display()))?;
+    let parsed = parse_a2l(&source).map_err(|e| format!("{}: {e}", display_path.display()))?;
+    let includes = parsed.includes.clone();
+
+    visited.insert(canonical_path.clone());
+    active_stack.push(canonical_path);
+    loaded.push(LoadedA2lFile {
+        path: display_path.to_path_buf(),
+        source,
+        parsed,
+    });
+
+    let parent_dir = display_path.parent().unwrap_or_else(|| Path::new("."));
+    for inc in includes {
+        let target_path = parent_dir.join(&inc.path);
+        let target_canonical = fs::canonicalize(&target_path).map_err(|e| {
+            format!(
+                "{}:{}: failed to resolve /include '{}': {e}",
+                display_path.display(),
+                inc.line,
+                inc.path
+            )
+        })?;
+        if active_stack.contains(&target_canonical) {
+            return Err(format!(
+                "{}:{}: cyclic /include detected for '{}'",
+                display_path.display(),
+                inc.line,
+                inc.path
+            ));
+        }
+        if visited.contains(&target_canonical) {
+            continue;
+        }
+        load_include_recursive(
+            &target_path,
+            target_canonical,
+            active_stack,
+            visited,
+            loaded,
+        )?;
+    }
+
+    active_stack.pop();
+    Ok(())
 }
 
 enum LookupOutcome {
     Resolved {
+        final_addr: u32,
         symbol: ResolvedSymbol,
         origin: SymbolOrigin,
+    },
+    AmbiguousOffset {
+        final_addr: u32,
+        reason: String,
+    },
+    AddressOverflow {
+        base_addr: u32,
     },
     Tombstone(String),
     NotFound(String),
     InvalidExpr(String),
 }
 
-fn resolve_across_elves(elves: &[LoadedElf], expr: &str) -> LookupOutcome {
+fn resolve_across_elves(elves: &[LoadedElf], expr: &str, sym_offset: i64) -> LookupOutcome {
     let mut saw_tombstone = false;
     let mut first_invalid: Option<String> = None;
 
@@ -366,20 +555,68 @@ fn resolve_across_elves(elves: &[LoadedElf], expr: &str) -> LookupOutcome {
         if !elf.dwarf.has_debug_info() {
             continue;
         }
-        match elf.dwarf.resolve_symbol(expr) {
-            Ok(sym) => {
-                return LookupOutcome::Resolved {
-                    symbol: sym,
-                    origin: SymbolOrigin::Dwarf,
-                };
+        if sym_offset == 0 {
+            match elf.dwarf.resolve_symbol(expr) {
+                Ok(sym) => {
+                    return LookupOutcome::Resolved {
+                        final_addr: sym.address,
+                        symbol: sym,
+                        origin: SymbolOrigin::Dwarf,
+                    };
+                }
+                Err(DwarfResolveError::Tombstone { .. }) => {
+                    saw_tombstone = true;
+                }
+                Err(DwarfResolveError::NotFound(_)) => {}
+                Err(err) => {
+                    if first_invalid.is_none() {
+                        first_invalid = Some(err.to_string());
+                    }
+                }
             }
-            Err(DwarfResolveError::Tombstone { .. }) => {
-                saw_tombstone = true;
-            }
-            Err(DwarfResolveError::NotFound(_)) => {}
-            Err(err) => {
-                if first_invalid.is_none() {
-                    first_invalid = Some(err.to_string());
+        } else {
+            match elf.dwarf.resolve_symbol_at_offset(expr, sym_offset) {
+                Ok((
+                    final_addr,
+                    OffsetResolveOutcome::Resolved {
+                        resolved_type,
+                        bitfield,
+                    },
+                )) => {
+                    return LookupOutcome::Resolved {
+                        final_addr,
+                        symbol: ResolvedSymbol {
+                            address: final_addr,
+                            resolved_type,
+                            bitfield,
+                        },
+                        origin: SymbolOrigin::Dwarf,
+                    };
+                }
+                Ok((final_addr, OffsetResolveOutcome::Ambiguous(reason))) => {
+                    return LookupOutcome::AmbiguousOffset { final_addr, reason };
+                }
+                Err(DwarfResolveError::Tombstone { .. }) => {
+                    saw_tombstone = true;
+                }
+                Err(DwarfResolveError::NotFound(_)) => {}
+                Err(DwarfResolveError::AddressOverflow { .. }) => {
+                    // Preserve explicit 32-bit overflow diagnostic
+                    if let Ok(base_sym) = elf.dwarf.resolve_symbol(expr) {
+                        return LookupOutcome::AddressOverflow {
+                            base_addr: base_sym.address,
+                        };
+                    }
+                    if first_invalid.is_none() {
+                        first_invalid = Some(format!(
+                            "SYMBOL_LINK offset {sym_offset} on '{expr}' overflows 32-bit ECU address"
+                        ));
+                    }
+                }
+                Err(err) => {
+                    if first_invalid.is_none() {
+                        first_invalid = Some(err.to_string());
+                    }
                 }
             }
         }
@@ -390,9 +627,16 @@ fn resolve_across_elves(elves: &[LoadedElf], expr: &str) -> LookupOutcome {
     if is_flat {
         for elf in elves {
             if let Some(&addr) = elf.symtab.get(expr) {
+                let Some(final_addr) = i64::from(addr)
+                    .checked_add(sym_offset)
+                    .and_then(|v| u32::try_from(v).ok())
+                else {
+                    return LookupOutcome::AddressOverflow { base_addr: addr };
+                };
                 return LookupOutcome::Resolved {
+                    final_addr,
                     symbol: ResolvedSymbol {
-                        address: addr,
+                        address: final_addr,
                         resolved_type: ResolvedType::Unknown,
                         bitfield: None,
                     },
@@ -420,28 +664,20 @@ fn resolve_across_elves(elves: &[LoadedElf], expr: &str) -> LookupOutcome {
     ))
 }
 
-fn run_sync(
+fn sync_single_file(
     elves: &[LoadedElf],
     parsed: &ParsedA2l,
     source: &str,
+    file: Option<&Path>,
+    record_layouts: &BTreeMap<String, RecordLayoutInfo>,
     options: &A2lSyncOptions,
-) -> Result<A2lSyncOutput, String> {
+    report: &mut A2lSyncReport,
+) -> Result<(String, bool), String> {
     let mut edits: Vec<SpanEdit> = Vec::new();
-    let mut report = A2lSyncReport {
-        total_blocks: parsed.blocks.len(),
-        resolved_blocks: 0,
-        resolved_via_dwarf: 0,
-        resolved_via_symtab: 0,
-        updated_addresses: 0,
-        updated_types: 0,
-        missing_symbols: 0,
-        dead_stripped_symbols: 0,
-        type_mismatches: 0,
-        address_drifts: 0,
-        diagnostics: Vec::new(),
-    };
+    report.total_blocks += parsed.blocks.len();
 
     let strict = options.strict || options.check_only;
+    let file_owned = file.map(Path::to_path_buf);
 
     for block in &parsed.blocks {
         let (sym_expr, sym_offset) = match &block.symbol_link {
@@ -449,8 +685,32 @@ fn run_sync(
             None => (block.name.as_str(), 0i64),
         };
 
-        let (resolved, origin) = match resolve_across_elves(elves, sym_expr) {
-            LookupOutcome::Resolved { symbol, origin } => (symbol, origin),
+        let (final_addr, resolved_opt, origin, ambiguous_reason) = match resolve_across_elves(
+            elves, sym_expr, sym_offset,
+        ) {
+            LookupOutcome::Resolved {
+                final_addr,
+                symbol,
+                origin,
+            } => (final_addr, Some(symbol), origin, None),
+            LookupOutcome::AmbiguousOffset { final_addr, reason } => {
+                (final_addr, None, SymbolOrigin::Dwarf, Some(reason))
+            }
+            LookupOutcome::AddressOverflow { base_addr } => {
+                report.diagnostics.push(A2lDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        kind: DiagnosticKind::InvalidExpression,
+                        block_kind: block.kind,
+                        block_name: block.name.clone(),
+                        symbol: sym_expr.to_string(),
+                        file: file_owned.clone(),
+                        line: block.line,
+                        message: format!(
+                            "SYMBOL_LINK offset {sym_offset} on base address 0x{base_addr:08X} overflows 32-bit ECU address"
+                        ),
+                    });
+                continue;
+            }
             LookupOutcome::Tombstone(msg) => {
                 report.dead_stripped_symbols += 1;
                 report.diagnostics.push(A2lDiagnostic {
@@ -459,6 +719,7 @@ fn run_sync(
                     block_kind: block.kind,
                     block_name: block.name.clone(),
                     symbol: sym_expr.to_string(),
+                    file: file_owned.clone(),
                     line: block.line,
                     message: msg,
                 });
@@ -476,6 +737,7 @@ fn run_sync(
                     block_kind: block.kind,
                     block_name: block.name.clone(),
                     symbol: sym_expr.to_string(),
+                    file: file_owned.clone(),
                     line: block.line,
                     message: msg,
                 });
@@ -493,29 +755,12 @@ fn run_sync(
                     block_kind: block.kind,
                     block_name: block.name.clone(),
                     symbol: sym_expr.to_string(),
+                    file: file_owned.clone(),
                     line: block.line,
                     message: msg,
                 });
                 continue;
             }
-        };
-
-        // Apply SYMBOL_LINK byte offset safely.
-        let adjusted_addr_i64 = i64::from(resolved.address).checked_add(sym_offset);
-        let Some(final_addr) = adjusted_addr_i64.and_then(|v| u32::try_from(v).ok()) else {
-            report.diagnostics.push(A2lDiagnostic {
-                severity: DiagnosticSeverity::Error,
-                kind: DiagnosticKind::InvalidExpression,
-                block_kind: block.kind,
-                block_name: block.name.clone(),
-                symbol: sym_expr.to_string(),
-                line: block.line,
-                message: format!(
-                    "SYMBOL_LINK offset {sym_offset} on base address 0x{:08X} overflows 32-bit ECU address",
-                    resolved.address
-                ),
-            });
-            continue;
         };
 
         report.resolved_blocks += 1;
@@ -537,6 +782,7 @@ fn run_sync(
                             block_kind: block.kind,
                             block_name: block.name.clone(),
                             symbol: sym_expr.to_string(),
+                            file: file_owned.clone(),
                             line: block.line,
                             message: format!(
                                 "{} '{}' has ECU address 0x{:08X}, expected {formatted_addr} for '{sym_expr}'",
@@ -564,6 +810,7 @@ fn run_sync(
                         block_kind: block.kind,
                         block_name: block.name.clone(),
                         symbol: sym_expr.to_string(),
+                        file: file_owned.clone(),
                         line: block.line,
                         message: format!(
                             "{} '{}' is missing ECU_ADDRESS (expected {formatted_addr} for '{sym_expr}')",
@@ -584,44 +831,70 @@ fn run_sync(
 
         // 2. Type, MATRIX_DIM, and BIT_MASK validation / synchronization (when DWARF metadata exists)
         if options.validate_types && origin == SymbolOrigin::Dwarf {
-            check_and_sync_type_metadata(
-                block,
-                parsed,
-                sym_expr,
-                &resolved,
-                options,
-                &mut edits,
-                &mut report,
-            );
+            if let Some(reason) = ambiguous_reason {
+                report.diagnostics.push(A2lDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    kind: DiagnosticKind::AmbiguousOffset,
+                    block_kind: block.kind,
+                    block_name: block.name.clone(),
+                    symbol: sym_expr.to_string(),
+                    file: file_owned.clone(),
+                    line: block.line,
+                    message: format!(
+                        "{} '{}' uses SYMBOL_LINK '{sym_expr}' with offset {sym_offset} ({reason}); skipping DWARF type validation",
+                        block.kind.as_str(),
+                        block.name
+                    ),
+                });
+            } else if let Some(ref resolved) = resolved_opt {
+                let ctx = FileSyncContext {
+                    source,
+                    file: file_owned.as_ref(),
+                    record_layouts,
+                    options,
+                };
+                check_and_sync_type_metadata(&ctx, block, sym_expr, resolved, &mut edits, report);
+            }
         }
     }
 
-    let content = if options.check_only || edits.is_empty() {
-        source.to_string()
+    if options.check_only || edits.is_empty() {
+        Ok((source.to_string(), false))
     } else {
-        apply_span_edits(source, edits)?
-    };
+        let content = apply_span_edits(source, edits)?;
+        Ok((content, true))
+    }
+}
 
-    Ok(A2lSyncOutput { content, report })
+struct FileSyncContext<'a> {
+    source: &'a str,
+    file: Option<&'a PathBuf>,
+    record_layouts: &'a BTreeMap<String, RecordLayoutInfo>,
+    options: &'a A2lSyncOptions,
 }
 
 fn check_and_sync_type_metadata(
+    ctx: &FileSyncContext<'_>,
     block: &A2lBlock,
-    parsed: &ParsedA2l,
     sym_expr: &str,
     resolved: &ResolvedSymbol,
-    options: &A2lSyncOptions,
     edits: &mut Vec<SpanEdit>,
     report: &mut A2lSyncReport,
 ) {
+    let source = ctx.source;
+    let file = ctx.file;
+    let record_layouts = ctx.record_layouts;
+    let options = ctx.options;
     let dwarf_type = &resolved.resolved_type;
     let bitfield = resolved.bitfield;
+    let sync_types = options.sync_types && !options.check_only;
+
     // 2a. DATATYPE check (MEASUREMENT positional datatype, or CHARACTERISTIC/AXIS_PTS RECORD_LAYOUT)
     if let Some(expected_dt) = A2lDataType::from_dwarf_type(dwarf_type) {
         if let Some(ref dt_field) = block.datatype {
             let declared = A2lDataType::parse(&dt_field.raw);
             if declared != Some(expected_dt) {
-                if options.sync_types && !options.check_only {
+                if sync_types {
                     edits.push(SpanEdit {
                         span: dt_field.span,
                         replacement: expected_dt.as_str().to_string(),
@@ -635,6 +908,7 @@ fn check_and_sync_type_metadata(
                         block_kind: block.kind,
                         block_name: block.name.clone(),
                         symbol: sym_expr.to_string(),
+                        file: file.cloned(),
                         line: block.line,
                         message: format!(
                             "{} '{}' declares DATATYPE {}, but DWARF type for '{sym_expr}' requires {}",
@@ -647,7 +921,7 @@ fn check_and_sync_type_metadata(
                 }
             }
         } else if let Some(ref layout_name) = block.deposit_layout
-            && let Some(layout) = parsed.record_layouts.get(layout_name)
+            && let Some(layout) = record_layouts.get(layout_name)
         {
             let layout_dt_raw = match block.kind {
                 A2lBlockKind::Characteristic => layout.fnc_values_datatype.as_deref(),
@@ -657,97 +931,336 @@ fn check_and_sync_type_metadata(
             if let Some(raw_dt) = layout_dt_raw
                 && A2lDataType::parse(raw_dt) != Some(expected_dt)
             {
-                report.type_mismatches += 1;
-                report.diagnostics.push(A2lDiagnostic {
-                    severity: DiagnosticSeverity::Error,
-                    kind: DiagnosticKind::TypeMismatch,
-                    block_kind: block.kind,
-                    block_name: block.name.clone(),
-                    symbol: sym_expr.to_string(),
-                    line: block.line,
-                    message: format!(
-                        "{} '{}' uses RECORD_LAYOUT '{}' with datatype {raw_dt}, but DWARF type for '{sym_expr}' requires {}",
-                        block.kind.as_str(),
-                        block.name,
-                        layout_name,
-                        expected_dt.as_str()
-                    ),
-                });
+                if sync_types {
+                    if let Some(compat_name) = find_compatible_record_layout(
+                        record_layouts,
+                        block.kind,
+                        layout,
+                        expected_dt,
+                    ) && let Some(dep_span) = block.deposit_layout_span
+                    {
+                        edits.push(SpanEdit {
+                            span: dep_span,
+                            replacement: compat_name.to_string(),
+                        });
+                        report.updated_types += 1;
+                    } else {
+                        report.type_mismatches += 1;
+                        report.diagnostics.push(A2lDiagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            kind: DiagnosticKind::TypeMismatch,
+                            block_kind: block.kind,
+                            block_name: block.name.clone(),
+                            symbol: sym_expr.to_string(),
+                            file: file.cloned(),
+                            line: block.line,
+                            message: format!(
+                                "{} '{}' uses RECORD_LAYOUT '{}' with datatype {raw_dt}, but DWARF type for '{sym_expr}' requires {}; no compatible RECORD_LAYOUT exists in the graph (manual layout update required)",
+                                block.kind.as_str(),
+                                block.name,
+                                layout_name,
+                                expected_dt.as_str()
+                            ),
+                        });
+                    }
+                } else {
+                    report.type_mismatches += 1;
+                    report.diagnostics.push(A2lDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        kind: DiagnosticKind::TypeMismatch,
+                        block_kind: block.kind,
+                        block_name: block.name.clone(),
+                        symbol: sym_expr.to_string(),
+                        file: file.cloned(),
+                        line: block.line,
+                        message: format!(
+                            "{} '{}' uses RECORD_LAYOUT '{}' with datatype {raw_dt}, but DWARF type for '{sym_expr}' requires {}",
+                            block.kind.as_str(),
+                            block.name,
+                            layout_name,
+                            expected_dt.as_str()
+                        ),
+                    });
+                }
             }
         }
     }
 
-    // 2b. MATRIX_DIM check / sync for arrays
-    if let ResolvedType::Array { dimensions, .. } = dwarf_type
-        && let Some(ref md_field) = block.matrix_dim
-        && !dimensions.is_empty()
-        && md_field.dims != *dimensions
-    {
-        let expected_str = dimensions
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let actual_str = md_field
-            .dims
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(" ");
-        if options.sync_types && !options.check_only {
-            edits.push(SpanEdit {
-                span: md_field.span,
-                replacement: expected_str,
-            });
-            report.updated_types += 1;
-        } else {
-            report.type_mismatches += 1;
-            report.diagnostics.push(A2lDiagnostic {
-                severity: DiagnosticSeverity::Error,
-                kind: DiagnosticKind::MatrixDimMismatch,
-                block_kind: block.kind,
-                block_name: block.name.clone(),
-                symbol: sym_expr.to_string(),
-                line: block.line,
-                message: format!(
-                    "{} '{}' declares MATRIX_DIM {actual_str}, but DWARF array dimensions for '{sym_expr}' are {expected_str}",
-                    block.kind.as_str(),
-                    block.name
-                ),
-            });
+    // 2b. MATRIX_DIM check / sync (full symmetry for arrays vs non-arrays)
+    match dwarf_type {
+        ResolvedType::Array { dimensions, .. } if !dimensions.is_empty() => {
+            let expected_str = dimensions
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            match block.matrix_dim {
+                Some(ref md_field) => {
+                    if md_field.dims != *dimensions {
+                        let actual_str = md_field
+                            .dims
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if sync_types {
+                            edits.push(SpanEdit {
+                                span: md_field.span,
+                                replacement: expected_str,
+                            });
+                            report.updated_types += 1;
+                        } else {
+                            report.type_mismatches += 1;
+                            report.diagnostics.push(A2lDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                kind: DiagnosticKind::MatrixDimMismatch,
+                                block_kind: block.kind,
+                                block_name: block.name.clone(),
+                                symbol: sym_expr.to_string(),
+                                file: file.cloned(),
+                                line: block.line,
+                                message: format!(
+                                    "{} '{}' declares MATRIX_DIM {actual_str}, but DWARF array dimensions for '{sym_expr}' are {expected_str}",
+                                    block.kind.as_str(),
+                                    block.name
+                                ),
+                            });
+                        }
+                    }
+                }
+                None => {
+                    if sync_types {
+                        let indent = detect_block_indent(source, block.block_end_offset);
+                        edits.push(SpanEdit {
+                            span: Span::new(block.block_end_offset, block.block_end_offset),
+                            replacement: format!("  MATRIX_DIM {expected_str}\n{indent}"),
+                        });
+                        report.updated_types += 1;
+                    } else {
+                        report.type_mismatches += 1;
+                        report.diagnostics.push(A2lDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            kind: DiagnosticKind::MatrixDimMismatch,
+                            block_kind: block.kind,
+                            block_name: block.name.clone(),
+                            symbol: sym_expr.to_string(),
+                            file: file.cloned(),
+                            line: block.line,
+                            message: format!(
+                                "{} '{}' is missing MATRIX_DIM {expected_str} for DWARF array '{sym_expr}'",
+                                block.kind.as_str(),
+                                block.name
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        ResolvedType::Unknown => {}
+        _ => {
+            if let Some(ref md_field) = block.matrix_dim {
+                let actual_str = md_field
+                    .dims
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if sync_types {
+                    edits.push(SpanEdit {
+                        span: directive_removal_span(source, md_field.directive_span),
+                        replacement: String::new(),
+                    });
+                    report.updated_types += 1;
+                } else {
+                    report.type_mismatches += 1;
+                    report.diagnostics.push(A2lDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        kind: DiagnosticKind::MatrixDimMismatch,
+                        block_kind: block.kind,
+                        block_name: block.name.clone(),
+                        symbol: sym_expr.to_string(),
+                        file: file.cloned(),
+                        line: block.line,
+                        message: format!(
+                            "{} '{}' declares extra MATRIX_DIM {actual_str}, but DWARF type for '{sym_expr}' is not an array",
+                            block.kind.as_str(),
+                            block.name
+                        ),
+                    });
+                }
+            }
         }
     }
 
-    // 2c. BIT_MASK check / sync for bitfields
-    if let Some(bf) = bitfield
-        && let Some(bm_field) = block.bit_mask
-        && bm_field.value != bf.bit_mask
-    {
-        let expected_hex = format!("0x{:X}", bf.bit_mask);
-        if options.sync_types && !options.check_only {
-            edits.push(SpanEdit {
-                span: bm_field.span,
-                replacement: expected_hex,
-            });
-            report.updated_types += 1;
-        } else {
-            report.type_mismatches += 1;
-            report.diagnostics.push(A2lDiagnostic {
-                severity: DiagnosticSeverity::Error,
-                kind: DiagnosticKind::BitMaskMismatch,
-                block_kind: block.kind,
-                block_name: block.name.clone(),
-                symbol: sym_expr.to_string(),
-                line: block.line,
-                message: format!(
-                    "{} '{}' declares BIT_MASK 0x{:X}, but DWARF bitfield mask for '{sym_expr}' is {expected_hex}",
-                    block.kind.as_str(),
-                    block.name,
-                    bm_field.value
-                ),
-            });
+    // 2c. BIT_MASK check / sync (full symmetry for bitfields vs non-bitfields)
+    match bitfield {
+        Some(bf) => {
+            let expected_hex = format!("0x{:X}", bf.bit_mask);
+            match block.bit_mask {
+                Some(bm_field) => {
+                    if bm_field.value != bf.bit_mask {
+                        if sync_types {
+                            edits.push(SpanEdit {
+                                span: bm_field.span,
+                                replacement: expected_hex,
+                            });
+                            report.updated_types += 1;
+                        } else {
+                            report.type_mismatches += 1;
+                            report.diagnostics.push(A2lDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                kind: DiagnosticKind::BitMaskMismatch,
+                                block_kind: block.kind,
+                                block_name: block.name.clone(),
+                                symbol: sym_expr.to_string(),
+                                file: file.cloned(),
+                                line: block.line,
+                                message: format!(
+                                    "{} '{}' declares BIT_MASK 0x{:X}, but DWARF bitfield mask for '{sym_expr}' is {expected_hex}",
+                                    block.kind.as_str(),
+                                    block.name,
+                                    bm_field.value
+                                ),
+                            });
+                        }
+                    }
+                }
+                None => {
+                    if sync_types {
+                        let indent = detect_block_indent(source, block.block_end_offset);
+                        edits.push(SpanEdit {
+                            span: Span::new(block.block_end_offset, block.block_end_offset),
+                            replacement: format!("  BIT_MASK {expected_hex}\n{indent}"),
+                        });
+                        report.updated_types += 1;
+                    } else {
+                        report.type_mismatches += 1;
+                        report.diagnostics.push(A2lDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            kind: DiagnosticKind::BitMaskMismatch,
+                            block_kind: block.kind,
+                            block_name: block.name.clone(),
+                            symbol: sym_expr.to_string(),
+                            file: file.cloned(),
+                            line: block.line,
+                            message: format!(
+                                "{} '{}' is missing BIT_MASK {expected_hex} for DWARF bitfield '{sym_expr}'",
+                                block.kind.as_str(),
+                                block.name
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        None => {
+            if let Some(bm_field) = block.bit_mask {
+                if sync_types {
+                    edits.push(SpanEdit {
+                        span: directive_removal_span(source, bm_field.directive_span),
+                        replacement: String::new(),
+                    });
+                    report.updated_types += 1;
+                } else {
+                    report.type_mismatches += 1;
+                    report.diagnostics.push(A2lDiagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        kind: DiagnosticKind::BitMaskMismatch,
+                        block_kind: block.kind,
+                        block_name: block.name.clone(),
+                        symbol: sym_expr.to_string(),
+                        file: file.cloned(),
+                        line: block.line,
+                        message: format!(
+                            "{} '{}' declares extra BIT_MASK 0x{:X}, but DWARF symbol '{sym_expr}' is not a bitfield",
+                            block.kind.as_str(),
+                            block.name,
+                            bm_field.value
+                        ),
+                    });
+                }
+            }
         }
     }
+}
+
+fn find_compatible_record_layout<'a>(
+    record_layouts: &'a BTreeMap<String, RecordLayoutInfo>,
+    block_kind: A2lBlockKind,
+    current: &RecordLayoutInfo,
+    expected_dt: A2lDataType,
+) -> Option<&'a str> {
+    let mut fallback: Option<&'a str> = None;
+    for (name, cand) in record_layouts {
+        let (matches_dt, matches_shape) = match block_kind {
+            A2lBlockKind::Characteristic => (
+                cand.fnc_values_datatype
+                    .as_deref()
+                    .and_then(A2lDataType::parse)
+                    == Some(expected_dt),
+                cand.axis_pts_x_datatype.is_some() == current.axis_pts_x_datatype.is_some(),
+            ),
+            A2lBlockKind::AxisPts => (
+                cand.axis_pts_x_datatype
+                    .as_deref()
+                    .and_then(A2lDataType::parse)
+                    == Some(expected_dt),
+                cand.fnc_values_datatype.is_some() == current.fnc_values_datatype.is_some(),
+            ),
+            A2lBlockKind::Measurement => (false, false),
+        };
+        if matches_dt {
+            if matches_shape {
+                return Some(name.as_str());
+            }
+            if fallback.is_none() {
+                fallback = Some(name.as_str());
+            }
+        }
+    }
+    fallback
+}
+
+/// Compute a clean removal span for a directive while preserving surrounding comments and formatting.
+fn directive_removal_span(source: &str, directive_span: Span) -> Span {
+    let bytes = source.as_bytes();
+    let line_start = source[..directive_span.start]
+        .rfind('\n')
+        .map_or(0, |pos| pos + 1);
+    let line_end = source[directive_span.end..]
+        .find('\n')
+        .map_or(source.len(), |rel| directive_span.end + rel);
+
+    let before = &source[line_start..directive_span.start];
+    let after = &source[directive_span.end..line_end];
+
+    let before_only_ws = before.bytes().all(|b| b == b' ' || b == b'\t');
+    let after_only_ws = after.bytes().all(|b| b == b' ' || b == b'\t' || b == b'\r');
+
+    if before_only_ws && after_only_ws {
+        let remove_end = if line_end < source.len() && bytes[line_end] == b'\n' {
+            line_end + 1
+        } else {
+            line_end
+        };
+        return Span::new(line_start, remove_end);
+    }
+
+    if before_only_ws {
+        // Keep leading indentation and trailing inline comment/tokens on the line.
+        let mut end = directive_span.end;
+        while end < line_end && (bytes[end] == b' ' || bytes[end] == b'\t') {
+            end += 1;
+        }
+        return Span::new(directive_span.start, end);
+    }
+
+    // Tokens precede the directive on the same line: strip preceding horizontal whitespace too.
+    let mut start = directive_span.start;
+    while start > line_start && (bytes[start - 1] == b' ' || bytes[start - 1] == b'\t') {
+        start -= 1;
+    }
+    Span::new(start, directive_span.end)
 }
 
 fn detect_block_indent(source: &str, offset: usize) -> String {
@@ -1143,5 +1656,216 @@ ASAP2_VERSION 1 71
         assert!(synced.content.contains("UWORD NO_COMPU_METHOD"));
         assert!(synced.content.contains("BIT_MASK 0xE"));
         assert_eq!(synced.report.updated_types, 2);
+    }
+
+    #[test]
+    fn enforces_matrix_dim_and_bit_mask_symmetry_and_syncs_cleanly() {
+        let elf = build_calibration_elf(EM_TRICORE);
+        let a2l = r#"/begin PROJECT P ""
+  /begin MODULE M ""
+    /begin RECORD_LAYOUT RL_AXIS_U16
+      AXIS_PTS_X 1 UWORD INDEX_INCR DIRECT
+    /end RECORD_LAYOUT
+
+    /begin MEASUREMENT ScalarWithExtras ""
+      UWORD NO_COMPU_METHOD 1 0 0 100
+      /* preserve comment before */
+      MATRIX_DIM 2 2
+      BIT_MASK 0xFF /* preserve inline comment */
+      ECU_ADDRESS 0x70001000
+      SYMBOL_LINK "g_ecu.rpm" 0
+    /end MEASUREMENT
+
+    /begin MEASUREMENT BitfieldMissingMask ""
+      ULONG NO_COMPU_METHOD 1 0 0 7
+      ECU_ADDRESS 0x70001008
+      SYMBOL_LINK "g_ecu.mode" 0
+    /end MEASUREMENT
+
+    /begin AXIS_PTS ArrayMissingMatrixDim ""
+      0x80020000 ScalarWithExtras RL_AXIS_U16 0 NO_COMPU_METHOD 4 0 8000
+      SYMBOL_LINK "g_axis_rpm" 0
+    /end AXIS_PTS
+  /end MODULE
+/end PROJECT
+"#;
+
+        // --check must fail on all 4 symmetry violations
+        let chk = sync_a2l_str(
+            &elf,
+            a2l,
+            &A2lSyncOptions {
+                check_only: true,
+                ..A2lSyncOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(chk.report.has_errors());
+        assert_eq!(
+            chk.report.type_mismatches, 4,
+            "{:?}",
+            chk.report.diagnostics
+        );
+
+        // --sync-types inserts missing MATRIX_DIM/BIT_MASK and removes extra ones cleanly
+        let synced = sync_a2l_str(
+            &elf,
+            a2l,
+            &A2lSyncOptions {
+                check_only: false,
+                strict: true,
+                validate_types: true,
+                sync_types: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            !synced.report.has_errors(),
+            "{:?}",
+            synced.report.diagnostics
+        );
+        assert_eq!(synced.report.updated_types, 4);
+        assert!(synced.content.contains("/* preserve comment before */"));
+        assert!(synced.content.contains("/* preserve inline comment */"));
+        assert!(!synced.content.contains("MATRIX_DIM 2 2"));
+        assert!(!synced.content.contains("BIT_MASK 0xFF"));
+        assert!(
+            synced
+                .content
+                .contains("  BIT_MASK 0xE\n    /end MEASUREMENT")
+        );
+        assert!(synced.content.contains("  MATRIX_DIM 4\n    /end AXIS_PTS"));
+
+        // Re-running --check on synced output must pass with zero errors
+        let recheck = sync_a2l_str(
+            &elf,
+            &synced.content,
+            &A2lSyncOptions {
+                check_only: true,
+                ..A2lSyncOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !recheck.report.has_errors(),
+            "{:?}",
+            recheck.report.diagnostics
+        );
+    }
+
+    #[test]
+    fn rebinds_compatible_record_layouts_and_warns_when_none_matches() {
+        let elf = build_calibration_elf(EM_TRICORE);
+        let a2l = r#"/begin PROJECT P ""
+  /begin MODULE M ""
+    /begin RECORD_LAYOUT RL_U16
+      FNC_VALUES 1 UWORD COLUMN_DIR DIRECT
+    /end RECORD_LAYOUT
+
+    /begin RECORD_LAYOUT RL_F32
+      FNC_VALUES 1 FLOAT32_IEEE COLUMN_DIR DIRECT
+    /end RECORD_LAYOUT
+
+    /begin RECORD_LAYOUT RL_AXIS_F32
+      AXIS_PTS_X 1 FLOAT32_IEEE INDEX_INCR DIRECT
+    /end RECORD_LAYOUT
+
+    /begin CHARACTERISTIC GainWrongLayout ""
+      VALUE 0x00000000 RL_U16 0 NO_COMPU_METHOD -10 10
+      SYMBOL_LINK "g_ecu.gain" 0
+    /end CHARACTERISTIC
+
+    /begin AXIS_PTS AxisNoMatchingLayout ""
+      0x00000000 GainWrongLayout RL_AXIS_F32 0 NO_COMPU_METHOD 4 0 8000
+      MATRIX_DIM 4
+      SYMBOL_LINK "g_axis_rpm" 0
+    /end AXIS_PTS
+  /end MODULE
+/end PROJECT
+"#;
+
+        let synced = sync_a2l_str(
+            &elf,
+            a2l,
+            &A2lSyncOptions {
+                check_only: false,
+                strict: true,
+                validate_types: true,
+                sync_types: true,
+            },
+        )
+        .unwrap();
+
+        // Must NOT be a fatal error so output is still written
+        assert!(
+            !synced.report.has_errors(),
+            "{:?}",
+            synced.report.diagnostics
+        );
+        assert_eq!(synced.report.updated_addresses, 2);
+        assert_eq!(synced.report.updated_types, 1);
+        // GainWrongLayout rebound to RL_F32; shared RECORD_LAYOUT RL_U16 untouched
+        assert!(synced.content.contains("VALUE 0x70001004 RL_F32"));
+        assert!(
+            synced
+                .content
+                .contains("FNC_VALUES 1 UWORD COLUMN_DIR DIRECT")
+        );
+        // AxisNoMatchingLayout still got its address updated and emitted a warning
+        assert!(
+            synced
+                .content
+                .contains("0x80020000 GainWrongLayout RL_AXIS_F32")
+        );
+        assert_eq!(synced.report.diagnostics.len(), 1);
+        assert_eq!(
+            synced.report.diagnostics[0].severity,
+            DiagnosticSeverity::Warning
+        );
+        assert_eq!(
+            synced.report.diagnostics[0].kind,
+            DiagnosticKind::TypeMismatch
+        );
+    }
+
+    #[test]
+    fn validates_non_zero_symbol_link_offsets_against_dwarf_member_or_warns() {
+        let elf = build_calibration_elf(EM_TRICORE);
+        let a2l = r#"/begin PROJECT P ""
+  /begin MODULE M ""
+    /begin MEASUREMENT OffsetGain ""
+      FLOAT32_IEEE NO_COMPU_METHOD 1 0 0 100
+      ECU_ADDRESS 0x70001004
+      SYMBOL_LINK "g_ecu" 4
+    /end MEASUREMENT
+
+    /begin MEASUREMENT OffsetPadding ""
+      UWORD NO_COMPU_METHOD 1 0 0 100
+      ECU_ADDRESS 0x70001002
+      SYMBOL_LINK "g_ecu" 2
+    /end MEASUREMENT
+  /end MODULE
+/end PROJECT
+"#;
+        let chk = sync_a2l_str(
+            &elf,
+            a2l,
+            &A2lSyncOptions {
+                check_only: true,
+                ..A2lSyncOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!chk.report.has_errors(), "{:?}", chk.report.diagnostics);
+        assert_eq!(chk.report.diagnostics.len(), 1);
+        assert_eq!(
+            chk.report.diagnostics[0].severity,
+            DiagnosticSeverity::Warning
+        );
+        assert_eq!(
+            chk.report.diagnostics[0].kind,
+            DiagnosticKind::AmbiguousOffset
+        );
+        assert_eq!(chk.report.diagnostics[0].block_name, "OffsetPadding");
     }
 }
