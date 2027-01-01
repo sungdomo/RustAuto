@@ -203,10 +203,10 @@ class TestMulticoreLinkerLayout(unittest.TestCase):
             self.skipTest("ld.lld not available on host")
 
         scripts = (
-            ("bsp/tricore-tc3xx/memory.x", 0x10000000, 0x10100000, 0xB0110000, False),
-            ("bsp/tricore-tc4xx/memory.x", 0x20000000, 0x20100000, 0xB0280000, True),
-            ("bsp/tricore-tc3xx/aurix-tc3xx-illd.ld", 0x10000000, 0x10100000, 0xB0110000, False),
-            ("bsp/tricore-tc4xx/aurix-tc4dx-illd.ld", 0x20000000, 0x20100000, 0xB0280000, True),
+            ("bsp/tricore-tc3xx/memory.x", 0x10000000, 0x10100000, 0xB0110000, 0xB0120000, False),
+            ("bsp/tricore-tc4xx/memory.x", 0x20000000, 0x20100000, 0xB0280000, 0xB0300000, True),
+            ("bsp/tricore-tc3xx/aurix-tc3xx-illd.ld", 0x10000000, 0x10100000, 0xB0110000, 0xB0120000, False),
+            ("bsp/tricore-tc4xx/aurix-tc4dx-illd.ld", 0x20000000, 0x20100000, 0xB0280000, 0xB0300000, True),
         )
 
         # Build a relocatable object populating every secondary DSPR, PSPR, DLMU, and overlay section.
@@ -237,7 +237,7 @@ class TestMulticoreLinkerLayout(unittest.TestCase):
                 ]
             )
 
-        for rel, dspr5_base, pspr5_base, dlmu5_base, has_hvtab in scripts:
+        for rel, dspr5_base, pspr5_base, dlmu5_base, dlmu_end, has_hvtab in scripts:
             script_path = ROOT / rel
             with tempfile.TemporaryDirectory(prefix="rustauto-mc-tricore-") as td:
                 td_path = Path(td)
@@ -282,9 +282,9 @@ class TestMulticoreLinkerLayout(unittest.TestCase):
                 self.assertGreaterEqual(dspr5_sec.sh_addr, dspr5_base)
                 self.assertGreaterEqual(pspr5_sec.sh_addr, pspr5_base)
                 self.assertGreaterEqual(dlmu5_sec.sh_addr, dlmu5_base)
-                self.assertLess(dlmu5_sec.sh_addr, 0xB0300000)
+                self.assertLess(dlmu5_sec.sh_addr, dlmu_end)
                 self.assertGreaterEqual(cal_sec.sh_addr, 0xB0000000)
-                self.assertLess(cal_sec.sh_addr, 0xB0300000)
+                self.assertLess(cal_sec.sh_addr, dlmu_end)
 
                 # Every .shared_*, .dlmu_*, and .cal_overlay section must reside in non-cached Segment B
                 dlmu_sections = [
@@ -312,8 +312,8 @@ class TestMulticoreLinkerLayout(unittest.TestCase):
                     )
                     self.assertLess(
                         sec.sh_addr,
-                        0xB0300000,
-                        msg=f"{rel}: {dlmu_name} VMA (0x{sec.sh_addr:08x}) out of Segment B DLMU range",
+                        dlmu_end,
+                        msg=f"{rel}: {dlmu_name} VMA (0x{sec.sh_addr:08x}) out of Segment B DLMU range (< 0x{dlmu_end:08x})",
                     )
 
                 # Every initialized section must be in __copy_table with Flash LMA (0x8000_0000..)
