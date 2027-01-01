@@ -1043,7 +1043,7 @@ stage_libclang() {
   fi
 
   copy_deref_if_newer "${src_lib}" "${dst_prefix}/lib/libclang.so"
-  set_relocatable_rpath "${dst_prefix}/lib/libclang.so" '$ORIGIN'
+  set_relocatable_rpath "${dst_prefix}/lib/libclang.so" "\$ORIGIN"
 
   if command -v readelf >/dev/null 2>&1; then
     local soname=""
@@ -1099,7 +1099,7 @@ stage_ffi_tool() {
 
   copy_deref_if_newer "${src_bin}" "${dst_prefix}/bin/${tool}"
   chmod +x "${dst_prefix}/bin/${tool}"
-  set_relocatable_rpath "${dst_prefix}/bin/${tool}" '$ORIGIN/../lib'
+  set_relocatable_rpath "${dst_prefix}/bin/${tool}" "\$ORIGIN/../lib"
 }
 
 install_from_source_tree() {
