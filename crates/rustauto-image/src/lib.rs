@@ -496,11 +496,18 @@ pub struct ElfSource<'a> {
 }
 
 /// Address-ordered, non-overlapping ECU flash image decoded from one or more inputs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct FlashImage {
     machine: u16,
     entry: u32,
     regions: Vec<Region>,
+    applied_remaps: Vec<RemapSpec>,
+}
+
+impl PartialEq for FlashImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.machine == other.machine && self.entry == other.entry && self.regions == other.regions
+    }
 }
 
 impl FlashImage {
@@ -575,6 +582,7 @@ impl FlashImage {
             machine: hdr.e_machine,
             entry: hdr.e_entry,
             regions,
+            applied_remaps: Vec::new(),
         })
     }
 
@@ -585,6 +593,7 @@ impl FlashImage {
             machine: 0,
             entry: decoded.start_address.unwrap_or(0),
             regions: decoded.regions,
+            applied_remaps: Vec::new(),
         })
     }
 
@@ -595,6 +604,7 @@ impl FlashImage {
             machine: 0,
             entry: decoded.start_address.unwrap_or(0),
             regions: decoded.regions,
+            applied_remaps: Vec::new(),
         })
     }
 
@@ -611,6 +621,7 @@ impl FlashImage {
             machine: 0,
             entry: 0,
             regions,
+            applied_remaps: Vec::new(),
         })
     }
 
@@ -686,6 +697,7 @@ impl FlashImage {
             machine,
             entry: entry.unwrap_or(0),
             regions,
+            applied_remaps: Vec::new(),
         })
     }
 
@@ -696,6 +708,7 @@ impl FlashImage {
             machine,
             entry,
             regions: merged,
+            applied_remaps: Vec::new(),
         })
     }
 
@@ -732,6 +745,101 @@ impl FlashImage {
     #[must_use]
     pub fn total_bytes(&self) -> u64 {
         self.regions.iter().map(|r| r.data.len() as u64).sum()
+    }
+
+    /// Address remaps recorded on this image in exact application order.
+    #[must_use]
+    pub fn applied_remaps(&self) -> &[RemapSpec] {
+        &self.applied_remaps
+    }
+
+    /// Transform a raw symbol span `[raw_addr, raw_addr + width)` through every
+    /// remap recorded on this image in exact application order.
+    pub fn remap_symbol_span(&self, raw_addr: u32, width: u64) -> Result<u32, String> {
+        if width == 0 {
+            return Err("symbol target width must be > 0".to_string());
+        }
+        let mut cur_start = u64::from(raw_addr);
+        let mut cur_end = cur_start.checked_add(width).ok_or_else(|| {
+            format!("address 0x{raw_addr:08x} ({width} bytes) overflows 32-bit address space")
+        })?;
+        if cur_end > 0x1_0000_0000 {
+            return Err(format!(
+                "address 0x{raw_addr:08x} ({width} bytes) overflows 32-bit address space"
+            ));
+        }
+
+        for spec in &self.applied_remaps {
+            match *spec {
+                RemapSpec::Offset { delta } => {
+                    let new_start = (cur_start as i64).checked_add(delta).ok_or_else(|| {
+                        format!(
+                            "remap offset {delta} overflows address calculation for span 0x{cur_start:08x}..0x{cur_end:08x}"
+                        )
+                    })?;
+                    let new_end = (cur_end as i64).checked_add(delta).ok_or_else(|| {
+                        format!(
+                            "remap offset {delta} overflows address calculation for span 0x{cur_start:08x}..0x{cur_end:08x}"
+                        )
+                    })?;
+                    if new_start < 0 || new_end > 0x1_0000_0000 {
+                        return Err(format!(
+                            "remap offset {delta} moves span 0x{cur_start:08x}..0x{cur_end:08x} outside 32-bit address space"
+                        ));
+                    }
+                    cur_start = new_start as u64;
+                    cur_end = new_end as u64;
+                }
+                RemapSpec::Range {
+                    source,
+                    target_base,
+                } => {
+                    let src_start = u64::from(source.start);
+                    let src_end = source.end;
+                    if cur_end <= src_start || cur_start >= src_end {
+                        continue;
+                    }
+                    if cur_start >= src_start && cur_end <= src_end {
+                        let new_start = u64::from(target_base) + (cur_start - src_start);
+                        let new_end = new_start + width;
+                        if new_end > 0x1_0000_0000 {
+                            return Err(format!(
+                                "remap 0x{:08x}..0x{:08x} -> 0x{target_base:08x} moves span 0x{cur_start:08x}..0x{cur_end:08x} outside 32-bit address space",
+                                source.start, source.end
+                            ));
+                        }
+                        cur_start = new_start;
+                        cur_end = new_end;
+                    } else {
+                        return Err(format!(
+                            "span 0x{cur_start:08x}..0x{cur_end:08x} straddles remap range 0x{:08x}..0x{:08x} -> 0x{target_base:08x}",
+                            source.start, source.end
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(cur_start as u32)
+    }
+
+    fn resolve_target_addr(
+        &self,
+        target: &CrcTarget,
+        resolved_symbols: &HashMap<&str, u32>,
+        width: u64,
+        kind: &str,
+    ) -> Result<u32, String> {
+        match target {
+            CrcTarget::Address(addr) => Ok(*addr),
+            CrcTarget::Symbol(sym) => {
+                let raw_addr = resolved_symbols.get(sym.as_str()).copied().ok_or_else(|| {
+                    format!("{kind} target symbol '{sym}' not found in ELF32 symbol table")
+                })?;
+                self.remap_symbol_span(raw_addr, width)
+                    .map_err(|err| format!("{kind} target symbol '{sym}': {err}"))
+            }
+        }
     }
 
     /// Clip the image to only retain bytes inside `window`.
@@ -989,26 +1097,21 @@ impl FlashImage {
                     "cumulative CRC range size ({total_crc_bytes} bytes) exceeds limit: {DEFAULT_MAX_BIN_BYTES} bytes"
                 ));
             }
-            let target_addr = match &block.target {
-                CrcTarget::Address(addr) => *addr,
-                CrcTarget::Symbol(sym) => {
-                    resolved_symbols.get(sym.as_str()).copied().ok_or_else(|| {
-                        format!("CRC target symbol '{sym}' not found in ELF32 symbol table")
-                    })?
-                }
-            };
-
             let width = block.profile.width_bytes() as u64;
+            let target_addr =
+                self.resolve_target_addr(&block.target, &resolved_symbols, width, "CRC")?;
+
             let target_end = u64::from(target_addr) + width;
             if target_end > 0x1_0000_0000 {
                 return Err(format!(
                     "CRC target address 0x{target_addr:08x} ({width} bytes) overflows 32-bit address space"
                 ));
             }
+            let target_label = format_target_label(&block.target, target_addr, target_end);
             let target_range = AddressRange::new(target_addr, target_end)?;
             if block.range.overlaps(target_range) {
                 return Err(format!(
-                    "CRC target 0x{target_addr:08x}..0x{target_end:08x} overlaps CRC input range 0x{:08x}..0x{:08x}",
+                    "CRC target {target_label} overlaps CRC input range 0x{:08x}..0x{:08x}",
                     block.range.start, block.range.end
                 ));
             }
@@ -1017,14 +1120,14 @@ impl FlashImage {
                     || target_range.end > window.end)
             {
                 return Err(format!(
-                    "CRC target 0x{target_addr:08x}..0x{target_end:08x} falls outside output --range 0x{:08x}..0x{:08x}",
+                    "CRC target {target_label} falls outside output --range 0x{:08x}..0x{:08x}",
                     window.start, window.end
                 ));
             }
             for &(_, prev_target) in &resolved_targets {
                 if prev_target.overlaps(target_range) {
                     return Err(format!(
-                        "CRC target 0x{target_addr:08x}..0x{target_end:08x} overlaps another CRC target 0x{:08x}..0x{:08x}",
+                        "CRC target {target_label} overlaps another CRC target 0x{:08x}..0x{:08x}",
                         prev_target.start, prev_target.end
                     ));
                 }
@@ -1244,6 +1347,7 @@ impl FlashImage {
             .map_err(|e| format!("remap produced invalid memory layout: {e}"))?;
         self.regions = merged;
         self.entry = next_entry;
+        self.applied_remaps.push(*spec);
         Ok(RemapResult {
             spec: *spec,
             moved_regions,
@@ -1361,35 +1465,31 @@ impl FlashImage {
             if patch.bytes.is_empty() {
                 return Err("patch payload must not be empty".to_string());
             }
-            let target_addr = match &patch.target {
-                CrcTarget::Address(addr) => *addr,
-                CrcTarget::Symbol(sym) => {
-                    resolved_symbols.get(sym.as_str()).copied().ok_or_else(|| {
-                        format!("patch target symbol '{sym}' not found in ELF32 symbol table")
-                    })?
-                }
-            };
-            let target_end = u64::from(target_addr) + patch.bytes.len() as u64;
+            let width = patch.bytes.len() as u64;
+            let target_addr =
+                self.resolve_target_addr(&patch.target, &resolved_symbols, width, "patch")?;
+            let target_end = u64::from(target_addr) + width;
             if target_end > 0x1_0000_0000 {
                 return Err(format!(
                     "patch target 0x{target_addr:08x} ({} bytes) overflows 32-bit address space",
                     patch.bytes.len()
                 ));
             }
+            let target_label = format_target_label(&patch.target, target_addr, target_end);
             let target_range = AddressRange::new(target_addr, target_end)?;
             if let Some(window) = output_window
                 && (u64::from(target_range.start) < u64::from(window.start)
                     || target_range.end > window.end)
             {
                 return Err(format!(
-                    "patch target 0x{target_addr:08x}..0x{target_end:08x} falls outside output --range 0x{:08x}..0x{:08x}",
+                    "patch target {target_label} falls outside output --range 0x{:08x}..0x{:08x}",
                     window.start, window.end
                 ));
             }
             for &(_, prev_target) in &resolved_targets {
                 if prev_target.overlaps(target_range) {
                     return Err(format!(
-                        "patch target 0x{target_addr:08x}..0x{target_end:08x} overlaps another patch target 0x{:08x}..0x{:08x}",
+                        "patch target {target_label} overlaps another patch target 0x{:08x}..0x{:08x}",
                         prev_target.start, prev_target.end
                     ));
                 }
@@ -1504,25 +1604,20 @@ impl FlashImage {
                 );
             }
             if let Some(target) = &block.target {
-                let target_addr = match target {
-                    CrcTarget::Address(addr) => *addr,
-                    CrcTarget::Symbol(sym) => {
-                        resolved_symbols.get(sym.as_str()).copied().ok_or_else(|| {
-                            format!("hash target symbol '{sym}' not found in ELF32 symbol table")
-                        })?
-                    }
-                };
                 let width = block.algo.digest_len() as u64;
+                let target_addr =
+                    self.resolve_target_addr(target, &resolved_symbols, width, "hash")?;
                 let target_end = u64::from(target_addr) + width;
                 if target_end > 0x1_0000_0000 {
                     return Err(format!(
                         "hash target address 0x{target_addr:08x} ({width} bytes) overflows 32-bit address space"
                     ));
                 }
+                let target_label = format_target_label(target, target_addr, target_end);
                 let target_range = AddressRange::new(target_addr, target_end)?;
                 if block.range.overlaps(target_range) {
                     return Err(format!(
-                        "hash target 0x{target_addr:08x}..0x{target_end:08x} overlaps hash input range 0x{:08x}..0x{:08x}",
+                        "hash target {target_label} overlaps hash input range 0x{:08x}..0x{:08x}",
                         block.range.start, block.range.end
                     ));
                 }
@@ -1531,14 +1626,14 @@ impl FlashImage {
                         || target_range.end > window.end)
                 {
                     return Err(format!(
-                        "hash target 0x{target_addr:08x}..0x{target_end:08x} falls outside output --range 0x{:08x}..0x{:08x}",
+                        "hash target {target_label} falls outside output --range 0x{:08x}..0x{:08x}",
                         window.start, window.end
                     ));
                 }
                 for &reserved in reserved_targets {
                     if reserved.overlaps(target_range) {
                         return Err(format!(
-                            "hash target 0x{target_addr:08x}..0x{target_end:08x} overlaps existing target 0x{:08x}..0x{:08x}",
+                            "hash target {target_label} overlaps existing target 0x{:08x}..0x{:08x}",
                             reserved.start, reserved.end
                         ));
                     }
@@ -1546,7 +1641,7 @@ impl FlashImage {
                 for prev in resolved_targets.iter().flatten() {
                     if prev.1.overlaps(target_range) {
                         return Err(format!(
-                            "hash target 0x{target_addr:08x}..0x{target_end:08x} overlaps another hash target 0x{:08x}..0x{:08x}",
+                            "hash target {target_label} overlaps another hash target 0x{:08x}..0x{:08x}",
                             prev.1.start, prev.1.end
                         ));
                     }
@@ -1634,25 +1729,21 @@ impl FlashImage {
                     block.sig_len
                 ));
             }
-            let target_addr = match &block.target {
-                CrcTarget::Address(addr) => *addr,
-                CrcTarget::Symbol(sym) => {
-                    resolved_symbols.get(sym.as_str()).copied().ok_or_else(|| {
-                        format!("signature target symbol '{sym}' not found in ELF32 symbol table")
-                    })?
-                }
-            };
-            let target_end = u64::from(target_addr) + block.sig_len as u64;
+            let width = block.sig_len as u64;
+            let target_addr =
+                self.resolve_target_addr(&block.target, &resolved_symbols, width, "signature")?;
+            let target_end = u64::from(target_addr) + width;
             if target_end > 0x1_0000_0000 {
                 return Err(format!(
                     "signature target 0x{target_addr:08x} ({} bytes) overflows 32-bit address space",
                     block.sig_len
                 ));
             }
+            let target_label = format_target_label(&block.target, target_addr, target_end);
             let target_range = AddressRange::new(target_addr, target_end)?;
             if block.range.overlaps(target_range) {
                 return Err(format!(
-                    "signature target 0x{target_addr:08x}..0x{target_end:08x} overlaps signed input range 0x{:08x}..0x{:08x}",
+                    "signature target {target_label} overlaps signed input range 0x{:08x}..0x{:08x}",
                     block.range.start, block.range.end
                 ));
             }
@@ -1661,14 +1752,14 @@ impl FlashImage {
                     || target_range.end > window.end)
             {
                 return Err(format!(
-                    "signature target 0x{target_addr:08x}..0x{target_end:08x} falls outside output --range 0x{:08x}..0x{:08x}",
+                    "signature target {target_label} falls outside output --range 0x{:08x}..0x{:08x}",
                     window.start, window.end
                 ));
             }
             for &reserved in reserved_targets {
                 if reserved.overlaps(target_range) {
                     return Err(format!(
-                        "signature target 0x{target_addr:08x}..0x{target_end:08x} overlaps existing target 0x{:08x}..0x{:08x}",
+                        "signature target {target_label} overlaps existing target 0x{:08x}..0x{:08x}",
                         reserved.start, reserved.end
                     ));
                 }
@@ -1676,7 +1767,7 @@ impl FlashImage {
             for &(_, prev_target) in &resolved_targets {
                 if prev_target.overlaps(target_range) {
                     return Err(format!(
-                        "signature target 0x{target_addr:08x}..0x{target_end:08x} overlaps another signature target 0x{:08x}..0x{:08x}",
+                        "signature target {target_label} overlaps another signature target 0x{:08x}..0x{:08x}",
                         prev_target.start, prev_target.end
                     ));
                 }
@@ -1725,6 +1816,15 @@ impl FlashImage {
     /// Encode this image to raw binary (`.bin`).
     pub fn to_bin(&self, opts: &BinOptions) -> Result<Vec<u8>, String> {
         encode_bin(self, opts)
+    }
+}
+
+fn format_target_label(target: &CrcTarget, target_addr: u32, target_end: u64) -> String {
+    match target {
+        CrcTarget::Address(_) => format!("0x{target_addr:08x}..0x{target_end:08x}"),
+        CrcTarget::Symbol(sym) => {
+            format!("symbol '{sym}' (0x{target_addr:08x}..0x{target_end:08x})")
+        }
     }
 }
 
@@ -3303,5 +3403,347 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("cumulative signature range size"), "{err}");
+    }
+
+    #[test]
+    fn remap_history_is_atomic_and_excluded_from_partial_eq() {
+        let mut remapped = FlashImage::from_regions(
+            EM_TRICORE,
+            0x8000_0000,
+            vec![Region {
+                start: 0x8000_0000,
+                data: vec![0x11, 0x22, 0x33, 0x44],
+            }],
+        )
+        .unwrap();
+        let offset = RemapSpec::Offset { delta: 0x2000_0000 };
+        remapped.apply_remap(&offset).unwrap();
+        assert_eq!(remapped.applied_remaps(), &[offset]);
+
+        // Equivalent image constructed directly at 0xA000_0000 compares equal despite empty remap history.
+        let direct = FlashImage::from_regions(
+            EM_TRICORE,
+            0xA000_0000,
+            vec![Region {
+                start: 0xA000_0000,
+                data: vec![0x11, 0x22, 0x33, 0x44],
+            }],
+        )
+        .unwrap();
+        assert_eq!(direct.applied_remaps(), &[]);
+        assert_eq!(remapped, direct);
+
+        // Failed remaps (overflow and underflow) do not mutate applied_remaps.
+        assert!(
+            remapped
+                .apply_remap(&RemapSpec::Offset { delta: 0x7000_0000 })
+                .is_err()
+        );
+        assert!(
+            remapped
+                .apply_remap(&RemapSpec::Offset {
+                    delta: -0xB000_0000
+                })
+                .is_err()
+        );
+        assert_eq!(remapped.applied_remaps(), &[offset]);
+        assert_eq!(remapped, direct);
+    }
+
+    #[test]
+    fn remap_symbol_span_handles_offset_range_chained_and_straddling() {
+        let mut img = FlashImage::from_regions(
+            EM_TRICORE,
+            0x8000_0000,
+            vec![Region {
+                start: 0x8000_0000,
+                data: vec![0xAA; 16],
+            }],
+        )
+        .unwrap();
+
+        // Chained remaps: +0x20000000 followed by 0xA0010000..0xA0020000 -> 0xA0030000.
+        img.apply_remap(&RemapSpec::parse("+0x20000000").unwrap())
+            .unwrap();
+        img.apply_remap(&RemapSpec::parse("0xA0010000..0xA0020000->0xA0030000").unwrap())
+            .unwrap();
+
+        // Wholly outside range remap (before source.start, including exact boundary touch).
+        assert_eq!(img.remap_symbol_span(0x8000_0010, 4).unwrap(), 0xA000_0010);
+        assert_eq!(img.remap_symbol_span(0x8000_FFFC, 4).unwrap(), 0xA000_FFFC);
+
+        // Wholly inside range remap (start, interior, and exact end touch).
+        assert_eq!(img.remap_symbol_span(0x8001_0000, 4).unwrap(), 0xA003_0000);
+        assert_eq!(img.remap_symbol_span(0x8001_0040, 32).unwrap(), 0xA003_0040);
+        assert_eq!(img.remap_symbol_span(0x8001_FFFC, 4).unwrap(), 0xA003_FFFC);
+
+        // Wholly outside range remap (at/after source.end).
+        assert_eq!(img.remap_symbol_span(0x8002_0000, 4).unwrap(), 0xA002_0000);
+
+        // Straddling start boundary, end boundary, or enclosing source range must fail.
+        let err_start = img.remap_symbol_span(0x8000_FFFE, 4).unwrap_err();
+        assert!(err_start.contains("straddles remap range"), "{err_start}");
+
+        let err_end = img.remap_symbol_span(0x8001_FFFE, 4).unwrap_err();
+        assert!(err_end.contains("straddles remap range"), "{err_end}");
+
+        let err_enclose = img.remap_symbol_span(0x8000_FF00, 0x1_0200).unwrap_err();
+        assert!(
+            err_enclose.contains("straddles remap range"),
+            "{err_enclose}"
+        );
+
+        // Offset overflow and underflow are rejected.
+        let err_overflow = img.remap_symbol_span(0xE000_0000, 4).unwrap_err();
+        assert!(
+            err_overflow.contains("outside 32-bit address space"),
+            "{err_overflow}"
+        );
+
+        let mut neg = FlashImage::from_regions(
+            EM_TRICORE,
+            0x8000_0000,
+            vec![Region {
+                start: 0x8000_0000,
+                data: vec![0xBB; 16],
+            }],
+        )
+        .unwrap();
+        neg.apply_remap(&RemapSpec::Offset {
+            delta: -0x1000_0000,
+        })
+        .unwrap();
+        let err_underflow = neg.remap_symbol_span(0x0000_1000, 4).unwrap_err();
+        assert!(
+            err_underflow.contains("outside 32-bit address space"),
+            "{err_underflow}"
+        );
+    }
+
+    #[test]
+    fn remapped_symbol_targets_apply_validate_and_guard_overlaps_across_all_stages() {
+        let code = [0x11u8; 0x100];
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+        let idx = b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+        for (name, addr, size) in [
+            ("__fw_version", 0x8000_0010u32, 4u32),
+            ("__app_crc32", 0x8000_007C, 4),
+            ("__app_sha256", 0x8000_0080, 32),
+            ("__app_sig", 0x8000_00A0, 64),
+            ("__straddle", 0x8000_00FE, 4),
+        ] {
+            b.add_symbol(SymbolSpec {
+                name: name.to_string(),
+                st_value: addr,
+                st_size: size,
+                st_info: (STB_GLOBAL << 4) | 1,
+                st_other: 0,
+                st_shndx: idx,
+            });
+        }
+        let elf = b.build();
+        let elf_sources = [ElfSource {
+            source: "app.elf",
+            bytes: &elf,
+        }];
+
+        let mut img = FlashImage::from_elf32(&elf).unwrap();
+        img.apply_remap(&RemapSpec::Offset { delta: 0x2000_0000 })
+            .unwrap();
+        let window = AddressRange::parse("0xA0000000..0xA0000100").unwrap();
+
+        // 1. Patch at remapped symbol + explicit post-remap numeric address.
+        let patches = img
+            .apply_patches(
+                &elf_sources,
+                &[
+                    PatchBlockConfig {
+                        target: CrcTarget::Symbol("__fw_version".to_string()),
+                        bytes: vec![0x01, 0x02, 0x03, 0x04],
+                    },
+                    PatchBlockConfig {
+                        target: CrcTarget::Address(0xA000_0014),
+                        bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                    },
+                ],
+                Some(window),
+            )
+            .unwrap();
+        assert_eq!(patches[0].target_addr, 0xA000_0010);
+        assert_eq!(patches[1].target_addr, 0xA000_0014);
+        assert_eq!(img.regions().len(), 1);
+        assert_eq!(img.regions()[0].start, 0xA000_0000);
+
+        // 2. Self-overlapping CRC against remapped symbol fails without mutating and names the symbol.
+        let snap = img.clone();
+        let err_crc_overlap = img
+            .apply_crc_blocks(
+                &elf_sources,
+                &[CrcBlockConfig {
+                    range: AddressRange::parse("0xA0000000..0xA0000080").unwrap(),
+                    target: CrcTarget::Symbol("__app_crc32".to_string()),
+                    profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                    endianness: CrcEndianness::Little,
+                    fill_byte: 0xFF,
+                }],
+                Some(window),
+            )
+            .unwrap_err();
+        assert!(
+            err_crc_overlap.contains("__app_crc32")
+                && err_crc_overlap.contains("0xa000007c..0xa0000080")
+                && err_crc_overlap.contains("overlaps CRC input range"),
+            "{err_crc_overlap}"
+        );
+        assert_eq!(img, snap);
+
+        // 3. apply_crc32 also resolves remapped symbol targets.
+        let crc_res = img
+            .apply_crc32(
+                &elf,
+                &CrcConfig {
+                    range: AddressRange::parse("0xA0000000..0xA000007C").unwrap(),
+                    target: CrcTarget::Symbol("__app_crc32".to_string()),
+                    profile: Crc32Profile::Ieee,
+                    endianness: CrcEndianness::Little,
+                    fill_byte: 0xFF,
+                },
+            )
+            .unwrap();
+        assert_eq!(crc_res.target_addr, 0xA000_007C);
+        assert_eq!(img.regions().len(), 1);
+        assert_eq!(
+            img.read_range(AddressRange::parse("0xA000007C..0xA0000080").unwrap(), 0)
+                .unwrap(),
+            crc_res.checksum.to_le_bytes()
+        );
+
+        // 4. Hash self-overlap rejected with symbol name; valid hash writes to 0xA000_0080.
+        let err_hash_overlap = img
+            .apply_hash_blocks(
+                &elf_sources,
+                &[HashBlockConfig {
+                    algo: HashAlgo::Sha256,
+                    range: AddressRange::parse("0xA0000000..0xA0000090").unwrap(),
+                    target: Some(CrcTarget::Symbol("__app_sha256".to_string())),
+                    out_path: None,
+                    fill_byte: 0xFF,
+                }],
+                &[],
+                Some(window),
+            )
+            .unwrap_err();
+        assert!(
+            err_hash_overlap.contains("__app_sha256")
+                && err_hash_overlap.contains("0xa0000080..0xa00000a0")
+                && err_hash_overlap.contains("overlaps hash input range"),
+            "{err_hash_overlap}"
+        );
+
+        let hash_range = AddressRange::parse("0xA0000000..0xA0000080").unwrap();
+        let expected_hash = sha256(&img.read_range(hash_range, 0xFF).unwrap());
+        let hash_res = img
+            .apply_hash_blocks(
+                &elf_sources,
+                &[HashBlockConfig {
+                    algo: HashAlgo::Sha256,
+                    range: hash_range,
+                    target: Some(CrcTarget::Symbol("__app_sha256".to_string())),
+                    out_path: None,
+                    fill_byte: 0xFF,
+                }],
+                &[AddressRange::parse("0xA000007C..0xA0000080").unwrap()],
+                Some(window),
+            )
+            .unwrap();
+        assert_eq!(hash_res[0].target_addr, Some(0xA000_0080));
+        assert_eq!(hash_res[0].digest, expected_hash);
+        assert_eq!(img.regions().len(), 1);
+
+        // 5. Sign self-overlap and out-of-window checks use remapped symbol span.
+        let err_sign_overlap = img
+            .apply_sign_blocks(
+                &elf_sources,
+                &[SignBlockConfig {
+                    range: AddressRange::parse("0xA0000000..0xA00000C0").unwrap(),
+                    target: CrcTarget::Symbol("__app_sig".to_string()),
+                    cmd: "false".to_string(),
+                    args: Vec::new(),
+                    sig_len: 64,
+                    input_mode: SignInputMode::Digest,
+                    handoff: SignHandoff::Stdin,
+                    fill_byte: 0xFF,
+                }],
+                &[],
+                Some(window),
+            )
+            .unwrap_err();
+        assert!(
+            err_sign_overlap.contains("__app_sig")
+                && err_sign_overlap.contains("0xa00000a0..0xa00000e0")
+                && err_sign_overlap.contains("overlaps signed input range"),
+            "{err_sign_overlap}"
+        );
+
+        let tight_window = AddressRange::parse("0xA0000000..0xA00000C0").unwrap();
+        let err_sign_window = img
+            .apply_sign_blocks(
+                &elf_sources,
+                &[SignBlockConfig {
+                    range: AddressRange::parse("0xA0000000..0xA00000A0").unwrap(),
+                    target: CrcTarget::Symbol("__app_sig".to_string()),
+                    cmd: "false".to_string(),
+                    args: Vec::new(),
+                    sig_len: 64,
+                    input_mode: SignInputMode::Digest,
+                    handoff: SignHandoff::Stdin,
+                    fill_byte: 0xFF,
+                }],
+                &[],
+                Some(tight_window),
+            )
+            .unwrap_err();
+        assert!(
+            err_sign_window.contains("__app_sig")
+                && err_sign_window.contains("0xa00000a0..0xa00000e0")
+                && err_sign_window.contains("falls outside output --range"),
+            "{err_sign_window}"
+        );
+
+        // 6. Chained range remap relocates wholly-inside symbols and rejects straddling ones.
+        img.apply_remap(&RemapSpec::parse("0xA0000080..0xA0000100->0xA0020080").unwrap())
+            .unwrap();
+        let err_straddle = img
+            .apply_patches(
+                &elf_sources,
+                &[PatchBlockConfig {
+                    target: CrcTarget::Symbol("__straddle".to_string()),
+                    bytes: vec![0xAA; 4],
+                }],
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            err_straddle.contains("__straddle") && err_straddle.contains("straddles remap range"),
+            "{err_straddle}"
+        );
+
+        let relocated_hash = img
+            .apply_hash_blocks(
+                &elf_sources,
+                &[HashBlockConfig {
+                    algo: HashAlgo::Sha256,
+                    range: AddressRange::parse("0xA0000000..0xA0000080").unwrap(),
+                    target: Some(CrcTarget::Symbol("__app_sha256".to_string())),
+                    out_path: None,
+                    fill_byte: 0xFF,
+                }],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(relocated_hash[0].target_addr, Some(0xA002_0080));
     }
 }
