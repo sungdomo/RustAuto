@@ -6134,6 +6134,7 @@ fn generated_gdbinit_loads_helpers_and_printers_offline_from_tmp() {
         from_ide: None,
         ide: VendorIde::Auto,
         config: None,
+        allow_external_roots: Vec::new(),
         dry_run: false,
     })
     .unwrap();
