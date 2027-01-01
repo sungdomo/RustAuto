@@ -368,7 +368,13 @@ pub fn parse_vendor_project_with_roots(
     // inside source_root or an approved external root.
     if let Some(ref mut ld) = project.linker_script {
         validate_no_control_chars_str("linker script", &ld.raw_reference)?;
-        if validate_safe_relative_path(&ld.raw_reference).is_err() {
+        if validate_safe_relative_path(&ld.raw_reference).is_ok() {
+            ensure_no_symlinks_relative_if_exists(
+                &canon_source_root,
+                Path::new(&ld.raw_reference),
+                &ld.raw_reference,
+            )?;
+        } else {
             match resolve_path_within_approved_roots(
                 &ld.raw_reference,
                 &canon_source_root,
@@ -449,12 +455,16 @@ pub fn parse_vendor_project_with_roots(
             )
         })?;
 
-        let is_allowed = canon_target.starts_with(&canon_source_root)
-            || approved_roots
+        let matched_root_canon = if canon_target.starts_with(&canon_source_root) {
+            Some(canon_source_root.as_path())
+        } else {
+            approved_roots
                 .iter()
-                .any(|r| canon_target.starts_with(&r.canon_path));
+                .find(|r| canon_target.starts_with(&r.canon_path))
+                .map(|r| r.canon_path.as_path())
+        };
 
-        if !is_allowed {
+        let Some(matched_root_canon) = matched_root_canon else {
             lr.status = LinkedResourceStatus::SkippedApprovalRequired(lr.raw_location.clone());
             project.warnings.push(ImportWarning {
                 category: "linked-resource".to_string(),
@@ -465,9 +475,17 @@ pub fn parse_vendor_project_with_roots(
                 remediation: "Re-run with --allow-external-root <DIR> pointing to the external directory to vendor this linked resource.".to_string(),
             });
             continue;
-        }
+        };
 
-        ensure_no_symlinks_in_path(&raw_target, &canon_target)?;
+        if let Ok(rel_from_source) = raw_target.strip_prefix(&canon_source_root) {
+            ensure_no_symlinks_relative(
+                &canon_source_root,
+                rel_from_source,
+                &lr.raw_location,
+                false,
+            )?;
+        }
+        ensure_no_symlinks_within_root(&raw_target, matched_root_canon, &lr.raw_location)?;
 
         let before_count = linked_files_to_copy.len();
         let mut skip_reason: Option<&'static str> = None;
@@ -604,15 +622,6 @@ fn resolve_approved_external_roots(
                 raw.display()
             )
         })?;
-        let candidate_raw = if raw.is_absolute() {
-            raw.to_path_buf()
-        } else {
-            let cwd = std::env::current_dir()
-                .and_then(fs::canonicalize)
-                .map_err(|e| format!("failed to resolve current directory: {e}"))?;
-            cwd.join(raw)
-        };
-        ensure_no_symlinks_in_path(&candidate_raw, &canon)?;
         if !seen_paths.insert(canon.clone()) {
             continue;
         }
@@ -632,28 +641,161 @@ fn resolve_approved_external_roots(
     Ok(resolved)
 }
 
-fn lexical_normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
+fn ensure_no_symlinks_relative(
+    base_canon: &Path,
+    rel: &Path,
+    raw_display: &str,
+    missing_as_traversal: bool,
+) -> Result<PathBuf, String> {
+    let mut cur = base_canon.to_path_buf();
+    for comp in rel.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                if !cur.pop() {
+                    return Err(format!(
+                        "unsafe path '{raw_display}' escapes project root (path traversal rejected); pass --allow-external-root <DIR> to approve an external directory"
+                    ));
+                }
             }
-            other => out.push(other.as_os_str()),
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "refusing symlinked path component '{}' in '{raw_display}' (symlinks are rejected for safety)",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && missing_as_traversal => {
+                        return Err(format!(
+                            "unsafe path '{raw_display}' escapes project root (path traversal rejected); pass --allow-external-root <DIR> to approve an external directory"
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to inspect path component '{}': {e}",
+                            cur.display()
+                        ));
+                    }
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "unsafe path '{raw_display}' (expected relative path)"
+                ));
+            }
         }
     }
-    out
+    Ok(cur)
 }
 
-fn ensure_no_symlinks_in_path(candidate: &Path, canon_target: &Path) -> Result<(), String> {
-    let mut cur = PathBuf::new();
-    for comp in candidate.components() {
+fn ensure_no_symlinks_relative_if_exists(
+    base_canon: &Path,
+    rel: &Path,
+    raw_display: &str,
+) -> Result<(), String> {
+    let mut cur = base_canon.to_path_buf();
+    for comp in rel.components() {
         match comp {
-            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
-                cur.push(comp.as_os_str());
-            }
             Component::CurDir => {}
+            Component::ParentDir => {
+                if !cur.pop() {
+                    return Err(format!(
+                        "unsafe path '{raw_display}' escapes project root (path traversal rejected)"
+                    ));
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "refusing symlinked path component '{}' in '{raw_display}' (symlinks are rejected for safety)",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to inspect path component '{}': {e}",
+                            cur.display()
+                        ));
+                    }
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "unsafe path '{raw_display}' (expected relative path)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_symlinks_within_root(
+    candidate: &Path,
+    matched_root_canon: &Path,
+    raw_display: &str,
+) -> Result<(), String> {
+    let components: Vec<Component<'_>> = candidate.components().collect();
+    let mut prefix = PathBuf::new();
+    let mut matched_idx: Option<usize> = None;
+
+    for (idx, comp) in components.iter().enumerate() {
+        prefix.push(comp.as_os_str());
+        if matches!(comp, Component::Prefix(_))
+            && matches!(components.get(idx + 1), Some(Component::RootDir))
+        {
+            continue;
+        }
+        if let Ok(canon_prefix) = fs::canonicalize(&prefix)
+            && canon_prefix.starts_with(matched_root_canon)
+        {
+            if canon_prefix != matched_root_canon {
+                return Err(format!(
+                    "refusing symlinked path '{raw_display}' (enters approved root via symlink)"
+                ));
+            }
+            let meta = fs::symlink_metadata(&prefix).map_err(|e| {
+                format!(
+                    "failed to inspect path component '{}': {e}",
+                    prefix.display()
+                )
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlinked path component '{}' in '{raw_display}' (symlinks are rejected for safety)",
+                    prefix.display()
+                ));
+            }
+            matched_idx = Some(idx);
+            break;
+        }
+    }
+
+    let Some(root_idx) = matched_idx else {
+        return Err(format!(
+            "refusing symlinked path '{raw_display}' (symlinks are rejected for safety)"
+        ));
+    };
+
+    let mut cur = matched_root_canon.to_path_buf();
+    for comp in &components[root_idx + 1..] {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cur.pop() || !cur.starts_with(matched_root_canon) {
+                    return Err(format!(
+                        "unsafe path '{raw_display}' traverses outside approved root (path traversal rejected)"
+                    ));
+                }
+            }
             Component::Normal(seg) => {
                 cur.push(seg);
                 let meta = fs::symlink_metadata(&cur).map_err(|e| {
@@ -661,19 +803,15 @@ fn ensure_no_symlinks_in_path(candidate: &Path, canon_target: &Path) -> Result<(
                 })?;
                 if meta.file_type().is_symlink() {
                     return Err(format!(
-                        "refusing symlinked path component '{}' in '{}' (symlinks are rejected for safety)",
-                        cur.display(),
-                        candidate.display()
+                        "refusing symlinked path component '{}' in '{raw_display}' (symlinks are rejected for safety)",
+                        cur.display()
                     ));
                 }
             }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!("unsafe path '{raw_display}'"));
+            }
         }
-    }
-    if lexical_normalize_path(candidate) != canon_target {
-        return Err(format!(
-            "refusing symlinked path '{}' (symlinks are rejected for safety)",
-            candidate.display()
-        ));
     }
     Ok(())
 }
@@ -684,19 +822,22 @@ fn resolve_path_within_approved_roots(
     approved_roots: &[ApprovedExternalRoot],
 ) -> Result<ApprovedTarget, String> {
     let trimmed = raw.trim();
-    let candidate = if Path::new(trimmed).is_absolute() {
-        PathBuf::from(trimmed)
-    } else {
-        canon_source_root.join(trimmed)
-    };
+    let raw_path = Path::new(trimmed);
+    let is_abs = raw_path.is_absolute();
 
-    if let Ok(meta) = fs::symlink_metadata(&candidate)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!(
-            "refusing symlinked path '{raw}' (symlinks are rejected for safety)"
-        ));
-    }
+    let candidate = if is_abs {
+        let abs_path = raw_path.to_path_buf();
+        if let Ok(meta) = fs::symlink_metadata(&abs_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "refusing symlinked path '{raw}' (symlinks are rejected for safety)"
+            ));
+        }
+        abs_path
+    } else {
+        ensure_no_symlinks_relative(canon_source_root, raw_path, raw, true)?
+    };
 
     let canon_target = fs::canonicalize(&candidate).map_err(|_| {
         format!(
@@ -705,7 +846,9 @@ fn resolve_path_within_approved_roots(
     })?;
 
     if canon_target.starts_with(canon_source_root) {
-        ensure_no_symlinks_in_path(&candidate, &canon_target)?;
+        if is_abs {
+            ensure_no_symlinks_within_root(&candidate, canon_source_root, raw)?;
+        }
         let rel_path = {
             let rel = canon_target
                 .strip_prefix(canon_source_root)
@@ -720,7 +863,9 @@ fn resolve_path_within_approved_roots(
 
     for root in approved_roots {
         if canon_target.starts_with(&root.canon_path) {
-            ensure_no_symlinks_in_path(&candidate, &canon_target)?;
+            if is_abs {
+                ensure_no_symlinks_within_root(&candidate, &root.canon_path, raw)?;
+            }
             let rel_in_root = {
                 let rel = canon_target
                     .strip_prefix(&root.canon_path)
@@ -1081,7 +1226,9 @@ pub fn copy_imported_sources(
 
     let mut files_to_copy: BTreeSet<String> = BTreeSet::new();
     for src in &project.source_files {
-        if !linked_dest_rels.contains(src.as_str()) {
+        if !linked_dest_rels.contains(src.as_str())
+            || fs::symlink_metadata(project.source_root.join(src)).is_ok()
+        {
             files_to_copy.insert(src.clone());
         }
     }
@@ -1489,15 +1636,31 @@ pub fn process_linker_script(
             src_path.display()
         )
     })?;
-    if !is_within_allowed_roots(
-        &canon_src,
-        &canon_root,
-        &prepared.project.approved_external_roots,
-    ) {
+    let matched_root = if canon_src.starts_with(&canon_root) {
+        Some(canon_root.as_path())
+    } else {
+        prepared
+            .project
+            .approved_external_roots
+            .iter()
+            .find(|root| canon_src.starts_with(root))
+            .map(PathBuf::as_path)
+    };
+    let Some(matched_root) = matched_root else {
         return Err(format!(
             "unsafe linker script '{}' resolves outside source root (path traversal rejected); pass --allow-external-root <DIR> to approve an external directory",
             info.raw_reference
         ));
+    };
+    if validate_safe_relative_path(&info.raw_reference).is_ok() {
+        ensure_no_symlinks_relative(
+            &canon_root,
+            Path::new(&info.raw_reference),
+            &info.raw_reference,
+            false,
+        )?;
+    } else {
+        ensure_no_symlinks_within_root(&src_path, matched_root, &info.raw_reference)?;
     }
 
     if !dry_run {

@@ -468,14 +468,11 @@ fn resolve_eclipse_link(src_dir: &Path, raw: &str) -> (LinkedResourceStatus, Opt
 
     if fs::symlink_metadata(&candidate).is_ok() {
         (
-            LinkedResourceStatus::SkippedApprovalRequired(candidate.display().to_string()),
+            LinkedResourceStatus::SkippedApprovalRequired(trimmed),
             Some(candidate),
         )
     } else {
-        (
-            LinkedResourceStatus::Missing(candidate.display().to_string()),
-            Some(candidate),
-        )
+        (LinkedResourceStatus::Missing(trimmed), Some(candidate))
     }
 }
 
