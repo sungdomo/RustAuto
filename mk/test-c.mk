@@ -341,7 +341,7 @@ test-cmake-validation-staticlib-mock:
 	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$* [RUSTC=$${RUSTC:-} RUSTFLAGS=$${RUSTFLAGS:-}]" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\ntgt=""; tdir=""; prof="debug"\nwhile [ $$# -gt 0 ]; do\n  case "$$1" in\n    --target) tgt="$$2"; shift 2 ;; \n    --target-dir) tdir="$$2"; shift 2 ;; \n    --release) prof="release"; shift ;; \n    --profile) prof="$$2"; shift 2 ;; \n    *) shift ;; \n  esac\ndone\nmkdir -p "$$tdir/$$tgt/$$prof"\n: > "$$tdir/$$tgt/$$prof/librust_dsp.a"\n' > "$$root/staticlib-tc/bin/cargo"; \
 	chmod +x "$$root/staticlib-tc/bin/cargo"; \
 	if [ -x "$(CURDIR)/build/toolchain/bin/cbindgen" ]; then \
-		printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$*" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\nexec "$(CURDIR)/build/toolchain/bin/cbindgen" "$$@"\n' > "$$root/staticlib-tc/bin/cbindgen"; \
+		printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$*" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\nexec env -u RUSTC -u RUSTFLAGS "$(CURDIR)/build/toolchain/bin/cbindgen" "$$@"\n' > "$$root/staticlib-tc/bin/cbindgen"; \
 	else \
 		printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_STATICLIB_LOG:-}" ]; then printf "%%s\\n" "$$0 $$*" >> "$$RUSTAUTO_STATICLIB_LOG"; fi\nout=""\nwhile [ $$# -gt 0 ]; do\n  if [ "$$1" = "--output" ]; then out="$$2"; shift 2; continue; fi\n  shift\ndone\nmkdir -p "$$(dirname "$$out")"\nprintf "/* mock header */\\n" > "$$out"\n' > "$$root/staticlib-tc/bin/cbindgen"; \
 	fi; \
