@@ -102,7 +102,7 @@ Validates `llvm-lit`, Clang C11/C++17, C/Rust FFI, QEMU differential torture, in
 make LLC=build/llvm-rustc/bin/llc \
      test-lit test-clang test-c-ffi test-c-diff \
      test-installed-c-ffi test-standalone-c test-startup-parity test-std test-std-cpp-interop test-cmake-example \
-     test-cargo-example test-cargo-std-example test-cargo-c-ffi test-lto test-c-fuzz \
+     test-cargo-example test-cargo-std-example test-cargo-c-ffi test-cargo-multicore test-lto test-c-fuzz \
      test-illd-interop test-mcdc test-stack-analyzer
 ```
 
