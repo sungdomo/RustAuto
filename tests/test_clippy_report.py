@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import importlib.util
 import io
@@ -748,8 +749,10 @@ class TestClippyReport(unittest.TestCase):
                 ["crates/core/src/lib.rs", "crates/firmware/src/main.rs"],
             )
 
-            # Unknown -p package returns no spurious files.
-            self.assertEqual(rel_sources(["-p", "does-not-exist"]), [])
+            # Unknown -p package returns no spurious files and emits a warning.
+            with contextlib.redirect_stderr(io.StringIO()) as err_buf:
+                self.assertEqual(rel_sources(["-p", "does-not-exist"]), [])
+            self.assertIn("does-not-exist", err_buf.getvalue())
 
             # CLI --strict-deviations passes on default-members (crates/core only).
             res_default = self._run_cli(
@@ -780,6 +783,259 @@ class TestClippyReport(unittest.TestCase):
             self.assertIn("crates/firmware/src/main.rs:1:", res_fw.stderr)
             self.assertNotIn("vendor/", res_fw.stderr)
             self.assertNotIn("crates/excluded/", res_fw.stderr)
+
+    def test_virtual_workspace_member_overrides_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_cargo = tmp / "mock-cargo"
+            _write_mock_cargo(mock_cargo)
+
+            ws_dir = tmp / "override_ws"
+            for name in ("core", "no_lints", "allow_panic", "ed2021"):
+                (ws_dir / "crates" / name / "src").mkdir(parents=True)
+                (ws_dir / "crates" / name / "src" / "lib.rs").write_text("pub fn f() -> u32 { 1 }\n", encoding="utf-8")
+
+            ws_toml = ws_dir / "Cargo.toml"
+            ws_toml.write_text(
+                '[workspace]\nresolver = "2"\n'
+                'members = ["crates/*"]\n\n'
+                '[workspace.package]\nversion = "0.1.0"\nedition = "2024"\n\n'
+                '[workspace.lints.clippy]\npanic = "deny"\nunwrap_used = "deny"\n'
+                'expect_used = "deny"\nunreachable = "deny"\nunimplemented = "deny"\ntodo = "deny"\n',
+                encoding="utf-8",
+            )
+            (ws_dir / "crates" / "core" / "Cargo.toml").write_text(
+                '[package]\nname = "core"\nversion.workspace = true\nedition.workspace = true\n\n'
+                "[lints]\nworkspace = true\n",
+                encoding="utf-8",
+            )
+            (ws_dir / "crates" / "no_lints" / "Cargo.toml").write_text(
+                '[package]\nname = "no_lints"\nversion.workspace = true\nedition.workspace = true\n',
+                encoding="utf-8",
+            )
+            (ws_dir / "crates" / "allow_panic" / "Cargo.toml").write_text(
+                '[package]\nname = "allow_panic"\nversion.workspace = true\nedition.workspace = true\n\n'
+                '[lints]\nworkspace = true\n[lints.clippy]\npanic = "allow"\n',
+                encoding="utf-8",
+            )
+            (ws_dir / "crates" / "ed2021" / "Cargo.toml").write_text(
+                '[package]\nname = "ed2021"\nversion.workspace = true\nedition = "2021"\n\n'
+                "[lints]\nworkspace = true\n",
+                encoding="utf-8",
+            )
+
+            core_only = CR.discover_enabled_lints(str(ws_toml), extra_args=["-p", "core"])
+            self.assertIn("clippy::panic", core_only)
+            self.assertIn("clippy::unwrap_used", core_only)
+            self.assertIn("unsafe_op_in_unsafe_fn", core_only)
+
+            with_no_lints = CR.discover_enabled_lints(str(ws_toml), extra_args=["-p", "core", "-p", "no_lints"])
+            self.assertNotIn("clippy::panic", with_no_lints)
+            self.assertNotIn("clippy::unwrap_used", with_no_lints)
+            self.assertIn("unsafe_op_in_unsafe_fn", with_no_lints)
+
+            with_allow_panic = CR.discover_enabled_lints(str(ws_toml), extra_args=["-p", "core", "-p", "allow_panic"])
+            self.assertNotIn("clippy::panic", with_allow_panic)
+            self.assertIn("clippy::unwrap_used", with_allow_panic)
+
+            with_ed2021 = CR.discover_enabled_lints(str(ws_toml), extra_args=["-p", "core", "-p", "ed2021"])
+            self.assertIn("clippy::panic", with_ed2021)
+            self.assertNotIn("unsafe_op_in_unsafe_fn", with_ed2021)
+
+            # CLI compliance matrix fails closed across --workspace, passes when scoped to -p core.
+            mat_all = tmp / "mat-all.json"
+            res_all = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(ws_toml),
+                    "--extra-arg=--workspace",
+                    "--compliance-matrix",
+                    str(mat_all),
+                ]
+            )
+            self.assertEqual(res_all.returncode, 0, msg=res_all.stderr)
+            rows_all = {(r["standard"], r["rule_id"]): r for r in json.loads(mat_all.read_text(encoding="utf-8"))["rules"]}
+            self.assertEqual(rows_all[("SAFETY-CRITICAL-RUST", "SCR-PANIC-01")]["status"], "not_checked")
+
+            mat_core = tmp / "mat-core.json"
+            res_core = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(ws_toml),
+                    "--extra-arg=-p",
+                    "--extra-arg",
+                    "core",
+                    "--compliance-matrix",
+                    str(mat_core),
+                ]
+            )
+            self.assertEqual(res_core.returncode, 0, msg=res_core.stderr)
+            rows_core = {(r["standard"], r["rule_id"]): r for r in json.loads(mat_core.read_text(encoding="utf-8"))["rules"]}
+            self.assertEqual(rows_core[("SAFETY-CRITICAL-RUST", "SCR-PANIC-01")]["status"], "pass")
+
+    def test_non_virtual_root_workspace_member_inherits_workspace_lints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_cargo = tmp / "mock-cargo"
+            _write_mock_cargo(mock_cargo)
+
+            ws_dir = tmp / "root_pkg_ws"
+            (ws_dir / "src").mkdir(parents=True)
+            (ws_dir / "crates" / "member" / "src").mkdir(parents=True)
+            ws_toml = ws_dir / "Cargo.toml"
+            ws_toml.write_text(
+                '[package]\nname = "root-pkg"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                '[workspace]\nmembers = ["crates/member"]\n\n'
+                '[workspace.package]\nversion = "0.1.0"\nedition = "2024"\n\n'
+                '[workspace.lints.clippy]\npanic = "deny"\nunwrap_used = "deny"\n'
+                'expect_used = "deny"\nunreachable = "deny"\nunimplemented = "deny"\ntodo = "deny"\n',
+                encoding="utf-8",
+            )
+            (ws_dir / "src" / "lib.rs").write_text("pub fn root() {}\n", encoding="utf-8")
+            (ws_dir / "crates" / "member" / "Cargo.toml").write_text(
+                '[package]\nname = "member-crate"\nversion.workspace = true\nedition.workspace = true\n\n'
+                "[lints]\nworkspace = true\n",
+                encoding="utf-8",
+            )
+            (ws_dir / "crates" / "member" / "src" / "lib.rs").write_text("pub fn member() {}\n", encoding="utf-8")
+
+            root_enabled = CR.discover_enabled_lints(str(ws_toml))
+            self.assertNotIn("clippy::panic", root_enabled)
+            self.assertNotIn("unsafe_op_in_unsafe_fn", root_enabled)
+
+            member_enabled = CR.discover_enabled_lints(str(ws_toml), extra_args=["-p", "member-crate"])
+            self.assertIn("clippy::panic", member_enabled)
+            self.assertIn("clippy::unwrap_used", member_enabled)
+            self.assertIn("unsafe_op_in_unsafe_fn", member_enabled)
+
+            mat_member = tmp / "mat-member.json"
+            res = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(ws_toml),
+                    "--extra-arg=-p",
+                    "--extra-arg",
+                    "member-crate",
+                    "--compliance-matrix",
+                    str(mat_member),
+                ]
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            rows = {(r["standard"], r["rule_id"]): r for r in json.loads(mat_member.read_text(encoding="utf-8"))["rules"]}
+            self.assertEqual(rows[("SAFETY-CRITICAL-RUST", "SCR-PANIC-01")]["status"], "pass")
+
+    def test_nested_workspace_boundary_stops_at_nearest_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            outer_ws = tmp / "outer"
+            inner_ws = outer_ws / "inner"
+            member_dir = inner_ws / "crates" / "app"
+            (member_dir / "src").mkdir(parents=True)
+
+            (outer_ws / "Cargo.toml").write_text(
+                '[workspace]\nmembers = []\n\n'
+                '[workspace.package]\nedition = "2024"\n\n'
+                '[workspace.lints.clippy]\npanic = "deny"\n',
+                encoding="utf-8",
+            )
+            inner_toml = inner_ws / "Cargo.toml"
+            inner_toml.write_text(
+                '[workspace]\nmembers = ["crates/app"]\n',
+                encoding="utf-8",
+            )
+            member_toml = member_dir / "Cargo.toml"
+            member_toml.write_text(
+                '[package]\nname = "app"\nversion = "0.1.0"\nedition.workspace = true\n\n'
+                "[lints]\nworkspace = true\n",
+                encoding="utf-8",
+            )
+            (member_dir / "src" / "lib.rs").write_text("pub fn app() {}\n", encoding="utf-8")
+
+            member_enabled = CR.discover_enabled_lints(str(member_toml))
+            inner_enabled = CR.discover_enabled_lints(str(inner_toml))
+            self.assertNotIn("unsafe_op_in_unsafe_fn", member_enabled)
+            self.assertNotIn("clippy::panic", member_enabled)
+            self.assertNotIn("unsafe_op_in_unsafe_fn", inner_enabled)
+            self.assertNotIn("clippy::panic", inner_enabled)
+
+    def test_out_of_tree_relative_member_under_skipped_ancestor_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # Ancestor directory is named "build" (which is in SKIP_SOURCE_DIRS).
+            repo_parent = Path(td) / "build" / "repo"
+            ws_dir = repo_parent / "ws"
+            sibling_dir = repo_parent / "sibling"
+            vendored_dir = repo_parent / "vendor" / "third_party"
+            (ws_dir).mkdir(parents=True)
+            (sibling_dir / "src").mkdir(parents=True)
+            (vendored_dir / "src").mkdir(parents=True)
+
+            ws_toml = ws_dir / "Cargo.toml"
+            ws_toml.write_text(
+                '[workspace]\nmembers = ["../sibling", "../vendor/third_party"]\n\n'
+                '[workspace.package]\nedition = "2024"\n\n'
+                '[workspace.lints.clippy]\npanic = "deny"\n',
+                encoding="utf-8",
+            )
+            (sibling_dir / "Cargo.toml").write_text(
+                '[package]\nname = "sibling"\nversion = "0.1.0"\nedition.workspace = true\n\n'
+                "[lints]\nworkspace = true\n",
+                encoding="utf-8",
+            )
+            (sibling_dir / "src" / "lib.rs").write_text("pub fn sib() {}\n", encoding="utf-8")
+            (vendored_dir / "Cargo.toml").write_text(
+                '[package]\nname = "third_party"\nversion = "0.1.0"\nedition = "2021"\n',
+                encoding="utf-8",
+            )
+            (vendored_dir / "src" / "lib.rs").write_text("#[allow(deprecated)]\npub fn v() {}\n", encoding="utf-8")
+
+            sources = CR.discover_crate_rust_sources(str(ws_toml))
+            self.assertEqual(sources, [(sibling_dir / "src" / "lib.rs").resolve()])
+
+            enabled = CR.discover_enabled_lints(str(ws_toml))
+            self.assertIn("clippy::panic", enabled)
+            self.assertIn("unsafe_op_in_unsafe_fn", enabled)
+
+    def test_url_style_pkgids_and_unknown_package_warning(self) -> None:
+        selected, excluded, select_all = CR._parse_cargo_package_filters(
+            [
+                "-p",
+                "path+file:///tmp/ws/crates/core#demo-core@0.1.0",
+                "--package=https://example.com/repo#demo-fw",
+                "-p",
+                "file:///tmp/ws/crates/demo-hal#0.2.0",
+                "-p",
+                "demo-legacy:0.3.0",
+                "--exclude",
+                "registry+https://github.com/rust-lang/crates.io-index#demo-excl@1.0.0",
+            ]
+        )
+        self.assertEqual(selected, ["demo-core", "demo-fw", "demo-hal", "demo-legacy"])
+        self.assertEqual(excluded, ["demo-excl"])
+        self.assertFalse(select_all)
+
+        with tempfile.TemporaryDirectory() as td:
+            ws_dir = Path(td) / "ws"
+            (ws_dir / "crates" / "core" / "src").mkdir(parents=True)
+            ws_toml = ws_dir / "Cargo.toml"
+            ws_toml.write_text('[workspace]\nmembers = ["crates/core"]\n', encoding="utf-8")
+            (ws_dir / "crates" / "core" / "Cargo.toml").write_text(
+                '[package]\nname = "demo-core"\nversion = "0.1.0"\nedition = "2024"\n',
+                encoding="utf-8",
+            )
+            (ws_dir / "crates" / "core" / "src" / "lib.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                sources = CR.discover_crate_rust_sources(str(ws_toml), extra_args=["-p", "does-not-exist"])
+            self.assertEqual(sources, [])
+            self.assertIn("WARNING:", stderr_buf.getvalue())
+            self.assertIn("does-not-exist", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":
