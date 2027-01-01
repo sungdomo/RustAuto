@@ -7,7 +7,7 @@ use rustauto_size::{
     evaluate_diff_budgets, load_profile_regions, merge_region_budget, parse_budget_json,
     parse_max_delta_spec, parse_max_usage_spec, parse_size_report_json, render_csv_with_options,
     render_diff_csv, render_diff_json, render_diff_table, render_json_with_options,
-    render_table_with_options,
+    render_table_with_options, validate_region_filters,
 };
 use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, discover_repo_root, print_arg_error,
@@ -535,6 +535,11 @@ fn main() {
         }
 
         let diff = compute_diff(&baseline_report, &report);
+        let available_regions: Vec<&str> = diff.regions.iter().map(|r| r.name.as_str()).collect();
+        if let Err(e) = validate_region_filters(&cli.regions, &available_regions) {
+            eprintln!("{TOOL_NAME}: {e}");
+            process::exit(EXIT_ERROR);
+        }
         let eval = evaluate_diff_budgets(&report, &diff, &budget_cfg);
         let opts = RenderOptions {
             show_sections: cli.sections,
@@ -620,6 +625,16 @@ fn main() {
         );
         eprintln!("{TOOL_NAME}: warning: {msg}");
         warnings.push(msg);
+    }
+
+    let available_regions: Vec<&str> = report
+        .regions
+        .iter()
+        .map(|r| r.region.name.as_str())
+        .collect();
+    if let Err(e) = validate_region_filters(&cli.regions, &available_regions) {
+        eprintln!("{TOOL_NAME}: {e}");
+        process::exit(EXIT_ERROR);
     }
 
     let eval = evaluate_budgets(&report, &budget_cfg);
