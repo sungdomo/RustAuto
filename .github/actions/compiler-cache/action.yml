@@ -50,6 +50,7 @@ runs:
             'upstream/llvm-project/compiler-rt/lib/builtins' \
             'upstream/llvm-project/llvm/utils/lit' \
             'upstream/rust/library' \
+            'upstream/rust/src/etc' \
             'upstream/rust/build/x86_64-unknown-linux-gnu/stage1' \
             'upstream/rust/build/x86_64-unknown-linux-gnu/stage1-tools-bin'
           echo "EOF"

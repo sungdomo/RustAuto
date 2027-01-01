@@ -134,19 +134,25 @@ jobs:
         with:
           mode: cache
 
-      - name: Cache Pinned FFI Tools (bindgen-cli & cbindgen)
+      - name: Cache Pinned FFI Tools (bindgen 0.72.1 & cbindgen 0.29.2)
         id: ffi-tools-cache
         if: steps.toolchain-cache.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/ffi-tools
-          key: rustauto-ffi-tools-v1-rust1.101.0-bindgen0.72.1-cbindgen0.29.2
+          key: rustauto-ffi-tools-v1-bindgen0.72.1-cbindgen0.29.2-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Install Pinned FFI Tools (bindgen-cli & cbindgen)
+      - name: Install Pinned FFI Tools (bindgen 0.72.1 & cbindgen 0.29.2)
         if: steps.toolchain-cache.outputs.cache-hit != 'true' && steps.ffi-tools-cache.outputs.cache-hit != 'true'
         run: |
-          cargo install --locked --root build/ffi-tools bindgen-cli --version 0.72.1
-          cargo install --locked --root build/ffi-tools cbindgen --version 0.29.2
+          mkdir -p build/ffi-tools
+          (
+            cd /tmp
+            RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/../lib" \
+              cargo install --locked --root "${GITHUB_WORKSPACE}/build/ffi-tools" --version 0.72.1 bindgen-cli
+            RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/../lib" \
+              cargo install --locked --root "${GITHUB_WORKSPACE}/build/ffi-tools" --version 0.29.2 cbindgen
+          )
 
       - name: Build Shared Sysroot, C/C++ Runtime, Safety CLIs & Staged Toolchain
         if: steps.toolchain-cache.outputs.cache-hit != 'true'

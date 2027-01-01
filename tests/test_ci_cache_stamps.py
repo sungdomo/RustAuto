@@ -765,9 +765,12 @@ class TestCiCacheStamps(unittest.TestCase):
         assert cc_cache_uses_match is not None
         pinned_cache_action = cc_cache_uses_match.group(1)
 
-        expected_ffi_key = f"rustauto-ffi-tools-v1-rust1.101.0-bindgen{bindgen_ver}-cbindgen{cbindgen_ver}"
+        expected_ffi_key = (
+            f"rustauto-ffi-tools-v1-bindgen{bindgen_ver}-cbindgen{cbindgen_ver}"
+            "-${{ runner.os }}-${{ runner.arch }}"
+        )
         expected_ffi_cache_step = (
-            "      - name: Cache Pinned FFI Tools (bindgen-cli & cbindgen)\n"
+            f"      - name: Cache Pinned FFI Tools (bindgen {bindgen_ver} & cbindgen {cbindgen_ver})\n"
             "        id: ffi-tools-cache\n"
             "        if: steps.toolchain-cache.outputs.cache-hit != 'true'\n"
             f"        uses: {pinned_cache_action} # v6.1.0\n"
@@ -781,11 +784,17 @@ class TestCiCacheStamps(unittest.TestCase):
             msg="build-compiler must cache build/ffi-tools with pinned actions/cache SHA and matching FFI versions",
         )
         expected_ffi_install_step = (
-            "      - name: Install Pinned FFI Tools (bindgen-cli & cbindgen)\n"
+            f"      - name: Install Pinned FFI Tools (bindgen {bindgen_ver} & cbindgen {cbindgen_ver})\n"
             "        if: steps.toolchain-cache.outputs.cache-hit != 'true' && steps.ffi-tools-cache.outputs.cache-hit != 'true'\n"
             "        run: |\n"
-            f"          cargo install --locked --root build/ffi-tools bindgen-cli --version {bindgen_ver}\n"
-            f"          cargo install --locked --root build/ffi-tools cbindgen --version {cbindgen_ver}"
+            "          mkdir -p build/ffi-tools\n"
+            "          (\n"
+            "            cd /tmp\n"
+            '            RUSTFLAGS="-C link-arg=-Wl,-rpath,\\$ORIGIN/../lib" \\\n'
+            f'              cargo install --locked --root "${{GITHUB_WORKSPACE}}/build/ffi-tools" --version {bindgen_ver} bindgen-cli\n'
+            '            RUSTFLAGS="-C link-arg=-Wl,-rpath,\\$ORIGIN/../lib" \\\n'
+            f'              cargo install --locked --root "${{GITHUB_WORKSPACE}}/build/ffi-tools" --version {cbindgen_ver} cbindgen\n'
+            "          )"
         )
         self.assertIn(
             expected_ffi_install_step,
@@ -794,7 +803,9 @@ class TestCiCacheStamps(unittest.TestCase):
         )
 
         ffi_cache_idx = ci_text.index("id: ffi-tools-cache")
-        ffi_install_idx = ci_text.index("- name: Install Pinned FFI Tools (bindgen-cli & cbindgen)")
+        ffi_install_idx = ci_text.index(
+            f"- name: Install Pinned FFI Tools (bindgen {bindgen_ver} & cbindgen {cbindgen_ver})"
+        )
         self.assertLess(tc_restore_idx, ffi_cache_idx)
         self.assertLess(ffi_cache_idx, ffi_install_idx)
         self.assertLess(ffi_install_idx, make_build_idx)
