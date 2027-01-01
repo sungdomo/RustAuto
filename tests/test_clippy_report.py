@@ -557,6 +557,230 @@ class TestClippyReport(unittest.TestCase):
         self.assertIn("'+clippy::bar", csv_text)
         self.assertIn("'  =note", csv_text)
 
+    def test_virtual_workspace_lints_and_edition_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_cargo = tmp / "mock-cargo"
+            _write_mock_cargo(mock_cargo)
+
+            ws_dir = tmp / "virtual_ws"
+            (ws_dir / "crates" / "core" / "src").mkdir(parents=True)
+            ws_toml = ws_dir / "Cargo.toml"
+            ws_toml.write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["crates/core"]\ndefault-members = ["crates/core"]\n\n'
+                '[workspace.package]\nversion = "0.1.0"\nedition = "2024"\n\n'
+                '[workspace.lints.clippy]\npanic = "deny"\nunwrap_used = "deny"\n'
+                'expect_used = "deny"\nunreachable = "deny"\nunimplemented = "deny"\ntodo = "deny"\n'
+                'indexing_slicing = "deny"\nundocumented_unsafe_blocks = "deny"\n'
+                'multiple_unsafe_ops_per_block = "deny"\n',
+                encoding="utf-8",
+            )
+            (ws_dir / "crates" / "core" / "Cargo.toml").write_text(
+                '[package]\nname = "demo-core"\nversion.workspace = true\nedition.workspace = true\n\n'
+                "[lints]\nworkspace = true\n",
+                encoding="utf-8",
+            )
+            (ws_dir / "crates" / "core" / "src" / "lib.rs").write_text("pub fn ok() -> u32 { 1 }\n", encoding="utf-8")
+
+            enabled = CR.discover_enabled_lints(str(ws_toml))
+            for lint in (
+                "unsafe_op_in_unsafe_fn",
+                "clippy::panic",
+                "clippy::unwrap_used",
+                "clippy::expect_used",
+                "clippy::indexing_slicing",
+                "clippy::undocumented_unsafe_blocks",
+            ):
+                self.assertIn(lint, enabled)
+
+            mat_path = tmp / "ws-matrix.json"
+            res = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(ws_toml),
+                    "--compliance-matrix",
+                    str(mat_path),
+                    "--strict-deviations",
+                ]
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            mat_doc = json.loads(mat_path.read_text(encoding="utf-8"))
+            rows_by_key = {(r["standard"], r["rule_id"]): r for r in mat_doc["rules"]}
+            self.assertEqual(rows_by_key[("SAFETY-CRITICAL-RUST", "SCR-PANIC-01")]["status"], "pass")
+            self.assertEqual(rows_by_key[("SAFETY-CRITICAL-RUST", "SCR-BOUNDS-01")]["status"], "pass")
+            self.assertEqual(rows_by_key[("SAFETY-CRITICAL-RUST", "SCR-UNSAFE-01")]["status"], "pass")
+
+    def test_workspace_edition_inheritance_2021_vs_2024_and_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            for label, ws_pkg_section, expect_unsafe_op in (
+                ("ed2021", '[workspace.package]\nedition = "2021"\n', False),
+                ("ed2024", '[workspace.package]\nedition = "2024"\n', True),
+                ("missing_edition", '[workspace.package]\nversion = "0.1.0"\n', False),
+                ("no_ws_pkg", "", False),
+            ):
+                ws_dir = tmp / label
+                member_dir = ws_dir / "crates" / "app"
+                (member_dir / "src").mkdir(parents=True)
+                ws_toml = ws_dir / "Cargo.toml"
+                ws_toml.write_text(
+                    '[workspace]\nmembers = ["crates/app"]\n\n' + ws_pkg_section,
+                    encoding="utf-8",
+                )
+                member_toml = member_dir / "Cargo.toml"
+                member_toml.write_text(
+                    '[package]\nname = "app"\nversion = "0.1.0"\nedition.workspace = true\n',
+                    encoding="utf-8",
+                )
+
+                ws_enabled = CR.discover_enabled_lints(str(ws_toml))
+                member_enabled = CR.discover_enabled_lints(str(member_toml))
+                if expect_unsafe_op:
+                    self.assertIn("unsafe_op_in_unsafe_fn", ws_enabled, msg=label)
+                    self.assertIn("unsafe_op_in_unsafe_fn", member_enabled, msg=label)
+                else:
+                    self.assertNotIn("unsafe_op_in_unsafe_fn", ws_enabled, msg=label)
+                    self.assertNotIn("unsafe_op_in_unsafe_fn", member_enabled, msg=label)
+
+    def test_vendor_directory_excluded_under_strict_deviations(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_cargo = tmp / "mock-cargo"
+            _write_mock_cargo(mock_cargo)
+
+            crate_dir = tmp / "vendored_crate"
+            (crate_dir / "src").mkdir(parents=True)
+            (crate_dir / "vendor" / "rustauto-tricore" / "src").mkdir(parents=True)
+            manifest = crate_dir / "Cargo.toml"
+            manifest.write_text(
+                '[package]\nname = "vendored_crate"\nversion = "0.1.0"\nedition = "2024"\n',
+                encoding="utf-8",
+            )
+            (crate_dir / "src" / "lib.rs").write_text("pub fn clean() {}\n", encoding="utf-8")
+            (crate_dir / "vendor" / "rustauto-tricore" / "src" / "endinit.rs").write_text(
+                "#[allow(deprecated)]\npub fn legacy() {}\n",
+                encoding="utf-8",
+            )
+
+            sources = CR.discover_crate_rust_sources(str(manifest))
+            self.assertEqual([p.name for p in sources], ["lib.rs"])
+
+            res = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--strict-deviations",
+                ]
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+    def test_workspace_package_filtering_and_globs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_cargo = tmp / "mock-cargo"
+            _write_mock_cargo(mock_cargo)
+
+            ws_dir = tmp / "multi_ws"
+            for sub in ("crates/core/src", "crates/firmware/src", "crates/excluded/src", "vendor/tricore/src"):
+                (ws_dir / sub).mkdir(parents=True)
+
+            ws_toml = ws_dir / "Cargo.toml"
+            ws_toml.write_text(
+                '[workspace]\nresolver = "2"\n'
+                'members = ["crates/*"]\n'
+                'exclude = ["crates/excluded"]\n'
+                'default-members = ["crates/core"]\n',
+                encoding="utf-8",
+            )
+            (ws_dir / "crates" / "core" / "Cargo.toml").write_text(
+                '[package]\nname = "demo-core"\nversion = "0.1.0"\nedition = "2024"\n',
+                encoding="utf-8",
+            )
+            (ws_dir / "crates" / "core" / "src" / "lib.rs").write_text("pub fn core_ok() {}\n", encoding="utf-8")
+
+            (ws_dir / "crates" / "firmware" / "Cargo.toml").write_text(
+                '[package]\nname = "demo-firmware"\nversion = "0.1.0"\nedition = "2024"\n',
+                encoding="utf-8",
+            )
+            (ws_dir / "crates" / "firmware" / "src" / "main.rs").write_text(
+                "#[allow(clippy::unwrap_used)]\nfn main() {}\n",
+                encoding="utf-8",
+            )
+
+            (ws_dir / "crates" / "excluded" / "Cargo.toml").write_text(
+                '[package]\nname = "demo-excluded"\nversion = "0.1.0"\nedition = "2024"\n',
+                encoding="utf-8",
+            )
+            (ws_dir / "crates" / "excluded" / "src" / "lib.rs").write_text(
+                "#[allow(clippy::panic)]\npub fn excluded_fn() {}\n",
+                encoding="utf-8",
+            )
+            (ws_dir / "vendor" / "tricore" / "src" / "endinit.rs").write_text(
+                "#[allow(deprecated)]\npub fn vendored_fn() {}\n",
+                encoding="utf-8",
+            )
+
+            def rel_sources(extra_args: list[str] | None = None) -> list[str]:
+                return [
+                    str(p.relative_to(ws_dir.resolve()))
+                    for p in CR.discover_crate_rust_sources(str(ws_toml), extra_args=extra_args)
+                ]
+
+            # Default-members only scans crates/core.
+            self.assertEqual(rel_sources(), ["crates/core/src/lib.rs"])
+
+            # -p / --package filters to selected member(s).
+            self.assertEqual(rel_sources(["-p", "demo-firmware"]), ["crates/firmware/src/main.rs"])
+            self.assertEqual(rel_sources(["--package=demo-firmware"]), ["crates/firmware/src/main.rs"])
+            self.assertEqual(rel_sources(["-pdemo-core"]), ["crates/core/src/lib.rs"])
+
+            # --workspace and --all include all non-excluded members, skipping excluded and vendor.
+            self.assertEqual(
+                rel_sources(["--workspace"]),
+                ["crates/core/src/lib.rs", "crates/firmware/src/main.rs"],
+            )
+            self.assertEqual(
+                rel_sources(["--all"]),
+                ["crates/core/src/lib.rs", "crates/firmware/src/main.rs"],
+            )
+
+            # Unknown -p package returns no spurious files.
+            self.assertEqual(rel_sources(["-p", "does-not-exist"]), [])
+
+            # CLI --strict-deviations passes on default-members (crates/core only).
+            res_default = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(ws_toml),
+                    "--strict-deviations",
+                ]
+            )
+            self.assertEqual(res_default.returncode, 0, msg=res_default.stderr)
+
+            # CLI --strict-deviations fails when -p demo-firmware is selected, citing only firmware.
+            res_fw = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(ws_toml),
+                    "--extra-arg=-p",
+                    "--extra-arg",
+                    "demo-firmware",
+                    "--strict-deviations",
+                ]
+            )
+            self.assertEqual(res_fw.returncode, 1)
+            self.assertIn("crates/firmware/src/main.rs:1:", res_fw.stderr)
+            self.assertNotIn("vendor/", res_fw.stderr)
+            self.assertNotIn("crates/excluded/", res_fw.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
