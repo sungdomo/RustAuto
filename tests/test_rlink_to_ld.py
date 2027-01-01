@@ -1214,6 +1214,220 @@ class TestRlinkToLd(unittest.TestCase):
             self.assertEqual(_lma_of(".cal1.R"), 0x00010000)
             self.assertEqual(_lma_of(".cal2.R"), 0x00010000 + sec_map[".cal1.R"].sh_size)
 
+    def test_mixed_custom_and_standard_rom_role_in_non_cflash_region(self) -> None:
+        sub = """
+-cpu=CFLASH=00000000-003FFFFF,LOCAL_RAM=FDE00000-FDE0FFFF,CLUSTER_RAM=FE000000-FE05FFFF
+-entry=_start
+-start=RESET/00000000,.my_hdr,.text/00400000
+"""
+        model = self.mod.parse_rlink_sub(sub, source_name="calflash_mixed.sub")
+        model.regions.append(self.mod.MemoryRegion("CALFLASH", "rx", 0x00400000, 0x10000))
+        ld_out = self.mod.emit_gnu_ld(model, "calflash_mixed.sub")
+
+        self.assertIn(".my_hdr 0x00400000 : ALIGN(4)", ld_out)
+        self.assertIn(".text : ALIGN(4)", ld_out)
+        self.assertEqual(ld_out.count("  .text"), 1, "standard .text must not be duplicated in CFLASH")
+        self.assertIn("KEEP(*(.text._start))", ld_out)
+        text_idx = ld_out.index("  .text : ALIGN(4)")
+        text_block = ld_out[text_idx : text_idx + 220]
+        self.assertIn("} > CALFLASH", text_block)
+        self.assertLess(ld_out.index(".my_hdr 0x00400000"), text_idx)
+
+        c_src = (
+            '__attribute__((section(".vectortable"), used)) const unsigned int vt[4] = {1,2,3,4};\n'
+            '__attribute__((section(".my_hdr"), used)) const unsigned int hdr[4] = {0xAA,0xBB,0xCC,0xDD};\n'
+            '__attribute__((section(".text._start"))) unsigned int _start(void) { return hdr[0]; }\n'
+        )
+        elf = self._compile_and_link_elf(ld_out, c_src)
+        if elf is not None:
+            sec_map = {s.name: s for s in elf.section_headers()}
+            self.assertEqual(sec_map[".my_hdr"].sh_addr, 0x00400000)
+            self.assertGreaterEqual(
+                sec_map[".text"].sh_addr,
+                sec_map[".my_hdr"].sh_addr + sec_map[".my_hdr"].sh_size,
+            )
+
+    def test_non_head_rom_source_lma_preserved_and_lld_link(self) -> None:
+        # Case A: regular custom ROM section preceding -rom source in CFLASH
+        sub_cflash = """
+-cpu=u2b6
+-entry=_start
+-start=RESET/00000000,.text/00004000,.my_hdr,.cal/00010000,.cal.R/FDE02000
+-rom=.cal=.cal.R
+"""
+        ld_cflash = self.mod.emit_gnu_ld(
+            self.mod.parse_rlink_sub(sub_cflash, source_name="non_head_cflash.sub"),
+            "non_head_cflash.sub",
+        )
+        self.assertIn(".my_hdr 0x00010000 : ALIGN(4)", ld_cflash)
+        self.assertIn(".cal.R 0xFDE02000 : AT(ALIGN(LOADADDR(.my_hdr) + SIZEOF(.my_hdr), 4)) ALIGN(4)", ld_cflash)
+        self.assertLess(ld_cflash.index(".my_hdr 0x00010000"), ld_cflash.index(".cal.R 0xFDE02000"))
+
+        c_src = (
+            '__attribute__((section(".vectortable"), used)) const unsigned int vt[4] = {1,2,3,4};\n'
+            '__attribute__((section(".my_hdr"), used)) const unsigned int hdr[4] = {1,2,3,4};\n'
+            '__attribute__((section(".cal"), used)) unsigned int cal[4] = {5,6,7,8};\n'
+            '__attribute__((section(".text._start"))) unsigned int _start(void) { return hdr[0] + cal[0]; }\n'
+        )
+        elf = self._compile_and_link_elf(ld_cflash, c_src)
+        if elf is not None:
+            sec_map = {s.name: s for s in elf.section_headers()}
+            self.assertEqual(sec_map[".my_hdr"].sh_addr, 0x00010000)
+            self.assertEqual(sec_map[".cal.R"].sh_addr, 0xFDE02000)
+            phdrs = [ph for ph in elf.program_headers() if ph.p_type == elf32_util.PT_LOAD]
+            cal_sec = sec_map[".cal.R"]
+            cal_lma = next(
+                ph.p_paddr + (cal_sec.sh_addr - ph.p_vaddr)
+                for ph in phdrs
+                if ph.p_vaddr <= cal_sec.sh_addr < (ph.p_vaddr + ph.p_memsz)
+            )
+            self.assertEqual(cal_lma, 0x00010000 + sec_map[".my_hdr"].sh_size)
+
+        # Case B: regular custom ROM section preceding -rom source in non-CFLASH read-only region
+        sub_calflash = """
+-cpu=CFLASH=00000000-003FFFFF,LOCAL_RAM=FDE00000-FDE0FFFF,CLUSTER_RAM=FE000000-FE05FFFF
+-entry=_start
+-start=RESET/00000000,.text/00004000,.my_hdr,.cal/00400000,.cal.R/FDE02000
+-rom=.cal=.cal.R
+"""
+        model_calflash = self.mod.parse_rlink_sub(sub_calflash, source_name="non_head_calflash.sub")
+        model_calflash.regions.append(self.mod.MemoryRegion("CALFLASH", "rx", 0x00400000, 0x10000))
+        ld_calflash = self.mod.emit_gnu_ld(model_calflash, "non_head_calflash.sub")
+        self.assertLess(ld_calflash.index(".my_hdr 0x00400000"), ld_calflash.index(".cal.R 0xFDE02000"))
+        elf_cf = self._compile_and_link_elf(ld_calflash, c_src)
+        if elf_cf is not None:
+            sec_map = {s.name: s for s in elf_cf.section_headers()}
+            phdrs = [ph for ph in elf_cf.program_headers() if ph.p_type == elf32_util.PT_LOAD]
+            cal_sec = sec_map[".cal.R"]
+            cal_lma = next(
+                ph.p_paddr + (cal_sec.sh_addr - ph.p_vaddr)
+                for ph in phdrs
+                if ph.p_vaddr <= cal_sec.sh_addr < (ph.p_vaddr + ph.p_memsz)
+            )
+            self.assertEqual(cal_lma, 0x00400000 + sec_map[".my_hdr"].sh_size)
+
+    def test_sequential_rom_followers_topological_order_no_forward_loadaddr(self) -> None:
+        c_seq = (
+            '__attribute__((section(".vectortable"), used)) const unsigned int vt[4] = {1,2,3,4};\n'
+            '__attribute__((section(".cal1"), used)) unsigned int c1[4] = {1,2,3,4};\n'
+            '__attribute__((section(".cal2"), used)) unsigned int c2[4] = {5,6,7,8};\n'
+            "int g_data = 1;\n"
+            "int g_bss;\n"
+            '__attribute__((section(".text._start"))) unsigned int _start(void) { g_bss = g_data; return c1[0] + c2[0]; }\n'
+        )
+
+        # Case A: Same RAM region, .cal2.R has lower VMA than .cal1.R
+        sub_lower_vma = """
+-cpu=u2b6
+-entry=_start
+-start=RESET/00000000,.text/00004000,.cal1,.cal2/00010000,.cal2.R/FDE01000,.cal1.R/FDE02000
+-rom=.cal1=.cal1.R,.cal2=.cal2.R
+"""
+        ld_lower = self.mod.emit_gnu_ld(
+            self.mod.parse_rlink_sub(sub_lower_vma, source_name="rev_vma.sub"), "rev_vma.sub"
+        )
+        self.assertLess(
+            ld_lower.index(".cal1.R 0xFDE02000"),
+            ld_lower.index(".cal2.R 0xFDE01000"),
+            ".cal1.R must be emitted before .cal2.R to avoid forward LOADADDR() reference",
+        )
+        elf_lower = self._compile_and_link_elf(ld_lower, c_seq)
+        if elf_lower is not None:
+            sec_map = {s.name: s for s in elf_lower.section_headers()}
+            self.assertEqual(sec_map[".cal1.R"].sh_addr, 0xFDE02000)
+            self.assertEqual(sec_map[".cal2.R"].sh_addr, 0xFDE01000)
+            phdrs = [ph for ph in elf_lower.program_headers() if ph.p_type == elf32_util.PT_LOAD]
+
+            def _lma(sec_name: str) -> int:
+                sec = sec_map[sec_name]
+                for ph in phdrs:
+                    if ph.p_vaddr <= sec.sh_addr < (ph.p_vaddr + ph.p_memsz):
+                        return ph.p_paddr + (sec.sh_addr - ph.p_vaddr)
+                raise AssertionError(f"no PT_LOAD for {sec_name}")
+
+            self.assertEqual(_lma(".cal1.R"), 0x00010000)
+            self.assertEqual(_lma(".cal2.R"), 0x00010000 + sec_map[".cal1.R"].sh_size)
+
+        # Case B: Cross-region, .cal2.R in LOCAL_RAM and .cal1.R in CLUSTER_RAM
+        sub_xreg = """
+-cpu=u2b6
+-entry=_start
+-start=RESET/00000000,.text/00004000,.cal1,.cal2/00010000,.cal2.R/FDE01000,.cal1.R/FE000000
+-rom=.cal1=.cal1.R,.cal2=.cal2.R
+"""
+        ld_xreg = self.mod.emit_gnu_ld(
+            self.mod.parse_rlink_sub(sub_xreg, source_name="xreg.sub"), "xreg.sub"
+        )
+        self.assertLess(
+            ld_xreg.index(".cal1.R 0xFE000000"),
+            ld_xreg.index(".cal2.R 0xFDE01000"),
+        )
+        elf_xreg = self._compile_and_link_elf(ld_xreg, c_seq)
+        if elf_xreg is not None:
+            sec_map = {s.name: s for s in elf_xreg.section_headers()}
+            self.assertEqual(sec_map[".cal1.R"].sh_addr, 0xFE000000)
+            self.assertEqual(sec_map[".cal2.R"].sh_addr, 0xFDE01000)
+
+        # Case C: Impossible intra-group reversal fails closed with RLINK_FORWARD_ROM_LMA
+        sub_intra_rev = """
+-cpu=u2b6
+-start=RESET/00000000,.text/00004000,.cal1,.cal2/00010000,.cal2.R,.cal1.R/FDE02000
+-rom=.cal1=.cal1.R,.cal2=.cal2.R
+"""
+        with self.assertRaises(self.mod.RlinkParseError) as ctx:
+            self.mod.emit_gnu_ld(
+                self.mod.parse_rlink_sub(sub_intra_rev, source_name="intra_rev.sub"), "intra_rev.sub"
+            )
+        self.assertIn("RLINK_FORWARD_ROM_LMA", str(ctx.exception))
+
+    def test_rom_source_region_validation_crc_order_warning_and_negative_size_define(self) -> None:
+        # 1. -rom source placed in writable RAM or unmapped address is rejected
+        for bad_sub in (
+            "-cpu=u2b6\n-start=.cal/FDE01000,.cal.R/FDE02000\n-rom=.cal=.cal.R\n",
+            "-cpu=u2b6\n-start=.cal/DEADBEEF,.cal.R/FDE02000\n-rom=.cal=.cal.R\n",
+        ):
+            with self.assertRaises(self.mod.RlinkParseError) as ctx:
+                self.mod.emit_gnu_ld(
+                    self.mod.parse_rlink_sub(bad_sub, source_name="bad_rom_src.sub"),
+                    "bad_rom_src.sub",
+                )
+            self.assertIn("RLINK_INVALID_ROM_SOURCE_REGION", str(ctx.exception))
+
+        # 2. CRC target B inside earlier CRC A's covered range emits RLINK_CRC_ORDER_HAZARD warning
+        hazard_sub = (
+            "-crc=0001FFFC=00000000-0001FFFB/ieee:little\n"
+            "-crc=0000FFFC=00000000-0000FFFB/ieee:little\n"
+        )
+        hazard_model = self.mod.parse_rlink_sub(hazard_sub, source_name="crc_order.sub")
+        self.assertTrue(
+            any(d.severity == "warning" and d.code == "RLINK_CRC_ORDER_HAZARD" for d in hazard_model.diagnostics),
+            hazard_model.diagnostics,
+        )
+        # Reversed (inner CRC first, outer CRC second) has no order hazard
+        safe_nested_sub = (
+            "-crc=0000FFFC=00000000-0000FFFB/ieee:little\n"
+            "-crc=0001FFFC=00000000-0001FFFB/ieee:little\n"
+        )
+        safe_model = self.mod.parse_rlink_sub(safe_nested_sub, source_name="crc_nested.sub")
+        self.assertFalse(
+            any(d.code == "RLINK_CRC_ORDER_HAZARD" for d in safe_model.diagnostics),
+            safe_model.diagnostics,
+        )
+
+        # 3. _parse_size_define rejects negative integers and falls back to default
+        self.assertEqual(
+            self.mod._parse_size_define([("__STACK_SIZE", "-4K", "<test>", 1)], "__STACK_SIZE", 16384),
+            16384,
+        )
+        self.assertEqual(
+            self.mod._parse_size_define([("__STACK_SIZE", "-1", "<test>", 1)], "__STACK_SIZE", 16384),
+            16384,
+        )
+        self.assertEqual(
+            self.mod._parse_size_define([("__STACK_SIZE", "8K", "<test>", 1)], "__STACK_SIZE", 16384),
+            8192,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
