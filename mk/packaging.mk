@@ -1,6 +1,6 @@
 ##@ Cargo Examples, Packaging & Qualification Suites
 
-.PHONY: test-cargo-example test-cargo-std-example test-cargo-c-ffi \
+.PHONY: test-cargo-example test-cargo-std-example test-cargo-c-ffi test-cargo-multicore \
 	package-release package-toolchain test-package-standalone test-release-tarball \
 	test-stack-analyzer stack-check \
 	bench-vendor bench-vendor-hil test-vendor-abi test-vendor-abi-hil \
@@ -9,10 +9,12 @@
 CARGO_NOSTD_DEMO_SRCS := $(if $(wildcard examples/cargo-nostd-demo),$(shell find examples/cargo-nostd-demo crates/rustauto-cc -type f 2>/dev/null))
 CARGO_STD_DEMO_SRCS := $(if $(wildcard examples/cargo-std-demo),$(shell find examples/cargo-std-demo -type f 2>/dev/null))
 CARGO_C_FFI_DEMO_SRCS := $(if $(wildcard examples/cargo-c-ffi-demo),$(shell find examples/cargo-c-ffi-demo crates/rustauto-cc -type f 2>/dev/null))
+CARGO_MULTICORE_DEMO_SRCS := $(if $(wildcard examples/cargo-multicore-demo),$(shell find examples/cargo-multicore-demo -type f 2>/dev/null))
 
 CARGO_EXAMPLE_ELFS := $(foreach t,$(SYSROOT_TARGETS),build/cargo-example/$(t)/release/cargo-nostd-demo)
 CARGO_STD_EXAMPLE_ELFS := $(foreach t,$(STD_SYSROOT_TARGETS),build/cargo-std-example/$(t)/release/cargo-std-demo)
 CARGO_C_FFI_ELFS := $(foreach t,$(SYSROOT_TARGETS),build/cargo-c-ffi/$(t)/release/cargo-c-ffi-demo)
+CARGO_MULTICORE_ELFS := $(foreach t,$(SYSROOT_TARGETS),build/cargo-multicore/$(t)/release/cargo-multicore-demo)
 
 define BUILD_CARGO_DEMO_TARGET
 	@mkdir -p $(@D)
@@ -49,6 +51,9 @@ $(CARGO_STD_EXAMPLE_ELFS): build/cargo-std-example/%/release/cargo-std-demo: $(S
 $(CARGO_C_FFI_ELFS): build/cargo-c-ffi/%/release/cargo-c-ffi-demo: $(STAMP_DIR)/install-toolchain.stamp $(CARGO_C_FFI_DEMO_SRCS) $(FORCE_PREREQ)
 	$(call BUILD_CARGO_DEMO_TARGET,cargo-c-ffi-demo,$*,cargo-c-ffi,if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000"; fi;)
 
+$(CARGO_MULTICORE_ELFS): build/cargo-multicore/%/release/cargo-multicore-demo: $(STAMP_DIR)/install-toolchain.stamp $(CARGO_MULTICORE_DEMO_SRCS) $(FORCE_PREREQ)
+	$(call BUILD_CARGO_DEMO_TARGET,cargo-multicore-demo,$*,cargo-multicore,case "$$t" in tricore-tc18-*) readelf -S "$$elf" | grep -q "\.dlmu_bss_tc0" && readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000" ;; tricore-*) readelf -S "$$elf" | grep -q "\.dlmu_bss_tc0" ;; rh850-*) readelf -S "$$elf" | grep -q "\.shared_bss" ;; esac;)
+
 test-cargo-example: install-toolchain $(CARGO_EXAMPLE_ELFS) ## Verify turnkey standalone Cargo #![no_std] demo
 	@mkdir -p build/validation
 	cp -f build/cargo-example/tricore-tc162-unknown-none-eabi/release/cargo-nostd-demo build/validation/cargo_nostd_demo.tricore.elf
@@ -64,6 +69,9 @@ test-cargo-c-ffi: install-toolchain $(CARGO_C_FFI_ELFS) ## Verify Cargo mixed Ru
 	cp -f build/cargo-c-ffi/tricore-tc162-unknown-none-eabi/release/cargo-c-ffi-demo build/validation/cargo_c_ffi.tricore.elf
 	cp -f build/cargo-c-ffi/rh850-g4mh-unknown-none-eabi/release/cargo-c-ffi-demo build/validation/cargo_c_ffi.rh850.elf
 	python3 scripts/run-qemu-check.py "build/validation/cargo_c_ffi.tricore.elf=182:Cargo mixed Rust+C+C++17 FFI"
+
+test-cargo-multicore: install-toolchain $(CARGO_MULTICORE_ELFS) ## Verify Cargo multi-core SMP demo across all 6 TriCore and RH850 targets
+	@echo "Turnkey Cargo multi-core SMP builds passed for all 6 TriCore and RH850 targets."
 
 package-release: build-sysroot ## Package reproducible release tarball + standalone SBOM + SHA-256
 	RUSTAUTO_VERSION="$(RUSTAUTO_VERSION)" bash scripts/package-release.sh \

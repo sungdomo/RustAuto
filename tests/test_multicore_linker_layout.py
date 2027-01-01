@@ -5,6 +5,7 @@ rustauto-size region reporting, MTU multi-core ECC, and HAL placement macros."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -27,11 +28,24 @@ SHF_ALLOC = 0x2
 SHF_EXECINSTR = 0x4
 
 
+def _find_host_rust_tool(name: str, env_var: str) -> str | None:
+    override = os.environ.get(env_var)
+    if override:
+        return override
+    direct = shutil.which(name)
+    if direct:
+        return direct
+    fallback = Path.home() / ".cargo" / "bin" / name
+    if fallback.is_file():
+        return str(fallback)
+    return None
+
+
 def _find_ld_lld() -> Path | None:
     direct = shutil.which("ld.lld")
     if direct:
         return Path(direct)
-    rustc = shutil.which("rustc")
+    rustc = _find_host_rust_tool("rustc", "RUSTC")
     if rustc:
         proc = subprocess.run(
             [rustc, "--print", "sysroot"],
@@ -173,9 +187,14 @@ def _run_rustauto_size(elf_path: Path, script_path: Path, *, e_machine: int) -> 
     struct.pack_into("<H", raw, 18, e_machine)
     patched = elf_path.with_suffix(".target.elf")
     patched.write_bytes(raw)
+    cargo = _find_host_rust_tool("cargo", "CARGO") or "cargo"
+    env = os.environ.copy()
+    cargo_bin = str(Path.home() / ".cargo" / "bin")
+    if Path(cargo_bin).is_dir():
+        env["PATH"] = f"{cargo_bin}{os.pathsep}{env.get('PATH', '')}"
     proc = subprocess.run(
         [
-            "cargo",
+            cargo,
             "run",
             "--quiet",
             "--manifest-path",
@@ -187,6 +206,7 @@ def _run_rustauto_size(elf_path: Path, script_path: Path, *, e_machine: int) -> 
             str(patched),
         ],
         cwd=ROOT,
+        env=env,
         text=True,
         capture_output=True,
         check=False,
@@ -572,7 +592,7 @@ class TestMulticoreLinkerLayout(unittest.TestCase):
             self.assertLess(blk.index("rh850_copy_data"), blk.index(init_call))
 
     def test_hal_placement_macros_compile_clean_and_emit_expected_sections(self) -> None:
-        rustc = shutil.which("rustc")
+        rustc = _find_host_rust_tool("rustc", "RUSTC")
         if rustc is None:
             self.skipTest("rustc not available on host")
 

@@ -550,13 +550,14 @@ PYTHON_HOST_TEST_SUITES := \
 	tests/test_rust_fuzz.py \
 	tests/test_core_alloc.py \
 	tests/test_abi_torture.py \
-	tests/test_rh850_shared_runtime_ram.py
+	tests/test_rh850_shared_runtime_ram.py \
+	tests/test_multicore_linker_layout.py
 
 PYTHON_HOST_TEST_TARGETS := $(addprefix test-python-host-,$(PYTHON_HOST_TEST_SUITES))
 .PHONY: $(PYTHON_HOST_TEST_TARGETS)
 
 $(PYTHON_HOST_TEST_TARGETS): test-python-host-%:
-	python3 -m unittest $*
+	PATH="$(HOME)/.cargo/bin:$(PATH)" python3 -m unittest $*
 
 test-python-host: $(PYTHON_HOST_TEST_TARGETS) ## Run offline Python unittest suites (ELF32, HIL helpers, QEMU trace tailing, parallel runners, SBOM, release packaging, CC-RH multilib, BSP linker scripts)
 
@@ -574,7 +575,7 @@ qemu-smoke: ## Run rustauto-qemu-runner smoke tests
 clean-tests: ## Remove only test output folders under build/
 	rm -rf build/tblgen build/codegen build/rustc build/rustc-std build/bsp build/c-runtime-host \
 		build/clang build/clang-hil build/clang-installed build/clang-lto build/clang-standalone \
-		build/cargo-example build/cargo-std-example build/cargo-c-ffi build/cmake-demo \
+		build/cargo-example build/cargo-std-example build/cargo-c-ffi build/cargo-multicore build/cmake-demo \
 		build/package-standalone build/stack-analyzer build/validation build/vendor-abi build/qkit build/clause12 build/rust-fuzz build/hil
 
 clean: ## Remove target/ and disposable build/ outputs (preserves LLVM/venv)

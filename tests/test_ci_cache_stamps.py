@@ -75,6 +75,7 @@ VALIDATE_CLANG_TARGETS = [
     "test-cargo-example",
     "test-cargo-std-example",
     "test-cargo-c-ffi",
+    "test-cargo-multicore",
     "test-lto",
     "test-c-fuzz",
     "test-illd-interop",
@@ -1228,7 +1229,7 @@ class TestCiCacheStamps(unittest.TestCase):
         for opt in ("2", "z"):
             self.assertIn(f"build/validation/val_coremark_O{opt}.elf", val_deps)
 
-        # 4. Cargo demos: 16 independent per-target ELFs with isolated CARGO_TARGET_DIR
+        # 4. Cargo demos: 22 independent per-target ELFs with isolated CARGO_TARGET_DIR
         std_targets = (
             "tricore-tc162-unknown-rustauto-eabi",
             "tricore-tc18-unknown-rustauto-eabi",
@@ -1243,6 +1244,10 @@ class TestCiCacheStamps(unittest.TestCase):
             self.assertIn(
                 f"build/cargo-c-ffi/{tgt}/release/cargo-c-ffi-demo",
                 prereqs.get("test-cargo-c-ffi", []),
+            )
+            self.assertIn(
+                f"build/cargo-multicore/{tgt}/release/cargo-multicore-demo",
+                prereqs.get("test-cargo-multicore", []),
             )
         for tgt in std_targets:
             self.assertIn(
@@ -1351,10 +1356,16 @@ class TestCiCacheStamps(unittest.TestCase):
             _prepare_mock_workspace(ws)
             cargo_out = _run_make_dry_run(
                 ws,
-                ["test-cargo-example", "test-cargo-std-example", "test-cargo-c-ffi"],
+                [
+                    "test-cargo-example",
+                    "test-cargo-std-example",
+                    "test-cargo-c-ffi",
+                    "test-cargo-multicore",
+                ],
                 extra_args=["-j4"],
             )
             self.assertIn(".target/$t", cargo_out)
+            self.assertIn("cargo-multicore-demo", cargo_out)
             cmake_out = _run_make_dry_run(ws, ["test-cmake-example"], extra_args=["-j4"])
             self.assertIn("cmake --build build/cmake-demo/tc37x -j1", cmake_out)
             self.assertNotIn("cmake --build build/cmake-demo/tc37x -j$", cmake_out)
