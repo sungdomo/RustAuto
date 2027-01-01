@@ -65,7 +65,7 @@ fmt-check: ## Check Rust formatting across workspace and standalone crates
 lint: fmt-check ## Run rustfmt, clippy, ruff, shellcheck, and file hygiene checks
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) clippy --workspace --all-targets -- -D warnings
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) clippy --manifest-path crates/rustauto-atomic64/Cargo.toml --all-targets -- -D warnings
-	$(RUFF) check --select E4,E7,E9,F scripts/ tests/
+	$(RUFF) check --select E4,E7,E9,F scripts/ tests/ bsp/
 	$(SHELLCHECK) scripts/*.sh
 	python3 scripts/check-hygiene.py
 

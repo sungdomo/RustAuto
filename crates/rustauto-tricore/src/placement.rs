@@ -92,7 +92,8 @@ macro_rules! pspr_code {
 }
 
 /// Place one or more initialized `static` items into Distributed LMU RAM
-/// (`DLMU0..DLMU5`) `.dlmu_data_tcN` with Flash LMA.
+/// (`DLMU0..DLMU5`, mapped to non-cached Segment B `0xB000_xxxx`)
+/// `.dlmu_data_tcN` with Flash LMA.
 ///
 /// Omitting the core selector defaults to `DLMU0` (`.dlmu_data_tc0`).
 #[macro_export]
@@ -107,10 +108,13 @@ macro_rules! dlmu_data {
 }
 
 /// Place one or more zero-initialized `static` items into Distributed LMU RAM
-/// (`DLMU0..DLMU5`) `.dlmu_bss_tcN`.
+/// (`DLMU0..DLMU5`, mapped to non-cached Segment B `0xB000_xxxx`)
+/// `.dlmu_bss_tcN`.
 ///
-/// Omitting the core selector defaults to `DLMU0` (`.dlmu_bss_tc0`). Suitable
-/// for shared [`crate::smp::SyncBarrier`] and cross-core atomic state.
+/// Omitting the core selector defaults to `DLMU0` (`.dlmu_bss_tc0`). Because
+/// `DLMU0..DLMU5` reside in non-cached Segment B (`0xB000_xxxx`), this is safe
+/// for shared [`crate::smp::SyncBarrier`] and cross-core atomic state even when
+/// data caching (`DCON0`) is enabled.
 #[macro_export]
 macro_rules! dlmu_bss {
     (tc0, $($item:item)+) => { $(#[unsafe(link_section = ".dlmu_bss_tc0")] $item)+ };
@@ -123,7 +127,8 @@ macro_rules! dlmu_bss {
 }
 
 /// Place one or more uninitialized `static` items into Distributed LMU RAM
-/// (`DLMU0..DLMU5`) `.dlmu_noinit_tcN` (excluded from `__clear_table`).
+/// (`DLMU0..DLMU5`, mapped to non-cached Segment B `0xB000_xxxx`)
+/// `.dlmu_noinit_tcN` (excluded from `__clear_table`).
 ///
 /// Omitting the core selector defaults to `DLMU0` (`.dlmu_noinit_tc0`).
 #[macro_export]
@@ -138,7 +143,8 @@ macro_rules! dlmu_noinit {
 }
 
 /// Place one or more initialized `static` items into shared `.shared_data`
-/// (`DLMU0` VMA with Flash LMA, copied by CPU0 via `__copy_table`).
+/// (`DLMU0` in non-cached Segment B `0xB000_xxxx` VMA with Flash LMA, copied
+/// by CPU0 via `__copy_table`).
 #[macro_export]
 macro_rules! shared_data {
     ($($item:item)+) => {
@@ -150,7 +156,8 @@ macro_rules! shared_data {
 }
 
 /// Place one or more zero-initialized `static` items into shared `.shared_bss`
-/// (`DLMU0`, zeroed by CPU0 via `__clear_table`).
+/// (`DLMU0` in non-cached Segment B `0xB000_xxxx`, zeroed by CPU0 via
+/// `__clear_table`).
 #[macro_export]
 macro_rules! shared_bss {
     ($($item:item)+) => {
@@ -162,7 +169,8 @@ macro_rules! shared_bss {
 }
 
 /// Place one or more uninitialized `static` items into shared `.shared_noinit`
-/// (`DLMU0`, excluded from `__clear_table`).
+/// (`DLMU0` in non-cached Segment B `0xB000_xxxx`, excluded from
+/// `__clear_table`).
 #[macro_export]
 macro_rules! shared_noinit {
     ($($item:item)+) => {
@@ -174,8 +182,9 @@ macro_rules! shared_noinit {
 }
 
 /// Place one or more calibration `static` items into `.cal_overlay`
-/// (`DLMU0` RAM VMA with Flash LMA, copied by CPU0 via `__copy_table` for
-/// runtime calibration tuning / overlay RAM).
+/// (`DLMU0` in non-cached Segment B `0xB000_xxxx` RAM VMA with Flash LMA,
+/// copied by CPU0 via `__copy_table` for runtime calibration tuning / overlay
+/// RAM).
 #[macro_export]
 macro_rules! cal_overlay {
     ($($item:item)+) => {

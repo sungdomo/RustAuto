@@ -27,12 +27,12 @@ MEMORY
   PSPR4          (rwx) : ORIGIN = 0x30100000, LENGTH = 64K
   PSPR5          (rwx) : ORIGIN = 0x10100000, LENGTH = 64K
 
-  DLMU0          (rwx) : ORIGIN = 0x90000000, LENGTH = 64K
-  DLMU1          (rwx) : ORIGIN = 0x90010000, LENGTH = 64K
-  DLMU2          (rwx) : ORIGIN = 0x90020000, LENGTH = 64K
-  DLMU3          (rwx) : ORIGIN = 0x90030000, LENGTH = 64K
-  DLMU4          (rwx) : ORIGIN = 0x90100000, LENGTH = 64K
-  DLMU5          (rwx) : ORIGIN = 0x90110000, LENGTH = 64K
+  DLMU0          (rwx) : ORIGIN = 0xB0000000, LENGTH = 64K
+  DLMU1          (rwx) : ORIGIN = 0xB0010000, LENGTH = 64K
+  DLMU2          (rwx) : ORIGIN = 0xB0020000, LENGTH = 64K
+  DLMU3          (rwx) : ORIGIN = 0xB0030000, LENGTH = 64K
+  DLMU4          (rwx) : ORIGIN = 0xB0100000, LENGTH = 64K
+  DLMU5          (rwx) : ORIGIN = 0xB0110000, LENGTH = 64K
 }
 
 ENTRY(_start)

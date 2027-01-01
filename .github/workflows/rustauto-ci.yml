@@ -71,7 +71,7 @@ jobs:
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --name-only "${DIFF_BASE}" HEAD | grep -qE '^(llvm-targets/|patches/|targets/|crates/|bsp/|runtime/|cmake/|tests/|examples/|qualification/|benchmarks/|mk/|Makefile$|Cargo\.toml$|Cargo\.lock$|\.cargo/|\.github/|scripts/[^/]+\.(sh|py)$)'; then
+          if git diff --name-only "${DIFF_BASE}" HEAD | grep -qE '^(llvm-targets/|patches/|targets/|crates/|bsp/|runtime/|cmake/|tests/|examples/|qualification/|benchmarks/|mk/|Makefile$|Cargo\.toml$|Cargo\.lock$|\.cargo/|\.github/|scripts/.*\.(sh|py)$)'; then
             echo "run_qualification=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_qualification=false" >> "$GITHUB_OUTPUT"
@@ -105,7 +105,7 @@ jobs:
       - name: Install Build & Verification Dependencies
         uses: ./.github/actions/setup-llvm-rust
         with:
-          extra-apt-packages: gdb-multiarch qemu-system-misc cmake ninja-build git
+          extra-apt-packages: gdb-multiarch qemu-system-misc cmake ninja-build git patchelf
 
       - name: Free Runner Disk Space
         uses: ./.github/actions/free-runner-disk
@@ -133,6 +133,26 @@ jobs:
         uses: ./.github/actions/toolchain-cache
         with:
           mode: cache
+
+      - name: Cache Pinned FFI Tools (bindgen 0.72.1 & cbindgen 0.29.2)
+        id: ffi-tools-cache
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/ffi-tools
+          key: rustauto-ffi-tools-v1-bindgen0.72.1-cbindgen0.29.2-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Pinned FFI Tools (bindgen 0.72.1 & cbindgen 0.29.2)
+        if: steps.toolchain-cache.outputs.cache-hit != 'true' && steps.ffi-tools-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build/ffi-tools
+          (
+            cd /tmp
+            RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/../lib" \
+              cargo install --locked --root "${GITHUB_WORKSPACE}/build/ffi-tools" --version 0.72.1 bindgen-cli
+            RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/../lib" \
+              cargo install --locked --root "${GITHUB_WORKSPACE}/build/ffi-tools" --version 0.29.2 cbindgen
+          )
 
       - name: Build Shared Sysroot, C/C++ Runtime, Safety CLIs & Staged Toolchain
         if: steps.toolchain-cache.outputs.cache-hit != 'true'

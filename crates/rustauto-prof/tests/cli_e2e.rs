@@ -820,3 +820,242 @@ fn cli_check_fails_closed_on_wrapped_tricore_ccnt_trace_by_default() {
     let pass_stdout = String::from_utf8(pass_out.stdout).unwrap();
     assert!(pass_stdout.contains("\"passed\": true"), "{pass_stdout}");
 }
+
+#[test]
+fn cli_check_fails_closed_on_missing_symbols_with_elf_hint_and_supports_opt_out() {
+    let td = PrivateTempDir::new("rustauto-prof-missing-syms").unwrap();
+    let (elf_path, trace_path) = write_test_fixtures(td.path());
+
+    // 1. Named symbol budget without --elf -> exit 1, missing_symbol violation, and --elf hint.
+    let named_budget = td.path().join("named.json");
+    fs::write(&named_budget, r#"{"control_loop": 100}"#).unwrap();
+
+    let table_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "check",
+            trace_path.to_str().unwrap(),
+            "--budget",
+            named_budget.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(table_out.status.code(), Some(1));
+    let table_stdout = String::from_utf8(table_out.stdout).unwrap();
+    assert!(table_stdout.contains("missing_symbol"), "{table_stdout}");
+    assert!(table_stdout.contains("control_loop"), "{table_stdout}");
+    assert!(table_stdout.contains("--elf <PATH>"), "{table_stdout}");
+    assert!(
+        table_stdout.contains("0/1 budgeted function(s) matched, 1 missing"),
+        "{table_stdout}"
+    );
+
+    // Same check with --json -> valid JSON on stdout with matched/missing counts, hint on stderr.
+    let json_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "check",
+            trace_path.to_str().unwrap(),
+            "--budget",
+            named_budget.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(json_out.status.code(), Some(1));
+    let json_stdout = String::from_utf8(json_out.stdout).unwrap();
+    let parsed_json = parse_json(&json_stdout).unwrap();
+    let JsonValue::Object(root) = parsed_json else {
+        panic!("expected JSON object");
+    };
+    let Some(JsonValue::Object(bc)) = root.get("budget_check") else {
+        panic!("expected budget_check object");
+    };
+    assert_eq!(bc.get("passed"), Some(&JsonValue::Bool(false)));
+    assert_eq!(
+        bc.get("checked_functions").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        bc.get("matched_functions").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        bc.get("missing_functions").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert!(json_stdout.contains("\"missing_symbol\""), "{json_stdout}");
+    let json_stderr = String::from_utf8(json_out.stderr).unwrap();
+    assert!(json_stderr.contains("--elf <PATH>"), "{json_stderr}");
+
+    // 2. Raw hex address budget without --elf -> passes without requiring --elf.
+    let hex_budget = td.path().join("hex.json");
+    fs::write(&hex_budget, r#"{"0x80000100": 700, "0x80000200": 500}"#).unwrap();
+    let hex_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "check",
+            trace_path.to_str().unwrap(),
+            "--budget",
+            hex_budget.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        hex_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&hex_out.stderr)
+    );
+    let hex_stdout = String::from_utf8(hex_out.stdout).unwrap();
+    assert!(hex_stdout.contains("\"passed\": true"), "{hex_stdout}");
+    assert!(
+        hex_stdout.contains("\"matched_functions\": 2"),
+        "{hex_stdout}"
+    );
+    assert!(
+        hex_stdout.contains("\"missing_functions\": 0"),
+        "{hex_stdout}"
+    );
+
+    // 3. Partial trace opt-out via --allow-missing-symbols CLI flag.
+    let partial_budget = td.path().join("partial.json");
+    fs::write(
+        &partial_budget,
+        r#"{"control_loop": 700, "unexecuted_fn": 200}"#,
+    )
+    .unwrap();
+    let cli_opt_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "check",
+            trace_path.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--budget",
+            partial_budget.to_str().unwrap(),
+            "--allow-missing-symbols",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cli_opt_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_opt_out.stderr)
+    );
+    let cli_opt_stdout = String::from_utf8(cli_opt_out.stdout).unwrap();
+    assert!(
+        cli_opt_stdout
+            .contains("Budget check: PASS (1/2 budgeted function(s) matched, 1 missing allowed)"),
+        "{cli_opt_stdout}"
+    );
+
+    // 4. Partial trace opt-out via structured budget JSON "allow_missing": true.
+    let json_opt_budget = td.path().join("partial_json.json");
+    fs::write(
+        &json_opt_budget,
+        r#"{"functions": {"control_loop": 700, "unexecuted_fn": 200}, "allow_missing": true}"#,
+    )
+    .unwrap();
+    let json_opt_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "check",
+            trace_path.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--budget",
+            json_opt_budget.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        json_opt_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_opt_out.stderr)
+    );
+    let json_opt_stdout = String::from_utf8(json_opt_out.stdout).unwrap();
+    assert!(
+        json_opt_stdout.contains("\"passed\": true"),
+        "{json_opt_stdout}"
+    );
+    assert!(
+        json_opt_stdout.contains("\"matched_functions\": 1"),
+        "{json_opt_stdout}"
+    );
+    assert!(
+        json_opt_stdout.contains("\"missing_functions\": 1"),
+        "{json_opt_stdout}"
+    );
+}
+
+#[test]
+fn cli_check_writes_stderr_diagnostics_under_folded_and_chrome_trace_formats() {
+    let td = PrivateTempDir::new("rustauto-prof-stderr-diag").unwrap();
+    let (elf_path, trace_path) = write_test_fixtures(td.path());
+
+    // 1. Failing max_cycles budget under --format folded: stdout is valid folded stacks, stderr has summary.
+    let fail_budget = td.path().join("fail.json");
+    fs::write(&fail_budget, r#"{"control_loop": 500}"#).unwrap();
+    let folded_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "check",
+            trace_path.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--budget",
+            fail_budget.to_str().unwrap(),
+            "--format",
+            "folded",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(folded_out.status.code(), Some(1));
+    let folded_stdout = String::from_utf8(folded_out.stdout).unwrap();
+    assert_eq!(
+        folded_stdout,
+        "control_loop 300\ncontrol_loop;pid_step 800\n"
+    );
+    let folded_stderr = String::from_utf8(folded_out.stderr).unwrap();
+    assert!(
+        folded_stderr.contains("Budget check: FAIL"),
+        "{folded_stderr}"
+    );
+    assert!(
+        folded_stderr.contains("control_loop (max_cycles)"),
+        "{folded_stderr}"
+    );
+    assert!(folded_stderr.contains("limit 500"), "{folded_stderr}");
+
+    // 2. Failing missing_symbol budget without --elf under --format chrome-trace:
+    //    stdout is strictly valid Chrome Trace JSON, stderr has missing_symbol + --elf hint.
+    let missing_budget = td.path().join("missing.json");
+    fs::write(&missing_budget, r#"{"control_loop": 500}"#).unwrap();
+    let chrome_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "check",
+            trace_path.to_str().unwrap(),
+            "--budget",
+            missing_budget.to_str().unwrap(),
+            "--format",
+            "chrome-trace",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(chrome_out.status.code(), Some(1));
+    let chrome_stdout = String::from_utf8(chrome_out.stdout).unwrap();
+    let chrome_json = parse_json(&chrome_stdout).unwrap();
+    let JsonValue::Object(chrome_root) = chrome_json else {
+        panic!("expected valid Chrome Trace JSON object on stdout");
+    };
+    assert!(chrome_root.contains_key("traceEvents"));
+    let chrome_stderr = String::from_utf8(chrome_out.stderr).unwrap();
+    assert!(
+        chrome_stderr.contains("Budget check: FAIL"),
+        "{chrome_stderr}"
+    );
+    assert!(
+        chrome_stderr.contains("control_loop (missing_symbol)"),
+        "{chrome_stderr}"
+    );
+    assert!(chrome_stderr.contains("--elf <PATH>"), "{chrome_stderr}");
+}

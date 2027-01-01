@@ -334,6 +334,7 @@ pub struct BudgetConfig {
     pub functions: BTreeMap<String, u64>,
     pub max_dropped: Option<u32>,
     pub fail_on_overflow: bool,
+    pub allow_missing: bool,
 }
 
 /// A single budget threshold violation.
@@ -350,7 +351,10 @@ pub struct BudgetViolation {
 pub struct BudgetResult {
     pub passed: bool,
     pub checked_functions: usize,
+    pub matched_functions: usize,
+    pub missing_functions: usize,
     pub violations: Vec<BudgetViolation>,
+    pub hint: Option<String>,
 }
 
 /// Compute per-function call count, min, mean, p99, max WCET, and IPC statistics.
@@ -516,7 +520,7 @@ fn compute_percentile(sorted: &[u64], pct: usize) -> u64 {
 /// Parse a WCET budget JSON file.
 ///
 /// Accepts either:
-/// - Structured object: `{"functions": {"fn_a": 1000}, "max_dropped": 0, "fail_on_overflow": true}`
+/// - Structured object: `{"functions": {"fn_a": 1000}, "max_dropped": 0, "fail_on_overflow": true, "allow_missing": false}`
 /// - Flat map shorthand: `{"fn_a": 1000, "fn_b": 2500}`
 ///
 /// `fail_on_overflow` defaults to `true` (fail-closed) for both flat and structured
@@ -530,11 +534,13 @@ pub fn parse_budget_json(input: &str) -> Result<BudgetConfig, String> {
     let is_structured = obj.contains_key("functions")
         || obj.contains_key("max_cycles")
         || obj.contains_key("max_dropped")
-        || obj.contains_key("fail_on_overflow");
+        || obj.contains_key("fail_on_overflow")
+        || obj.contains_key("allow_missing");
 
     let mut functions = BTreeMap::new();
     let mut max_dropped = None;
     let mut fail_on_overflow = true;
+    let mut allow_missing = false;
 
     if is_structured {
         for (k, v) in &obj {
@@ -571,6 +577,12 @@ pub fn parse_budget_json(input: &str) -> Result<BudgetConfig, String> {
                     };
                     fail_on_overflow = *b;
                 }
+                "allow_missing" => {
+                    let JsonValue::Bool(b) = v else {
+                        return Err("budget 'allow_missing' must be a boolean".to_string());
+                    };
+                    allow_missing = *b;
+                }
                 other => {
                     return Err(format!(
                         "unknown top-level key '{other}' in structured budget JSON"
@@ -593,12 +605,43 @@ pub fn parse_budget_json(input: &str) -> Result<BudgetConfig, String> {
         functions,
         max_dropped,
         fail_on_overflow,
+        allow_missing,
     })
+}
+
+/// Returns `true` if `name` is formatted as a raw 32-bit hex address such as `0x80001000`.
+pub fn is_hex_address(name: &str) -> bool {
+    name.strip_prefix("0x")
+        .or_else(|| name.strip_prefix("0X"))
+        .is_some_and(|hex| {
+            !hex.is_empty() && hex.len() <= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+/// Build an actionable `--elf <PATH>` hint when `--elf` was omitted and non-hex budgeted symbols
+/// were missing from the trace.
+pub fn missing_elf_hint(budget: &BudgetResult, has_elf: bool) -> Option<String> {
+    if has_elf {
+        return None;
+    }
+    let has_missing_non_hex = budget
+        .violations
+        .iter()
+        .any(|v| v.kind == "missing_symbol" && !is_hex_address(&v.target));
+    if has_missing_non_hex {
+        Some(
+            "--elf <PATH> was not provided, so trace spans are identified by raw hex addresses (e.g. 0x80001000). Pass --elf <PATH> to resolve function symbol names.".to_string(),
+        )
+    } else {
+        None
+    }
 }
 
 /// Evaluate `budget` against `report`, returning all deterministic violations.
 pub fn evaluate_budget(report: &ProfileReport, budget: &BudgetConfig) -> BudgetResult {
     let mut violations = Vec::new();
+    let mut matched_functions = 0usize;
+    let mut missing_functions = 0usize;
     let by_name: BTreeMap<&str, &FunctionStats> = report
         .functions
         .iter()
@@ -606,15 +649,26 @@ pub fn evaluate_budget(report: &ProfileReport, budget: &BudgetConfig) -> BudgetR
         .collect();
 
     for (fn_name, &limit) in &budget.functions {
-        if let Some(stats) = by_name.get(fn_name.as_str())
-            && stats.max_cycles > limit
-        {
-            violations.push(BudgetViolation {
-                target: fn_name.clone(),
-                kind: "max_cycles".to_string(),
-                limit,
-                observed: stats.max_cycles,
-            });
+        if let Some(stats) = by_name.get(fn_name.as_str()) {
+            matched_functions += 1;
+            if stats.max_cycles > limit {
+                violations.push(BudgetViolation {
+                    target: fn_name.clone(),
+                    kind: "max_cycles".to_string(),
+                    limit,
+                    observed: stats.max_cycles,
+                });
+            }
+        } else {
+            missing_functions += 1;
+            if !budget.allow_missing {
+                violations.push(BudgetViolation {
+                    target: fn_name.clone(),
+                    kind: "missing_symbol".to_string(),
+                    limit,
+                    observed: 0,
+                });
+            }
         }
     }
 
@@ -641,8 +695,69 @@ pub fn evaluate_budget(report: &ProfileReport, budget: &BudgetConfig) -> BudgetR
     BudgetResult {
         passed: violations.is_empty(),
         checked_functions: budget.functions.len(),
+        matched_functions,
+        missing_functions,
         violations,
+        hint: None,
     }
+}
+
+/// Format a concise plain-text budget check summary suitable for tables or `stderr` diagnostics.
+pub fn format_budget_summary(budget: &BudgetResult) -> String {
+    let mut out = String::new();
+    if budget.passed {
+        if budget.missing_functions > 0 {
+            let _ = writeln!(
+                out,
+                "Budget check: PASS ({}/{} budgeted function(s) matched, {} missing allowed)",
+                budget.matched_functions, budget.checked_functions, budget.missing_functions
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Budget check: PASS ({}/{} budgeted function(s) matched)",
+                budget.matched_functions, budget.checked_functions
+            );
+        }
+    } else {
+        if budget.missing_functions > 0 {
+            let _ = writeln!(
+                out,
+                "Budget check: FAIL ({} violation(s); {}/{} budgeted function(s) matched, {} missing)",
+                budget.violations.len(),
+                budget.matched_functions,
+                budget.checked_functions,
+                budget.missing_functions
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Budget check: FAIL ({} violation(s); {}/{} budgeted function(s) matched)",
+                budget.violations.len(),
+                budget.matched_functions,
+                budget.checked_functions
+            );
+        }
+        for v in &budget.violations {
+            if v.kind == "missing_symbol" {
+                let _ = writeln!(
+                    out,
+                    "  - {} ({}): symbol not found in trace (limit {})",
+                    v.target, v.kind, v.limit
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  - {} ({}): observed {} > limit {}",
+                    v.target, v.kind, v.observed, v.limit
+                );
+            }
+        }
+        if let Some(hint) = &budget.hint {
+            let _ = writeln!(out, "Hint: {hint}");
+        }
+    }
+    out
 }
 
 /// Format a human-readable WCET summary table.
@@ -685,26 +800,7 @@ pub fn format_table(report: &ProfileReport) -> String {
 
     if let Some(budget) = &report.budget {
         let _ = writeln!(out);
-        if budget.passed {
-            let _ = writeln!(
-                out,
-                "Budget check: PASS ({} budgeted function(s))",
-                budget.checked_functions
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "Budget check: FAIL ({} violation(s))",
-                budget.violations.len()
-            );
-            for v in &budget.violations {
-                let _ = writeln!(
-                    out,
-                    "  - {} ({}): observed {} > limit {}",
-                    v.target, v.kind, v.observed, v.limit
-                );
-            }
-        }
+        out.push_str(&format_budget_summary(budget));
     }
 
     out
@@ -755,6 +851,16 @@ pub fn format_json(report: &ProfileReport) -> String {
             out,
             "    \"checked_functions\": {},",
             budget.checked_functions
+        );
+        let _ = writeln!(
+            out,
+            "    \"matched_functions\": {},",
+            budget.matched_functions
+        );
+        let _ = writeln!(
+            out,
+            "    \"missing_functions\": {},",
+            budget.missing_functions
         );
         out.push_str("    \"violations\": [\n");
         for (idx, v) in budget.violations.iter().enumerate() {
@@ -1509,5 +1615,125 @@ mod tests {
         }
         assert_eq!(complete_count, 2);
         assert_eq!(overflow_instant_count, 1);
+    }
+
+    #[test]
+    fn budget_evaluation_fails_closed_on_missing_symbols_and_supports_allow_missing() {
+        let elf = build_sample_elf();
+        let resolver = SymbolResolver::from_elf32(&elf).unwrap();
+        let parsed = parse_trace(&build_sample_trace()).unwrap();
+        let mut report = analyze_trace(&parsed, Some(&resolver), SortKey::Max);
+
+        // Strict mode (default): missing symbol causes failure.
+        let strict_budget =
+            parse_budget_json(r#"{"control_loop": 600, "renamed_fn": 100}"#).unwrap();
+        assert!(!strict_budget.allow_missing);
+        let res_strict = evaluate_budget(&report, &strict_budget);
+        assert!(!res_strict.passed);
+        assert_eq!(res_strict.checked_functions, 2);
+        assert_eq!(res_strict.matched_functions, 1);
+        assert_eq!(res_strict.missing_functions, 1);
+        assert_eq!(res_strict.violations.len(), 1);
+        assert_eq!(res_strict.violations[0].target, "renamed_fn");
+        assert_eq!(res_strict.violations[0].kind, "missing_symbol");
+        assert_eq!(res_strict.violations[0].limit, 100);
+        assert_eq!(res_strict.violations[0].observed, 0);
+
+        // Verify JSON output includes backward-compatible fields plus matched/missing counts.
+        report.budget = Some(res_strict.clone());
+        let json_str = format_json(&report);
+        let parsed_json = parse_json(&json_str).unwrap();
+        let JsonValue::Object(root) = parsed_json else {
+            panic!("expected JSON object");
+        };
+        let Some(JsonValue::Object(bc)) = root.get("budget_check") else {
+            panic!("expected budget_check object");
+        };
+        assert_eq!(bc.get("passed"), Some(&JsonValue::Bool(false)));
+        assert_eq!(
+            bc.get("checked_functions").and_then(JsonValue::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            bc.get("matched_functions").and_then(JsonValue::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            bc.get("missing_functions").and_then(JsonValue::as_u64),
+            Some(1)
+        );
+
+        let table_fail = format_table(&report);
+        assert!(
+            table_fail.contains("1/2 budgeted function(s) matched, 1 missing"),
+            "{table_fail}"
+        );
+        assert!(
+            table_fail
+                .contains("renamed_fn (missing_symbol): symbol not found in trace (limit 100)"),
+            "{table_fail}"
+        );
+
+        // Opt-out via structured JSON "allow_missing": true.
+        let lenient_budget = parse_budget_json(
+            r#"{"functions": {"control_loop": 600, "renamed_fn": 100}, "allow_missing": true}"#,
+        )
+        .unwrap();
+        assert!(lenient_budget.allow_missing);
+        let res_lenient = evaluate_budget(&report, &lenient_budget);
+        assert!(res_lenient.passed);
+        assert_eq!(res_lenient.checked_functions, 2);
+        assert_eq!(res_lenient.matched_functions, 1);
+        assert_eq!(res_lenient.missing_functions, 1);
+        assert!(res_lenient.violations.is_empty());
+
+        report.budget = Some(res_lenient);
+        let table_pass = format_table(&report);
+        assert!(
+            table_pass.contains(
+                "Budget check: PASS (1/2 budgeted function(s) matched, 1 missing allowed)"
+            ),
+            "{table_pass}"
+        );
+
+        // Invalid allow_missing type is rejected.
+        let err = parse_budget_json(r#"{"functions": {}, "allow_missing": "yes"}"#).unwrap_err();
+        assert!(err.contains("allow_missing"), "{err}");
+    }
+
+    #[test]
+    fn missing_elf_hint_triggers_only_when_elf_omitted_and_non_hex_symbol_missing() {
+        let parsed = parse_trace(&build_sample_trace()).unwrap();
+        let report_no_elf = analyze_trace(&parsed, None, SortKey::Max);
+
+        // Non-hex symbol missing without --elf -> triggers --elf hint.
+        let named_budget = parse_budget_json(r#"{"control_loop": 100}"#).unwrap();
+        let mut res_named = evaluate_budget(&report_no_elf, &named_budget);
+        assert!(!res_named.passed);
+        assert_eq!(res_named.violations[0].kind, "missing_symbol");
+        let hint = missing_elf_hint(&res_named, false);
+        assert!(hint.as_deref().is_some_and(|h| h.contains("--elf <PATH>")));
+        // With --elf provided -> no --elf hint.
+        assert!(missing_elf_hint(&res_named, true).is_none());
+
+        res_named.hint = hint;
+        let summary = format_budget_summary(&res_named);
+        assert!(summary.contains("Hint:"), "{summary}");
+        assert!(summary.contains("--elf <PATH>"), "{summary}");
+
+        // Raw hex address budget without --elf -> matches without requiring ELF.
+        let hex_ok = parse_budget_json(r#"{"0x80000100": 600, "0x80000200": 400}"#).unwrap();
+        let res_hex_ok = evaluate_budget(&report_no_elf, &hex_ok);
+        assert!(res_hex_ok.passed);
+        assert_eq!(res_hex_ok.matched_functions, 2);
+        assert_eq!(res_hex_ok.missing_functions, 0);
+        assert!(missing_elf_hint(&res_hex_ok, false).is_none());
+
+        // Missing raw hex address without --elf -> fails closed, no --elf hint.
+        let hex_missing = parse_budget_json(r#"{"0x80009999": 100}"#).unwrap();
+        let res_hex_missing = evaluate_budget(&report_no_elf, &hex_missing);
+        assert!(!res_hex_missing.passed);
+        assert_eq!(res_hex_missing.violations[0].kind, "missing_symbol");
+        assert!(missing_elf_hint(&res_hex_missing, false).is_none());
     }
 }
