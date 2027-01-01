@@ -557,7 +557,7 @@ PYTHON_HOST_TEST_TARGETS := $(addprefix test-python-host-,$(PYTHON_HOST_TEST_SUI
 .PHONY: $(PYTHON_HOST_TEST_TARGETS)
 
 $(PYTHON_HOST_TEST_TARGETS): test-python-host-%:
-	python3 -m unittest $*
+	PATH="$(HOME)/.cargo/bin:$(PATH)" python3 -m unittest $*
 
 test-python-host: $(PYTHON_HOST_TEST_TARGETS) ## Run offline Python unittest suites (ELF32, HIL helpers, QEMU trace tailing, parallel runners, SBOM, release packaging, CC-RH multilib, BSP linker scripts)
 
