@@ -24,6 +24,7 @@ pub struct Bindgen<'a> {
     extra_bindgen_args: Vec<String>,
     ctypes_prefix: String,
     no_layout_tests: bool,
+    rust_target: Option<String>,
     rust_edition: Option<String>,
     bindgen_bin: Option<PathBuf>,
     emit_cargo_directives: bool,
@@ -44,6 +45,7 @@ impl<'a> Bindgen<'a> {
             extra_bindgen_args: Vec::new(),
             ctypes_prefix: "core::ffi".to_string(),
             no_layout_tests: true,
+            rust_target: Some("1.85".to_string()),
             rust_edition: Some("2024".to_string()),
             bindgen_bin: None,
             emit_cargo_directives: true,
@@ -111,6 +113,13 @@ impl<'a> Bindgen<'a> {
         self
     }
 
+    /// Set `--rust-target` (default: `Some("1.85")`, required for edition 2024 with bindgen 0.72+).
+    /// Pass `None` to omit the flag.
+    pub fn rust_target(&mut self, target: Option<&str>) -> &mut Self {
+        self.rust_target = target.map(ToString::to_string);
+        self
+    }
+
     /// Set `--rust-edition` (default: `Some("2024")`). Pass `None` to omit the flag.
     pub fn rust_edition(&mut self, edition: Option<&str>) -> &mut Self {
         self.rust_edition = edition.map(ToString::to_string);
@@ -166,6 +175,10 @@ impl<'a> Bindgen<'a> {
         ];
         if self.no_layout_tests {
             args.push("--no-layout-tests".to_string());
+        }
+        if let Some(target) = &self.rust_target {
+            args.push("--rust-target".to_string());
+            args.push(target.clone());
         }
         if let Some(edition) = &self.rust_edition {
             args.push("--rust-edition".to_string());

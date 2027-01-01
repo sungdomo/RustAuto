@@ -802,6 +802,36 @@ fn bindgen_builds_sysroot_args_and_fails_cleanly_when_missing() {
         "#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nprintf 'pub const MOCK_OK: i32 = 1;\\n' > \"$out\"\n",
     );
     let out_rs = tmp.path().join("gen/bindings.rs");
+    let default_args = bg.cli_args(&out_rs).expect("default cli_args");
+    assert!(
+        default_args
+            .windows(2)
+            .any(|w| w == ["--rust-target", "1.85"]),
+        "expected default --rust-target 1.85 in bindgen args: {default_args:?}"
+    );
+    assert!(
+        default_args
+            .windows(2)
+            .any(|w| w == ["--rust-edition", "2024"]),
+        "expected default --rust-edition 2024 in bindgen args: {default_args:?}"
+    );
+    let mut bg_custom = bg.clone();
+    bg_custom.rust_target(Some("1.88"));
+    let custom_args = bg_custom.cli_args(&out_rs).expect("custom cli_args");
+    assert!(
+        custom_args
+            .windows(2)
+            .any(|w| w == ["--rust-target", "1.88"]),
+        "expected overridden --rust-target 1.88 in bindgen args: {custom_args:?}"
+    );
+    let mut bg_none = bg.clone();
+    bg_none.rust_target(None);
+    let none_args = bg_none.cli_args(&out_rs).expect("none cli_args");
+    assert!(
+        !none_args.iter().any(|a| a == "--rust-target"),
+        "expected --rust-target to be omitted when set to None: {none_args:?}"
+    );
+
     let mut attempt = 0;
     loop {
         match bg.bindgen_bin(&mock_bg).generate(&out_rs) {
