@@ -1,4 +1,4 @@
-use rustauto_a2l::{A2lSyncOptions, DiagnosticSeverity, sync_a2l_str};
+use rustauto_a2l::{A2lSyncOptions, DiagnosticSeverity, sync_a2l_file_multi_elf};
 use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error,
 };
@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 const TOOL_NAME: &str = "rustauto-a2l";
-const USAGE_LINE: &str = "rustauto-a2l --elf <ELF_PATH> --a2l <INPUT.a2l> [--output <OUT.a2l> | --in-place | --check] [OPTIONS]";
+const USAGE_LINE: &str = "rustauto-a2l --elf <ELF_PATH> [--elf <ELF_PATH> ...] --a2l <INPUT.a2l> [--output <OUT.a2l> | --in-place | --check] [OPTIONS]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliConfig {
-    elf_path: PathBuf,
+    elf_paths: Vec<PathBuf>,
     a2l_path: PathBuf,
     output_path: Option<PathBuf>,
     in_place: bool,
@@ -38,25 +38,32 @@ fn print_help() {
         "\
 Usage: {USAGE_LINE}
 
-Synchronize and verify ASAP2 (.a2l) ECU calibration files against linked TriCore
-and RH850 ELF32 binaries using native DWARF v4/v5 debug info and .symtab fallback.
+Synchronize and verify ASAP2 (.a2l) ECU calibration files (including /include
+graphs) against one or more linked TriCore and RH850 ELF32 binaries using
+native DWARF v4/v5 debug info and .symtab fallback.
 
 Required:
-  --elf <PATH>          Linked ELF32 binary (TriCore or RH850).
-  --a2l <PATH>          Input/template ASAP2 (.a2l) file.
+  --elf <PATH>          Linked ELF32 binary (TriCore or RH850). May be repeated
+                        to search multiple ELF32 binaries in order.
+  --a2l <PATH>          Root input/template ASAP2 (.a2l) file (/include files
+                        are resolved recursively relative to their parent).
 
 Mode (choose one):
-  -o, --output <PATH>   Write synchronized .a2l output to <PATH>.
-  --in-place            Overwrite --a2l file in place.
+  -o, --output <PATH>   Write synchronized .a2l output to <PATH> (single-file
+                        edits only; use --in-place for multi-file /include edits).
+  --in-place            Overwrite --a2l and any modified /include files in place.
   --check               CI verification mode: do not write files; exit 1 on any
-                        address drift, missing symbol, 0xffffffff tombstone, or
-                        DWARF type/dimension/bitmask mismatch.
+                        address drift, missing symbol, 0xffffffff tombstone,
+                        missing/cyclic /include, or DWARF type/dimension/bitmask
+                        mismatch.
 
 Options:
   --strict              Exit 1 if any referenced symbol is missing or invalid
                         (always enabled in --check mode).
-  --sync-types          Update mismatched DATATYPE, MATRIX_DIM, and BIT_MASK fields
-                        from DWARF metadata (update mode only).
+  --sync-types          Update mismatched DATATYPE, insert/update/remove
+                        MATRIX_DIM and BIT_MASK fields, and rebind mismatched
+                        CHARACTERISTIC/AXIS_PTS deposit tokens to compatible
+                        RECORD_LAYOUT entries (update mode only).
   --no-type-check       Skip DWARF DATATYPE, MATRIX_DIM, and BIT_MASK validation.
   --json                Emit deterministic JSON summary report to stdout.
   --json-out <PATH>     Write deterministic JSON summary report to <PATH>.
@@ -66,7 +73,7 @@ Options:
 }
 
 fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
-    let mut elf_path: Option<PathBuf> = None;
+    let mut elf_paths: Vec<PathBuf> = Vec::new();
     let mut a2l_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut in_place = false;
@@ -96,7 +103,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 if val.trim().is_empty() {
                     return Err("--elf path must not be empty".to_string());
                 }
-                elf_path = Some(PathBuf::from(val));
+                elf_paths.push(PathBuf::from(val));
             }
             ArgToken::Flag {
                 name: "--a2l",
@@ -181,9 +188,9 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         }
     }
 
-    let Some(elf_path) = elf_path else {
+    if elf_paths.is_empty() {
         return Err("missing required --elf <PATH>".to_string());
-    };
+    }
     let Some(a2l_path) = a2l_path else {
         return Err("missing required --a2l <PATH>".to_string());
     };
@@ -205,7 +212,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     }
 
     Ok(ParseOutcome::Run(CliConfig {
-        elf_path,
+        elf_paths,
         a2l_path,
         output_path,
         in_place,
@@ -232,9 +239,20 @@ fn build_cli_json(cfg: &CliConfig, report_val: JsonValue) -> String {
         "mode".to_string(),
         JsonValue::String(if cfg.check { "check" } else { "update" }.to_string()),
     );
+    if let Some(first_elf) = cfg.elf_paths.first() {
+        root.insert(
+            "elf".to_string(),
+            JsonValue::String(first_elf.display().to_string()),
+        );
+    }
     root.insert(
-        "elf".to_string(),
-        JsonValue::String(cfg.elf_path.display().to_string()),
+        "elves".to_string(),
+        JsonValue::Array(
+            cfg.elf_paths
+                .iter()
+                .map(|p| JsonValue::String(p.display().to_string()))
+                .collect(),
+        ),
     );
     root.insert(
         "a2l".to_string(),
@@ -255,10 +273,13 @@ fn build_cli_json(cfg: &CliConfig, report_val: JsonValue) -> String {
 }
 
 fn run(cfg: &CliConfig) -> Result<bool, String> {
-    let elf_bytes = fs::read(&cfg.elf_path)
-        .map_err(|e| format!("failed to read ELF {}: {e}", cfg.elf_path.display()))?;
-    let a2l_source = fs::read_to_string(&cfg.a2l_path)
-        .map_err(|e| format!("failed to read A2L {}: {e}", cfg.a2l_path.display()))?;
+    let mut elf_buffers = Vec::with_capacity(cfg.elf_paths.len());
+    for elf_path in &cfg.elf_paths {
+        let bytes = fs::read(elf_path)
+            .map_err(|e| format!("failed to read ELF {}: {e}", elf_path.display()))?;
+        elf_buffers.push(bytes);
+    }
+    let elf_slices: Vec<&[u8]> = elf_buffers.iter().map(Vec::as_slice).collect();
 
     let opts = A2lSyncOptions {
         check_only: cfg.check,
@@ -267,17 +288,42 @@ fn run(cfg: &CliConfig) -> Result<bool, String> {
         sync_types: cfg.sync_types,
     };
 
-    let output = sync_a2l_str(&elf_bytes, &a2l_source, &opts)?;
+    let output = sync_a2l_file_multi_elf(&elf_slices, &cfg.a2l_path, &opts)?;
 
     if !cfg.check && !output.report.has_errors() {
-        let dest = if cfg.in_place {
-            cfg.a2l_path.as_path()
-        } else if let Some(ref p) = cfg.output_path {
-            p.as_path()
+        if cfg.in_place {
+            for file_out in &output.files {
+                if file_out.modified {
+                    let meta = fs::symlink_metadata(&file_out.path).map_err(|e| {
+                        format!(
+                            "failed to inspect {} before in-place write: {e}",
+                            file_out.path.display()
+                        )
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing to overwrite symbolic link in place: {}",
+                            file_out.path.display()
+                        ));
+                    }
+                    write_file(&file_out.path, file_out.content.as_bytes())?;
+                }
+            }
+        } else if let Some(ref dest) = cfg.output_path {
+            let modified_count = output.files.iter().filter(|f| f.modified).count();
+            let modified_included = output.files.iter().skip(1).any(|f| f.modified);
+            if modified_count > 1 || modified_included {
+                return Err(
+                    "--output <PATH> cannot write updates across multiple files in an /include graph; use --in-place or --check"
+                        .to_string(),
+                );
+            }
+            if let Some(root_out) = output.files.first() {
+                write_file(dest, root_out.content.as_bytes())?;
+            }
         } else {
             return Err("internal error: missing output path in update mode".to_string());
-        };
-        write_file(dest, output.content.as_bytes())?;
+        }
     }
 
     let json_text = if cfg.json || cfg.json_out.is_some() {
@@ -302,9 +348,10 @@ fn run(cfg: &CliConfig) -> Result<bool, String> {
                 DiagnosticSeverity::Error => "error",
                 DiagnosticSeverity::Warning => "warning",
             };
+            let diag_file = diag.file.as_deref().unwrap_or(&cfg.a2l_path);
             eprintln!(
                 "{TOOL_NAME}: {level}: {}:{}: {}",
-                cfg.a2l_path.display(),
+                diag_file.display(),
                 diag.line,
                 diag.message
             );
@@ -367,12 +414,29 @@ mod tests {
         .unwrap() else {
             panic!("expected Run");
         };
-        assert_eq!(cfg.elf_path, PathBuf::from("app.elf"));
+        assert_eq!(cfg.elf_paths, vec![PathBuf::from("app.elf")]);
         assert_eq!(cfg.a2l_path, PathBuf::from("template.a2l"));
         assert_eq!(cfg.output_path, Some(PathBuf::from("out.a2l")));
         assert!(cfg.strict);
         assert!(cfg.sync_types);
         assert!(cfg.json);
+
+        let ParseOutcome::Run(multi_cfg) = parse_args(&svec(&[
+            "--elf",
+            "core0.elf",
+            "--elf=core1.elf",
+            "--a2l",
+            "root.a2l",
+            "--in-place",
+        ]))
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            multi_cfg.elf_paths,
+            vec![PathBuf::from("core0.elf"), PathBuf::from("core1.elf")]
+        );
+        assert!(multi_cfg.in_place);
 
         let ParseOutcome::Run(check_cfg) =
             parse_args(&svec(&["--elf=app.elf", "--a2l=cal.a2l", "--check"])).unwrap()

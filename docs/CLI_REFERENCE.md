@@ -1,6 +1,6 @@
 # RustAuto CLI & Companion Crate Reference
 
-Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current` or a custom `--prefix <dir>`) ships ten host developer CLIs in `<prefix>/bin/` (with `rustauto-up` also installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up`) and three companion crates in `<prefix>/share/rustauto/crates/`. All tools and examples below operate **100% offline** with zero external network dependencies.
+Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current` or a custom `--prefix <dir>`) ships eleven host developer CLIs in `<prefix>/bin/` (with `rustauto-up` also installed persistently at `${RUSTAUTO_HOME}/bin/rustauto-up`) and three companion crates in `<prefix>/share/rustauto/crates/`. All tools and examples below operate **100% offline** with zero external network dependencies.
 
 ## Shipped Host CLIs (`<prefix>/bin/`)
 
@@ -16,6 +16,7 @@ Every self-contained RustAuto toolchain installation (`~/.local/rustauto/current
 | `rustauto-safety-check` | `RUSTC_WRAPPER` / compiler launcher | ISO 26262-8 compiler flag validator for `rustc`, `clang`, and `clang++` plus target-spec verification |
 | `rustauto-stack-analyzer` | — | Static worst-case stack, TriCore CSA frame, and call-graph analyzer for ELF32 binaries |
 | `rustauto-prof` | — | Offline execution-time profiler, WCET reporter, Chrome Trace JSON exporter, folded flamegraph generator, and CI `--budget` checker |
+| `rustauto-a2l` | — | Zero-dependency ASAP2 (`.a2l`) ECU calibration synchronizer and CI drift checker for TriCore and RH850 ELF32 binaries (with `/include` graph and multi-ELF support) |
 
 Ensure `${RUSTAUTO_HOME}/bin` and `<prefix>/bin` are on `PATH` before running the commands below:
 
@@ -1117,37 +1118,39 @@ rustauto-prof check subsystem.rapr \
 
 ## `rustauto-a2l`
 
-Zero-dependency ASAP2 (`.a2l`) calibration synchronizer and CI drift checker for TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) ELF32 binaries. Uses the native DWARF v4/v5 parser in `rustauto-elf` (with `.symtab` fallback for flat symbols) to resolve `SYMBOL_LINK` expressions (including nested structs, unions, multi-dimensional array indices, and bitfields), ignores `0xffffffff` dead-relocation tombstones from `--gc-sections`, preserves original comments, whitespace, `IF_DATA` XCP/CCP transport blocks, `COMPU_METHOD`, and `RECORD_LAYOUT` definitions, and produces bit-for-bit deterministic `.a2l` and JSON outputs.
+Zero-dependency ASAP2 (`.a2l`) calibration synchronizer and CI drift checker for TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) ELF32 binaries. Uses the native DWARF v4/v5 parser in `rustauto-elf` (with `.symtab` fallback for flat symbols) to resolve `SYMBOL_LINK` expressions (including nested structs, unions, multi-dimensional array indices, bitfields, and non-zero byte offsets), recursively loads `/include` graphs with shared `RECORD_LAYOUT` definitions and cycle detection, ignores `0xffffffff` dead-relocation tombstones from `--gc-sections`, preserves original comments, whitespace, `IF_DATA` XCP/CCP transport blocks, `COMPU_METHOD`, and `RECORD_LAYOUT` definitions, and produces bit-for-bit deterministic `.a2l` and JSON outputs.
 
 ### Usage
 
 ```bash
-rustauto-a2l --elf <ELF_PATH> --a2l <INPUT.a2l> [--output <OUT.a2l> | --in-place | --check] [OPTIONS]
+rustauto-a2l --elf <ELF_PATH> [--elf <ELF_PATH> ...] --a2l <INPUT.a2l> [--output <OUT.a2l> | --in-place | --check] [OPTIONS]
 ```
 
 ### Flags
 
 | Flag | Description |
 | :--- | :--- |
-| `--elf <PATH>` | Linked TriCore or RH850 ELF32 binary (required) |
-| `--a2l <PATH>` | Input/template ASAP2 (`.a2l`) file (required) |
-| `-o`, `--output <PATH>` | Write synchronized `.a2l` file to `<PATH>` (mutually exclusive with `--in-place` and `--check`) |
-| `--in-place` | Overwrite `--a2l` file in place (mutually exclusive with `--output` and `--check`) |
-| `--check` | CI verification mode: do not write files; exit `1` on any address drift, missing symbol, `0xffffffff` dead-relocation tombstone, or DWARF type/dimension/bitmask mismatch |
+| `--elf <PATH>` | Linked TriCore or RH850 ELF32 binary (required; may be repeated to search multiple ELF32 binaries in order for multi-core ECUs, with all paths recorded in JSON `elves`) |
+| `--a2l <PATH>` | Root input/template ASAP2 (`.a2l`) file (required; `/include` directives at top-level/`MODULE` scope are resolved recursively relative to each parent file in deterministic order, constrained to the root `.a2l` directory with symlink rejection and depth/file caps, rejecting missing files and cycles with file and line diagnostics) |
+| `-o`, `--output <PATH>` | Write synchronized `.a2l` file to `<PATH>` (mutually exclusive with `--in-place` and `--check`; rejected if an `/include` graph modifies more than one file or modifies an included file—use `--in-place` or `--check` instead) |
+| `--in-place` | Atomically overwrite `--a2l` and any modified `/include` files in place (mutually exclusive with `--output` and `--check`; refuses to overwrite symbolic links) |
+| `--check` | CI verification mode: do not write files; exit `1` on any address drift, missing symbol, `0xffffffff` dead-relocation tombstone, missing/cyclic/disallowed `/include`, or DWARF type/dimension/bitmask mismatch (including missing or extra `MATRIX_DIM` and invalid `BIT_MASK` directives across all included files) |
 | `--strict` | Fail with exit code `1` if any referenced symbol is missing or invalid (always enabled in `--check` mode) |
-| `--sync-types` | Automatically update mismatched `DATATYPE`, `MATRIX_DIM`, and `BIT_MASK` fields from DWARF metadata (update mode only) |
+| `--sync-types` | Update mode only: update mismatched `DATATYPE`, `MATRIX_DIM`, and `BIT_MASK` fields; insert missing `MATRIX_DIM`/`BIT_MASK` directives before `/end`, remove extra `MATRIX_DIM` on non-arrays (preserving `MATRIX_DIM` on flexible/incomplete DWARF arrays) and invalid `BIT_MASK` on non-integers (preserving intentional `BIT_MASK` on plain integers within their bit width); rebind mismatched `CHARACTERISTIC` and `AXIS_PTS` deposit tokens only to a structurally identical existing `RECORD_LAYOUT` in the include graph without mutating shared layout definitions. When no compatible `RECORD_LAYOUT` exists, `rustauto-a2l` does not synthesize new layout blocks—it intentionally emits a warning (even with `--strict`) so all valid address and type updates are still written, while `--check` enforces an error and exits `1` |
 | `--no-type-check` | Skip DWARF `DATATYPE`, `MATRIX_DIM`, and `BIT_MASK` validation |
-| `--json` | Emit deterministic JSON summary report to stdout |
+| `--json` | Emit deterministic JSON summary report to stdout (includes `elves` array and per-diagnostic `file` and `line` fields) |
 | `--json-out <PATH>` | Write deterministic JSON summary report to `<PATH>` |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
+
+> **Offset-aware `SYMBOL_LINK` validation**: When a `SYMBOL_LINK` specifies a non-zero byte offset, `rustauto-a2l` resolves the DWARF member or array element at that byte offset for type checking. If the offset is ambiguous (e.g. union overlap, multiple bitfields sharing a storage unit, padding, or out-of-bounds), it emits a warning and skips base-type validation rather than reporting false base-type mismatches.
 
 ### Exit Codes
 
 | Code | Meaning |
 | :---: | :--- |
 | `0` | Synchronization succeeded or `--check` confirmed zero address/symbol/type drift (or `--help` / `--version` displayed) |
-| `1` | Missing symbol (in `--strict` / `--check` mode), `0xffffffff` dead-relocation tombstone, address drift (`--check`), type/dimension/bitmask mismatch, ELF/DWARF/A2L parse error, or I/O error |
+| `1` | Missing symbol (in `--strict` / `--check` mode), `0xffffffff` dead-relocation tombstone, address drift (`--check`), type/dimension/bitmask mismatch, missing/cyclic `/include`, multi-file `--output` rejection, ELF/DWARF/A2L parse error, or I/O error |
 | `2` | Invalid or conflicting command-line arguments |
 
 ### Offline Examples
@@ -1161,7 +1164,16 @@ rustauto-a2l \
   --strict \
   --json-out build/a2l_report.json
 
-# Gate calibration drift in CI against a committed .a2l file (fails on missing, tombstoned, or mistyped symbols)
+# Synchronize a split /include A2L project across multiple ELF32 images with layout-aware type sync
+rustauto-a2l \
+  --elf target/tricore-tc18-unknown-none-eabi/release/core0.elf \
+  --elf target/tricore-tc18-unknown-none-eabi/release/core1.elf \
+  --a2l cal/root.a2l \
+  --in-place \
+  --sync-types \
+  --json
+
+# Gate calibration drift in CI against a committed .a2l include graph (fails on missing, tombstoned, or mistyped symbols)
 rustauto-a2l \
   --elf target/rh850-g4mh-unknown-none-eabi/release/ecu_app.elf \
   --a2l cal/ecu_committed.a2l \
