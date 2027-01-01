@@ -8,9 +8,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import socket
 import struct
+import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -201,10 +205,23 @@ class TestCheckedInBspDebugFiles(unittest.TestCase):
     def test_bsp_gdbinit_and_debug_cmm(self) -> None:
         for subdir, _svd_name, trap_syms in self.BSP_CASES:
             gdbinit = (REPO_ROOT / "bsp" / subdir / ".gdbinit").read_text(encoding="utf-8")
-            self.assertLess(
-                gdbinit.index("define rustauto-regs"),
-                gdbinit.index("bsp/common/rustauto_gdb.py"),
-            )
+            regs_pos = gdbinit.index("define rustauto-regs")
+            connect_pos = gdbinit.index("define rustauto-connect")
+            helper_pos = gdbinit.index("def _rustauto_find_helper():")
+            auto_connect_pos = gdbinit.index('gdb.execute("rustauto-connect")')
+            self.assertLess(regs_pos, connect_pos)
+            self.assertLess(connect_pos, helper_pos)
+            self.assertLess(helper_pos, auto_connect_pos)
+            self.assertIn("if $argc > 1", gdbinit)
+            self.assertIn('set tcp connect-timeout 1', gdbinit)
+            # Trusted locations must be checked before CWD/ELF upward walks.
+            env_pos = gdbinit.index('("RUSTAUTO_PREFIX", "RUSTAUTO_TOOLCHAIN_DIR")')
+            fd_pos = gdbinit.index('"/proc/self/fd"')
+            which_pos = gdbinit.index('shutil.which(_tool)')
+            cwd_pos = gdbinit.index("_add_walk(os.getcwd())")
+            self.assertLess(env_pos, fd_pos)
+            self.assertLess(fd_pos, which_pos)
+            self.assertLess(which_pos, cwd_pos)
             for sym in trap_syms:
                 self.assertIn(f"break {sym}", gdbinit)
 
@@ -223,6 +240,48 @@ class TestCheckedInBspDebugFiles(unittest.TestCase):
             self.assertIn("Trace.List", cmm)
             for sym in trap_syms:
                 self.assertIn(f"Break.Set {sym} /Program", cmm)
+
+    def test_rust_gdb_wrapper_exports_rustauto_prefix(self) -> None:
+        installer = (REPO_ROOT / "scripts" / "install-toolchain.sh").read_text(encoding="utf-8")
+        match = re.search(
+            r'cat > "\$\{PREFIX\}/bin/rust-gdb" <<\'EOF\'\n(.*?)\nEOF',
+            installer,
+            re.S,
+        )
+        self.assertIsNotNone(match, "missing rust-gdb wrapper heredoc in install-toolchain.sh")
+        wrapper_src = match.group(1)
+        self.assertIn("export RUSTAUTO_PREFIX", wrapper_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            prefix = Path(td) / "rustauto-prefix"
+            bin_dir = prefix / "bin"
+            (prefix / "share" / "rustauto").mkdir(parents=True)
+            bin_dir.mkdir(parents=True)
+
+            wrapper = bin_dir / "rust-gdb"
+            wrapper.write_text(wrapper_src + "\n", encoding="utf-8")
+            wrapper.chmod(0o755)
+
+            fake_gdb = bin_dir / "fake-gdb"
+            fake_gdb.write_text(
+                '#!/bin/sh\nprintf "RUSTAUTO_PREFIX=%s\\n" "$RUSTAUTO_PREFIX"\n',
+                encoding="utf-8",
+            )
+            fake_gdb.chmod(0o755)
+
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "RUST_GDB": str(fake_gdb),
+            }
+            res = subprocess.run(
+                [str(wrapper)],
+                cwd="/tmp",
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn(f"RUSTAUTO_PREFIX={prefix}", res.stdout)
 
 
 class TestGdbDecoders(unittest.TestCase):
@@ -956,6 +1015,414 @@ class TestGdbDecoders(unittest.TestCase):
             rustauto_gdb.RustAutoStdOptionalPrinter(opt_fallback).to_string(),
             "std::optional (engaged)",
         )
+
+
+def _find_gdb_binary() -> str | None:
+    for candidate in ("gdb-multiarch", "gdb"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return None
+
+
+def _rsp_packet(payload: str) -> bytes:
+    cksum = sum(payload.encode("ascii")) & 0xFF
+    return f"${payload}#{cksum:02x}".encode("ascii")
+
+
+class _MockGdbRspServer:
+    """Minimal single-client TCP GDB RSP stub for testing rustauto-connect."""
+
+    def __init__(self) -> None:
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self.port = self._sock.getsockname()[1]
+        self._sock.listen(2)
+        self._sock.settimeout(5.0)
+        self.connected = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+    def _serve(self) -> None:
+        try:
+            conn, _ = self._sock.accept()
+        except OSError:
+            return
+        self.connected = True
+        with conn:
+            conn.settimeout(2.0)
+            buf = b""
+            while not self._stop.is_set():
+                try:
+                    chunk = conn.recv(4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                while b"$" in buf:
+                    start = buf.index(b"$")
+                    end = buf.find(b"#", start)
+                    if end == -1 or end + 2 >= len(buf):
+                        break
+                    cmd = buf[start + 1 : end].decode("ascii", errors="replace")
+                    buf = buf[end + 3 :]
+                    conn.sendall(b"+")
+                    if cmd == "?":
+                        conn.sendall(_rsp_packet("S05"))
+                    elif cmd.startswith("Hg") or cmd.startswith("Hc") or cmd == "D":
+                        conn.sendall(_rsp_packet("OK"))
+                        if cmd == "D":
+                            return
+                    elif cmd == "qAttached":
+                        conn.sendall(_rsp_packet("1"))
+                    elif cmd == "g":
+                        conn.sendall(_rsp_packet("00" * 560))
+                    elif cmd.startswith("m") and "," in cmd:
+                        try:
+                            length = int(cmd.split(",", 1)[1], 16)
+                        except ValueError:
+                            length = 4
+                        conn.sendall(_rsp_packet("00" * min(max(length, 1), 256)))
+                    elif cmd.startswith("qSupported"):
+                        conn.sendall(_rsp_packet("PacketSize=2000"))
+                    else:
+                        conn.sendall(_rsp_packet(""))
+
+
+class TestOfflineGdbInitExecution(unittest.TestCase):
+    """Empirical GDB batch tests for offline startup, portable discovery, and reconnect."""
+
+    @staticmethod
+    def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("RUSTAUTO_PREFIX", "RUSTAUTO_TOOLCHAIN_DIR")
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def test_bsp_gdbinit_offline_batch_from_tmp(self) -> None:
+        gdb_bin = _find_gdb_binary()
+        if gdb_bin is None:
+            self.skipTest("gdb / gdb-multiarch not available")
+
+        for bsp_subdir, expected_port in (
+            ("tricore-tc4xx", 2331),
+            ("rh850-u2x", 2331),
+            ("tricore-tc3xx", 1234),
+        ):
+            gdbinit_path = REPO_ROOT / "bsp" / bsp_subdir / ".gdbinit"
+            res = subprocess.run(
+                [
+                    gdb_bin,
+                    "-nx",
+                    "-batch",
+                    "-ex",
+                    "set tcp connect-timeout 1",
+                    "-x",
+                    str(gdbinit_path),
+                    "-ex",
+                    "help rustauto-regs",
+                    "-ex",
+                    "help rustauto-connect",
+                    "-ex",
+                    "help rustauto-csa",
+                    "-ex",
+                    "help rustauto-trap",
+                    "-ex",
+                    "help rustauto-exc",
+                    "-ex",
+                    "help rustauto-watch",
+                    "-ex",
+                    "info pretty-printer",
+                ],
+                cwd="/tmp",
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+            )
+            combined = res.stdout + "\n" + res.stderr
+            self.assertEqual(res.returncode, 0, f"{bsp_subdir} failed:\n{combined}")
+            self.assertIn(f"localhost:{expected_port}", combined)
+            self.assertIn("rustauto-connect", combined)
+            self.assertIn(
+                "Loaded decoders: rustauto-csa, rustauto-trap, rustauto-exc, rustauto-watch",
+                combined,
+            )
+            self.assertIn("rustauto-cxx", combined)
+            self.assertNotIn("Undefined command", combined)
+
+    def test_portable_helper_discovery_modes(self) -> None:
+        gdb_bin = _find_gdb_binary()
+        if gdb_bin is None:
+            self.skipTest("gdb / gdb-multiarch not available")
+
+        src_gdbinit = (REPO_ROOT / "bsp" / "tricore-tc4xx" / ".gdbinit").read_text(
+            encoding="utf-8"
+        )
+        src_helper = (REPO_ROOT / "bsp" / "common" / "rustauto_gdb.py").read_text(
+            encoding="utf-8"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            isolated_init = tmp / "isolated" / ".gdbinit"
+            isolated_init.parent.mkdir(parents=True)
+            isolated_init.write_text(src_gdbinit, encoding="utf-8")
+
+            # 1. Discovery via RUSTAUTO_PREFIX (also loads Rust + C++17 pretty-printers)
+            prefix = tmp / "tc_prefix"
+            (prefix / "share" / "rustauto" / "bsp" / "common").mkdir(parents=True)
+            (prefix / "share" / "rustauto" / "bsp" / "common" / "rustauto_gdb.py").write_text(
+                src_helper, encoding="utf-8"
+            )
+            etc_dir = prefix / "lib" / "rustlib" / "etc"
+            etc_dir.mkdir(parents=True)
+            (etc_dir / "gdb_lookup.py").write_text(
+                "import gdb.printing\n"
+                "printer = gdb.printing.RegexpCollectionPrettyPrinter('rust')\n",
+                encoding="utf-8",
+            )
+            res_prefix = subprocess.run(
+                [
+                    gdb_bin,
+                    "-nx",
+                    "-batch",
+                    "-ex",
+                    "set tcp connect-timeout 1",
+                    "-x",
+                    str(isolated_init),
+                    "-ex",
+                    "info pretty-printer",
+                ],
+                cwd="/tmp",
+                env=self._clean_env({"RUSTAUTO_PREFIX": str(prefix)}),
+                capture_output=True,
+                text=True,
+            )
+            out_prefix = res_prefix.stdout + "\n" + res_prefix.stderr
+            self.assertEqual(res_prefix.returncode, 0, out_prefix)
+            self.assertIn("pretty-printers: rust, rustauto-cxx", out_prefix)
+
+            # 2. Discovery via rust-gdb on PATH
+            path_prefix = tmp / "path_prefix"
+            (path_prefix / "bin").mkdir(parents=True)
+            (path_prefix / "share" / "rustauto" / "bsp" / "common").mkdir(parents=True)
+            (
+                path_prefix / "share" / "rustauto" / "bsp" / "common" / "rustauto_gdb.py"
+            ).write_text(src_helper, encoding="utf-8")
+            fake_rust_gdb = path_prefix / "bin" / "rust-gdb"
+            fake_rust_gdb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_rust_gdb.chmod(0o755)
+            res_path = subprocess.run(
+                [
+                    gdb_bin,
+                    "-nx",
+                    "-batch",
+                    "-ex",
+                    "set tcp connect-timeout 1",
+                    "-x",
+                    str(isolated_init),
+                    "-ex",
+                    "help rustauto-csa",
+                ],
+                cwd="/tmp",
+                env=self._clean_env(
+                    {"PATH": f"{path_prefix / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+                ),
+                capture_output=True,
+                text=True,
+            )
+            out_path = res_path.stdout + "\n" + res_path.stderr
+            self.assertEqual(res_path.returncode, 0, out_path)
+            self.assertIn("Loaded decoders: rustauto-csa", out_path)
+            self.assertNotIn("Undefined command", out_path)
+
+            # 3. Discovery via loaded ELF path upward walk
+            elf_repo = tmp / "elf_repo"
+            (elf_repo / "bsp" / "common").mkdir(parents=True)
+            (elf_repo / "bsp" / "common" / "rustauto_gdb.py").write_text(
+                src_helper, encoding="utf-8"
+            )
+            elf_dir = elf_repo / "target" / "debug"
+            elf_dir.mkdir(parents=True)
+            dummy_elf = elf_dir / "firmware.elf"
+            cc_bin = shutil.which("cc") or shutil.which("gcc")
+            if cc_bin is not None:
+                stub_c = tmp / "stub.c"
+                stub_c.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+                subprocess.run([cc_bin, "-o", str(dummy_elf), str(stub_c)], check=True)
+            else:
+                shutil.copy2(sys.executable, dummy_elf)
+            res_elf = subprocess.run(
+                [
+                    gdb_bin,
+                    "-nx",
+                    "-batch",
+                    "-x",
+                    str(isolated_init),
+                    "-ex",
+                    "help rustauto-csa",
+                    str(dummy_elf),
+                ],
+                cwd="/tmp",
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+            )
+            out_elf = res_elf.stdout + "\n" + res_elf.stderr
+            self.assertEqual(res_elf.returncode, 0, out_elf)
+            self.assertIn("Loaded decoders: rustauto-csa", out_elf)
+            self.assertNotIn("Undefined command", out_elf)
+
+            # 4. Trusted toolchain/script locations take precedence over a CWD decoy helper
+            decoy_cwd = tmp / "untrusted_cwd"
+            (decoy_cwd / "bsp" / "common").mkdir(parents=True)
+            (decoy_cwd / "bsp" / "common" / "rustauto_gdb.py").write_text(
+                'print("HIJACKED_FROM_CWD")\n', encoding="utf-8"
+            )
+            # 4a. RUSTAUTO_PREFIX beats CWD decoy
+            res_prec_env = subprocess.run(
+                [
+                    gdb_bin,
+                    "-nx",
+                    "-batch",
+                    "-x",
+                    str(isolated_init),
+                    "-ex",
+                    "help rustauto-csa",
+                ],
+                cwd=str(decoy_cwd),
+                env=self._clean_env({"RUSTAUTO_PREFIX": str(prefix)}),
+                capture_output=True,
+                text=True,
+            )
+            out_prec_env = res_prec_env.stdout + "\n" + res_prec_env.stderr
+            self.assertEqual(res_prec_env.returncode, 0, out_prec_env)
+            self.assertNotIn("HIJACKED_FROM_CWD", out_prec_env)
+            self.assertIn("Loaded decoders: rustauto-csa", out_prec_env)
+
+            # 4b. Sourced .gdbinit directory beats CWD decoy
+            res_prec_init = subprocess.run(
+                [
+                    gdb_bin,
+                    "-nx",
+                    "-batch",
+                    "-x",
+                    str(REPO_ROOT / "bsp" / "tricore-tc4xx" / ".gdbinit"),
+                    "-ex",
+                    "help rustauto-csa",
+                ],
+                cwd=str(decoy_cwd),
+                env=self._clean_env(),
+                capture_output=True,
+                text=True,
+            )
+            out_prec_init = res_prec_init.stdout + "\n" + res_prec_init.stderr
+            self.assertEqual(res_prec_init.returncode, 0, out_prec_init)
+            self.assertNotIn("HIJACKED_FROM_CWD", out_prec_init)
+            self.assertIn("Loaded decoders: rustauto-csa", out_prec_init)
+
+    def test_rustauto_connect_extra_args_prints_usage_and_restores_timeout(self) -> None:
+        gdb_bin = _find_gdb_binary()
+        if gdb_bin is None:
+            self.skipTest("gdb / gdb-multiarch not available")
+
+        res = subprocess.run(
+            [
+                gdb_bin,
+                "-nx",
+                "-batch",
+                "-ex",
+                "set tcp connect-timeout 7",
+                "-x",
+                str(REPO_ROOT / "bsp" / "tricore-tc4xx" / ".gdbinit"),
+                "-ex",
+                (
+                    "python import gdb; "
+                    'print("RESTORED_TIMEOUT=" + str(gdb.parameter("tcp connect-timeout")))'
+                ),
+                "-ex",
+                "rustauto-connect 127.0.0.1:2331 extra_arg",
+            ],
+            cwd="/tmp",
+            env=self._clean_env(),
+            capture_output=True,
+            text=True,
+        )
+        combined = res.stdout + "\n" + res.stderr
+        self.assertEqual(res.returncode, 0, combined)
+        self.assertIn("RESTORED_TIMEOUT=7", combined)
+        self.assertIn("Usage: rustauto-connect [host:port]", combined)
+
+    def test_rustauto_connect_attaches_and_sets_breakpoints(self) -> None:
+        gdb_bin = _find_gdb_binary()
+        cc_bin = shutil.which("cc") or shutil.which("gcc")
+        if gdb_bin is None or cc_bin is None:
+            self.skipTest("gdb or host C compiler not available")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            c_src = tmp / "fw.c"
+            c_src.write_text(
+                "void _halt(void) {}\n"
+                "void _default_trap_handler(void) {}\n"
+                "void _default_hv_trap_handler(void) {}\n"
+                "int rust_main(void) { _halt(); return 0; }\n"
+                "int main(void) { return rust_main(); }\n",
+                encoding="utf-8",
+            )
+            elf = tmp / "fw.elf"
+            subprocess.run([cc_bin, "-g", "-o", str(elf), str(c_src)], check=True)
+
+            server = _MockGdbRspServer()
+            server.start()
+            try:
+                res = subprocess.run(
+                    [
+                        gdb_bin,
+                        "-nx",
+                        "-batch",
+                        "-ex",
+                        "set tcp connect-timeout 1",
+                        "-x",
+                        str(REPO_ROOT / "bsp" / "tricore-tc4xx" / ".gdbinit"),
+                        "-ex",
+                        f"rustauto-connect 127.0.0.1:{server.port}",
+                        "-ex",
+                        "info breakpoints",
+                        "-ex",
+                        "detach",
+                        str(elf),
+                    ],
+                    cwd="/tmp",
+                    env=self._clean_env(),
+                    capture_output=True,
+                    text=True,
+                )
+            finally:
+                server.stop()
+
+            combined = res.stdout + "\n" + res.stderr
+            self.assertEqual(res.returncode, 0, combined)
+            self.assertTrue(server.connected, f"GDB did not connect to mock server:\n{combined}")
+            for sym in ("rust_main", "_halt", "_default_trap_handler", "_default_hv_trap_handler"):
+                self.assertIn(sym, combined, f"missing breakpoint for {sym}:\n{combined}")
 
 
 if __name__ == "__main__":
