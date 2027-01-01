@@ -889,6 +889,80 @@ fn cli_end_to_end_rlink_to_ld_manifest_handoff() {
 }
 
 #[test]
+fn cli_end_to_end_rlink_to_ld_multi_crc_manifest_handoff() {
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/rlink-to-ld.py");
+    let td = PrivateTempDir::new("rustauto-image-e2e-multi-crc").unwrap();
+    let sub_path = td.path().join("multi_crc.sub");
+    let ld_path = td.path().join("multi_crc.ld");
+    let manifest_path = td.path().join("multi_crc.manifest.json");
+
+    fs::write(
+        &sub_path,
+        concat!(
+            "-cpu=u2b6\n",
+            "-entry=_start\n",
+            "-start=RESET/00000000,.text/00004000\n",
+            "-space=FF=00000000-000001FF\n",
+            "-crc=000000FC=00000000-000000FB/32-MPEG-2:little\n",
+            "-crc=000001FC=00000100-000001FB/ieee:big\n",
+            "-form=binary\n",
+        ),
+    )
+    .unwrap();
+
+    let py = Command::new("python3")
+        .args([
+            script.to_str().unwrap(),
+            sub_path.to_str().unwrap(),
+            "--output",
+            ld_path.to_str().unwrap(),
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        py.status.success(),
+        "rlink-to-ld.py failed: {}",
+        String::from_utf8_lossy(&py.stderr)
+    );
+
+    let manifest_json = fs::read_to_string(&manifest_path).unwrap();
+    assert!(
+        manifest_json.contains("\"schema_version\": 1"),
+        "{manifest_json}"
+    );
+    assert!(manifest_json.contains("\"crc\": null"), "{manifest_json}");
+    assert!(manifest_json.contains("\"crcs\": ["), "{manifest_json}");
+
+    let bank0 = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    let bank1 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+    b.entry(0x0000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &bank0))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0100, &bank1));
+    let elf_path = td.path().join("multi_crc.elf");
+    fs::write(&elf_path, b.build()).unwrap();
+
+    let img_out = Command::new(BIN)
+        .arg(&elf_path)
+        .args(["--manifest", manifest_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        img_out.status.success(),
+        "rustauto-image failed: {}",
+        String::from_utf8_lossy(&img_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&img_out.stdout);
+    assert!(stdout.contains("\"target\":\"0x000000fc\""), "{stdout}");
+    assert!(stdout.contains("\"target\":\"0x000001fc\""), "{stdout}");
+    assert!(stdout.contains("\"profile\":\"mpeg2\""), "{stdout}");
+    assert!(stdout.contains("\"profile\":\"ieee\""), "{stdout}");
+}
+
+#[test]
 fn cli_end_to_end_transforms_hash_and_external_signer_stdin_and_file() {
     use rustauto_image::{format_digest_hex, sha256};
 

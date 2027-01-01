@@ -948,6 +948,272 @@ class TestRlinkToLd(unittest.TestCase):
         self.assertEqual(out_ld.count("PROVIDE(__s.UNMATCHED = .);"), 0)
         self.assertIn("FILL(0xAA);", out_ld)
 
+    def test_same_group_custom_rom_section_no_duplicate_address_and_lld_link(self) -> None:
+        sub = """
+-cpu=u2b6
+-entry=_start
+-start=RESET/00000000,.text,.my_const/00004000
+"""
+        model = self.mod.parse_rlink_sub(sub, source_name="rom_group.sub")
+        ld_out = self.mod.emit_gnu_ld(model, "rom_group.sub")
+
+        self.assertIn(".text 0x00004000 : ALIGN(4)", ld_out)
+        self.assertIn(".my_const : ALIGN(4)", ld_out)
+        self.assertNotIn(".my_const 0x00004000", ld_out)
+        self.assertLess(ld_out.index(".text 0x00004000"), ld_out.index(".my_const : ALIGN(4)"))
+
+        c_src = (
+            '__attribute__((section(".vectortable"), used)) const unsigned int vt[4] = {1,2,3,4};\n'
+            '__attribute__((section(".my_const"), used)) const unsigned int k_tbl[4] = {10,20,30,40};\n'
+            '__attribute__((section(".text._start"))) unsigned int _start(void) { return k_tbl[0]; }\n'
+        )
+        elf = self._compile_and_link_elf(ld_out, c_src)
+        if elf is not None:
+            sec_map = {s.name: s for s in elf.section_headers()}
+            self.assertEqual(sec_map[".text"].sh_addr, 0x00004000)
+            self.assertGreaterEqual(
+                sec_map[".my_const"].sh_addr,
+                sec_map[".text"].sh_addr + sec_map[".text"].sh_size,
+            )
+
+        # Out-of-order ROM anchors and custom-head group followed by .text
+        sub_sorted = """
+-cpu=u2b6
+-entry=_start
+-start=RESET/00000000,.my_tail/00010000,.my_hdr,.text/00004000
+"""
+        ld_sorted = self.mod.emit_gnu_ld(
+            self.mod.parse_rlink_sub(sub_sorted, source_name="rom_sorted.sub"), "rom_sorted.sub"
+        )
+        self.assertIn(".my_hdr 0x00004000 : ALIGN(4)", ld_sorted)
+        self.assertIn(".text : ALIGN(4)", ld_sorted)
+        self.assertNotIn(".text 0x00004000", ld_sorted)
+        self.assertIn(".my_tail 0x00010000 : ALIGN(4)", ld_sorted)
+        self.assertTrue(
+            ld_sorted.index(".my_hdr 0x00004000")
+            < ld_sorted.index(".text : ALIGN(4)")
+            < ld_sorted.index(".my_tail 0x00010000")
+        )
+        c_sorted = (
+            '__attribute__((section(".vectortable"), used)) const unsigned int vt[4] = {1,2,3,4};\n'
+            '__attribute__((section(".my_hdr"), used)) const unsigned int hdr[4] = {1,2,3,4};\n'
+            '__attribute__((section(".my_tail"), used)) const unsigned int tail[4] = {5,6,7,8};\n'
+            '__attribute__((section(".text._start"))) unsigned int _start(void) { return hdr[0] + tail[0]; }\n'
+        )
+        elf_sorted = self._compile_and_link_elf(ld_sorted, c_sorted)
+        if elf_sorted is not None:
+            sec_map = {s.name: s for s in elf_sorted.section_headers()}
+            self.assertEqual(sec_map[".my_hdr"].sh_addr, 0x00004000)
+            self.assertGreaterEqual(
+                sec_map[".text"].sh_addr,
+                sec_map[".my_hdr"].sh_addr + sec_map[".my_hdr"].sh_size,
+            )
+            self.assertEqual(sec_map[".my_tail"].sh_addr, 0x00010000)
+
+    def test_high_address_ram_anchor_gap_placement_assert_and_lld_link(self) -> None:
+        sub = """
+-cpu=u2b6
+-entry=_start
+-start=RESET/00000000,.text/00004000,.boot_flag/FDE0FF00
+"""
+        model = self.mod.parse_rlink_sub(sub, source_name="high_ram.sub")
+        ld_out = self.mod.emit_gnu_ld(model, "high_ram.sub")
+
+        self.assertIn(".boot_flag 0xFDE0FF00 : ALIGN(4)", ld_out)
+        self.assertIn("ASSERT(ADDR(.stack) + SIZEOF(.stack) <= 0xFDE0FF00", ld_out)
+
+        idx_tdata = ld_out.index(".tdata (NOLOAD)")
+        idx_data = ld_out.index(".data : ALIGN(4)")
+        idx_bss = ld_out.index(".bss (NOLOAD)")
+        idx_stack = ld_out.index(".stack (NOLOAD)")
+        idx_assert = ld_out.index("ASSERT(ADDR(.stack) + SIZEOF(.stack) <= 0xFDE0FF00")
+        idx_flag = ld_out.index(".boot_flag 0xFDE0FF00")
+        self.assertTrue(idx_tdata < idx_data < idx_bss < idx_stack < idx_assert < idx_flag)
+
+        c_src = (
+            '__attribute__((section(".vectortable"), used)) const unsigned int vt[4] = {1,2,3,4};\n'
+            '__attribute__((section(".boot_flag"), used)) unsigned int boot_flag[4] = {0x5A5A5A5A};\n'
+            "int g_data = 17;\n"
+            "int g_bss;\n"
+            '__attribute__((section(".text._start"))) void _start(void) { g_bss = g_data + (int)boot_flag[0]; }\n'
+        )
+        elf = self._compile_and_link_elf(ld_out, c_src)
+        if elf is not None:
+            sec_map = {s.name: s for s in elf.section_headers()}
+            self.assertEqual(sec_map[".boot_flag"].sh_addr, 0xFDE0FF00)
+            self.assertLessEqual(
+                sec_map[".stack"].sh_addr + sec_map[".stack"].sh_size,
+                0xFDE0FF00,
+            )
+
+        # Two anchors (low + high): floating roles placed in the large middle gap with boundary ASSERT
+        sub_mid = """
+-cpu=u2b6
+-entry=_start
+-start=RESET/00000000,.text/00004000,.boot_hdr/FDE00000,.boot_flag/FDE0FF00
+"""
+        ld_mid = self.mod.emit_gnu_ld(
+            self.mod.parse_rlink_sub(sub_mid, source_name="mid_ram.sub"), "mid_ram.sub"
+        )
+        self.assertTrue(
+            ld_mid.index(".boot_hdr 0xFDE00000")
+            < ld_mid.index(".tdata (NOLOAD)")
+            < ld_mid.index(".stack (NOLOAD)")
+            < ld_mid.index("ASSERT(ADDR(.stack) + SIZEOF(.stack) <= 0xFDE0FF00")
+            < ld_mid.index(".boot_flag 0xFDE0FF00")
+        )
+        c_mid = (
+            '__attribute__((section(".vectortable"), used)) const unsigned int vt[4] = {1,2,3,4};\n'
+            '__attribute__((section(".boot_hdr"), used)) unsigned int boot_hdr[4] = {1};\n'
+            '__attribute__((section(".boot_flag"), used)) unsigned int boot_flag[4] = {2};\n'
+            "int g_data = 3;\n"
+            "int g_bss;\n"
+            '__attribute__((section(".text._start"))) void _start(void) { g_bss = g_data + (int)(boot_hdr[0] + boot_flag[0]); }\n'
+        )
+        elf_mid = self._compile_and_link_elf(ld_mid, c_mid)
+        if elf_mid is not None:
+            sec_map = {s.name: s for s in elf_mid.section_headers()}
+            self.assertEqual(sec_map[".boot_hdr"].sh_addr, 0xFDE00000)
+            self.assertEqual(sec_map[".boot_flag"].sh_addr, 0xFDE0FF00)
+            self.assertGreaterEqual(
+                sec_map[".data"].sh_addr,
+                sec_map[".boot_hdr"].sh_addr + sec_map[".boot_hdr"].sh_size,
+            )
+            self.assertLessEqual(
+                sec_map[".stack"].sh_addr + sec_map[".stack"].sh_size,
+                0xFDE0FF00,
+            )
+
+    def test_multi_crc_manifest_and_overlap_rejection(self) -> None:
+        sub = """
+-cpu=u2b6
+-entry=_start
+-start=RESET/00000000,.text/00004000
+-crc=0000FFFC=00000000-0000FFFB/32-MPEG-2:little
+-crc=0001FFFC=00010000-0001FFFB/ieee:big
+-crc=0002FFFC=00020000-0002FFFB/autosar-p4:little
+"""
+        model = self.mod.parse_rlink_sub(sub, source_name="multi_crc.sub")
+        self.assertEqual(len(model.crc_specs), 3)
+
+        manifest = self.mod.emit_manifest(model, "multi_crc.sub")
+        self.assertEqual(manifest["schema_version"], 1)
+        self.assertIsNone(manifest["image"]["crc"])
+        self.assertEqual(
+            manifest["image"]["crcs"],
+            [
+                {
+                    "range": "0x00000000..0x0000FFFC",
+                    "addr": "0x0000FFFC",
+                    "algo": "mpeg2",
+                    "endian": "little",
+                },
+                {
+                    "range": "0x00010000..0x0001FFFC",
+                    "addr": "0x0001FFFC",
+                    "algo": "ieee",
+                    "endian": "big",
+                },
+                {
+                    "range": "0x00020000..0x0002FFFC",
+                    "addr": "0x0002FFFC",
+                    "algo": "autosar-p4",
+                    "endian": "little",
+                },
+            ],
+        )
+
+        # Single -crc keeps image.crc populated and omits image.crcs
+        single_model = self.mod.parse_rlink_sub(
+            "-crc=0000FFFC=00000000-0000FFFB/ieee:little\n", source_name="single_crc.sub"
+        )
+        single_manifest = self.mod.emit_manifest(single_model, "single_crc.sub")
+        self.assertIsNotNone(single_manifest["image"]["crc"])
+        self.assertNotIn("crcs", single_manifest["image"])
+
+        # Duplicate and partially overlapping CRC target addresses are rejected
+        for bad_sub in (
+            "-crc=0000FFFC=00000000-0000FFFB/ieee:little\n-crc=0000FFFC=00010000-0001FFFB/ieee:little\n",
+            "-crc=0000FFF8=00000000-0000FFF7/ieee:little\n-crc=0000FFFA=00010000-0001FFFB/ieee:little\n",
+        ):
+            with self.assertRaises(self.mod.RlinkParseError) as ctx:
+                self.mod.parse_rlink_sub(bad_sub, source_name="overlap_crc.sub")
+            self.assertIn("overlap_crc.sub:2: error: [RLINK_OVERLAPPING_CRC_TARGET]", str(ctx.exception))
+
+    def test_explicit_rom_lma_preservation_and_lld_link(self) -> None:
+        # Standalone -rom source anchor: .cal/00010000 -> AT(0x00010000) on .cal.R
+        sub = """
+-cpu=u2b6
+-entry=_start
+-start=RESET/00000000,.text/00004000,.cal/00010000,.cal.R/FDE02000
+-rom=.cal=.cal.R
+"""
+        model = self.mod.parse_rlink_sub(sub, source_name="rom_lma.sub")
+        ld_out = self.mod.emit_gnu_ld(model, "rom_lma.sub")
+
+        self.assertIn(".cal.R 0xFDE02000 : AT(0x00010000) ALIGN(4)", ld_out)
+        self.assertNotIn("} > LOCAL_RAM AT > CFLASH\n\n  .cal.R", ld_out)
+        cal_block = ld_out[ld_out.index(".cal.R 0xFDE02000") : ld_out.index(".cal.R 0xFDE02000") + 160]
+        self.assertNotIn("AT > CFLASH", cal_block)
+        self.assertIn("} > LOCAL_RAM", cal_block)
+
+        c_src = (
+            '__attribute__((section(".vectortable"), used)) const unsigned int vt[4] = {1,2,3,4};\n'
+            '__attribute__((section(".cal"), used)) unsigned int cal_tbl[4] = {11,22,33,44};\n'
+            "int g_data = 5;\n"
+            "int g_bss;\n"
+            '__attribute__((section(".text._start"))) void _start(void) { g_bss = g_data + (int)cal_tbl[0]; }\n'
+        )
+        elf = self._compile_and_link_elf(ld_out, c_src)
+        if elf is not None:
+            sec_map = {s.name: s for s in elf.section_headers()}
+            self.assertEqual(sec_map[".cal.R"].sh_addr, 0xFDE02000)
+            cal_phdrs = [
+                ph
+                for ph in elf.program_headers()
+                if ph.p_type == elf32_util.PT_LOAD
+                and ph.p_vaddr <= sec_map[".cal.R"].sh_addr < (ph.p_vaddr + ph.p_memsz)
+            ]
+            self.assertTrue(cal_phdrs, "missing PT_LOAD segment for .cal.R")
+            cal_lma = cal_phdrs[0].p_paddr + (sec_map[".cal.R"].sh_addr - cal_phdrs[0].p_vaddr)
+            self.assertEqual(cal_lma, 0x00010000)
+
+        # Same-group ROM followers: .cal1,.cal2/00010000 preserve sequential LMAs
+        sub_seq = """
+-cpu=u2b6
+-entry=_start
+-start=RESET/00000000,.text/00004000,.cal1,.cal2/00010000,.cal1.R/FDE02000,.cal2.R/FDE03000
+-rom=.cal1=.cal1.R,.cal2=.cal2.R
+"""
+        ld_seq = self.mod.emit_gnu_ld(
+            self.mod.parse_rlink_sub(sub_seq, source_name="rom_lma_seq.sub"), "rom_lma_seq.sub"
+        )
+        self.assertIn(".cal1.R 0xFDE02000 : AT(0x00010000) ALIGN(4)", ld_seq)
+        self.assertIn(".cal2.R 0xFDE03000 : AT(ALIGN(LOADADDR(.cal1.R) + SIZEOF(.cal1.R), 4)) ALIGN(4)", ld_seq)
+
+        c_seq = (
+            '__attribute__((section(".vectortable"), used)) const unsigned int vt[4] = {1,2,3,4};\n'
+            '__attribute__((section(".cal1"), used)) unsigned int c1[4] = {1,2,3,4};\n'
+            '__attribute__((section(".cal2"), used)) unsigned int c2[4] = {5,6,7,8};\n'
+            '__attribute__((section(".text._start"))) unsigned int _start(void) { return c1[0] + c2[0]; }\n'
+        )
+        elf_seq = self._compile_and_link_elf(ld_seq, c_seq)
+        if elf_seq is not None:
+            sec_map = {s.name: s for s in elf_seq.section_headers()}
+            self.assertEqual(sec_map[".cal1.R"].sh_addr, 0xFDE02000)
+            self.assertEqual(sec_map[".cal2.R"].sh_addr, 0xFDE03000)
+            phdrs = [ph for ph in elf_seq.program_headers() if ph.p_type == elf32_util.PT_LOAD]
+
+            def _lma_of(sec_name: str) -> int:
+                sec = sec_map[sec_name]
+                for ph in phdrs:
+                    if ph.p_vaddr <= sec.sh_addr < (ph.p_vaddr + ph.p_memsz):
+                        return ph.p_paddr + (sec.sh_addr - ph.p_vaddr)
+                raise AssertionError(f"no PT_LOAD for {sec_name}")
+
+            self.assertEqual(_lma_of(".cal1.R"), 0x00010000)
+            self.assertEqual(_lma_of(".cal2.R"), 0x00010000 + sec_map[".cal1.R"].sh_size)
+
 
 if __name__ == "__main__":
     unittest.main()

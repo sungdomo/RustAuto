@@ -384,7 +384,7 @@ class RlinkModel:
         "padding",
         "padding_fill",
         "fsymbols",
-        "crc_spec",
+        "crc_specs",
         "space_fill",
         "space_ranges",
         "form_raw",
@@ -416,7 +416,7 @@ class RlinkModel:
         self.padding: bool = False
         self.padding_fill: int | None = None
         self.fsymbols: list[tuple[str, str, int]] = []
-        self.crc_spec: CrcSpec | None = None
+        self.crc_specs: list[CrcSpec] = []
         self.space_fill: int | None = None
         self.space_ranges: list[tuple[int, int]] = []
         self.form_raw: str | None = None
@@ -1202,7 +1202,24 @@ def _apply_crc_spec(
         )
         return
 
-    model.crc_spec = CrcSpec(addr, range_start, range_end, algo, endian, source, line)
+    for prev in model.crc_specs:
+        if addr < (prev.addr + 4) and (addr + 4) > prev.addr:
+            errors.append(
+                Diagnostic(
+                    "error",
+                    source,
+                    line,
+                    "RLINK_OVERLAPPING_CRC_TARGET",
+                    (
+                        f"CRC target 0x{addr:08X}..0x{addr + 4:08X} overlaps earlier CRC target "
+                        f"0x{prev.addr:08X}..0x{prev.addr + 4:08X} ({prev.file}:{prev.line})"
+                    ),
+                    hint="Assign distinct non-overlapping 4-byte target addresses for each -crc directive.",
+                )
+            )
+            return
+
+    model.crc_specs.append(CrcSpec(addr, range_start, range_end, algo, endian, source, line))
 
 
 def _apply_space_spec(
@@ -1734,6 +1751,36 @@ def _role_for_section(sec_name: str) -> str | None:
     return CCRH_SECTION_ROLE.get(sec_name.lower())
 
 
+class _RomItem:
+    """Single ROM output section entry (standard ROM role or custom ROM section)."""
+
+    __slots__ = ("kind", "name", "placement")
+
+    def __init__(self, kind: str, name: str, placement: StartPlacement | None) -> None:
+        self.kind = kind  # "role" or "custom"
+        self.name = name  # canonical ROM role name or custom section key
+        self.placement = placement
+
+
+class _RomGroup:
+    """Anchored -start group targeting a read-only MEMORY region."""
+
+    __slots__ = ("group_id", "address", "region_name", "items", "head_placement")
+
+    def __init__(
+        self,
+        group_id: int,
+        address: int,
+        region_name: str,
+        head_placement: StartPlacement,
+    ) -> None:
+        self.group_id = group_id
+        self.address = address
+        self.region_name = region_name
+        self.items: list[_RomItem] = []
+        self.head_placement = head_placement
+
+
 class _RamItem:
     """Single output section entry (standard RAM role or custom RAM section)."""
 
@@ -1812,10 +1859,12 @@ def _emit_ram_role_section(
     align: int,
     fsym_starts: list[str] | None = None,
     fsym_ends: list[str] | None = None,
+    lma_expr: str | None = None,
 ) -> list[str]:
     starts = fsym_starts or []
     ends = fsym_ends or []
     addr_expr = f" 0x{vma_addr:08X}" if vma_addr is not None else ""
+    at_clause = f" AT({lma_expr})" if lma_expr is not None else ""
     if role == "tdata":
         return [
             f"  .tdata{addr_expr} (NOLOAD) : ALIGN({align})",
@@ -1830,8 +1879,9 @@ def _emit_ram_role_section(
             "",
         ]
     if role == "data":
+        region_tail = f"> {region_name}" if lma_expr is not None else f"> {region_name} AT > CFLASH"
         return [
-            f"  .data{addr_expr} : ALIGN({align})",
+            f"  .data{addr_expr} :{at_clause} ALIGN({align})",
             "  {",
             *starts,
             "    __DATA_BEGIN = .;",
@@ -1840,7 +1890,7 @@ def _emit_ram_role_section(
             "    . = ALIGN(4);",
             "    __DATA_END = .;",
             *ends,
-            f"  }} > {region_name} AT > CFLASH",
+            f"  }} {region_tail}",
             "  __DATA_LMA = LOADADDR(.data);",
             "",
         ]
@@ -1875,8 +1925,9 @@ def _emit_ram_role_section(
             "",
         ]
     if role == "shared_data":
+        region_tail = f"> {region_name}" if lma_expr is not None else f"> {region_name} AT > CFLASH"
         return [
-            f"  .shared_data{addr_expr} : ALIGN({align})",
+            f"  .shared_data{addr_expr} :{at_clause} ALIGN({align})",
             "  {",
             *starts,
             "    __SHARED_DATA_BEGIN = .;",
@@ -1884,7 +1935,7 @@ def _emit_ram_role_section(
             "    . = ALIGN(4);",
             "    __SHARED_DATA_END = .;",
             *ends,
-            f"  }} > {region_name} AT > CFLASH",
+            f"  }} {region_tail}",
             "  __SHARED_DATA_LMA = LOADADDR(.shared_data);",
             "",
         ]
@@ -1919,6 +1970,13 @@ def _emit_ram_role_section(
     raise ValueError(f"unknown RAM role: {role!r}")
 
 
+def _custom_output_section_name(section: str) -> str:
+    out_name = section.rstrip("*")
+    if not out_name.startswith("."):
+        out_name = f".{out_name}"
+    return out_name
+
+
 def _emit_custom_section(
     pl: StartPlacement,
     region: MemoryRegion | None,
@@ -1928,11 +1986,10 @@ def _emit_custom_section(
     custom_fsymbols: dict[str, list[str]] | None = None,
     pad_fill_lines: list[str] | None = None,
     pad_align_lines: list[str] | None = None,
+    lma_expr: str | None = None,
 ) -> list[str]:
     sec_key = pl.section.lower()
-    out_name = pl.section.rstrip("*")
-    if not out_name.startswith("."):
-        out_name = f".{out_name}"
+    out_name = _custom_output_section_name(pl.section)
     align = pl.align if pl.align is not None else 4
     addr_expr = f" 0x{vma_addr:08X}" if vma_addr is not None else ""
     is_rom_mapped = sec_key in rom_ram_targets
@@ -1957,6 +2014,16 @@ def _emit_custom_section(
     align_lines = (pad_align_lines or []) if is_flash else []
 
     if region is not None and is_rom_mapped:
+        if lma_expr is not None:
+            return [
+                f"  {out_name}{addr_expr} : AT({lma_expr}) ALIGN({align})",
+                "  {",
+                *start_syms,
+                *keep_lines,
+                *end_syms,
+                f"  }} > {region.name}",
+                "",
+            ]
         return [
             f"  {out_name}{addr_expr} : ALIGN({align})",
             "  {",
@@ -2051,27 +2118,42 @@ def emit_manifest(model: RlinkModel, source_name: str = "<rlink>") -> dict[str, 
         srec_variant = "s37"
 
     crc_obj: dict[str, str] | None = None
-    if model.crc_spec is not None:
-        c = model.crc_spec
+    crcs_list: list[dict[str, str]] | None = None
+    if len(model.crc_specs) == 1:
+        c = model.crc_specs[0]
         crc_obj = {
             "range": _format_range(c.range_start, c.range_end),
             "addr": f"0x{c.addr:08X}",
             "algo": c.algo,
             "endian": c.endian,
         }
+    elif len(model.crc_specs) >= 2:
+        crcs_list = [
+            {
+                "range": _format_range(c.range_start, c.range_end),
+                "addr": f"0x{c.addr:08X}",
+                "algo": c.algo,
+                "endian": c.endian,
+            }
+            for c in model.crc_specs
+        ]
+
+    image_section: dict[str, object] = {
+        "format": model.image_format,
+        "form_raw": model.form_raw,
+        "srec_variant": srec_variant,
+        "fill_byte": f"0x{model.space_fill:02X}" if model.space_fill is not None else None,
+        "gap_fills": [_format_range(lo, hi) for lo, hi in model.space_ranges],
+        "crc": crc_obj,
+    }
+    if crcs_list is not None:
+        image_section["crcs"] = crcs_list
 
     return {
         "schema_version": 1,
         "source": source_name,
         "output": model.output_hint,
-        "image": {
-            "format": model.image_format,
-            "form_raw": model.form_raw,
-            "srec_variant": srec_variant,
-            "fill_byte": f"0x{model.space_fill:02X}" if model.space_fill is not None else None,
-            "gap_fills": [_format_range(lo, hi) for lo, hi in model.space_ranges],
-            "crc": crc_obj,
-        },
+        "image": image_section,
         "lld": {
             "inputs": list(model.inputs),
             "libraries": list(model.libraries),
@@ -2095,12 +2177,133 @@ def _fsymbol_stem(sec_name: str) -> str:
     return stem if stem else sec_name
 
 
+ROM_CFLASH_ROLES: tuple[str, ...] = ("vectortable", "eiint_table", "text", "rodata")
+
+
+def _parse_size_define(
+    defines: list[tuple[str, str, str, int]],
+    sym: str,
+    default: int,
+) -> int:
+    """Resolve a numeric size define (e.g. __STACK_SIZE) if present, else default."""
+    for name, val, _, _ in reversed(defines):
+        if name != sym:
+            continue
+        raw = val.strip()
+        mult = 1
+        if raw.endswith(("K", "k")):
+            mult = 1024
+            raw = raw[:-1]
+        elif raw.endswith(("M", "m")):
+            mult = 1024 * 1024
+            raw = raw[:-1]
+        try:
+            return int(raw, 0) * mult
+        except ValueError:
+            return default
+    return default
+
+
+def _select_ram_floating_slot(
+    reg: MemoryRegion,
+    reg_groups: list[_RamGroup],
+    min_floating_size: int,
+) -> int:
+    """Choose the best gap slot (0..len(reg_groups)) for floating RAM roles."""
+    reg_end = reg.origin + reg.length
+    gaps: list[tuple[int, int]] = []  # (slot_idx, gap_bytes)
+    gaps.append((0, max(0, reg_groups[0].address - reg.origin)))
+    for idx in range(1, len(reg_groups)):
+        gaps.append((idx, max(0, reg_groups[idx].address - reg_groups[idx - 1].address)))
+    gaps.append((len(reg_groups), max(0, reg_end - reg_groups[-1].address)))
+
+    fitting = [(slot, size) for slot, size in gaps if size >= min_floating_size and size > 0]
+    candidates = fitting if fitting else gaps
+    # Prefer the largest gap; on exact ties prefer slot 0 (no leading anchor consuming space),
+    # otherwise prefer the later slot.
+    best_slot, _ = max(candidates, key=lambda item: (item[1], 1 if item[0] == 0 else 0, item[0]))
+    return best_slot
+
+
+def _emit_rom_role_section(
+    role: str,
+    vma_addr: int | None,
+    align: int,
+    model: RlinkModel,
+    fsym_starts: list[str],
+    fsym_ends: list[str],
+    pad_fill_lines: list[str],
+    pad_align_lines: list[str],
+) -> list[str]:
+    addr_expr = f" 0x{vma_addr:08X}" if vma_addr is not None else ""
+    if role == "vectortable":
+        vt_extra: list[str] = []
+        if model.vect_addr is not None:
+            vt_extra.append(f"    PROVIDE(__VECT_ADDR = 0x{model.vect_addr:08X});")
+            vt_extra.append("    KEEP(*(.vect .vect.*))")
+        return [
+            f"  .vectortable{addr_expr} : ALIGN({align})",
+            "  {",
+            *pad_fill_lines,
+            *fsym_starts,
+            "    KEEP(*(.vectortable RESET RESET.*))",
+            *vt_extra,
+            *pad_align_lines,
+            *fsym_ends,
+            "  } > CFLASH",
+            "",
+        ]
+    if role == "eiint_table":
+        vectn_lines: list[str] = []
+        for vec_num, vec_addr, _, _ in model.vectn_entries:
+            vectn_lines.append(f"    PROVIDE(__VECT_{vec_num} = 0x{vec_addr:08X});")
+            vectn_lines.append(f"    KEEP(*(.vect.{vec_num} .eiint_table.{vec_num}))")
+        return [
+            f"  .eiint_table{addr_expr} : ALIGN({align})",
+            "  {",
+            *pad_fill_lines,
+            *fsym_starts,
+            "    __EIINT_TABLE = .;",
+            "    KEEP(*(.eiint_table .eiint_table.* EIINTTBL EIINTTBL.*))",
+            *vectn_lines,
+            *pad_align_lines,
+            *fsym_ends,
+            "  } > CFLASH",
+            "",
+        ]
+    if role == "text":
+        return [
+            f"  .text{addr_expr} : ALIGN({align})",
+            "  {",
+            *pad_fill_lines,
+            *fsym_starts,
+            "    KEEP(*(.text._start))",
+            "    *(.text .text.* .textf .textf.*)",
+            *pad_align_lines,
+            *fsym_ends,
+            "  } > CFLASH",
+            "",
+        ]
+    if role == "rodata":
+        return [
+            f"  .rodata{addr_expr} : ALIGN({align})",
+            "  {",
+            *pad_fill_lines,
+            *fsym_starts,
+            "    *(.rodata .rodata.* .const .const.* .constf .constf.*)",
+            *pad_align_lines,
+            *fsym_ends,
+            "  } > CFLASH",
+            "",
+        ]
+    raise ValueError(f"unknown ROM role: {role!r}")
+
+
 def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
     """Emit an LLD-compatible GNU linker script (.ld) from an RlinkModel."""
-    # Determine explicit start addresses by canonical role and plan RAM placements
+    # Determine explicit start addresses by canonical role and plan ROM/RAM placements
     role_addr: dict[str, int] = {}
     role_align: dict[str, int] = {}
-    rom_custom_placements: list[StartPlacement] = []
 
     rom_ram_targets: dict[str, str] = {}
     rom_sources: dict[str, str] = {}
@@ -2115,11 +2318,18 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
     }
 
     errors: list[Diagnostic] = []
+    rom_groups_by_id: dict[int, _RomGroup] = {}
+    placed_rom_roles: dict[str, tuple[int, StartPlacement]] = {}
+    placed_custom_rom: dict[str, tuple[int, StartPlacement]] = {}
+    rom_source_placements: dict[str, StartPlacement] = {}
+    placements_by_group: dict[int, list[StartPlacement]] = {}
+
     ram_groups_by_id: dict[int, _RamGroup] = {}
     placed_ram_roles: dict[str, tuple[int, StartPlacement]] = {}
     placed_custom_ram: dict[str, tuple[int, StartPlacement]] = {}
 
     for pl in model.placements:
+        placements_by_group.setdefault(pl.group_id, []).append(pl)
         role = _role_for_section(pl.section)
         sec_key = pl.section.lower()
         if role is not None:
@@ -2130,6 +2340,7 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
             if role in RAM_ROLE_DEFAULT_REGION:
                 # A section on the LHS of -rom=<rom>=<ram> is a ROM LMA source, not a RAM VMA.
                 if sec_key in rom_sources:
+                    rom_source_placements.setdefault(sec_key, pl)
                     continue
                 reg = _validate_writable_region(model, pl, errors)
                 if reg is None:
@@ -2159,8 +2370,20 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                     grp = _RamGroup(pl.group_id, pl.address, reg.name, pl)
                     ram_groups_by_id[pl.group_id] = grp
                 grp.items.append(_RamItem("role", role, pl))
+            elif role in ROM_CFLASH_ROLES:
+                if role in placed_rom_roles:
+                    continue
+                placed_rom_roles[role] = (pl.group_id, pl)
+                reg = model.region_for_address(pl.address)
+                reg_name = reg.name if (reg is not None and "w" not in reg.flags) else "CFLASH"
+                rgrp = rom_groups_by_id.get(pl.group_id)
+                if rgrp is None:
+                    rgrp = _RomGroup(pl.group_id, pl.address, reg_name, pl)
+                    rom_groups_by_id[pl.group_id] = rgrp
+                rgrp.items.append(_RomItem("role", role, pl))
         else:
             if sec_key in rom_sources and rom_sources[sec_key].lower() in custom_ram_target_keys:
+                rom_source_placements.setdefault(sec_key, pl)
                 continue
             if sec_key in rom_ram_targets:
                 reg = _validate_writable_region(model, pl, errors)
@@ -2172,7 +2395,13 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                     _validate_writable_region(model, pl, errors)
                     continue
                 if "w" not in reg.flags:
-                    rom_custom_placements.append(pl)
+                    if sec_key not in placed_custom_rom:
+                        placed_custom_rom[sec_key] = (pl.group_id, pl)
+                        rgrp = rom_groups_by_id.get(pl.group_id)
+                        if rgrp is None:
+                            rgrp = _RomGroup(pl.group_id, pl.address, reg.name, pl)
+                            rom_groups_by_id[pl.group_id] = rgrp
+                        rgrp.items.append(_RomItem("custom", sec_key, pl))
                     continue
 
             if sec_key in placed_custom_ram:
@@ -2230,14 +2459,55 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
     if errors:
         raise RlinkParseError(errors)
 
+    # Resolve explicit ROM LMA expressions for -rom=<rom>=<ram> targets
+    def _ram_output_name_for_rom_source(src_key: str) -> str | None:
+        ram_sec = rom_sources.get(src_key)
+        if ram_sec is None:
+            return None
+        ram_role = _role_for_section(ram_sec)
+        if ram_role in RAM_ROLE_DEFAULT_REGION:
+            return f".{ram_role}"
+        if ram_sec.lower() in placed_custom_ram:
+            return _custom_output_section_name(placed_custom_ram[ram_sec.lower()][1].section)
+        return None
+
+    rom_role_lma: dict[str, str] = {}
+    custom_ram_lma: dict[str, str] = {}
+    for grp_pls in placements_by_group.values():
+        grp_pls.sort(key=lambda p: p.group_index)
+        if not grp_pls:
+            continue
+        head_key = grp_pls[0].section.lower()
+        if head_key not in rom_source_placements:
+            continue
+        prev_out_sec: str | None = None
+        for idx, pl in enumerate(grp_pls):
+            skey = pl.section.lower()
+            if skey not in rom_source_placements:
+                break
+            out_sec = _ram_output_name_for_rom_source(skey)
+            if out_sec is None:
+                break
+            align = pl.align if pl.align is not None else 4
+            if idx == 0:
+                lma_expr = f"0x{pl.address:08X}"
+            else:
+                assert prev_out_sec is not None
+                lma_expr = f"ALIGN(LOADADDR({prev_out_sec}) + SIZEOF({prev_out_sec}), {align})"
+            ram_sec = rom_sources[skey]
+            ram_role = _role_for_section(ram_sec)
+            if ram_role in RAM_ROLE_DEFAULT_REGION:
+                rom_role_lma.setdefault(ram_role, lma_expr)
+            else:
+                custom_ram_lma.setdefault(ram_sec.lower(), lma_expr)
+            prev_out_sec = out_sec
+
     # Group -fsymbol entries by canonical role or custom section key
     role_fsymbols: dict[str, list[str]] = {}
     custom_fsymbols: dict[str, list[str]] = {}
     unmatched_fsymbols: list[str] = []
     seen_unmatched: set[str] = set()
-    custom_sec_keys = set(placed_custom_ram.keys()) | {
-        pl.section.lower() for pl in rom_custom_placements
-    }
+    custom_sec_keys = set(placed_custom_ram.keys()) | set(placed_custom_rom.keys())
     for sec_name, _, _ in model.fsymbols:
         role = _role_for_section(sec_name)
         if role is not None:
@@ -2270,14 +2540,15 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
             return []
         return [f"    . = ALIGN({align});"]
 
-    def _addr_expr(role: str, default_addr: int | None = None) -> str:
-        addr = role_addr.get(role, default_addr)
-        if addr is None:
-            return ""
-        return f" 0x{addr:08X}"
-
     def _align_val(role: str, default_align: int) -> int:
         return role_align.get(role, default_align)
+
+    rom_role_default_align: dict[str, int] = {
+        "vectortable": 512,
+        "eiint_table": 512,
+        "text": 4,
+        "rodata": 4,
+    }
 
     ram_role_default_align: dict[str, int] = {
         "tdata": 4,
@@ -2388,105 +2659,93 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
         ]
     )
 
-    # .vectortable
-    vt_default_addr = 0x00000000
+    # Unified ROM group planner: partition ROM groups by read-only region and sort by anchor address
+    rom_groups_by_region: dict[str, list[_RomGroup]] = {}
+    for rgrp in rom_groups_by_id.values():
+        rgrp.items.sort(key=lambda it: it.placement.group_index if it.placement is not None else 0)
+        rom_groups_by_region.setdefault(rgrp.region_name, []).append(rgrp)
+    for r_groups in rom_groups_by_region.values():
+        r_groups.sort(key=lambda g: (g.address, g.group_id))
+
     cflash_reg = model.region_by_name("CFLASH")
+    cflash_groups = rom_groups_by_region.get("CFLASH", [])
+    emitted_rom_roles: set[str] = set()
+
+    def _emit_rom_role(role: str, vma: int | None) -> None:
+        align = _align_val(role, rom_role_default_align[role])
+        lines.extend(
+            _emit_rom_role_section(
+                role,
+                vma,
+                align,
+                model,
+                _fsym_starts(role),
+                _fsym_ends(role),
+                _pad_fill_lines(),
+                _pad_align_lines(align),
+            )
+        )
+        emitted_rom_roles.add(role)
+
+    # Emit default .vectortable (and floating .eiint_table if space permits) before higher CFLASH groups
+    vt_default_addr = 0x00000000
+    first_cflash_addr = cflash_groups[0].address if cflash_groups else (
+        cflash_reg.origin + cflash_reg.length if cflash_reg is not None else 0xFFFFFFFF
+    )
     if (
-        "vectortable" not in role_addr
+        "vectortable" not in placed_rom_roles
         and model.vect_addr is not None
         and cflash_reg is not None
         and cflash_reg.contains(model.vect_addr)
-        and model.vect_addr < role_addr.get("text", cflash_reg.origin + cflash_reg.length)
+        and model.vect_addr < first_cflash_addr
     ):
         vt_default_addr = model.vect_addr
-    vt_addr = _addr_expr("vectortable", vt_default_addr)
-    vt_align = _align_val("vectortable", 512)
-    vt_extra: list[str] = []
-    if model.vect_addr is not None:
-        vt_extra.append(f"    PROVIDE(__VECT_ADDR = 0x{model.vect_addr:08X});")
-        vt_extra.append("    KEEP(*(.vect .vect.*))")
-    lines.extend(
-        [
-            f"  .vectortable{vt_addr} : ALIGN({vt_align})",
-            "  {",
-            *_pad_fill_lines(),
-            *_fsym_starts("vectortable"),
-            "    KEEP(*(.vectortable RESET RESET.*))",
-            *vt_extra,
-            *_pad_align_lines(vt_align),
-            *_fsym_ends("vectortable"),
-            "  } > CFLASH",
-            "",
-        ]
-    )
 
-    # .eiint_table
-    eiint_addr = ""
-    if "eiint_table" in role_addr and role_addr["eiint_table"] != role_addr.get("vectortable", vt_default_addr):
-        eiint_addr = f" 0x{role_addr['eiint_table']:08X}"
-    eiint_align = _align_val("eiint_table", 512)
-    vectn_lines: list[str] = []
-    for vec_num, vec_addr, _, _ in model.vectn_entries:
-        vectn_lines.append(f"    PROVIDE(__VECT_{vec_num} = 0x{vec_addr:08X});")
-        vectn_lines.append(f"    KEEP(*(.vect.{vec_num} .eiint_table.{vec_num}))")
-    lines.extend(
-        [
-            f"  .eiint_table{eiint_addr} : ALIGN({eiint_align})",
-            "  {",
-            *_pad_fill_lines(),
-            *_fsym_starts("eiint_table"),
-            "    __EIINT_TABLE = .;",
-            "    KEEP(*(.eiint_table .eiint_table.* EIINTTBL EIINTTBL.*))",
-            *vectn_lines,
-            *_pad_align_lines(eiint_align),
-            *_fsym_ends("eiint_table"),
-            "  } > CFLASH",
-            "",
-        ]
-    )
+    prev_cflash_anchor: int | None = None
+    if "vectortable" not in placed_rom_roles and (not cflash_groups or vt_default_addr < cflash_groups[0].address):
+        _emit_rom_role("vectortable", vt_default_addr)
+        prev_cflash_anchor = vt_default_addr
+        if "eiint_table" not in placed_rom_roles and (
+            not cflash_groups or cflash_groups[0].address >= vt_default_addr + 512
+        ):
+            _emit_rom_role("eiint_table", None)
 
-    # .text
-    text_addr = ""
-    if "text" in role_addr and role_addr["text"] > role_addr.get("vectortable", vt_default_addr):
-        text_addr = f" 0x{role_addr['text']:08X}"
-    text_align = _align_val("text", 4)
-    lines.extend(
-        [
-            f"  .text{text_addr} : ALIGN({text_align})",
-            "  {",
-            *_pad_fill_lines(),
-            *_fsym_starts("text"),
-            "    KEEP(*(.text._start))",
-            "    *(.text .text.* .textf .textf.*)",
-            *_pad_align_lines(text_align),
-            *_fsym_ends("text"),
-            "  } > CFLASH",
-            "",
-        ]
-    )
+    # Emit anchored CFLASH groups in ascending address order; only group heads get explicit addresses
+    for grp_idx, rgrp in enumerate(cflash_groups):
+        next_grp_addr = cflash_groups[grp_idx + 1].address if (grp_idx + 1) < len(cflash_groups) else None
+        for item_idx, item in enumerate(rgrp.items):
+            vma = rgrp.address if (item_idx == 0 and rgrp.address != prev_cflash_anchor) else None
+            if item_idx == 0:
+                prev_cflash_anchor = rgrp.address
+            if item.kind == "role":
+                _emit_rom_role(item.name, vma)
+            else:
+                assert item.placement is not None
+                align = item.placement.align if item.placement.align is not None else 4
+                lines.extend(
+                    _emit_custom_section(
+                        item.placement,
+                        cflash_reg,
+                        vma,
+                        rom_ram_targets,
+                        rom_sources,
+                        custom_fsymbols,
+                        _pad_fill_lines(),
+                        _pad_align_lines(align),
+                    )
+                )
+        if (
+            "vectortable" in emitted_rom_roles
+            and "eiint_table" not in placed_rom_roles
+            and "eiint_table" not in emitted_rom_roles
+            and (next_grp_addr is None or next_grp_addr >= rgrp.address + 512)
+        ):
+            _emit_rom_role("eiint_table", None)
 
-    # .rodata
-    rodata_addr = ""
-    if (
-        "rodata" in role_addr
-        and role_addr["rodata"] != role_addr.get("text")
-        and role_addr["rodata"] > role_addr.get("vectortable", vt_default_addr)
-    ):
-        rodata_addr = f" 0x{role_addr['rodata']:08X}"
-    rodata_align = _align_val("rodata", 4)
-    lines.extend(
-        [
-            f"  .rodata{rodata_addr} : ALIGN({rodata_align})",
-            "  {",
-            *_pad_fill_lines(),
-            *_fsym_starts("rodata"),
-            "    *(.rodata .rodata.* .const .const.* .constf .constf.*)",
-            *_pad_align_lines(rodata_align),
-            *_fsym_ends("rodata"),
-            "  } > CFLASH",
-            "",
-        ]
-    )
+    # Emit any remaining floating standard CFLASH roles
+    for role in ROM_CFLASH_ROLES:
+        if role not in emitted_rom_roles:
+            _emit_rom_role(role, None)
 
     # C++/runtime unwind & constructor tables (matching bsp/rh850-u2x/memory.x)
     lines.extend(
@@ -2550,6 +2809,9 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
         if role not in placed_ram_roles:
             floating_by_region.setdefault(RAM_ROLE_DEFAULT_REGION[role], []).append(role)
 
+    stack_size_est = _parse_size_define(model.defines, "__STACK_SIZE", 16 * 1024)
+    heap_size_est = _parse_size_define(model.defines, "__HEAP_SIZE", 64 * 1024)
+
     for reg in model.regions:
         if "w" not in reg.flags:
             continue
@@ -2575,10 +2837,41 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                         _align_val(role, ram_role_default_align[role]),
                         _fsym_starts(role),
                         _fsym_ends(role),
+                        rom_role_lma.get(role),
                     )
                 )
         else:
-            for grp in reg_groups:
+            def _emit_floating_roles(next_anchor: int | None) -> None:
+                for role in reg_floating:
+                    lines.extend(
+                        _emit_ram_role_section(
+                            role,
+                            reg.name,
+                            None,
+                            _align_val(role, ram_role_default_align[role]),
+                            _fsym_starts(role),
+                            _fsym_ends(role),
+                            rom_role_lma.get(role),
+                        )
+                    )
+                if next_anchor is not None and reg_floating:
+                    last_sec = f".{reg_floating[-1]}"
+                    lines.append(
+                        f'  ASSERT(ADDR({last_sec}) + SIZEOF({last_sec}) <= 0x{next_anchor:08X}, '
+                        f'"{reg.name} floating sections overflow into 0x{next_anchor:08X}")'
+                    )
+                    lines.append("")
+
+            float_slot: int | None = None
+            if reg_floating and reg_groups:
+                min_size = (stack_size_est if "stack" in reg_floating else 0) + (
+                    heap_size_est if "heap" in reg_floating else 0
+                )
+                float_slot = _select_ram_floating_slot(reg, reg_groups, min_size)
+
+            for grp_idx, grp in enumerate(reg_groups):
+                if float_slot == grp_idx:
+                    _emit_floating_roles(grp.address)
                 for item_idx, item in enumerate(grp.items):
                     vma = grp.address if item_idx == 0 else None
                     if item.kind == "role":
@@ -2590,6 +2883,7 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                                 _align_val(item.name, ram_role_default_align[item.name]),
                                 _fsym_starts(item.name),
                                 _fsym_ends(item.name),
+                                rom_role_lma.get(item.name),
                             )
                         )
                     else:
@@ -2605,41 +2899,33 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
                                 custom_fsymbols,
                                 _pad_fill_lines(),
                                 _pad_align_lines(align),
+                                custom_ram_lma.get(item.name),
                             )
                         )
-            for role in reg_floating:
+            if float_slot == len(reg_groups) or (reg_floating and not reg_groups):
+                _emit_floating_roles(None)
+
+    # Non-CFLASH read-only custom sections (e.g. OPBT_AREA or custom -cpu ROM regions)
+    for reg in model.regions:
+        if "w" in reg.flags or reg.name == "CFLASH":
+            continue
+        for rgrp in rom_groups_by_region.get(reg.name, []):
+            for item_idx, item in enumerate(rgrp.items):
+                assert item.placement is not None
+                vma = rgrp.address if item_idx == 0 else None
+                align = item.placement.align if item.placement.align is not None else 4
                 lines.extend(
-                    _emit_ram_role_section(
-                        role,
-                        reg.name,
-                        None,
-                        _align_val(role, ram_role_default_align[role]),
-                        _fsym_starts(role),
-                        _fsym_ends(role),
+                    _emit_custom_section(
+                        item.placement,
+                        reg,
+                        vma,
+                        rom_ram_targets,
+                        rom_sources,
+                        custom_fsymbols,
+                        _pad_fill_lines(),
+                        _pad_align_lines(align),
                     )
                 )
-
-    # Non-RAM (e.g. CFLASH/ROM) custom user sections from -start
-    seen_rom_custom: set[str] = set()
-    for pl in rom_custom_placements:
-        sec_key = pl.section.lower()
-        if sec_key in seen_rom_custom:
-            continue
-        seen_rom_custom.add(sec_key)
-        reg = model.region_for_address(pl.address)
-        align = pl.align if pl.align is not None else 4
-        lines.extend(
-            _emit_custom_section(
-                pl,
-                reg,
-                pl.address,
-                rom_ram_targets,
-                rom_sources,
-                custom_fsymbols,
-                _pad_fill_lines(),
-                _pad_align_lines(align),
-            )
-        )
 
     for sec_name in unmatched_fsymbols:
         stem = _fsymbol_stem(sec_name)
