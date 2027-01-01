@@ -54,12 +54,12 @@ MEMORY
   DSPR4          (rwx) : ORIGIN = 0x30000000, LENGTH = 240K
   DSPR5          (rwx) : ORIGIN = 0x20000000, LENGTH = 240K
 
-  DLMU0          (rwx) : ORIGIN = 0x90000000, LENGTH = 512K
-  DLMU1          (rwx) : ORIGIN = 0x90080000, LENGTH = 512K
-  DLMU2          (rwx) : ORIGIN = 0x90100000, LENGTH = 512K
-  DLMU3          (rwx) : ORIGIN = 0x90180000, LENGTH = 512K
-  DLMU4          (rwx) : ORIGIN = 0x90200000, LENGTH = 512K
-  DLMU5          (rwx) : ORIGIN = 0x90280000, LENGTH = 512K
+  DLMU0          (rwx) : ORIGIN = 0xB0000000, LENGTH = 512K
+  DLMU1          (rwx) : ORIGIN = 0xB0080000, LENGTH = 512K
+  DLMU2          (rwx) : ORIGIN = 0xB0100000, LENGTH = 512K
+  DLMU3          (rwx) : ORIGIN = 0xB0180000, LENGTH = 512K
+  DLMU4          (rwx) : ORIGIN = 0xB0200000, LENGTH = 512K
+  DLMU5          (rwx) : ORIGIN = 0xB0280000, LENGTH = 512K
 }
 
 SECTIONS

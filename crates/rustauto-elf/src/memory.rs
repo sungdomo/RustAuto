@@ -1004,8 +1004,12 @@ mod tests {
         assert_eq!(dspr0.length, 240 * 1024);
         assert_eq!(dspr0.attributes, "rwx");
 
+        let dlmu0 = regions.iter().find(|r| r.name == "DLMU0").unwrap();
+        assert_eq!(dlmu0.origin, 0xB000_0000);
+        assert_eq!(dlmu0.length, 64 * 1024);
+
         let dlmu5 = regions.iter().find(|r| r.name == "DLMU5").unwrap();
-        assert_eq!(dlmu5.origin, 0x9011_0000);
+        assert_eq!(dlmu5.origin, 0xB011_0000);
         assert_eq!(dlmu5.length, 64 * 1024);
     }
 
@@ -1018,7 +1022,12 @@ mod tests {
         assert_eq!(regions[0].length, 2 * 1024 * 1024);
 
         let dlmu0 = regions.iter().find(|r| r.name == "DLMU0").unwrap();
+        assert_eq!(dlmu0.origin, 0xB000_0000);
         assert_eq!(dlmu0.length, 512 * 1024);
+
+        let dlmu5 = regions.iter().find(|r| r.name == "DLMU5").unwrap();
+        assert_eq!(dlmu5.origin, 0xB028_0000);
+        assert_eq!(dlmu5.length, 512 * 1024);
     }
 
     #[test]

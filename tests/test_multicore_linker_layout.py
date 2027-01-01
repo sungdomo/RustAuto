@@ -203,10 +203,10 @@ class TestMulticoreLinkerLayout(unittest.TestCase):
             self.skipTest("ld.lld not available on host")
 
         scripts = (
-            ("bsp/tricore-tc3xx/memory.x", 0x10000000, 0x10100000, 0x90110000, False),
-            ("bsp/tricore-tc4xx/memory.x", 0x20000000, 0x20100000, 0x90280000, True),
-            ("bsp/tricore-tc3xx/aurix-tc3xx-illd.ld", 0x10000000, 0x10100000, 0x90110000, False),
-            ("bsp/tricore-tc4xx/aurix-tc4dx-illd.ld", 0x20000000, 0x20100000, 0x90280000, True),
+            ("bsp/tricore-tc3xx/memory.x", 0x10000000, 0x10100000, 0xB0110000, False),
+            ("bsp/tricore-tc4xx/memory.x", 0x20000000, 0x20100000, 0xB0280000, True),
+            ("bsp/tricore-tc3xx/aurix-tc3xx-illd.ld", 0x10000000, 0x10100000, 0xB0110000, False),
+            ("bsp/tricore-tc4xx/aurix-tc4dx-illd.ld", 0x20000000, 0x20100000, 0xB0280000, True),
         )
 
         # Build a relocatable object populating every secondary DSPR, PSPR, DLMU, and overlay section.
@@ -282,7 +282,39 @@ class TestMulticoreLinkerLayout(unittest.TestCase):
                 self.assertGreaterEqual(dspr5_sec.sh_addr, dspr5_base)
                 self.assertGreaterEqual(pspr5_sec.sh_addr, pspr5_base)
                 self.assertGreaterEqual(dlmu5_sec.sh_addr, dlmu5_base)
-                self.assertGreaterEqual(cal_sec.sh_addr, 0x90000000)
+                self.assertLess(dlmu5_sec.sh_addr, 0xB0300000)
+                self.assertGreaterEqual(cal_sec.sh_addr, 0xB0000000)
+                self.assertLess(cal_sec.sh_addr, 0xB0300000)
+
+                # Every .shared_*, .dlmu_*, and .cal_overlay section must reside in non-cached Segment B
+                dlmu_sections = [
+                    ".shared_data",
+                    ".shared_bss",
+                    ".shared_noinit",
+                    ".cal_overlay",
+                ]
+                for core in range(6):
+                    dlmu_sections.extend(
+                        [
+                            f".dlmu_data_tc{core}",
+                            f".dlmu_bss_tc{core}",
+                            f".dlmu_noinit_tc{core}",
+                        ]
+                    )
+                for dlmu_name in dlmu_sections:
+                    sec = _get_section(elf, dlmu_name)
+                    self.assertIsNotNone(sec, msg=f"{rel}: missing {dlmu_name}")
+                    assert sec is not None
+                    self.assertGreaterEqual(
+                        sec.sh_addr,
+                        0xB0000000,
+                        msg=f"{rel}: {dlmu_name} VMA (0x{sec.sh_addr:08x}) not in Segment B",
+                    )
+                    self.assertLess(
+                        sec.sh_addr,
+                        0xB0300000,
+                        msg=f"{rel}: {dlmu_name} VMA (0x{sec.sh_addr:08x}) out of Segment B DLMU range",
+                    )
 
                 # Every initialized section must be in __copy_table with Flash LMA (0x8000_0000..)
                 for init_name in (

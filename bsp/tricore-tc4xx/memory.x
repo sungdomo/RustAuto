@@ -10,7 +10,7 @@
 /*   DMU.UCB_BMHD0_ORIG : 0xAE40_4800 (2 KiB; COPY at 0xAE40_5000)                             */
 /*   CPU0..5 DSPR       : 0x7000_0000 .. 0x2000_0000 (240 KiB each)                            */
 /*   CPU0..5 PSPR       : 0x7010_0000 .. 0x2010_0000 (64 KiB each)                             */
-/*   DLMU0..5           : 0x9000_0000 .. 0x9028_0000 (512 KiB each)                            */
+/*   DLMU0..5           : 0xB000_0000 .. 0xB028_0000 (512 KiB each, non-cached Segment B)      */
 
 MEMORY
 {
@@ -32,12 +32,12 @@ MEMORY
   PSPR4          (rwx) : ORIGIN = 0x30100000, LENGTH = 64K
   PSPR5          (rwx) : ORIGIN = 0x20100000, LENGTH = 64K
 
-  DLMU0          (rwx) : ORIGIN = 0x90000000, LENGTH = 512K
-  DLMU1          (rwx) : ORIGIN = 0x90080000, LENGTH = 512K
-  DLMU2          (rwx) : ORIGIN = 0x90100000, LENGTH = 512K
-  DLMU3          (rwx) : ORIGIN = 0x90180000, LENGTH = 512K
-  DLMU4          (rwx) : ORIGIN = 0x90200000, LENGTH = 512K
-  DLMU5          (rwx) : ORIGIN = 0x90280000, LENGTH = 512K
+  DLMU0          (rwx) : ORIGIN = 0xB0000000, LENGTH = 512K
+  DLMU1          (rwx) : ORIGIN = 0xB0080000, LENGTH = 512K
+  DLMU2          (rwx) : ORIGIN = 0xB0100000, LENGTH = 512K
+  DLMU3          (rwx) : ORIGIN = 0xB0180000, LENGTH = 512K
+  DLMU4          (rwx) : ORIGIN = 0xB0200000, LENGTH = 512K
+  DLMU5          (rwx) : ORIGIN = 0xB0280000, LENGTH = 512K
 }
 
 ENTRY(_start)

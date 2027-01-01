@@ -90,7 +90,7 @@ fn build_tricore_tc3xx_fixture() -> Vec<u8> {
     b.add_section(SectionSpec::nobits(
         ".dlmu0_buf",
         SHF_ALLOC | SHF_WRITE,
-        0x9000_0000,
+        0xB000_0000,
         4096,
     ));
     b.build()
