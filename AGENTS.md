@@ -19,7 +19,7 @@ This guide documents how to run every RustAuto CI check group locally—includin
   - `pyyaml` (`pyyaml==6.0.2`, required by `scripts/check-hygiene.py`)
   - `pre-commit`
 - **Host verification (`make all`)**: LLVM 22 (`llvm-tblgen-22`, `llvm-dwarfdump-22`), `binutils`, `qemu-system-misc` (`qemu-system-tricore`), `gdb-multiarch`, `cmake`, `python3`, and Rust `1.101.0`.
-- **Full compiler & validation suites**: Require pinned upstream LLVM 22.1.8 and Rust 1.101.0 sources (~40+ GiB free disk space):
+- **Full compiler & validation suites**: Require `patchelf`, pinned FFI tools (`bindgen-cli` `0.72.1` and `cbindgen` `0.29.2` staged under `build/ffi-tools/bin`), and pinned upstream LLVM 22.1.8 and Rust 1.101.0 sources (~40+ GiB free disk space):
   ```bash
   bash scripts/sync-upstream.sh --confirm
   ```
@@ -69,11 +69,18 @@ make test
 
 ### 3. Shared Sysroot, C/C++ Runtime & Staged Toolchain (`build-compiler`)
 
-Builds out-of-tree LLVM 22 and stage-1 `rustc` (if not already built), then builds the 6 `#![no_std]` bare-metal Rust sysroots (plus 4 `std` targets when built), 64-bit atomic shim, RH850/TriCore HALs, 8 C11/C++17 multilib runtimes (`tricore/tc162`, `tricore/tc18`, `rh850/g3m`, `rh850/g4mh`, `rh850/g4mh-fxu`, `rh850/g3m-ccrh`, `rh850/g4mh-ccrh`, `rh850/g4mh-fxu-ccrh`), safety CLIs, and stages the self-contained toolchain under `build/toolchain`:
+Builds out-of-tree LLVM 22 and stage-1 `rustc` (if not already built), provisions the pinned FFI tools (`bindgen-cli` `0.72.1` and `cbindgen` `0.29.2`) into `build/ffi-tools/bin` (with `patchelf` installed for relocatable RPATH patching), then builds the 6 `#![no_std]` bare-metal Rust sysroots (plus 4 `std` targets when built), 64-bit atomic shim, RH850/TriCore HALs, 8 C11/C++17 multilib runtimes (`tricore/tc162`, `tricore/tc18`, `rh850/g3m`, `rh850/g4mh`, `rh850/g4mh-fxu`, `rh850/g3m-ccrh`, `rh850/g4mh-ccrh`, `rh850/g4mh-fxu-ccrh`), safety CLIs, and stages the self-contained toolchain under `build/toolchain`:
 
 ```bash
 make build-llvm
 make build-rustc
+(
+  cd /tmp
+  RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/../lib" \
+    cargo install --locked --root "$OLDPWD/build/ffi-tools" --version 0.72.1 bindgen-cli
+  RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/../lib" \
+    cargo install --locked --root "$OLDPWD/build/ffi-tools" --version 0.29.2 cbindgen
+)
 make LLC=build/llvm-rustc/bin/llc \
      build-sysroot build-atomic64 build-rh850-hal build-tricore-hal \
      build-c-runtime build-safety-tools install-toolchain
