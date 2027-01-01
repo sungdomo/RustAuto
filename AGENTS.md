@@ -49,7 +49,7 @@ pre-commit run --all-files
 
 1. `make fmt-check` (`cargo fmt --all -- --check` plus the 9 standalone `Cargo.toml` manifests)
 2. `cargo clippy --workspace --all-targets -- -D warnings` and `cargo clippy --manifest-path crates/rustauto-atomic64/Cargo.toml --all-targets -- -D warnings`
-3. `ruff check --select E4,E7,E9,F scripts/ tests/`
+3. `ruff check --select E4,E7,E9,F scripts/ tests/ bsp/`
 4. `shellcheck scripts/*.sh`
 5. `python3 scripts/check-hygiene.py` (trailing whitespace, EOF newlines excluding `patches/` and `tests/mcdc/target/`, YAML validation, and rejecting `${{` expressions inside GitHub Actions `run:` blocks)
 
