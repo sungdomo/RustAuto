@@ -1070,168 +1070,72 @@ impl FlashImage {
             return Ok(Vec::new());
         }
 
-        let mut unique_symbols: Vec<&str> = Vec::new();
-        let mut seen_symbols: HashSet<&str> = HashSet::new();
+        let syms = resolve_target_symbols(elf_sources, blocks.iter().map(|b| &b.target), "CRC")?;
+        let mut val = TargetValidation::new("CRC", &syms, &[], output_window);
+        let mut total_crc_bytes = 0u64;
         for block in blocks {
-            if let CrcTarget::Symbol(sym) = &block.target
-                && seen_symbols.insert(sym.as_str())
-            {
-                unique_symbols.push(sym.as_str());
-            }
-        }
-        let resolved_symbols = resolve_symbols_across_elfs(elf_sources, &unique_symbols, "CRC")?;
-
-        let mut resolved_targets: Vec<(u32, AddressRange)> = Vec::with_capacity(blocks.len());
-        let mut total_crc_bytes: u64 = 0;
-        for block in blocks {
-            let range_len = block.range.len();
-            if range_len > DEFAULT_MAX_BIN_BYTES {
-                return Err(format!(
-                    "CRC range 0x{:08x}..0x{:08x} spans {range_len} bytes (limit: {DEFAULT_MAX_BIN_BYTES} bytes)",
-                    block.range.start, block.range.end
-                ));
-            }
-            total_crc_bytes = total_crc_bytes.checked_add(range_len).ok_or_else(|| {
-                format!(
-                    "cumulative CRC range size overflows u64 (limit: {DEFAULT_MAX_BIN_BYTES} bytes)"
-                )
-            })?;
-            if total_crc_bytes > DEFAULT_MAX_BIN_BYTES {
-                return Err(format!(
-                    "cumulative CRC range size ({total_crc_bytes} bytes) exceeds limit: {DEFAULT_MAX_BIN_BYTES} bytes"
-                ));
-            }
-            let width = block.profile.width_bytes() as u64;
-            let target_addr =
-                self.resolve_target_addr(&block.target, &resolved_symbols, width, "CRC")?;
-
-            let target_end = u64::from(target_addr) + width;
-            if target_end > 0x1_0000_0000 {
-                return Err(format!(
-                    "CRC target address 0x{target_addr:08x} ({width} bytes) overflows 32-bit address space"
-                ));
-            }
-            let target_label = format_target_label(&block.target, target_addr, target_end);
-            let target_range = AddressRange::new(target_addr, target_end)?;
-            if block.range.overlaps(target_range) {
-                return Err(format!(
-                    "CRC target {target_label} overlaps CRC input range 0x{:08x}..0x{:08x}",
-                    block.range.start, block.range.end
-                ));
-            }
-            if let Some(window) = output_window
-                && (u64::from(target_range.start) < u64::from(window.start)
-                    || target_range.end > window.end)
-            {
-                return Err(format!(
-                    "CRC target {target_label} falls outside output --range 0x{:08x}..0x{:08x}",
-                    window.start, window.end
-                ));
-            }
-            for &(_, prev_target) in &resolved_targets {
-                if prev_target.overlaps(target_range) {
-                    return Err(format!(
-                        "CRC target {target_label} overlaps another CRC target 0x{:08x}..0x{:08x}",
-                        prev_target.start, prev_target.end
-                    ));
-                }
-            }
-            resolved_targets.push((target_addr, target_range));
+            enforce_range_byte_budget(block.range, &mut total_crc_bytes, "CRC")?;
+            let w = block.profile.width_bytes() as u64;
+            self.validate_target(&block.target, w, Some(block.range), &mut val)?;
         }
 
         let mut results = Vec::with_capacity(blocks.len());
-        for (block, (target_addr, _)) in blocks.iter().zip(resolved_targets) {
+        for (block, r) in blocks.iter().zip(val.batch) {
             let checksum = self.compute_crc_range(block.range, block.profile, block.fill_byte);
             let encoded = block.profile.encode_checksum(checksum, block.endianness);
-            self.write_bytes(target_addr, &encoded)?;
+            self.write_bytes(r.start, &encoded)?;
             results.push(CrcBlockResult {
                 profile: block.profile,
                 endianness: block.endianness,
                 range: block.range,
-                target_addr,
+                target_addr: r.start,
                 checksum,
             });
         }
         Ok(results)
     }
 
-    fn compute_crc_range(&self, range: AddressRange, profile: CrcProfile, fill_byte: u8) -> u32 {
+    fn visit_range_bytes(&self, range: AddressRange, fill_byte: u8, mut sink: impl FnMut(&[u8])) {
+        fn emit_fill<F: FnMut(&[u8])>(fill_chunk: &[u8; 4096], mut rem: u64, sink: &mut F) {
+            while rem > 0 {
+                let n = rem.min(fill_chunk.len() as u64) as usize;
+                sink(&fill_chunk[..n]);
+                rem -= n as u64;
+            }
+        }
+
         let fill_chunk = [fill_byte; 4096];
+        let mut cursor = u64::from(range.start);
+        for region in &self.regions {
+            let (r_start, r_end) = (u64::from(region.start), region.end());
+            if r_end <= cursor {
+                continue;
+            }
+            if r_start >= range.end {
+                break;
+            }
+            let (lo, hi) = (r_start.max(cursor), r_end.min(range.end));
+            if lo > cursor {
+                emit_fill(&fill_chunk, lo - cursor, &mut sink);
+            }
+            sink(&region.data[(lo - r_start) as usize..(hi - r_start) as usize]);
+            cursor = hi;
+        }
+        if cursor < range.end {
+            emit_fill(&fill_chunk, range.end - cursor, &mut sink);
+        }
+    }
+
+    fn compute_crc_range(&self, range: AddressRange, profile: CrcProfile, fill_byte: u8) -> u32 {
         match profile {
             CrcProfile::Crc32(p32) => {
                 let mut state = p32.init();
-                let mut cursor = u64::from(range.start);
-                let win_end = range.end;
-                for region in &self.regions {
-                    let r_start = u64::from(region.start);
-                    let r_end = region.end();
-                    if r_end <= cursor {
-                        continue;
-                    }
-                    if r_start >= win_end {
-                        break;
-                    }
-                    let lo = r_start.max(cursor);
-                    let hi = r_end.min(win_end);
-                    if lo > cursor {
-                        let mut rem = lo - cursor;
-                        while rem > 0 {
-                            let n = rem.min(fill_chunk.len() as u64) as usize;
-                            state = p32.update(state, &fill_chunk[..n]);
-                            rem -= n as u64;
-                        }
-                    }
-                    let src_start = (lo - r_start) as usize;
-                    let src_end = (hi - r_start) as usize;
-                    state = p32.update(state, &region.data[src_start..src_end]);
-                    cursor = hi;
-                }
-                if cursor < win_end {
-                    let mut rem = win_end - cursor;
-                    while rem > 0 {
-                        let n = rem.min(fill_chunk.len() as u64) as usize;
-                        state = p32.update(state, &fill_chunk[..n]);
-                        rem -= n as u64;
-                    }
-                }
+                self.visit_range_bytes(range, fill_byte, |c| state = p32.update(state, c));
                 p32.finalize(state)
             }
             CrcProfile::Crc16(p16) => {
                 let mut state = p16.init();
-                let mut cursor = u64::from(range.start);
-                let win_end = range.end;
-                for region in &self.regions {
-                    let r_start = u64::from(region.start);
-                    let r_end = region.end();
-                    if r_end <= cursor {
-                        continue;
-                    }
-                    if r_start >= win_end {
-                        break;
-                    }
-                    let lo = r_start.max(cursor);
-                    let hi = r_end.min(win_end);
-                    if lo > cursor {
-                        let mut rem = lo - cursor;
-                        while rem > 0 {
-                            let n = rem.min(fill_chunk.len() as u64) as usize;
-                            state = p16.update(state, &fill_chunk[..n]);
-                            rem -= n as u64;
-                        }
-                    }
-                    let src_start = (lo - r_start) as usize;
-                    let src_end = (hi - r_start) as usize;
-                    state = p16.update(state, &region.data[src_start..src_end]);
-                    cursor = hi;
-                }
-                if cursor < win_end {
-                    let mut rem = win_end - cursor;
-                    while rem > 0 {
-                        let n = rem.min(fill_chunk.len() as u64) as usize;
-                        state = p16.update(state, &fill_chunk[..n]);
-                        rem -= n as u64;
-                    }
-                }
+                self.visit_range_bytes(range, fill_byte, |c| state = p16.update(state, c));
                 u32::from(p16.finalize(state))
             }
         }
@@ -1460,59 +1364,20 @@ impl FlashImage {
             return Ok(Vec::new());
         }
 
-        let mut unique_symbols: Vec<&str> = Vec::new();
-        let mut seen_symbols: HashSet<&str> = HashSet::new();
-        for patch in patches {
-            if let CrcTarget::Symbol(sym) = &patch.target
-                && seen_symbols.insert(sym.as_str())
-            {
-                unique_symbols.push(sym.as_str());
-            }
-        }
-        let resolved_symbols = resolve_symbols_across_elfs(elf_sources, &unique_symbols, "patch")?;
-
-        let mut resolved_targets: Vec<(u32, AddressRange)> = Vec::with_capacity(patches.len());
+        let syms = resolve_target_symbols(elf_sources, patches.iter().map(|p| &p.target), "patch")?;
+        let mut val = TargetValidation::new("patch", &syms, &[], output_window);
         for patch in patches {
             if patch.bytes.is_empty() {
                 return Err("patch payload must not be empty".to_string());
             }
-            let width = patch.bytes.len() as u64;
-            let target_addr =
-                self.resolve_target_addr(&patch.target, &resolved_symbols, width, "patch")?;
-            let target_end = u64::from(target_addr) + width;
-            if target_end > 0x1_0000_0000 {
-                return Err(format!(
-                    "patch target 0x{target_addr:08x} ({} bytes) overflows 32-bit address space",
-                    patch.bytes.len()
-                ));
-            }
-            let target_label = format_target_label(&patch.target, target_addr, target_end);
-            let target_range = AddressRange::new(target_addr, target_end)?;
-            if let Some(window) = output_window
-                && (u64::from(target_range.start) < u64::from(window.start)
-                    || target_range.end > window.end)
-            {
-                return Err(format!(
-                    "patch target {target_label} falls outside output --range 0x{:08x}..0x{:08x}",
-                    window.start, window.end
-                ));
-            }
-            for &(_, prev_target) in &resolved_targets {
-                if prev_target.overlaps(target_range) {
-                    return Err(format!(
-                        "patch target {target_label} overlaps another patch target 0x{:08x}..0x{:08x}",
-                        prev_target.start, prev_target.end
-                    ));
-                }
-            }
-            resolved_targets.push((target_addr, target_range));
+            self.validate_target(&patch.target, patch.bytes.len() as u64, None, &mut val)?;
         }
 
         let mut results = Vec::with_capacity(patches.len());
-        for (patch, (target_addr, _)) in patches.iter().zip(resolved_targets) {
-            self.write_bytes(target_addr, &patch.bytes)?;
+        for (patch, r) in patches.iter().zip(val.batch) {
+            self.write_bytes(r.start, &patch.bytes)?;
             results.push(PatchBlockResult {
-                target_addr,
+                target_addr: r.start,
                 bytes_len: patch.bytes.len(),
                 sha256: sha256(&patch.bytes),
             });
@@ -1524,42 +1389,8 @@ impl FlashImage {
     /// for any unpopulated addresses without allocating the full range.
     #[must_use]
     pub fn compute_sha256_range(&self, range: AddressRange, fill_byte: u8) -> [u8; SHA256_LEN] {
-        let fill_chunk = [fill_byte; 4096];
         let mut hasher = Sha256::new();
-        let mut cursor = u64::from(range.start);
-        let win_end = range.end;
-        for region in &self.regions {
-            let r_start = u64::from(region.start);
-            let r_end = region.end();
-            if r_end <= cursor {
-                continue;
-            }
-            if r_start >= win_end {
-                break;
-            }
-            let lo = r_start.max(cursor);
-            let hi = r_end.min(win_end);
-            if lo > cursor {
-                let mut rem = lo - cursor;
-                while rem > 0 {
-                    let n = rem.min(fill_chunk.len() as u64) as usize;
-                    hasher.update(&fill_chunk[..n]);
-                    rem -= n as u64;
-                }
-            }
-            let src_start = (lo - r_start) as usize;
-            let src_end = (hi - r_start) as usize;
-            hasher.update(&region.data[src_start..src_end]);
-            cursor = hi;
-        }
-        if cursor < win_end {
-            let mut rem = win_end - cursor;
-            while rem > 0 {
-                let n = rem.min(fill_chunk.len() as u64) as usize;
-                hasher.update(&fill_chunk[..n]);
-                rem -= n as u64;
-            }
-        }
+        self.visit_range_bytes(range, fill_byte, |chunk| hasher.update(chunk));
         hasher.finalize()
     }
 
@@ -1579,101 +1410,40 @@ impl FlashImage {
             return Ok(Vec::new());
         }
 
-        let mut unique_symbols: Vec<&str> = Vec::new();
-        let mut seen_symbols: HashSet<&str> = HashSet::new();
+        let syms = resolve_target_symbols(
+            elf_sources,
+            blocks.iter().filter_map(|b| b.target.as_ref()),
+            "hash",
+        )?;
+        let mut val = TargetValidation::new("hash", &syms, reserved_targets, output_window);
+        let mut resolved_targets = Vec::with_capacity(blocks.len());
+        let mut total_hash_bytes = 0u64;
         for block in blocks {
-            if let Some(CrcTarget::Symbol(sym)) = &block.target
-                && seen_symbols.insert(sym.as_str())
-            {
-                unique_symbols.push(sym.as_str());
-            }
-        }
-        let resolved_symbols = resolve_symbols_across_elfs(elf_sources, &unique_symbols, "hash")?;
-
-        let mut resolved_targets: Vec<Option<(u32, AddressRange)>> =
-            Vec::with_capacity(blocks.len());
-        let mut total_hash_bytes: u64 = 0;
-        for block in blocks {
-            let range_len = block.range.len();
-            if range_len > DEFAULT_MAX_BIN_BYTES {
-                return Err(format!(
-                    "hash range size {range_len} bytes exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)"
-                ));
-            }
-            total_hash_bytes = total_hash_bytes
-                .checked_add(range_len)
-                .ok_or_else(|| "cumulative hash range size overflows u64".to_string())?;
-            if total_hash_bytes > DEFAULT_MAX_BIN_BYTES {
-                return Err(format!(
-                    "cumulative hash range size {total_hash_bytes} bytes exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)"
-                ));
-            }
+            enforce_range_byte_budget(block.range, &mut total_hash_bytes, "hash")?;
             if block.target.is_none() && block.out_path.is_none() {
                 return Err(
                     "hash block requires at least one output target (addr, symbol, or out)"
                         .to_string(),
                 );
             }
-            if let Some(target) = &block.target {
-                let width = block.algo.digest_len() as u64;
-                let target_addr =
-                    self.resolve_target_addr(target, &resolved_symbols, width, "hash")?;
-                let target_end = u64::from(target_addr) + width;
-                if target_end > 0x1_0000_0000 {
-                    return Err(format!(
-                        "hash target address 0x{target_addr:08x} ({width} bytes) overflows 32-bit address space"
-                    ));
-                }
-                let target_label = format_target_label(target, target_addr, target_end);
-                let target_range = AddressRange::new(target_addr, target_end)?;
-                if block.range.overlaps(target_range) {
-                    return Err(format!(
-                        "hash target {target_label} overlaps hash input range 0x{:08x}..0x{:08x}",
-                        block.range.start, block.range.end
-                    ));
-                }
-                if let Some(window) = output_window
-                    && (u64::from(target_range.start) < u64::from(window.start)
-                        || target_range.end > window.end)
-                {
-                    return Err(format!(
-                        "hash target {target_label} falls outside output --range 0x{:08x}..0x{:08x}",
-                        window.start, window.end
-                    ));
-                }
-                for &reserved in reserved_targets {
-                    if reserved.overlaps(target_range) {
-                        return Err(format!(
-                            "hash target {target_label} overlaps existing target 0x{:08x}..0x{:08x}",
-                            reserved.start, reserved.end
-                        ));
-                    }
-                }
-                for prev in resolved_targets.iter().flatten() {
-                    if prev.1.overlaps(target_range) {
-                        return Err(format!(
-                            "hash target {target_label} overlaps another hash target 0x{:08x}..0x{:08x}",
-                            prev.1.start, prev.1.end
-                        ));
-                    }
-                }
-                resolved_targets.push(Some((target_addr, target_range)));
-            } else {
-                resolved_targets.push(None);
-            }
+            let w = block.algo.digest_len() as u64;
+            resolved_targets.push(
+                block
+                    .target
+                    .as_ref()
+                    .map(|t| self.validate_target(t, w, Some(block.range), &mut val))
+                    .transpose()?,
+            );
         }
 
         let mut results = Vec::with_capacity(blocks.len());
-        for (block, resolved) in blocks.iter().zip(resolved_targets) {
+        for (block, target_addr) in blocks.iter().zip(resolved_targets) {
             let digest = match block.algo {
                 HashAlgo::Sha256 => self.compute_sha256_range(block.range, block.fill_byte),
             };
-            let target_addr = if let Some((addr, _)) = resolved {
+            if let Some(addr) = target_addr {
                 self.write_bytes(addr, &digest)?;
-                Some(addr)
-            } else {
-                None
-            };
+            }
             results.push(HashBlockResult {
                 algo: block.algo,
                 range: block.range,
@@ -1699,95 +1469,29 @@ impl FlashImage {
             return Ok(Vec::new());
         }
 
-        let mut unique_symbols: Vec<&str> = Vec::new();
-        let mut seen_symbols: HashSet<&str> = HashSet::new();
+        let syms =
+            resolve_target_symbols(elf_sources, blocks.iter().map(|b| &b.target), "signature")?;
+        let mut val = TargetValidation::new("signature", &syms, reserved_targets, output_window);
+        let mut total_sign_bytes = 0u64;
         for block in blocks {
-            if let CrcTarget::Symbol(sym) = &block.target
-                && seen_symbols.insert(sym.as_str())
-            {
-                unique_symbols.push(sym.as_str());
-            }
-        }
-        let resolved_symbols =
-            resolve_symbols_across_elfs(elf_sources, &unique_symbols, "signature")?;
-
-        let mut resolved_targets: Vec<(u32, AddressRange)> = Vec::with_capacity(blocks.len());
-        let mut total_sign_bytes: u64 = 0;
-        for block in blocks {
-            let range_len = block.range.len();
-            if range_len > DEFAULT_MAX_BIN_BYTES {
-                return Err(format!(
-                    "signature range size {range_len} bytes exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)"
-                ));
-            }
-            total_sign_bytes = total_sign_bytes
-                .checked_add(range_len)
-                .ok_or_else(|| "cumulative signature range size overflows u64".to_string())?;
-            if total_sign_bytes > DEFAULT_MAX_BIN_BYTES {
-                return Err(format!(
-                    "cumulative signature range size {total_sign_bytes} bytes exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)"
-                ));
-            }
+            enforce_range_byte_budget(block.range, &mut total_sign_bytes, "signature")?;
             if block.cmd.trim().is_empty() {
                 return Err("signature block command must not be empty".to_string());
             }
             if block.sig_len == 0 {
                 return Err("signature block expected length (sig_len) must be > 0".to_string());
             }
-            if block.sig_len as u64 > DEFAULT_MAX_BIN_BYTES {
+            let w = block.sig_len as u64;
+            if w > DEFAULT_MAX_BIN_BYTES {
                 return Err(format!(
-                    "signature length {} exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)",
-                    block.sig_len
+                    "signature length {w} exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)"
                 ));
             }
-            let width = block.sig_len as u64;
-            let target_addr =
-                self.resolve_target_addr(&block.target, &resolved_symbols, width, "signature")?;
-            let target_end = u64::from(target_addr) + width;
-            if target_end > 0x1_0000_0000 {
-                return Err(format!(
-                    "signature target 0x{target_addr:08x} ({} bytes) overflows 32-bit address space",
-                    block.sig_len
-                ));
-            }
-            let target_label = format_target_label(&block.target, target_addr, target_end);
-            let target_range = AddressRange::new(target_addr, target_end)?;
-            if block.range.overlaps(target_range) {
-                return Err(format!(
-                    "signature target {target_label} overlaps signed input range 0x{:08x}..0x{:08x}",
-                    block.range.start, block.range.end
-                ));
-            }
-            if let Some(window) = output_window
-                && (u64::from(target_range.start) < u64::from(window.start)
-                    || target_range.end > window.end)
-            {
-                return Err(format!(
-                    "signature target {target_label} falls outside output --range 0x{:08x}..0x{:08x}",
-                    window.start, window.end
-                ));
-            }
-            for &reserved in reserved_targets {
-                if reserved.overlaps(target_range) {
-                    return Err(format!(
-                        "signature target {target_label} overlaps existing target 0x{:08x}..0x{:08x}",
-                        reserved.start, reserved.end
-                    ));
-                }
-            }
-            for &(_, prev_target) in &resolved_targets {
-                if prev_target.overlaps(target_range) {
-                    return Err(format!(
-                        "signature target {target_label} overlaps another signature target 0x{:08x}..0x{:08x}",
-                        prev_target.start, prev_target.end
-                    ));
-                }
-            }
-            resolved_targets.push((target_addr, target_range));
+            self.validate_target(&block.target, w, Some(block.range), &mut val)?;
         }
 
         let mut results = Vec::with_capacity(blocks.len());
-        for (block, (target_addr, _)) in blocks.iter().zip(resolved_targets) {
+        for (block, r) in blocks.iter().zip(val.batch) {
             let digest = self.compute_sha256_range(block.range, block.fill_byte);
             let raw_buf: Vec<u8>;
             let payload: &[u8] = match block.input_mode {
@@ -1797,21 +1501,70 @@ impl FlashImage {
                     &raw_buf
                 }
             };
-            let sig_bytes = signer::invoke_external_signer(block, target_addr, &digest, payload)?;
+            let sig_bytes = signer::invoke_external_signer(block, r.start, &digest, payload)?;
             let signature_sha256 = sha256(&sig_bytes);
-            self.write_bytes(target_addr, &sig_bytes)?;
+            self.write_bytes(r.start, &sig_bytes)?;
             results.push(SignBlockResult {
                 cmd: block.cmd.clone(),
                 input_mode: block.input_mode,
                 handoff: block.handoff,
                 range: block.range,
-                target_addr,
+                target_addr: r.start,
                 sig_len: sig_bytes.len(),
                 digest,
                 signature_sha256,
             });
         }
         Ok(results)
+    }
+
+    fn validate_target(
+        &self,
+        target: &CrcTarget,
+        width: u64,
+        input_range: Option<AddressRange>,
+        val: &mut TargetValidation<'_>,
+    ) -> Result<u32, String> {
+        let kind = val.kind;
+        let addr = self.resolve_target_addr(target, val.symbols, width, kind)?;
+        let end = u64::from(addr) + width;
+        if end > 0x1_0000_0000 {
+            return Err(format!(
+                "{kind} target address 0x{addr:08x} ({width} bytes) overflows 32-bit address space"
+            ));
+        }
+        let label = format_target_label(target, addr, end);
+        let range = AddressRange::new(addr, end)?;
+        if let Some(in_range) = input_range
+            && in_range.overlaps(range)
+        {
+            return Err(format!(
+                "{kind} target {label} overlaps {} input range 0x{:08x}..0x{:08x}",
+                val.input_label, in_range.start, in_range.end
+            ));
+        }
+        if let Some(w) = val.window
+            && (u64::from(range.start) < u64::from(w.start) || range.end > w.end)
+        {
+            return Err(format!(
+                "{kind} target {label} falls outside output --range 0x{:08x}..0x{:08x}",
+                w.start, w.end
+            ));
+        }
+        if let Some(r) = val.reserved.iter().find(|r| r.overlaps(range)) {
+            return Err(format!(
+                "{kind} target {label} overlaps existing target 0x{:08x}..0x{:08x}",
+                r.start, r.end
+            ));
+        }
+        if let Some(p) = val.batch.iter().find(|p| p.overlaps(range)) {
+            return Err(format!(
+                "{kind} target {label} overlaps another {kind} target 0x{:08x}..0x{:08x}",
+                p.start, p.end
+            ));
+        }
+        val.batch.push(range);
+        Ok(addr)
     }
 
     /// Encode this image to Intel HEX (I32HEX).
@@ -1828,6 +1581,73 @@ impl FlashImage {
     pub fn to_bin(&self, opts: &BinOptions) -> Result<Vec<u8>, String> {
         encode_bin(self, opts)
     }
+}
+
+struct TargetValidation<'a> {
+    kind: &'static str,
+    input_label: &'static str,
+    symbols: &'a HashMap<&'a str, u32>,
+    reserved: &'a [AddressRange],
+    window: Option<AddressRange>,
+    batch: Vec<AddressRange>,
+}
+
+impl<'a> TargetValidation<'a> {
+    fn new(
+        kind: &'static str,
+        symbols: &'a HashMap<&'a str, u32>,
+        reserved: &'a [AddressRange],
+        window: Option<AddressRange>,
+    ) -> Self {
+        let input_label = if kind == "signature" { "signed" } else { kind };
+        Self {
+            kind,
+            input_label,
+            symbols,
+            reserved,
+            window,
+            batch: Vec::new(),
+        }
+    }
+}
+
+fn resolve_target_symbols<'a>(
+    elf_sources: &[ElfSource<'_>],
+    targets: impl IntoIterator<Item = &'a CrcTarget>,
+    kind: &str,
+) -> Result<HashMap<&'a str, u32>, String> {
+    let mut seen = HashSet::new();
+    let syms: Vec<&'a str> = targets
+        .into_iter()
+        .filter_map(|t| match t {
+            CrcTarget::Symbol(s) if seen.insert(s.as_str()) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    resolve_symbols_across_elfs(elf_sources, &syms, kind)
+}
+
+fn enforce_range_byte_budget(
+    range: AddressRange,
+    total: &mut u64,
+    kind: &str,
+) -> Result<(), String> {
+    let (len, limit) = (range.len(), DEFAULT_MAX_BIN_BYTES);
+    if len > limit {
+        return Err(format!(
+            "{kind} range size {len} bytes (0x{:08x}..0x{:08x}) exceeds limit ({limit} bytes)",
+            range.start, range.end
+        ));
+    }
+    *total = total
+        .checked_add(len)
+        .ok_or_else(|| format!("cumulative {kind} range size overflows u64"))?;
+    if *total > limit {
+        return Err(format!(
+            "cumulative {kind} range size ({total} bytes) exceeds limit ({limit} bytes)"
+        ));
+    }
+    Ok(())
 }
 
 fn format_target_label(target: &CrcTarget, target_addr: u32, target_end: u64) -> String {
