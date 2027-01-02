@@ -535,6 +535,7 @@ PYTHON_HOST_TEST_SUITES := \
 	tests/test_ccrh_multilib_config.py \
 	tests/test_check_docs.py \
 	tests/test_gen_bsp_linker_scripts.py \
+	tests/test_gen_bsp_gdbinit.py \
 	tests/test_clang_tidy_report.py \
 	tests/test_clippy_report.py \
 	tests/test_autosar_headers.py \

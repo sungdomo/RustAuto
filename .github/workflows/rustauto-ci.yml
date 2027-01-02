@@ -211,6 +211,7 @@ jobs:
         with:
           name: rustauto-reproducibility-artifacts
           if-no-files-found: error
+          retention-days: 14
           path: build/validation/reproducibility.sha256
 
       - name: Run ISO 26262-8 Qualification Suites (Negative, FLS, Clause 12, Compiletest, Core/Alloc, ABI, Fuzz & QKit)
@@ -226,6 +227,7 @@ jobs:
         with:
           name: rustauto-qualification-artifacts
           if-no-files-found: error
+          retention-days: 14
           path: |
             build/qkit/TQR.json
             build/qkit/TQR.md
@@ -331,10 +333,12 @@ jobs:
           bash scripts/test-release-tarball.sh "build/release/rustauto-${RUSTAUTO_VERSION}-linux-x86_64-full.tar.gz"
 
       - name: Upload Release & Toolchain Artifacts
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustauto-release-artifacts
           if-no-files-found: error
+          retention-days: 7
           path: |
             build/release/rustauto-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz
             build/release/rustauto-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz.sha256

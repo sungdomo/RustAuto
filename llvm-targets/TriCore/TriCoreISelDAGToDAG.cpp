@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "MCTargetDesc/TriCoreMCTargetDesc.h"
+#include "RustAutoISelDAGToDAG.h"
 #include "TriCore.h"
 #include "TriCoreSubtarget.h"
 #include "TriCoreTargetMachine.h"
@@ -496,23 +497,14 @@ private:
         CurDAG->getTargetConstant(Lo, dl, MVT::i32));
   }
 
-  SDNode *buildExtRegPair(const SDLoc &dl, EVT VT, SDValue Lo, SDValue Hi) {
-    return CurDAG->getMachineNode(
-        TargetOpcode::REG_SEQUENCE, dl, VT,
-        {CurDAG->getTargetConstant(TriCore::ExtRegsRegClassID, dl, MVT::i32),
-         Lo, CurDAG->getTargetConstant(TriCore::subreg_even, dl, MVT::i32), Hi,
-         CurDAG->getTargetConstant(TriCore::subreg_odd, dl, MVT::i32)});
-  }
-
-  SDNode *extractExtSubReg(const SDLoc &dl, SDValue Pair, unsigned SubReg) {
-    return CurDAG->getMachineNode(
-        TargetOpcode::EXTRACT_SUBREG, dl, MVT::i32,
-        {Pair, CurDAG->getTargetConstant(SubReg, dl, MVT::i32)});
-  }
+  static constexpr rustauto::RegPairDesc TriCoreExtPair = {
+      TriCore::ExtRegsRegClassID, TriCore::subreg_even, TriCore::subreg_odd};
 
   void replaceWithExtPairSubRegs(SDNode *N, const SDLoc &dl, SDValue Pair) {
-    SDNode *Lo = extractExtSubReg(dl, Pair, TriCore::subreg_even);
-    SDNode *Hi = extractExtSubReg(dl, Pair, TriCore::subreg_odd);
+    SDNode *Lo =
+        rustauto::extractPairSubReg(*CurDAG, dl, Pair, TriCore::subreg_even);
+    SDNode *Hi =
+        rustauto::extractPairSubReg(*CurDAG, dl, Pair, TriCore::subreg_odd);
     ReplaceUses(SDValue(N, 0), SDValue(Lo, 0));
     ReplaceUses(SDValue(N, 1), SDValue(Hi, 0));
     CurDAG->RemoveDeadNode(N);
@@ -520,85 +512,17 @@ private:
 
   void emitMac64(SDNode *HiNode, SDNode *LoNode, const SDLoc &dl, unsigned Opc,
                  SDValue AccLo, SDValue AccHi, SDValue MulLHS, SDValue MulRHS) {
-    SDNode *AccPair = buildExtRegPair(dl, MVT::Untyped, AccLo, AccHi);
+    SDNode *AccPair = rustauto::buildRegPair(*CurDAG, dl, MVT::Untyped,
+                                             TriCoreExtPair, AccLo, AccHi);
     SDNode *Mac = CurDAG->getMachineNode(Opc, dl, MVT::Untyped,
                                          {SDValue(AccPair, 0), MulLHS, MulRHS});
-    SDNode *ResLo = extractExtSubReg(dl, SDValue(Mac, 0), TriCore::subreg_even);
-    SDNode *ResHi = extractExtSubReg(dl, SDValue(Mac, 0), TriCore::subreg_odd);
+    SDNode *ResLo = rustauto::extractPairSubReg(
+        *CurDAG, dl, SDValue(Mac, 0), TriCore::subreg_even);
+    SDNode *ResHi = rustauto::extractPairSubReg(
+        *CurDAG, dl, SDValue(Mac, 0), TriCore::subreg_odd);
     ReplaceUses(SDValue(LoNode, 0), SDValue(ResLo, 0));
     ReplaceUses(SDValue(HiNode, 0), SDValue(ResHi, 0));
     CurDAG->RemoveDeadNode(HiNode);
-  }
-
-  SDNode *trySelectInsert(SDNode *N, const SDLoc &dl) {
-    if (N->getValueType(0) != MVT::i32)
-      return nullptr;
-    for (unsigned Side = 0; Side < 2; ++Side) {
-      SDValue MaybeAnd = N->getOperand(Side);
-      SDValue InsertPart = N->getOperand(1 - Side);
-      if (MaybeAnd.getOpcode() != ISD::AND)
-        continue;
-      auto *KeepCN = dyn_cast<ConstantSDNode>(MaybeAnd.getOperand(1));
-      if (!KeepCN)
-        continue;
-      uint32_t KeepMask = static_cast<uint32_t>(KeepCN->getZExtValue());
-      uint32_t FieldMask = ~KeepMask;
-      if (FieldMask == 0 || FieldMask == 0xFFFFFFFFu ||
-          !isShiftedMask_32(FieldMask))
-        continue;
-
-      unsigned Pos = llvm::countr_zero(FieldMask);
-      unsigned Width = llvm::popcount(FieldMask);
-      if (Pos > 31 || Width < 1 || Width > 31 || Pos + Width > 32)
-        continue;
-
-      SDValue SrcVal;
-      if (Pos == 0) {
-        if (InsertPart.getOpcode() == ISD::AND) {
-          if (auto *MaskCN =
-                  dyn_cast<ConstantSDNode>(InsertPart.getOperand(1))) {
-            if (static_cast<uint32_t>(MaskCN->getZExtValue()) == FieldMask)
-              SrcVal = InsertPart.getOperand(0);
-          }
-        }
-      } else {
-        if (InsertPart.getOpcode() == ISD::AND) {
-          SDValue ShlNode = InsertPart.getOperand(0);
-          if (auto *MaskCN =
-                  dyn_cast<ConstantSDNode>(InsertPart.getOperand(1))) {
-            if (static_cast<uint32_t>(MaskCN->getZExtValue()) == FieldMask &&
-                ShlNode.getOpcode() == ISD::SHL) {
-              if (auto *ShCN = dyn_cast<ConstantSDNode>(ShlNode.getOperand(1)))
-                if (ShCN->getZExtValue() == Pos)
-                  SrcVal = ShlNode.getOperand(0);
-            }
-          }
-        } else if (InsertPart.getOpcode() == ISD::SHL) {
-          if (auto *ShCN = dyn_cast<ConstantSDNode>(InsertPart.getOperand(1))) {
-            if (ShCN->getZExtValue() == Pos) {
-              SDValue ShOp = InsertPart.getOperand(0);
-              if (ShOp.getOpcode() == ISD::AND) {
-                if (auto *LowCN = dyn_cast<ConstantSDNode>(ShOp.getOperand(1)))
-                  if (static_cast<uint32_t>(LowCN->getZExtValue()) ==
-                      (FieldMask >> Pos))
-                    SrcVal = ShOp.getOperand(0);
-              }
-              if (!SrcVal && Pos + Width == 32)
-                SrcVal = ShOp;
-            }
-          }
-        }
-      }
-      if (!SrcVal)
-        continue;
-
-      return CurDAG->getMachineNode(
-          TriCore::INSERT32_rri, dl, MVT::i32,
-          {MaybeAnd.getOperand(0), SrcVal,
-           CurDAG->getTargetConstant(Pos, dl, MVT::i32),
-           CurDAG->getTargetConstant(Width, dl, MVT::i32)});
-    }
-    return nullptr;
   }
 
   SDNode *trySelectSignedExtract(SDNode *N, const SDLoc &dl) {
@@ -657,8 +581,10 @@ public:
                                    static_cast<uint32_t>(Bits64 & 0xFFFFFFFFu));
         SDNode *HiNode =
             emitImm32(dl, MVT::i32, static_cast<uint32_t>(Bits64 >> 32));
-        ReplaceNode(N, buildExtRegPair(dl, MVT::f64, SDValue(LoNode, 0),
-                                       SDValue(HiNode, 0)));
+        ReplaceNode(N, rustauto::buildRegPair(*CurDAG, dl, MVT::f64,
+                                              TriCoreExtPair,
+                                              SDValue(LoNode, 0),
+                                              SDValue(HiNode, 0)));
         return;
       }
       uint32_t Bits = static_cast<uint32_t>(
@@ -690,7 +616,8 @@ public:
                                                     : TriCore::MULU64_rr;
       SDNode *Mul = CurDAG->getMachineNode(Opc, dl, MVT::Untyped,
                                            N->getOperand(0), N->getOperand(1));
-      SDNode *Hi = extractExtSubReg(dl, SDValue(Mul, 0), TriCore::subreg_odd);
+      SDNode *Hi = rustauto::extractPairSubReg(*CurDAG, dl, SDValue(Mul, 0),
+                                               TriCore::subreg_odd);
       ReplaceUses(SDValue(N, 0), SDValue(Hi, 0));
       CurDAG->RemoveDeadNode(N);
       return;
@@ -708,36 +635,11 @@ public:
       return;
     }
     case ISD::ADDE: {
-      if (!N->hasAnyUseOfValue(1)) {
-        SDValue Glue = N->getOperand(2);
-        SDNode *Addc = Glue.getNode();
-        if (Addc && Addc->getOpcode() == ISD::ADDC && Glue.getResNo() == 1 &&
-            Glue.hasOneUse()) {
-          SDValue LoOps[2] = {Addc->getOperand(0), Addc->getOperand(1)};
-          SDValue HiOps[2] = {N->getOperand(0), N->getOperand(1)};
-          for (unsigned i = 0; i < 2; ++i) {
-            for (unsigned j = 0; j < 2; ++j) {
-              SDValue MulLo = LoOps[i];
-              SDValue MulHi = HiOps[j];
-              if (MulLo.getNode() != MulHi.getNode() ||
-                  MulLo.getResNo() != 0 || MulHi.getResNo() != 1)
-                continue;
-              SDNode *Mul = MulLo.getNode();
-              if (Mul->getOpcode() != ISD::SMUL_LOHI &&
-                  Mul->getOpcode() != ISD::UMUL_LOHI)
-                continue;
-              if (!MulLo.hasOneUse() || !MulHi.hasOneUse())
-                continue;
-              bool IsSigned = (Mul->getOpcode() == ISD::SMUL_LOHI);
-              SDValue AccLo = LoOps[1 - i];
-              SDValue AccHi = HiOps[1 - j];
-              emitMac64(N, Addc, dl,
-                        IsSigned ? TriCore::MADD64_rrr : TriCore::MADDU64_rrr,
-                        AccLo, AccHi, Mul->getOperand(0), Mul->getOperand(1));
-              return;
-            }
-          }
-        }
+      if (auto Match = rustauto::matchAddMac64(N)) {
+        emitMac64(N, Match->Addc, dl,
+                  Match->IsSigned ? TriCore::MADD64_rrr : TriCore::MADDU64_rrr,
+                  Match->AccLo, Match->AccHi, Match->MulLHS, Match->MulRHS);
+        return;
       }
       ReplaceNode(N, CurDAG->getMachineNode(
                          TriCore::ADDC32_rr, dl, MVT::i32, MVT::Glue,
@@ -796,29 +698,34 @@ public:
       default:
         llvm_unreachable("Unexpected 64-bit div/rem opcode");
       }
-      SDNode *LHS =
-          buildExtRegPair(dl, MVT::Untyped, N->getOperand(0), N->getOperand(1));
-      SDNode *RHS =
-          buildExtRegPair(dl, MVT::Untyped, N->getOperand(2), N->getOperand(3));
+      SDNode *LHS = rustauto::buildRegPair(*CurDAG, dl, MVT::Untyped,
+                                           TriCoreExtPair, N->getOperand(0),
+                                           N->getOperand(1));
+      SDNode *RHS = rustauto::buildRegPair(*CurDAG, dl, MVT::Untyped,
+                                           TriCoreExtPair, N->getOperand(2),
+                                           N->getOperand(3));
       SDNode *Div = CurDAG->getMachineNode(Opc, dl, MVT::Untyped,
                                            SDValue(LHS, 0), SDValue(RHS, 0));
       replaceWithExtPairSubRegs(N, dl, SDValue(Div, 0));
       return;
     }
     case TriCoreISD::BUILD_PAIR64: {
-      SDNode *Pair =
-          buildExtRegPair(dl, MVT::Untyped, N->getOperand(0), N->getOperand(1));
+      SDNode *Pair = rustauto::buildRegPair(*CurDAG, dl, MVT::Untyped,
+                                            TriCoreExtPair, N->getOperand(0),
+                                            N->getOperand(1));
       ReplaceNode(N, Pair);
       return;
     }
     case TriCoreISD::SPLIT_PAIR64: {
       SDValue Src = N->getOperand(0);
       if (!SDValue(N, 0).use_empty()) {
-        SDNode *Lo = extractExtSubReg(dl, Src, TriCore::subreg_even);
+        SDNode *Lo =
+            rustauto::extractPairSubReg(*CurDAG, dl, Src, TriCore::subreg_even);
         ReplaceUses(SDValue(N, 0), SDValue(Lo, 0));
       }
       if (!SDValue(N, 1).use_empty()) {
-        SDNode *Hi = extractExtSubReg(dl, Src, TriCore::subreg_odd);
+        SDNode *Hi =
+            rustauto::extractPairSubReg(*CurDAG, dl, Src, TriCore::subreg_odd);
         ReplaceUses(SDValue(N, 1), SDValue(Hi, 0));
       }
       CurDAG->RemoveDeadNode(N);
@@ -839,8 +746,9 @@ public:
       unsigned Opc = (N->getOpcode() == TriCoreISD::SINT64_TO_F64)
                          ? TriCore::LTODF
                          : TriCore::ULTODF;
-      SDNode *SrcPair =
-          buildExtRegPair(dl, MVT::Untyped, N->getOperand(0), N->getOperand(1));
+      SDNode *SrcPair = rustauto::buildRegPair(*CurDAG, dl, MVT::Untyped,
+                                               TriCoreExtPair, N->getOperand(0),
+                                               N->getOperand(1));
       ReplaceNode(N, CurDAG->getMachineNode(Opc, dl, MVT::f64,
                                             SDValue(SrcPair, 0)));
       return;
@@ -972,7 +880,9 @@ public:
       break;
     }
     case ISD::OR: {
-      if (SDNode *Ins = trySelectInsert(N, dl)) {
+      if (SDNode *Ins = rustauto::trySelectBitfieldInsert32(
+              *CurDAG, N, dl, TriCore::INSERT32_rri,
+              /*AllowTopBitAndFallback=*/true)) {
         ReplaceNode(N, Ins);
         return;
       }
