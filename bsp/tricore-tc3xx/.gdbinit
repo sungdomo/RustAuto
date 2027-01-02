@@ -1,3 +1,8 @@
+# GENERATED FILE -- DO NOT EDIT DIRECTLY.
+# Template:   bsp/common/gdb/bsp_gdbinit.gdb.in
+# Parameters: bsp/common/gdb/targets.json
+# Regenerate: python3 scripts/gen-bsp-gdbinit.py
+
 # RustAuto GDB Starter Init — Infineon AURIX TC3xx (TC1.6.2)
 #
 # Quick start with QEMU:
