@@ -107,14 +107,17 @@ jobs:
         with:
           extra-apt-packages: gdb-multiarch qemu-system-misc cmake ninja-build git patchelf
 
-      - name: Free Runner Disk Space
-        uses: ./.github/actions/free-runner-disk
-
       - name: Cache Prebuilt LLVM 22 & Stage-1 Rustc
         id: compiler-cache
         uses: ./.github/actions/compiler-cache
         with:
           mode: cache
+
+      - name: Free Runner Disk Space
+        if: steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/free-runner-disk
+        with:
+          min-free-gb: "50"
 
       - name: Sync Pinned Upstream LLVM 22.1.8 & Rust 1.101.0
         if: steps.compiler-cache.outputs.cache-hit != 'true'
@@ -187,6 +190,8 @@ jobs:
 
       - name: Free Runner Disk Space
         uses: ./.github/actions/free-runner-disk
+        with:
+          min-free-gb: "20"
 
       - name: Restore Prebuilt LLVM 22 & Stage-1 Rustc
         uses: ./.github/actions/compiler-cache
@@ -255,6 +260,8 @@ jobs:
 
       - name: Free Runner Disk Space
         uses: ./.github/actions/free-runner-disk
+        with:
+          min-free-gb: "20"
 
       - name: Restore Prebuilt LLVM 22 & Stage-1 Rustc
         uses: ./.github/actions/compiler-cache
@@ -292,6 +299,8 @@ jobs:
 
       - name: Free Runner Disk Space
         uses: ./.github/actions/free-runner-disk
+        with:
+          min-free-gb: "25"
 
       - name: Restore Prebuilt LLVM 22 & Stage-1 Rustc
         uses: ./.github/actions/compiler-cache
