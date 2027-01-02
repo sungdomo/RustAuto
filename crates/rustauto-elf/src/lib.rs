@@ -17,9 +17,9 @@ pub use demangle::{
 
 pub mod dwarf;
 pub use dwarf::{
-    BitfieldInfo, DWARF_TOMBSTONE_ADDR, DwarfCompileUnit, DwarfDebugInfo, DwarfMember,
-    DwarfResolveError, DwarfVariable, OffsetResolveOutcome, ResolvedSymbol, ResolvedType,
-    ScalarEncoding,
+    BitfieldInfo, DWARF_TOMBSTONE_ADDR, DwarfCompileUnit, DwarfDebugInfo, DwarfEnumInfo,
+    DwarfEnumerator, DwarfMember, DwarfResolveError, DwarfVariable, OffsetResolveOutcome,
+    ResolvedSymbol, ResolvedType, ScalarEncoding,
 };
 
 pub mod memory;

@@ -1003,3 +1003,166 @@ fn cli_generate_multi_elf_with_linker_script_and_filters_passes_roundtrip_check(
         String::from_utf8_lossy(&chk.stderr)
     );
 }
+
+#[test]
+fn cli_generate_enum_vtabs_and_no_enum_vtabs_roundtrip() {
+    let tmp = PrivateTempDir::new("rustauto-a2l-enum-cli").unwrap();
+    let elf_path = tmp.path().join("enums.elf");
+    let out_with_vtabs = tmp.path().join("with_vtabs.a2l");
+    let out_no_vtabs = tmp.path().join("no_vtabs.a2l");
+
+    let mut abbrev = Vec::new();
+    push_abbrev(&mut abbrev, 1, 0x11, true, &[(0x03, 0x0e)]);
+    push_abbrev(
+        &mut abbrev,
+        2,
+        0x24,
+        false,
+        &[(0x03, 0x0e), (0x0b, 0x0b), (0x3e, 0x0b)],
+    );
+    push_abbrev(
+        &mut abbrev,
+        3,
+        0x04,
+        true,
+        &[(0x03, 0x0e), (0x0b, 0x0b), (0x49, 0x13)],
+    );
+    push_abbrev(&mut abbrev, 4, 0x28, false, &[(0x03, 0x0e), (0x1c, 0x0f)]);
+    push_abbrev(
+        &mut abbrev,
+        5,
+        0x34,
+        false,
+        &[(0x03, 0x0e), (0x49, 0x13), (0x02, 0x18)],
+    );
+    abbrev.push(0);
+
+    let mut strtab = vec![0u8];
+    let mut cu = Vec::new();
+    let hdr = 11u32;
+
+    let s = push_str(&mut strtab, "fsm.c");
+    push_uleb(&mut cu, 1);
+    cu.extend_from_slice(&s.to_le_bytes());
+
+    let u8_off = hdr + cu.len() as u32;
+    let s = push_str(&mut strtab, "uint8_t");
+    push_uleb(&mut cu, 2);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.push(1);
+    cu.push(0x07);
+
+    let enum_off = hdr + cu.len() as u32;
+    let s = push_str(&mut strtab, "FsmState");
+    push_uleb(&mut cu, 3);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.push(1);
+    cu.extend_from_slice(&u8_off.to_le_bytes());
+    for (vn, vv) in [("OFF", 0u64), ("READY", 1), ("FAULT", 2)] {
+        let s = push_str(&mut strtab, vn);
+        push_uleb(&mut cu, 4);
+        cu.extend_from_slice(&s.to_le_bytes());
+        push_uleb(&mut cu, vv);
+    }
+    cu.push(0);
+
+    let s = push_str(&mut strtab, "g_fsm");
+    push_uleb(&mut cu, 5);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.extend_from_slice(&enum_off.to_le_bytes());
+    push_expr_addr(&mut cu, 0x7000_0000);
+    cu.push(0);
+
+    let mut debug_info = Vec::new();
+    let unit_len = (2 + 4 + 1 + cu.len()) as u32;
+    debug_info.extend_from_slice(&unit_len.to_le_bytes());
+    debug_info.extend_from_slice(&4u16.to_le_bytes());
+    debug_info.extend_from_slice(&0u32.to_le_bytes());
+    debug_info.push(4);
+    debug_info.extend_from_slice(&cu);
+
+    let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    builder.add_text_section(".data", 0x7000_0000, SHF_ALLOC | SHF_WRITE, &[0u8; 16]);
+    builder
+        .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+        .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+        .add_section(SectionSpec::progbits(".debug_str", &strtab));
+    fs::write(&elf_path, builder.build()).unwrap();
+
+    // 1. Default --generate emits COMPU_VTAB and COMPU_METHOD and reports counts in JSON
+    let gen_cmd = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--generate",
+            "--output",
+            out_with_vtabs.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gen_cmd.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&gen_cmd.stderr)
+    );
+    let gen_json = parse_json(&String::from_utf8(gen_cmd.stdout).unwrap()).unwrap();
+    let obj = gen_json.as_object().unwrap();
+    assert_eq!(obj.get("compu_vtabs").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(obj.get("compu_methods").and_then(|v| v.as_i64()), Some(1));
+
+    let a2l = fs::read_to_string(&out_with_vtabs).unwrap();
+    assert!(a2l.contains("/begin COMPU_VTAB VTAB_FsmState \"FsmState\""));
+    assert!(a2l.contains("/begin COMPU_METHOD CM_FsmState \"FsmState\""));
+    assert!(a2l.contains("COMPU_TAB_REF VTAB_FsmState"));
+    assert!(a2l.contains("UBYTE CM_FsmState 0 0 0 255"));
+
+    // Round-trip --check passes cleanly
+    let chk = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--a2l",
+            out_with_vtabs.to_str().unwrap(),
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        chk.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. --generate --no-enum-vtabs omits verbal tables and emits NO_COMPU_METHOD
+    let gen_off = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--generate",
+            "--no-enum-vtabs",
+            "--output",
+            out_no_vtabs.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gen_off.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&gen_off.stderr)
+    );
+    let off_json = parse_json(&String::from_utf8(gen_off.stdout).unwrap()).unwrap();
+    let off_obj = off_json.as_object().unwrap();
+    assert_eq!(off_obj.get("compu_vtabs").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(
+        off_obj.get("compu_methods").and_then(|v| v.as_i64()),
+        Some(0)
+    );
+
+    let a2l_off = fs::read_to_string(&out_no_vtabs).unwrap();
+    assert!(!a2l_off.contains("/begin COMPU_VTAB"));
+    assert!(!a2l_off.contains("/begin COMPU_METHOD"));
+    assert!(a2l_off.contains("UBYTE NO_COMPU_METHOD 0 0 0 255"));
+}
