@@ -55,7 +55,7 @@ fn make_mock_prefix(root: &Path) -> PathBuf {
         fs::create_dir_all(share.join("crates").join(hal_crate).join("src")).unwrap();
         fs::write(
             share.join("crates").join(hal_crate).join("Cargo.toml"),
-            format!("[package]\nname = \"{hal_crate}\"\nversion = \"0.4.0\"\nedition = \"2024\"\n\n[features]\nbringup-flash-smp = []\n"),
+            format!("[package]\nname = \"{hal_crate}\"\nversion = \"0.4.0\"\nedition = \"2024\"\n\n[features]\nbringup-flash = []\nbringup-flash-smp = []\n"),
         )
         .unwrap();
         fs::write(
@@ -4943,14 +4943,14 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
     let root = root_guard.path().to_path_buf();
     let prefix = make_mock_prefix(&root);
 
-    // 1. TriCore TC3xx multicore (prefix path dep)
+    // 1. Default TriCore TC3xx multicore (no --board or --cores -> silicon, 3 cores)
     let tc_dir = root.join("aurix-mc");
     let tc_cfg = CliConfig {
         project_dir: tc_dir.clone(),
         package_name: None,
         target: Some("tricore-tc162-unknown-none-eabi".to_string()),
         template: TemplateKind::MultiCore,
-        board: Some(BoardMode::Silicon),
+        board: None,
         cpu: None,
         cores: None,
         prefix: Some(prefix.clone()),
@@ -4968,6 +4968,8 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
     let tc_summary = scaffold_project(&tc_cfg).unwrap();
     assert_eq!(tc_summary.template, TemplateKind::MultiCore);
     assert_eq!(tc_summary.board, BoardMode::Silicon);
+    assert_eq!(tc_summary.cores, 3);
+    assert!(tc_dir.join("build.rs").is_file());
 
     let tc_cargo = fs::read_to_string(tc_dir.join("Cargo.toml")).unwrap();
     assert_eq!(
@@ -4976,7 +4978,11 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
         "Cargo.toml must have exactly one [dependencies] table:\n{tc_cargo}"
     );
     assert!(tc_cargo.contains("rustauto-tricore = { path = \""));
-    assert!(tc_cargo.contains("features = [\"bringup-flash-smp\"]"));
+    assert!(
+        tc_cargo.contains("features = [\"bringup-flash\"]"),
+        "3-core tc37x must use bringup-flash instead of bringup-flash-smp:\n{tc_cargo}"
+    );
+    assert!(!tc_cargo.contains("bringup-flash-smp"));
     assert!(tc_cargo.contains("rustauto-bmhd = { path = \""));
     assert!(tc_cargo.contains("panic = \"deny\""));
     assert!(tc_cargo.contains("unwrap_used = \"deny\""));
@@ -4984,19 +4990,39 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
 
     let tc_main = fs::read_to_string(tc_dir.join("src/main.rs")).unwrap();
     assert!(tc_main.contains("SyncBarrier::new()"));
-    assert!(tc_main.contains("wait_with_timeout"));
+    assert!(tc_main.contains("const EXPECTED_CORE_MASK: u8 = MASK_CPU0 | MASK_CPU1 | MASK_CPU2;"));
+    assert!(tc_main.contains("wait_with_timeout(core, EXPECTED_CORE_MASK,"));
+    assert!(tc_main.contains("fn _rustauto_release_secondary_cores()"));
+    assert!(tc_main.contains(
+        "rustauto_tricore::smp::tc3xx::release_secondary_cores(EXPECTED_CORE_MASK, entry_addr)"
+    ));
+    assert!(tc_main.contains("// SAFETY:"));
+    assert!(!tc_main.contains("MASK_ALL_CORES"));
     for sym in [
         "fn rust_main()",
         "fn rust_main_core1()",
         "fn rust_main_core2()",
+    ] {
+        assert!(
+            tc_main.contains(sym),
+            "TriCore 3-core main.rs missing {sym}"
+        );
+    }
+    for sym in [
         "fn rust_main_core3()",
         "fn rust_main_core4()",
         "fn rust_main_core5()",
     ] {
-        assert!(tc_main.contains(sym), "TriCore main.rs missing {sym}");
+        assert!(
+            !tc_main.contains(sym),
+            "TriCore 3-core main.rs must not emit {sym}"
+        );
     }
 
     let tc_config = fs::read_to_string(tc_dir.join(".cargo/config.toml")).unwrap();
+    assert!(tc_config.contains("memory.x"));
+    assert!(tc_config.contains("start.s"));
+    assert!(!tc_config.contains("-Tdefault.ld"));
     let tc_release_args = effective_rustc_args(
         &tc_cargo,
         &tc_config,
@@ -5013,7 +5039,7 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
         tc_report.errors
     );
 
-    // 2. RH850/U2x multicore with --vendor-crates
+    // 2. RH850/U2x G4MH multicore with --vendor-crates (4 PEs -> bringup-flash-smp)
     let rh_dir = root.join("rh850-mc");
     let rh_cfg = CliConfig {
         project_dir: rh_dir.clone(),
@@ -5038,6 +5064,7 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
     let rh_summary = scaffold_project(&rh_cfg).unwrap();
     assert_eq!(rh_summary.template, TemplateKind::MultiCore);
     assert_eq!(rh_summary.board, BoardMode::Silicon);
+    assert_eq!(rh_summary.cores, 4);
 
     let rh_cargo = fs::read_to_string(rh_dir.join("Cargo.toml")).unwrap();
     assert_eq!(
@@ -5061,7 +5088,9 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
         "RH850 multicore main.rs must place SyncBarrier in .shared_bss"
     );
     assert!(rh_main.contains("SyncBarrier::new()"));
-    assert!(rh_main.contains("wait_with_timeout"));
+    assert!(rh_main.contains("const EXPECTED_PE_MASK: u8 = MASK_ALL_PES;"));
+    assert!(rh_main.contains("wait_with_timeout(pe, EXPECTED_PE_MASK,"));
+    assert!(!rh_main.contains("fn _rustauto_release_secondary_cores()"));
     for sym in [
         "fn rust_main()",
         "fn rust_main_pe1()",
@@ -5084,15 +5113,18 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
         rh_report.errors
     );
 
-    // 3. TriCore --vendor-crates copies rustauto-tricore into vendor/
+    // 3. TriCore --vendor-crates with --board ram-hil and --cpu tc39x (6 cores)
     let tc_vendor_dir = root.join("aurix-mc-vendor");
     let tc_vendor_cfg = CliConfig {
         project_dir: tc_vendor_dir.clone(),
         vendor_crates: true,
-        board: Some(BoardMode::Qemu),
+        board: Some(BoardMode::RamHil),
+        cpu: Some("tc39x".to_string()),
         ..tc_cfg
     };
-    scaffold_project(&tc_vendor_cfg).unwrap();
+    let tc_vendor_summary = scaffold_project(&tc_vendor_cfg).unwrap();
+    assert_eq!(tc_vendor_summary.board, BoardMode::RamHil);
+    assert_eq!(tc_vendor_summary.cores, 6);
     let tc_vendor_cargo = fs::read_to_string(tc_vendor_dir.join("Cargo.toml")).unwrap();
     assert!(tc_vendor_cargo.contains(
         "rustauto-tricore = { path = \"vendor/rustauto-tricore\", features = [\"bringup-flash-smp\"] }"
@@ -5103,10 +5135,202 @@ fn scaffolds_tricore_and_rh850_multicore_projects_with_vendor_crates() {
             .is_file()
     );
     assert!(!tc_vendor_dir.join("vendor/rustauto-bmhd").exists());
+    let tc_vendor_main = fs::read_to_string(tc_vendor_dir.join("src/main.rs")).unwrap();
+    assert!(tc_vendor_main.contains("const EXPECTED_CORE_MASK: u8 = MASK_ALL_CORES;"));
+    assert!(!tc_vendor_main.contains("fn _rustauto_release_secondary_cores()"));
+    for sym in [
+        "fn rust_main()",
+        "fn rust_main_core1()",
+        "fn rust_main_core2()",
+        "fn rust_main_core3()",
+        "fn rust_main_core4()",
+        "fn rust_main_core5()",
+    ] {
+        assert!(
+            tc_vendor_main.contains(sym),
+            "TC39x 6-core main.rs missing {sym}"
+        );
+    }
 
     // 4. Next steps include cargo build
     let next_steps = render_next_steps(&tc_summary);
     assert!(next_steps.contains("cargo build"));
+}
+
+#[test]
+fn multicore_defaults_qemu_rejection_and_per_mcu_barrier_masks() {
+    let root_guard =
+        PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "multicore_masks").unwrap();
+    let root = root_guard.path().to_path_buf();
+    let prefix = make_mock_prefix(&root);
+
+    let base_cfg = |dir: PathBuf, target: &str| CliConfig {
+        project_dir: dir,
+        package_name: None,
+        target: Some(target.to_string()),
+        template: TemplateKind::MultiCore,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: Some(prefix.clone()),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::none(),
+        vendor_crates: false,
+        force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+
+    // 1. Explicit --board qemu with --template multicore fails fast before writing files
+    let qemu_dir = root.join("mc-qemu-rejected");
+    let qemu_err = scaffold_project(&CliConfig {
+        board: Some(BoardMode::Qemu),
+        ..base_cfg(qemu_dir.clone(), "tricore-tc162-unknown-none-eabi")
+    })
+    .unwrap_err();
+    assert!(
+        qemu_err.contains("single-core")
+            && qemu_err.contains("--board silicon")
+            && qemu_err.contains("--board ram-hil")
+            && qemu_err.contains("--template nostd"),
+        "expected actionable QEMU rejection message, got: {qemu_err}"
+    );
+    assert!(
+        !qemu_dir.exists(),
+        "rejected --board qemu invocation must not create project directory"
+    );
+
+    // 2. Explicit 3-core TC37x (--cpu tc37x --cores 3)
+    let tc37x_dir = root.join("mc-tc37x-3c");
+    let tc37x_summary = scaffold_project(&CliConfig {
+        cpu: Some("tc37x".to_string()),
+        cores: Some(3),
+        ..base_cfg(tc37x_dir.clone(), "tricore-tc162-unknown-none-eabi")
+    })
+    .unwrap();
+    assert_eq!(tc37x_summary.board, BoardMode::Silicon);
+    assert_eq!(tc37x_summary.cores, 3);
+    let tc37x_cargo = fs::read_to_string(tc37x_dir.join("Cargo.toml")).unwrap();
+    assert!(tc37x_cargo.contains("features = [\"bringup-flash\"]"));
+    assert!(!tc37x_cargo.contains("bringup-flash-smp"));
+    let tc37x_main = fs::read_to_string(tc37x_dir.join("src/main.rs")).unwrap();
+    assert!(
+        tc37x_main.contains("const EXPECTED_CORE_MASK: u8 = MASK_CPU0 | MASK_CPU1 | MASK_CPU2;")
+    );
+    assert!(tc37x_main.contains(
+        "rustauto_tricore::smp::tc3xx::release_secondary_cores(EXPECTED_CORE_MASK, entry_addr)"
+    ));
+    assert!(tc37x_main.contains("fn rust_main_core2()"));
+    assert!(!tc37x_main.contains("fn rust_main_core3()"));
+
+    // 3. 6-core TC39x default (--cpu tc39x, omitted --cores)
+    let tc39x_dir = root.join("mc-tc39x-6c");
+    let tc39x_summary = scaffold_project(&CliConfig {
+        cpu: Some("tc39x".to_string()),
+        ..base_cfg(tc39x_dir.clone(), "tricore-tc162-unknown-none-eabi")
+    })
+    .unwrap();
+    assert_eq!(tc39x_summary.board, BoardMode::Silicon);
+    assert_eq!(tc39x_summary.cores, 6);
+    let tc39x_cargo = fs::read_to_string(tc39x_dir.join("Cargo.toml")).unwrap();
+    assert!(tc39x_cargo.contains("features = [\"bringup-flash-smp\"]"));
+    let tc39x_main = fs::read_to_string(tc39x_dir.join("src/main.rs")).unwrap();
+    assert!(tc39x_main.contains("const EXPECTED_CORE_MASK: u8 = MASK_ALL_CORES;"));
+    assert!(tc39x_main.contains("fn rust_main_core5()"));
+    assert!(!tc39x_main.contains("fn _rustauto_release_secondary_cores()"));
+
+    // 4. Partial TC1.8 (TC49x with --cores 2) uses tc4xx::release_secondary_cores
+    let tc49x_dir = root.join("mc-tc49x-2c");
+    let tc49x_summary = scaffold_project(&CliConfig {
+        cores: Some(2),
+        ..base_cfg(tc49x_dir.clone(), "tricore-tc18-unknown-none-eabi")
+    })
+    .unwrap();
+    assert_eq!(tc49x_summary.board, BoardMode::Silicon);
+    assert_eq!(tc49x_summary.cores, 2);
+    let tc49x_cargo = fs::read_to_string(tc49x_dir.join("Cargo.toml")).unwrap();
+    assert!(tc49x_cargo.contains("features = [\"bringup-flash\"]"));
+    let tc49x_main = fs::read_to_string(tc49x_dir.join("src/main.rs")).unwrap();
+    assert!(tc49x_main.contains("const EXPECTED_CORE_MASK: u8 = MASK_CPU0 | MASK_CPU1;"));
+    assert!(tc49x_main.contains(
+        "rustauto_tricore::smp::tc4xx::release_secondary_cores(EXPECTED_CORE_MASK, entry_addr)"
+    ));
+    assert!(tc49x_main.contains("fn rust_main_core1()"));
+    assert!(!tc49x_main.contains("fn rust_main_core2()"));
+
+    // 5. 2-PE RH850/G3M default (omitted --board and --cores -> silicon, 2 PEs)
+    let g3m_dir = root.join("mc-rh850-g3m");
+    let g3m_summary =
+        scaffold_project(&base_cfg(g3m_dir.clone(), "rh850-g3m-unknown-none-eabi")).unwrap();
+    assert_eq!(g3m_summary.board, BoardMode::Silicon);
+    assert_eq!(g3m_summary.cores, 2);
+    let g3m_cargo = fs::read_to_string(g3m_dir.join("Cargo.toml")).unwrap();
+    assert!(g3m_cargo.contains("features = [\"bringup-flash\"]"));
+    assert!(!g3m_cargo.contains("bringup-flash-smp"));
+    let g3m_main = fs::read_to_string(g3m_dir.join("src/main.rs")).unwrap();
+    assert!(g3m_main.contains("#[unsafe(link_section = \".shared_bss\")]"));
+    assert!(g3m_main.contains("const EXPECTED_PE_MASK: u8 = MASK_PE0 | MASK_PE1;"));
+    assert!(g3m_main.contains("wait_with_timeout(pe, EXPECTED_PE_MASK,"));
+    assert!(g3m_main.contains("fn _rustauto_release_secondary_cores()"));
+    assert!(g3m_main.contains("rustauto_rh850::smp::release_secondary_pes(EXPECTED_PE_MASK)"));
+    assert!(g3m_main.contains("fn rust_main()"));
+    assert!(g3m_main.contains("fn rust_main_pe1()"));
+    assert!(!g3m_main.contains("fn rust_main_pe2()"));
+    assert!(!g3m_main.contains("fn rust_main_pe3()"));
+    assert!(!g3m_main.contains("MASK_ALL_PES"));
+
+    // 6. 4-PE RH850/G4MH default (omitted --board and --cores -> silicon, 4 PEs)
+    let g4mh_dir = root.join("mc-rh850-g4mh");
+    let g4mh_summary =
+        scaffold_project(&base_cfg(g4mh_dir.clone(), "rh850-g4mh-unknown-none-eabi")).unwrap();
+    assert_eq!(g4mh_summary.board, BoardMode::Silicon);
+    assert_eq!(g4mh_summary.cores, 4);
+    let g4mh_cargo = fs::read_to_string(g4mh_dir.join("Cargo.toml")).unwrap();
+    assert!(g4mh_cargo.contains("features = [\"bringup-flash-smp\"]"));
+    let g4mh_main = fs::read_to_string(g4mh_dir.join("src/main.rs")).unwrap();
+    assert!(g4mh_main.contains("#[unsafe(link_section = \".shared_bss\")]"));
+    assert!(g4mh_main.contains("const EXPECTED_PE_MASK: u8 = MASK_ALL_PES;"));
+    assert!(g4mh_main.contains("fn rust_main_pe3()"));
+    assert!(!g4mh_main.contains("fn _rustauto_release_secondary_cores()"));
+
+    // 7. Single-core override (--cores 1) omits secondary release hook and uses bringup-flash
+    let single_dir = root.join("mc-tc37x-1c");
+    let single_summary = scaffold_project(&CliConfig {
+        cores: Some(1),
+        ..base_cfg(single_dir.clone(), "tricore-tc162-unknown-none-eabi")
+    })
+    .unwrap();
+    assert_eq!(single_summary.cores, 1);
+    let single_cargo = fs::read_to_string(single_dir.join("Cargo.toml")).unwrap();
+    assert!(single_cargo.contains("features = [\"bringup-flash\"]"));
+    let single_main = fs::read_to_string(single_dir.join("src/main.rs")).unwrap();
+    assert!(single_main.contains("const EXPECTED_CORE_MASK: u8 = MASK_CPU0;"));
+    assert!(!single_main.contains("fn _rustauto_release_secondary_cores()"));
+    assert!(!single_main.contains("fn rust_main_core1()"));
+
+    // 8. Non-multicore templates preserve TriCore QEMU and 1-core defaults
+    let tc162 = lookup_target("tricore-tc162-unknown-none-eabi").unwrap();
+    let tc162_std = lookup_target("tricore-tc162-unknown-rustauto-eabi").unwrap();
+    for (template, target) in [
+        (TemplateKind::NoStd, tc162),
+        (TemplateKind::Std, tc162_std),
+        (TemplateKind::CFfi, tc162),
+        (TemplateKind::Workspace, tc162),
+        (TemplateKind::CmakeCpp, tc162),
+    ] {
+        assert_eq!(
+            resolve_board(target, template, None).unwrap(),
+            BoardMode::Qemu
+        );
+        assert_eq!(
+            resolve_cores(target, target.default_cpu, template, None).unwrap(),
+            1
+        );
+    }
 }
 
 #[test]

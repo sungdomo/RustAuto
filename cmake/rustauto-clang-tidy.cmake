@@ -46,6 +46,7 @@ if(NOT DEFINED RUSTAUTO_CLANG_TIDY_REPORT OR NOT EXISTS "${RUSTAUTO_CLANG_TIDY_R
     NAMES clang-tidy-report.py
     HINTS ${_ra_report_hints}
     NO_DEFAULT_PATH
+    NO_CMAKE_FIND_ROOT_PATH
   )
 endif()
 
