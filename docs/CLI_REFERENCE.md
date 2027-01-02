@@ -338,12 +338,14 @@ cargo-rustauto-cov [OPTIONS]
 | :--- | :--- |
 | `--out-dir <dir>` | Output directory for `.profraw`/`.profdata` (default: `target/rustauto-cov`) |
 | `--format <fmt>` | Export report format: `html`, `lcov`, `llvm-json`, `cobertura` (repeatable) |
-| `--audit-bundle <dir>` | Write merged `.profdata`, exports, and `audit-manifest.json` to `<dir>` |
+| `--audit-bundle <dir>` | Write merged `.profdata`, exports, `audit-manifest.json`, and `waiver-register.json` to `<dir>` |
 | `--min-mcdc <pct>` | Minimum required MC/DC coverage percentage (default: `100.0`) |
 | `--min-branch <pct>` | Optional minimum branch coverage percentage |
 | `--min-line <pct>` | Optional minimum line coverage percentage |
 | `--json` | Print machine-readable JSON report to stdout |
 | `--json-out <path>` | Write machine-readable JSON report to file |
+| `--justifications <path>` | Load a JSON waiver manifest for justified uncovered MC/DC conditions, branches, or lines (repeatable); gates thresholds on adjusted coverage while keeping raw metrics visible in console output, `--json`/`--json-out`, `audit-manifest.json`, and `waiver-register.json` |
+| `--allow-unverified-offline-anchors` | Opt-in flag permitting `source_anchor` waivers when source files are absent on disk during offline `--elf` + `.profraw` analysis (recorded as `"unverified_offline"` in `waiver-register.json`; fails closed by default) |
 | `--ignore-filename-regex <re>` | Skip files matching regex in `llvm-cov` report (repeatable) |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
@@ -389,6 +391,15 @@ cargo rustauto-cov \
   --profraw-dir captures/profraw \
   --format lcov --format cobertura \
   --json-out target/cov-summary.json
+
+# Gate 100% adjusted MC/DC offline with approved JSON waivers and emit audit-manifest.json + waiver-register.json
+cargo rustauto-cov \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
+  --profraw-dir captures/profraw \
+  --justifications waivers/mcdc-waivers.json \
+  --allow-unverified-offline-anchors \
+  --min-mcdc 100.0 \
+  --audit-bundle target/mcdc-audit
 ```
 
 ---

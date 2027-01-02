@@ -115,6 +115,8 @@ pub struct CliConfig {
     pub json_out: Option<PathBuf>,
     pub formats: Vec<ReportFormat>,
     pub audit_bundle: Option<PathBuf>,
+    pub justifications: Vec<PathBuf>,
+    pub allow_unverified_offline_anchors: bool,
     pub ignore_filename_regex: Vec<String>,
     pub winidea: WinIdeaConfig,
     pub(super) target_explicit: bool,
@@ -154,6 +156,8 @@ impl Default for CliConfig {
             json_out: None,
             formats: Vec::new(),
             audit_bundle: None,
+            justifications: Vec::new(),
+            allow_unverified_offline_anchors: false,
             ignore_filename_regex: Vec::new(),
             winidea: WinIdeaConfig::default(),
             target_explicit: false,
@@ -379,6 +383,9 @@ pub fn usage_text() -> &'static str {
        --min-line <pct>               Optional minimum line coverage %\n\
        --json                         Print machine-readable JSON report to stdout\n\
        --json-out <path>              Write machine-readable JSON report to file\n\
+       --justifications <path>        JSON waiver manifest for justified uncovered items (repeatable)\n\
+       --allow-unverified-offline-anchors\n\
+                                      Permit source_anchor waivers when source files are absent offline\n\
        --ignore-filename-regex <re>   Skip files matching regex in llvm-cov report (repeatable)\n\
        -h, --help                     Print this help message\n\
        -V, --version                  Print version information"
@@ -707,6 +714,23 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                     inline_value,
                     None,
                 )?));
+            }
+            ArgToken::Flag {
+                name: "--justifications",
+                inline_value,
+            } => {
+                cfg.justifications.push(PathBuf::from(parser.take_value(
+                    "--justifications",
+                    inline_value,
+                    None,
+                )?));
+            }
+            ArgToken::Flag {
+                name: "--allow-unverified-offline-anchors",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--allow-unverified-offline-anchors", inline_value)?;
+                cfg.allow_unverified_offline_anchors = true;
             }
             ArgToken::Flag {
                 name: "--ignore-filename-regex",

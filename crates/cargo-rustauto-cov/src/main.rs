@@ -1,10 +1,12 @@
 use cargo_rustauto_cov::{
-    AuditManifest, CliAction, CliConfig, CoverageReport, ReportFormat, RunnerKind,
-    ThresholdVerdict, build_cargo_mcdc, collect_profraw_inputs, discover_toolchain,
-    evaluate_thresholds, extract_profile_gdb_with_bytes, extract_profile_qemu_with_bytes,
-    extract_profile_winidea_with_bytes, generate_coverage_exports_with_validated_objects,
-    inspect_c_cpp_instrumentation_with_object_metadata, list_elf32_sections, parse_cli_args,
-    reassemble_chunks, render_audit_manifest_json, render_json_report,
+    AuditManifest, CliAction, CliConfig, CoverageExportRequest, CoverageReport, ReconcileOptions,
+    ReportFormat, RunnerKind, ThresholdVerdict, WaiverReport, build_cargo_mcdc,
+    collect_profraw_inputs, discover_toolchain, evaluate_thresholds, export_llvm_cov_json,
+    extract_profile_gdb_with_bytes, extract_profile_qemu_with_bytes,
+    extract_profile_winidea_with_bytes, generate_coverage_exports_with_request,
+    inspect_c_cpp_instrumentation_with_object_metadata, list_elf32_sections, load_waiver_manifests,
+    parse_cli_args, reassemble_chunks, reconcile_waivers_against_llvm_json_with_options,
+    render_audit_manifest_json, render_json_report, render_waiver_register_json,
     run_llvm_coverage_pipeline_multi_with_validated_objects, usage_text,
     validate_object_elf32_files_streaming, validate_runner_preflight,
 };
@@ -24,6 +26,7 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
     resolved_cfg.resolve_cargo_config();
     let cfg = &resolved_cfg;
     validate_runner_preflight(cfg)?;
+    let loaded_waivers = load_waiver_manifests(&cfg.justifications)?;
     let is_build_only = cfg.runner == RunnerKind::None
         && cfg.profraw.is_empty()
         && cfg.profraw_dirs.is_empty()
@@ -81,6 +84,11 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
             profraw: None,
             profdata: None,
             summary: None,
+            adjusted_summary: None,
+            waivers: WaiverReport {
+                manifest_files: cfg.justifications.clone(),
+                ..WaiverReport::default()
+            },
             thresholds: cfg.thresholds.clone(),
             verdict: verdict.clone(),
             raw_report: None,
@@ -153,7 +161,37 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
         &cfg.ignore_filename_regex,
         tc,
     )?;
-    let verdict = evaluate_thresholds(&summary, &cfg.thresholds);
+
+    let (adjusted_summary, waiver_report, prefetched_llvm_json) = if loaded_waivers.is_empty() {
+        (
+            summary.clone(),
+            WaiverReport {
+                manifest_files: cfg.justifications.clone(),
+                ..WaiverReport::default()
+            },
+            None,
+        )
+    } else {
+        let llvm_json = export_llvm_cov_json(
+            &elf,
+            &cfg.objects,
+            &profdata,
+            &cfg.ignore_filename_regex,
+            tc,
+        )?;
+        let (adj, wrep) = reconcile_waivers_against_llvm_json_with_options(
+            &loaded_waivers,
+            &llvm_json,
+            &summary,
+            &cfg.justifications,
+            &ReconcileOptions {
+                allow_unverified_offline_anchors: cfg.allow_unverified_offline_anchors,
+            },
+        )?;
+        (adj, wrep, Some(llvm_json))
+    };
+
+    let verdict = evaluate_thresholds(&adjusted_summary, &cfg.thresholds);
 
     // 5. Generate requested export formats (HTML truth tables, LCOV, LLVM JSON, Cobertura XML).
     let effective_formats: Vec<ReportFormat> =
@@ -162,15 +200,16 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
         } else {
             cfg.formats.clone()
         };
-    let artifacts = generate_coverage_exports_with_validated_objects(
-        &elf,
-        &cfg.objects,
-        &profdata,
+    let mut artifacts = generate_coverage_exports_with_request(&CoverageExportRequest {
+        elf: &elf,
+        objects: &cfg.objects,
+        profdata: &profdata,
         artifact_dir,
-        &effective_formats,
-        &cfg.ignore_filename_regex,
+        formats: &effective_formats,
+        ignore_filename_regex: &cfg.ignore_filename_regex,
         tc,
-    )?;
+        prefetched_llvm_json: prefetched_llvm_json.as_deref(),
+    })?;
 
     // 6. Inspect C/C++ instrumentation status and write ISO 26262-6 audit bundle manifest
     //    when `--audit-bundle <dir>` is set.
@@ -201,6 +240,13 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
             .resolve_profile()
             .map(|p| p.name.to_string())
             .unwrap_or_else(|_| "unknown".to_string());
+        let waiver_register_path = bundle_dir.join("waiver-register.json");
+        let waiver_register_json =
+            render_waiver_register_json(&cfg.target, &summary, &adjusted_summary, &waiver_report);
+        fs::write(&waiver_register_path, waiver_register_json)
+            .map_err(|e| format!("failed to write {}: {e}", waiver_register_path.display()))?;
+        artifacts.waiver_register = Some(waiver_register_path);
+
         let manifest = AuditManifest {
             target: cfg.target.clone(),
             target_profile,
@@ -212,6 +258,8 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
             artifacts,
             c_cpp_instrumentation,
             summary: summary.clone(),
+            adjusted_summary: adjusted_summary.clone(),
+            waivers: waiver_report.clone(),
             thresholds: cfg.thresholds.clone(),
             verdict: verdict.clone(),
         };
@@ -229,6 +277,8 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
         profraw: profraw_inputs.first().cloned(),
         profdata: Some(profdata),
         summary: Some(summary.clone()),
+        adjusted_summary: Some(adjusted_summary.clone()),
+        waivers: waiver_report.clone(),
         thresholds: cfg.thresholds.clone(),
         verdict: verdict.clone(),
         raw_report: Some(raw_report.clone()),
@@ -248,16 +298,34 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
         print!("{json}");
     } else {
         print!("{raw_report}");
+        let waived_total = waiver_report.waived_counts.total();
         if verdict.passed {
-            match summary.mcdc_pct {
-                Some(v) => println!(
-                    "[cargo-rustauto-cov] PASS ({}): MC/DC = {:.2}% (threshold >= {:.2}%)",
-                    cfg.target, v, cfg.thresholds.min_mcdc
-                ),
-                None => println!(
-                    "[cargo-rustauto-cov] PASS ({}): MC/DC = N/A (threshold >= {:.2}%)",
-                    cfg.target, cfg.thresholds.min_mcdc
-                ),
+            if waived_total > 0 {
+                match (summary.mcdc_pct, adjusted_summary.mcdc_pct) {
+                    (Some(raw_v), Some(adj_v)) => println!(
+                        "[cargo-rustauto-cov] PASS ({}): MC/DC = {:.2}% adjusted (raw {:.2}%, {} waived, threshold >= {:.2}%)",
+                        cfg.target, adj_v, raw_v, waived_total, cfg.thresholds.min_mcdc
+                    ),
+                    (_, Some(adj_v)) => println!(
+                        "[cargo-rustauto-cov] PASS ({}): MC/DC = {:.2}% adjusted (raw N/A, {} waived, threshold >= {:.2}%)",
+                        cfg.target, adj_v, waived_total, cfg.thresholds.min_mcdc
+                    ),
+                    _ => println!(
+                        "[cargo-rustauto-cov] PASS ({}): MC/DC = N/A ({} waived, threshold >= {:.2}%)",
+                        cfg.target, waived_total, cfg.thresholds.min_mcdc
+                    ),
+                }
+            } else {
+                match summary.mcdc_pct {
+                    Some(v) => println!(
+                        "[cargo-rustauto-cov] PASS ({}): MC/DC = {:.2}% (threshold >= {:.2}%)",
+                        cfg.target, v, cfg.thresholds.min_mcdc
+                    ),
+                    None => println!(
+                        "[cargo-rustauto-cov] PASS ({}): MC/DC = N/A (threshold >= {:.2}%)",
+                        cfg.target, cfg.thresholds.min_mcdc
+                    ),
+                }
             }
         } else {
             for f in &verdict.failures {

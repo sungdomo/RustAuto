@@ -1,6 +1,7 @@
 use super::cli::*;
 use super::report::*;
 use super::rsp::*;
+use super::waivers::*;
 use rustauto_targets::json::{JsonValue, parse_json};
 use rustauto_targets::temp_fs::PrivateTempDir;
 use std::collections::BTreeMap;
@@ -387,6 +388,8 @@ fn json_report_contains_expected_fields() {
             branch_pct: Some(100.0),
             mcdc_pct: Some(100.0),
         }),
+        adjusted_summary: None,
+        waivers: WaiverReport::default(),
         thresholds: ThresholdConfig::default(),
         verdict: ThresholdVerdict {
             passed: true,
@@ -1122,6 +1125,8 @@ fn render_json_report_handles_non_finite_as_null_and_normalizes_neg_zero() {
             branch_pct: Some(-0.0),
             mcdc_pct: Some(f64::NAN),
         }),
+        adjusted_summary: None,
+        waivers: WaiverReport::default(),
         thresholds: ThresholdConfig {
             min_mcdc: f64::NAN,
             min_branch: Some(f64::INFINITY),
@@ -1175,6 +1180,8 @@ fn json_report_escapes_control_chars_with_shared_helper() {
         profraw: None,
         profdata: None,
         summary: None,
+        adjusted_summary: None,
+        waivers: WaiverReport::default(),
         thresholds: ThresholdConfig::default(),
         verdict: ThresholdVerdict {
             passed: false,
@@ -1400,6 +1407,7 @@ fn render_audit_manifest_json_emits_valid_parseable_manifest() {
             lcov: Some(PathBuf::from("build/bundle/coverage.info")),
             llvm_json: Some(PathBuf::from("build/bundle/coverage.llvm.json")),
             cobertura: Some(PathBuf::from("build/bundle/cobertura.xml")),
+            waiver_register: Some(PathBuf::from("build/bundle/waiver-register.json")),
         },
         c_cpp_instrumentation: CCppInstrumentationStatus {
             mode: "mcdc".to_string(),
@@ -1415,6 +1423,14 @@ fn render_audit_manifest_json_emits_valid_parseable_manifest() {
             branch_pct: Some(100.0),
             mcdc_pct: Some(100.0),
         },
+        adjusted_summary: CoverageSummary {
+            region_pct: Some(100.0),
+            function_pct: Some(100.0),
+            line_pct: Some(100.0),
+            branch_pct: Some(100.0),
+            mcdc_pct: Some(100.0),
+        },
+        waivers: WaiverReport::default(),
         thresholds: ThresholdConfig::default(),
         verdict: ThresholdVerdict {
             passed: true,
@@ -4867,4 +4883,971 @@ esac
     )
     .expect("pre-validated export helper must not re-read --object files");
     assert_eq!(artifacts.lcov, Some(out_dir.join("coverage.info")));
+}
+
+#[test]
+fn parse_args_supports_repeatable_justifications_and_usage_documents_it() {
+    let usage = usage_text();
+    assert!(
+        usage.contains("--justifications <path>"),
+        "usage_text must document --justifications"
+    );
+    assert!(
+        usage.contains("--allow-unverified-offline-anchors"),
+        "usage_text must document --allow-unverified-offline-anchors"
+    );
+
+    let args = svec(&[
+        "--justifications",
+        "waivers/faults.json",
+        "--justifications=waivers/hal.json",
+        "--allow-unverified-offline-anchors",
+    ]);
+    let cfg = parse_args(&args).unwrap().unwrap();
+    assert_eq!(
+        cfg.justifications,
+        vec![
+            PathBuf::from("waivers/faults.json"),
+            PathBuf::from("waivers/hal.json"),
+        ]
+    );
+    assert!(cfg.allow_unverified_offline_anchors);
+}
+
+#[test]
+fn normalize_waiver_path_rejects_absolute_drive_nul_and_traversal() {
+    assert_eq!(
+        normalize_waiver_path("./src\\fault_handler.rs").unwrap(),
+        "src/fault_handler.rs"
+    );
+    for bad in [
+        "",
+        "   ",
+        "/etc/passwd",
+        "/workspace/src/main.rs",
+        "\\\\server\\share\\file.rs",
+        "C:\\src\\main.rs",
+        "d:/src/main.rs",
+        "src/foo\0bar.rs",
+        "../outside.rs",
+        "src/../outside.rs",
+    ] {
+        assert!(
+            normalize_waiver_path(bad).is_err(),
+            "expected normalize_waiver_path({bad:?}) to fail"
+        );
+    }
+}
+
+#[test]
+fn parse_iso_date_and_civil_from_days_validate_calendar_dates() {
+    assert_eq!(parse_iso_date("2027-01-01").unwrap(), (2027, 1, 1));
+    assert_eq!(parse_iso_date("2024-02-29").unwrap(), (2024, 2, 29));
+    assert_eq!(parse_iso_date("2000-02-29").unwrap(), (2000, 2, 29));
+    for bad in [
+        "2027-02-29",
+        "2027-13-01",
+        "2027-00-10",
+        "2027-04-31",
+        "2027-1-1",
+        "yesterday",
+        "2027-01-01T00:00:00Z",
+    ] {
+        assert!(parse_iso_date(bad).is_err(), "expected {bad:?} to fail");
+    }
+    assert_eq!(crate::waivers::civil_from_days(0), (1970, 1, 1));
+    assert_eq!(crate::waivers::civil_from_days(11_016), (2000, 2, 29));
+    assert_eq!(crate::waivers::civil_from_days(19_782), (2024, 2, 29));
+    assert_eq!(crate::waivers::civil_from_days(20_819), (2027, 1, 1));
+}
+
+#[test]
+fn parse_waiver_manifest_validates_fields_approval_dates_expiration_and_unknown_keys() {
+    let valid_json = r#"{
+      "schema_version": 1,
+      "waivers": [
+        {
+          "id": "WAIVER-001",
+          "file": "./src\\fault_handler.rs",
+          "line_start": 42,
+          "line_end": 44,
+          "kind": "mcdc_condition",
+          "condition_index": 2,
+          "source_anchor": "if hw_fault && !safe_state",
+          "category": "defensive_code",
+          "rationale": "Double-bit ECC fault is unreachable in QEMU/HIL without silicon fault injection.",
+          "author": "alice@safety.example",
+          "reviewer": "bob@assessor.example",
+          "approval_date": "2027-01-01",
+          "expires_on": "2027-12-31",
+          "approved": true,
+          "status": "approved"
+        },
+        {
+          "id": "WAIVER-002",
+          "file": "src/startup.rs",
+          "line": 18,
+          "kind": "line",
+          "category": "unreachable_error",
+          "rationale": "Unreachable trap loop after hardware reset.",
+          "author": "alice@safety.example",
+          "reviewer": "bob@assessor.example",
+          "approval_date": "2027-01-01",
+          "approved": true,
+          "status": "approved"
+        }
+      ]
+    }"#;
+    let parsed = parse_waiver_manifest_json_as_of(valid_json, "valid.json", (2027, 6, 1)).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].id, "WAIVER-001");
+    assert_eq!(parsed[0].file, "src/fault_handler.rs");
+    assert_eq!(parsed[0].line_start, 42);
+    assert_eq!(parsed[0].line_end, 44);
+    assert_eq!(parsed[0].kind, WaiverKind::McdcCondition);
+    assert_eq!(parsed[0].condition_index, Some(2));
+    assert_eq!(parsed[0].expires_on.as_deref(), Some("2027-12-31"));
+    assert_eq!(parsed[1].line_start, 18);
+    assert_eq!(parsed[1].line_end, 18);
+    assert_eq!(parsed[1].kind, WaiverKind::Line);
+    assert_eq!(parsed[1].expires_on, None);
+
+    // Unknown root key must fail closed
+    let unknown_root = valid_json.replacen(
+        "\"schema_version\": 1,",
+        "\"schema_version\": 1, \"extra_root\": true,",
+        1,
+    );
+    let err =
+        parse_waiver_manifest_json_as_of(&unknown_root, "bad.json", (2027, 6, 1)).unwrap_err();
+    assert!(
+        err.contains("unknown root field") && err.contains("extra_root"),
+        "err={err}"
+    );
+
+    // Unknown entry key must fail closed
+    let unknown_entry = valid_json.replacen(
+        "\"status\": \"approved\"",
+        "\"status\": \"approved\", \"typo_field\": 123",
+        1,
+    );
+    let err =
+        parse_waiver_manifest_json_as_of(&unknown_entry, "bad.json", (2027, 6, 1)).unwrap_err();
+    assert!(
+        err.contains("WAIVER-001") && err.contains("unknown field") && err.contains("typo_field"),
+        "err={err}"
+    );
+
+    // Missing schema_version must fail closed
+    let no_schema = valid_json.replace("\"schema_version\": 1,", "");
+    let err = parse_waiver_manifest_json_as_of(&no_schema, "bad.json", (2027, 6, 1)).unwrap_err();
+    assert!(err.contains("schema_version"), "err={err}");
+
+    // Missing approved must fail closed
+    let no_approved = valid_json.replacen("\"approved\": true,", "", 1);
+    let err = parse_waiver_manifest_json_as_of(&no_approved, "bad.json", (2027, 6, 1)).unwrap_err();
+    assert!(
+        err.contains("WAIVER-001") && err.contains("approved"),
+        "err={err}"
+    );
+
+    // Missing status must fail closed
+    let no_status = valid_json.replacen(",\n          \"status\": \"approved\"", "", 1);
+    let err = parse_waiver_manifest_json_as_of(&no_status, "bad.json", (2027, 6, 1)).unwrap_err();
+    assert!(
+        err.contains("WAIVER-001") && err.contains("status"),
+        "err={err}"
+    );
+
+    // Unapproved (approved: false)
+    let unapproved = valid_json.replacen("\"approved\": true", "\"approved\": false", 1);
+    let err =
+        parse_waiver_manifest_json_as_of(&unapproved, "unapproved.json", (2027, 6, 1)).unwrap_err();
+    assert!(
+        err.contains("WAIVER-001") && err.contains("unapproved"),
+        "err={err}"
+    );
+
+    // Unapproved (status: "pending")
+    let pending = valid_json.replacen("\"status\": \"approved\"", "\"status\": \"pending\"", 1);
+    let err = parse_waiver_manifest_json_as_of(&pending, "pending.json", (2027, 6, 1)).unwrap_err();
+    assert!(
+        err.contains("WAIVER-001") && err.contains("unapproved"),
+        "err={err}"
+    );
+
+    // Invalid approval_date must fail closed
+    let bad_date = valid_json.replacen(
+        "\"approval_date\": \"2027-01-01\"",
+        "\"approval_date\": \"2027-02-29\"",
+        1,
+    );
+    let err =
+        parse_waiver_manifest_json_as_of(&bad_date, "bad_date.json", (2027, 6, 1)).unwrap_err();
+    assert!(
+        err.contains("WAIVER-001") && err.contains("approval_date"),
+        "err={err}"
+    );
+
+    // Expired waiver must fail closed
+    let err =
+        parse_waiver_manifest_json_as_of(valid_json, "expired.json", (2028, 1, 1)).unwrap_err();
+    assert!(
+        err.contains("WAIVER-001") && err.contains("expired"),
+        "err={err}"
+    );
+
+    // expires_on preceding approval_date must fail closed
+    let bad_expiry = valid_json.replace(
+        "\"expires_on\": \"2027-12-31\"",
+        "\"expires_on\": \"2026-12-31\"",
+    );
+    let err =
+        parse_waiver_manifest_json_as_of(&bad_expiry, "bad_exp.json", (2026, 6, 1)).unwrap_err();
+    assert!(
+        err.contains("WAIVER-001") && err.contains("expires_on"),
+        "err={err}"
+    );
+
+    // Blanket 1..=999999 line span must fail closed at parse time
+    let blanket_span = valid_json
+        .replacen("\"line_start\": 42,", "\"line_start\": 1,", 1)
+        .replacen("\"line_end\": 44,", "\"line_end\": 999999,", 1);
+    let err =
+        parse_waiver_manifest_json_as_of(&blanket_span, "blanket.json", (2027, 6, 1)).unwrap_err();
+    assert!(
+        err.contains("WAIVER-001") && err.contains("exceeding maximum allowed span"),
+        "err={err}"
+    );
+
+    // Empty rationale
+    let empty_rat = valid_json.replace(
+        "Double-bit ECC fault is unreachable in QEMU/HIL without silicon fault injection.",
+        "   ",
+    );
+    let err =
+        parse_waiver_manifest_json_as_of(&empty_rat, "empty_rat.json", (2027, 6, 1)).unwrap_err();
+    assert!(
+        err.contains("WAIVER-001") && err.contains("rationale"),
+        "err={err}"
+    );
+
+    // Empty reviewer
+    let empty_rev = valid_json.replace("bob@assessor.example", "");
+    let err =
+        parse_waiver_manifest_json_as_of(&empty_rev, "empty_rev.json", (2027, 6, 1)).unwrap_err();
+    assert!(
+        err.contains("WAIVER-001") && err.contains("reviewer"),
+        "err={err}"
+    );
+
+    // Duplicate ID within one manifest
+    let dup = valid_json.replace("WAIVER-002", "WAIVER-001");
+    let err = parse_waiver_manifest_json_as_of(&dup, "dup.json", (2027, 6, 1)).unwrap_err();
+    assert!(
+        err.contains("duplicate waiver id") && err.contains("WAIVER-001"),
+        "err={err}"
+    );
+
+    // Duplicate ID across two manifest files (omit expires_on so live wall clock cannot expire fixture)
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_dup_waiver_test").unwrap();
+    let tmp = _tmp_guard.path();
+    let f1 = tmp.join("a.json");
+    let f2 = tmp.join("b.json");
+    let non_expiring_json = valid_json.replace("          \"expires_on\": \"2027-12-31\",\n", "");
+    fs::write(&f1, &non_expiring_json).unwrap();
+    fs::write(&f2, &non_expiring_json).unwrap();
+    let err = load_waiver_manifests(&[f1, f2]).unwrap_err();
+    assert!(
+        err.contains("duplicate waiver id") && err.contains("WAIVER-001"),
+        "err={err}"
+    );
+
+    // condition_index on kind=line must fail closed
+    let bad_cond_line = r#"{
+      "schema_version": 1,
+      "waivers": [{
+        "id": "WAIVER-BAD-LINE",
+        "file": "src/a.rs",
+        "line": 10,
+        "kind": "line",
+        "condition_index": 0,
+        "category": "defensive_code",
+        "rationale": "x",
+        "author": "a",
+        "reviewer": "b",
+        "approval_date": "2027-01-01",
+        "approved": true,
+        "status": "approved"
+      }]
+    }"#;
+    let err =
+        parse_waiver_manifest_json_as_of(bad_cond_line, "bad.json", (2027, 6, 1)).unwrap_err();
+    assert!(
+        err.contains("WAIVER-BAD-LINE") && err.contains("condition_index"),
+        "err={err}"
+    );
+}
+
+#[test]
+fn reconcile_waivers_adjusts_mcdc_branch_and_line_coverage_and_passes_gate() {
+    let sample_llvm_json = r#"{
+      "type": "llvm.coverage.json.export",
+      "version": "3.1.0",
+      "data": [
+        {
+          "files": [
+            {
+              "filename": "/workspace/ecu/src/safety.rs",
+              "segments": [
+                [10, 1, 4, true, true, false],
+                [11, 1, 4, true, true, false],
+                [11, 20, 0, true, true, false],
+                [12, 20, 0, false, false, false]
+              ],
+              "branches": [
+                [10, 8, 10, 21, 3, 1, 0, 0, 4],
+                [11, 8, 11, 25, 4, 0, 0, 0, 6]
+              ],
+              "mcdc_records": [
+                [10, 8, 10, 63, 0, 0, 0, 0, 5, [true, true, false]]
+              ],
+              "summary": {
+                "lines": { "count": 3, "covered": 2, "percent": 66.67 },
+                "branches": { "count": 4, "covered": 3, "notcovered": 1, "percent": 75.0 },
+                "mcdc": { "count": 3, "covered": 2, "notcovered": 1, "percent": 66.67 }
+              }
+            }
+          ],
+          "totals": {
+            "lines": { "count": 3, "covered": 2, "percent": 66.67 },
+            "branches": { "count": 4, "covered": 3, "notcovered": 1, "percent": 75.0 },
+            "mcdc": { "count": 3, "covered": 2, "notcovered": 1, "percent": 66.67 }
+          }
+        }
+      ]
+    }"#;
+
+    let raw_summary = CoverageSummary {
+        region_pct: Some(90.0),
+        function_pct: Some(100.0),
+        line_pct: Some(66.67),
+        branch_pct: Some(75.0),
+        mcdc_pct: Some(66.67),
+    };
+
+    let manifest_json = r#"{
+      "schema_version": 1,
+      "waivers": [
+        {
+          "id": "WAIVER-MCDC-1",
+          "file": "src/safety.rs",
+          "line_start": 10,
+          "line_end": 10,
+          "kind": "mcdc_condition",
+          "condition_index": 2,
+          "category": "hardware_fault",
+          "rationale": "Hardware watchdog fault pin is tied low on QEMU.",
+          "author": "alice",
+          "reviewer": "bob",
+          "approval_date": "2027-01-01",
+          "approved": true,
+          "status": "approved"
+        },
+        {
+          "id": "WAIVER-BR-1",
+          "file": "src/safety.rs",
+          "line_start": 11,
+          "line_end": 11,
+          "kind": "branch",
+          "condition_index": 1,
+          "category": "defensive_code",
+          "rationale": "False branch requires corrupted RAM bus.",
+          "author": "alice",
+          "reviewer": "bob",
+          "approval_date": "2027-01-01",
+          "approved": true,
+          "status": "approved"
+        },
+        {
+          "id": "WAIVER-LINE-1",
+          "file": "src/safety.rs",
+          "line_start": 12,
+          "line_end": 12,
+          "kind": "line",
+          "category": "defensive_code",
+          "rationale": "Safe-state halt trap line.",
+          "author": "alice",
+          "reviewer": "bob",
+          "approval_date": "2027-01-01",
+          "approved": true,
+          "status": "approved"
+        }
+      ]
+    }"#;
+
+    let waivers =
+        parse_waiver_manifest_json_as_of(manifest_json, "waivers.json", (2027, 1, 1)).unwrap();
+    let manifest_files = vec![PathBuf::from("waivers.json")];
+    let (adjusted, report) = reconcile_waivers_against_llvm_json(
+        &waivers,
+        sample_llvm_json,
+        &raw_summary,
+        &manifest_files,
+    )
+    .unwrap();
+
+    // Raw summary remains unchanged; adjusted reaches 100.0% across all three metrics.
+    assert_eq!(raw_summary.mcdc_pct, Some(66.67));
+    assert_eq!(adjusted.mcdc_pct, Some(100.0));
+    assert_eq!(adjusted.branch_pct, Some(100.0));
+    assert_eq!(adjusted.line_pct, Some(100.0));
+    assert_eq!(adjusted.region_pct, Some(90.0));
+    assert_eq!(adjusted.function_pct, Some(100.0));
+    assert_eq!(report.waived_counts.mcdc_conditions, 1);
+    assert_eq!(report.waived_counts.branches, 1);
+    assert_eq!(report.waived_counts.lines, 1);
+    assert_eq!(report.entries.len(), 3);
+
+    let thresholds = ThresholdConfig {
+        min_mcdc: 100.0,
+        min_branch: Some(100.0),
+        min_line: Some(100.0),
+    };
+    assert!(!evaluate_thresholds(&raw_summary, &thresholds).passed);
+    assert!(evaluate_thresholds(&adjusted, &thresholds).passed);
+
+    // Verify standalone waiver-register.json parses cleanly and preserves raw + adjusted + sign-off.
+    let register_json =
+        render_waiver_register_json(DEFAULT_TARGET, &raw_summary, &adjusted, &report);
+    let parsed_reg = parse_json(&register_json).expect("waiver-register.json must parse cleanly");
+    let reg_obj = parsed_reg.as_object().unwrap();
+    assert_eq!(
+        reg_obj
+            .get("raw_coverage")
+            .and_then(JsonValue::as_object)
+            .and_then(|c| c.get("mcdc_percent"))
+            .and_then(JsonValue::as_f64),
+        Some(66.67)
+    );
+    assert_eq!(
+        reg_obj
+            .get("adjusted_coverage")
+            .and_then(JsonValue::as_object)
+            .and_then(|c| c.get("mcdc_percent"))
+            .and_then(JsonValue::as_f64),
+        Some(100.0)
+    );
+    assert_eq!(
+        reg_obj
+            .get("waivers")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn reconcile_waivers_fails_closed_on_already_covered_missing_ambiguous_and_duplicate_target() {
+    let llvm_json = r#"{
+      "type": "llvm.coverage.json.export",
+      "version": "3.1.0",
+      "data": [{
+        "files": [{
+          "filename": "src/safety.rs",
+          "segments": [[10, 1, 4, true, true, false]],
+          "branches": [[10, 8, 10, 20, 3, 1, 0, 0, 4]],
+          "mcdc_records": [
+            [10, 8, 10, 40, 0, 0, 0, 0, 5, [true, false, false]],
+            [20, 8, 20, 20, 0, 0, 0, 0, 5, [true, true]],
+            [21, 8, 21, 20, 0, 0, 0, 0, 5, [true, false]]
+          ],
+          "summary": {
+            "lines": { "count": 1, "covered": 1, "percent": 100.0 },
+            "branches": { "count": 2, "covered": 2, "notcovered": 0, "percent": 100.0 },
+            "mcdc": { "count": 7, "covered": 4, "notcovered": 3, "percent": 57.14 }
+          }
+        }],
+        "totals": {
+          "lines": { "count": 1, "covered": 1, "percent": 100.0 },
+          "branches": { "count": 2, "covered": 2, "notcovered": 0, "percent": 100.0 },
+          "mcdc": { "count": 7, "covered": 4, "notcovered": 3, "percent": 57.14 }
+        }
+      }]
+    }"#;
+    let raw_summary = CoverageSummary {
+        region_pct: Some(100.0),
+        function_pct: Some(100.0),
+        line_pct: Some(100.0),
+        branch_pct: Some(100.0),
+        mcdc_pct: Some(57.14),
+    };
+
+    let make_waiver = |id: &str,
+                       file: &str,
+                       line_start: u64,
+                       line_end: u64,
+                       kind: WaiverKind,
+                       cidx: Option<usize>| WaiverEntry {
+        id: id.to_string(),
+        file: file.to_string(),
+        line_start,
+        line_end,
+        kind,
+        condition_index: cidx,
+        source_anchor: None,
+        category: "defensive_code".to_string(),
+        rationale: "Defensive guard".to_string(),
+        author: "alice".to_string(),
+        reviewer: "bob".to_string(),
+        approval_date: "2027-01-01".to_string(),
+        expires_on: None,
+    };
+
+    // 1. Already-covered MC/DC condition (index 0 is true)
+    let err = reconcile_waivers_against_llvm_json(
+        &[make_waiver(
+            "W-COVERED",
+            "src/safety.rs",
+            10,
+            10,
+            WaiverKind::McdcCondition,
+            Some(0),
+        )],
+        llvm_json,
+        &raw_summary,
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("W-COVERED") && err.contains("already covered"),
+        "err={err}"
+    );
+
+    // 2. Missing line / record
+    let err = reconcile_waivers_against_llvm_json(
+        &[make_waiver(
+            "W-MISSING",
+            "src/safety.rs",
+            99,
+            99,
+            WaiverKind::McdcCondition,
+            Some(0),
+        )],
+        llvm_json,
+        &raw_summary,
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("W-MISSING") && err.contains("not found"),
+        "err={err}"
+    );
+
+    // 3. Ambiguous MC/DC condition (indices 1 and 2 are both uncovered, no condition_index)
+    let err = reconcile_waivers_against_llvm_json(
+        &[make_waiver(
+            "W-AMBIG",
+            "src/safety.rs",
+            10,
+            10,
+            WaiverKind::McdcCondition,
+            None,
+        )],
+        llvm_json,
+        &raw_summary,
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("W-AMBIG") && err.contains("ambiguous"),
+        "err={err}"
+    );
+
+    // 4. Multi-record MC/DC ambiguity: lines 20..=21 overlap TWO decision records
+    //    even though only record 21 has an uncovered condition at index 1.
+    let err = reconcile_waivers_against_llvm_json(
+        &[make_waiver(
+            "W-MULTI-REC",
+            "src/safety.rs",
+            20,
+            21,
+            WaiverKind::McdcCondition,
+            Some(1),
+        )],
+        llvm_json,
+        &raw_summary,
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("W-MULTI-REC")
+            && err.contains("ambiguous")
+            && err.contains("2 MC/DC decision"),
+        "err={err}"
+    );
+
+    // 5. Two distinct waivers targeting the same uncovered MC/DC condition
+    let err = reconcile_waivers_against_llvm_json(
+        &[
+            make_waiver(
+                "W-FIRST",
+                "src/safety.rs",
+                10,
+                10,
+                WaiverKind::McdcCondition,
+                Some(1),
+            ),
+            make_waiver(
+                "W-SECOND",
+                "src/safety.rs",
+                10,
+                10,
+                WaiverKind::McdcCondition,
+                Some(1),
+            ),
+        ],
+        llvm_json,
+        &raw_summary,
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("W-SECOND") && err.contains("W-FIRST"),
+        "err={err}"
+    );
+}
+
+#[test]
+fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_no_clamping() {
+    // Follows LLVM 22 `LineCoverageStats` (`CoverageMapping.cpp`):
+    // - Line 10: [10, 1, 5, true, true, false]  -> COVERED (5)
+    // - Line 11: wrapped(5) + [11, 20, 0, true, true, false] -> COVERED (max(5, 0) = 5)
+    // - Lines 12, 13, 14: interior of wrapped(0) -> UNCOVERED (0)
+    // - Line 15: dead `if`-block closing brace [15, 5, 5, true, false, false]
+    //            (IsRegionEntry=false, so only wrapped(0) counts) -> UNCOVERED (0)
+    // - Line 16: covered line closing at col 1 [16, 1, 0, false, false, false]
+    //            (wrapped(5), IsRegionEntry=false) -> COVERED (5)
+    // - Line 20: [20, 1, 0, true, true, false] -> UNCOVERED (0)
+    // - Line 21: uncovered closing line at col 1 [21, 1, 0, false, false, false]
+    //            (wrapped(0), IsRegionEntry=false) -> UNCOVERED (0)
+    // - Line 30: [30, 1, 5, true, true, false] -> COVERED (5)
+    // - Line 31: StartOfSkippedRegion [31, 1, 0, false, true, false] -> UNMAPPED
+    // - Line 32: [32, 1, 5, true, false, false] (wrapped has_count=false, IsRegionEntry=false) -> UNMAPPED
+    // - Line 33: [33, 1, 0, true, false, false] (covered line closing at col 1 with wrapped(5)) -> COVERED (5)
+    // - Line 34: [34, 1, 0, false, false, false] (wrapped(0)) -> UNCOVERED (0)
+    // - Line 35: StartOfSkippedRegion [35, 1, 0, false, true, false] followed by counted region
+    //            [35, 12, 0, true, true, false] -> MAPPED & UNCOVERED (0)
+    // - Line 36: StartOfSkippedRegion [36, 1, 0, false, true, false] followed by counted region
+    //            [36, 12, 3, true, true, false] -> MAPPED & COVERED (3)
+    //
+    // Total mapped lines = 14 (covered: 10, 11, 16, 30, 33, 36 = 6; uncovered: 12, 13, 14, 15, 20, 21, 34, 35 = 8).
+    let llvm_json = r#"{
+      "type": "llvm.coverage.json.export",
+      "version": "3.1.0",
+      "data": [{
+        "files": [{
+          "filename": "src/multiline.rs",
+          "segments": [
+            [10, 1, 5, true, true, false],
+            [11, 20, 0, true, true, false],
+            [15, 5, 5, true, false, false],
+            [16, 1, 0, false, false, false],
+            [20, 1, 0, true, true, false],
+            [21, 1, 0, false, false, false],
+            [30, 1, 5, true, true, false],
+            [31, 1, 0, false, true, false],
+            [32, 1, 5, true, false, false],
+            [33, 1, 0, true, false, false],
+            [34, 1, 0, false, false, false],
+            [35, 1, 0, false, true, false],
+            [35, 12, 0, true, true, false],
+            [36, 1, 0, false, true, false],
+            [36, 12, 3, true, true, false]
+          ],
+          "branches": [
+            [11, 4, 11, 18, 5, 0, 0, 0, 2]
+          ],
+          "mcdc_records": [
+            [11, 4, 11, 18, 0, 0, 0, 0, 4, [true, false]]
+          ],
+          "summary": {
+            "lines": { "count": 14, "covered": 6, "percent": 42.86 },
+            "branches": { "count": 0, "covered": 0, "notcovered": 0, "percent": 0.0 },
+            "mcdc": { "count": 0, "covered": 0, "notcovered": 0, "percent": 0.0 }
+          }
+        }],
+        "totals": {
+          "lines": { "count": 14, "covered": 6, "percent": 42.86 },
+          "branches": { "count": 0, "covered": 0, "notcovered": 0, "percent": 0.0 },
+          "mcdc": { "count": 0, "covered": 0, "notcovered": 0, "percent": 0.0 }
+        }
+      }]
+    }"#;
+
+    let raw_summary = CoverageSummary {
+        region_pct: Some(50.0),
+        function_pct: Some(100.0),
+        line_pct: Some(42.86),
+        branch_pct: None,
+        mcdc_pct: None,
+    };
+
+    let make_line = |id: &str, start: u64, end: u64| WaiverEntry {
+        id: id.to_string(),
+        file: "src/multiline.rs".to_string(),
+        line_start: start,
+        line_end: end,
+        kind: WaiverKind::Line,
+        condition_index: None,
+        source_anchor: None,
+        category: "defensive_code".to_string(),
+        rationale: "Unreachable handler".to_string(),
+        author: "alice".to_string(),
+        reviewer: "bob".to_string(),
+        approval_date: "2027-01-01".to_string(),
+        expires_on: None,
+    };
+
+    // 1. Line 11 is COVERED (wrapped count 5 > 0) despite starting an uncovered sub-segment at col 20.
+    //    Must fail closed as already covered (never double-counted!).
+    let err = reconcile_waivers_against_llvm_json(
+        &[make_line("W-COVERED-11", 11, 11)],
+        llvm_json,
+        &raw_summary,
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("W-COVERED-11") && err.contains("already covered"),
+        "err={err}"
+    );
+
+    // 2. Covered lines closing at col 1 (line 16 with has_count=false, line 33 with
+    //    has_count=true, count=0, is_region_entry=false) and line 36 (StartOfSkippedRegion
+    //    followed by a covered counted region) are COVERED.
+    for (id, line) in [
+        ("W-COVERED-16", 16),
+        ("W-COVERED-33", 33),
+        ("W-COVERED-36", 36),
+    ] {
+        let err = reconcile_waivers_against_llvm_json(
+            &[make_line(id, line, line)],
+            llvm_json,
+            &raw_summary,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(id) && err.contains("already covered"),
+            "err={err}"
+        );
+    }
+
+    // 3. StartOfSkippedRegion (line 31) is unmapped (neither covered nor uncovered).
+    let err = reconcile_waivers_against_llvm_json(
+        &[make_line("W-SKIPPED-31", 31, 31)],
+        llvm_json,
+        &raw_summary,
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("W-SKIPPED-31") && err.contains("not found"),
+        "err={err}"
+    );
+
+    // 4. Dead `if`-block interior + closing brace (12..=15), uncovered closing line at col 1
+    //    (20..=21), line 34, and line 35 (StartOfSkippedRegion followed by uncovered counted
+    //    region) are all uncovered (8 lines -> 100%).
+    let (adj, rep) = reconcile_waivers_against_llvm_json(
+        &[
+            make_line("W-DEAD-IF", 12, 15),
+            make_line("W-UNCOV-CLOSE", 20, 21),
+            make_line("W-UNCOV-34-35", 34, 35),
+        ],
+        llvm_json,
+        &raw_summary,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rep.waived_counts.lines, 8);
+    assert_eq!(adj.line_pct, Some(100.0));
+
+    // 5. Span mixing covered and uncovered lines (11..=15) must fail closed.
+    let err = reconcile_waivers_against_llvm_json(
+        &[make_line("W-MIXED", 11, 15)],
+        llvm_json,
+        &raw_summary,
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("W-MIXED") && err.contains("already-covered"),
+        "err={err}"
+    );
+
+    // 6. Non-branch/non-mcdc RegionKind entries in branches (kind=2) and mcdc_records (kind=4)
+    //    must be ignored.
+    let bad_kind_mcdc = WaiverEntry {
+        id: "W-WRONG-KIND".to_string(),
+        file: "src/multiline.rs".to_string(),
+        line_start: 11,
+        line_end: 11,
+        kind: WaiverKind::McdcCondition,
+        condition_index: Some(1),
+        source_anchor: None,
+        category: "defensive_code".to_string(),
+        rationale: "Should not match RegionKind=4".to_string(),
+        author: "alice".to_string(),
+        reviewer: "bob".to_string(),
+        approval_date: "2027-01-01".to_string(),
+        expires_on: None,
+    };
+    let err = reconcile_waivers_against_llvm_json(&[bad_kind_mcdc], llvm_json, &raw_summary, &[])
+        .unwrap_err();
+    assert!(
+        err.contains("W-WRONG-KIND") && err.contains("not found"),
+        "err={err}"
+    );
+
+    // 7. Accounting overflow (totals says 12 covered of 14, but 4 uncovered lines waived -> 16 > 14)
+    //    must fail closed instead of silently clamping via .min(raw_total).
+    let inconsistent_json = llvm_json.replace(
+        "\"lines\": { \"count\": 14, \"covered\": 6, \"percent\": 42.86 }",
+        "\"lines\": { \"count\": 14, \"covered\": 12, \"percent\": 85.71 }",
+    );
+    let err = reconcile_waivers_against_llvm_json(
+        &[make_line("W-OVERFLOW", 12, 15)],
+        &inconsistent_json,
+        &raw_summary,
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("coverage accounting error") && err.contains("exceeds total"),
+        "err={err}"
+    );
+}
+
+#[test]
+fn reconcile_waivers_verifies_source_anchor_and_requires_opt_in_for_offline_bypass() {
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_anchor_test").unwrap();
+    let tmp = _tmp_guard.path();
+    let src_file = tmp.join("fault.rs");
+    fs::write(
+        &src_file,
+        "fn check(a: bool, b: bool) -> bool {\n    if a && b {\n        true\n    } else {\n        false\n    }\n}\n",
+    )
+    .unwrap();
+
+    let llvm_json_with_real_file = format!(
+        r#"{{
+          "type": "llvm.coverage.json.export",
+          "version": "3.1.0",
+          "data": [{{
+            "files": [{{
+              "filename": {},
+              "segments": [[2, 1, 2, true, true, false]],
+              "branches": [],
+              "mcdc_records": [[2, 8, 2, 14, 0, 0, 0, 0, 5, [true, false]]],
+              "summary": {{
+                "lines": {{ "count": 1, "covered": 1, "percent": 100.0 }},
+                "branches": {{ "count": 0, "covered": 0, "notcovered": 0, "percent": 0.0 }},
+                "mcdc": {{ "count": 2, "covered": 1, "notcovered": 1, "percent": 50.0 }}
+              }}
+            }}],
+            "totals": {{
+              "lines": {{ "count": 1, "covered": 1, "percent": 100.0 }},
+              "branches": {{ "count": 0, "covered": 0, "notcovered": 0, "percent": 0.0 }},
+              "mcdc": {{ "count": 2, "covered": 1, "notcovered": 1, "percent": 50.0 }}
+            }}
+          }}]
+        }}"#,
+        rustauto_targets::json::escape_json_string(&src_file.display().to_string())
+    );
+    let raw_summary = CoverageSummary {
+        region_pct: Some(100.0),
+        function_pct: Some(100.0),
+        line_pct: Some(100.0),
+        branch_pct: None,
+        mcdc_pct: Some(50.0),
+    };
+
+    // 1. Matching anchor verifies cleanly
+    let ok_waiver = WaiverEntry {
+        id: "W-ANCHOR-OK".to_string(),
+        file: "fault.rs".to_string(),
+        line_start: 2,
+        line_end: 2,
+        kind: WaiverKind::McdcCondition,
+        condition_index: Some(1),
+        source_anchor: Some("if a && b".to_string()),
+        category: "defensive_code".to_string(),
+        rationale: "b is hardware fault".to_string(),
+        author: "alice".to_string(),
+        reviewer: "bob".to_string(),
+        approval_date: "2027-01-01".to_string(),
+        expires_on: None,
+    };
+    let (adj, rep) = reconcile_waivers_against_llvm_json(
+        std::slice::from_ref(&ok_waiver),
+        &llvm_json_with_real_file,
+        &raw_summary,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(adj.mcdc_pct, Some(100.0));
+    assert_eq!(
+        rep.entries[0].source_anchor_status,
+        SourceAnchorStatus::Verified
+    );
+
+    // 2. Drifted anchor fails closed naming the waiver ID
+    let mut drifted = ok_waiver.clone();
+    drifted.id = "W-ANCHOR-DRIFT".to_string();
+    drifted.source_anchor = Some("if hw_fault && !safe_state".to_string());
+    let err = reconcile_waivers_against_llvm_json(
+        &[drifted],
+        &llvm_json_with_real_file,
+        &raw_summary,
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("W-ANCHOR-DRIFT") && err.contains("source anchor check failed"),
+        "err={err}"
+    );
+
+    // 3. Offline mode (source file absent on disk) MUST fail closed by default
+    fs::remove_file(&src_file).unwrap();
+    let err = reconcile_waivers_against_llvm_json(
+        std::slice::from_ref(&ok_waiver),
+        &llvm_json_with_real_file,
+        &raw_summary,
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("W-ANCHOR-OK") && err.contains("--allow-unverified-offline-anchors"),
+        "err={err}"
+    );
+
+    // 4. With explicit opt-in, offline mode succeeds and records UnverifiedOffline
+    let (adj_off, rep_off) = reconcile_waivers_against_llvm_json_with_options(
+        &[ok_waiver],
+        &llvm_json_with_real_file,
+        &raw_summary,
+        &[],
+        &ReconcileOptions {
+            allow_unverified_offline_anchors: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(adj_off.mcdc_pct, Some(100.0));
+    assert_eq!(
+        rep_off.entries[0].source_anchor_status,
+        SourceAnchorStatus::UnverifiedOffline
+    );
 }

@@ -1430,3 +1430,387 @@ fn max_profraw_bytes_cli_validation_rejects_out_of_range_with_exit_two() {
         );
     }
 }
+
+fn create_mock_toolchain_with_partial_mcdc(root: &Path, source_filename: &str) -> PathBuf {
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(root.join("lib/rustlib")).unwrap();
+    write_executable(&bin_dir.join("rustc"), "#!/bin/sh\nexit 0\n");
+    write_executable(
+        &bin_dir.join("llvm-profdata"),
+        r#"#!/bin/sh
+set -eu
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then
+    out="$a"
+  fi
+  prev="$a"
+done
+printf 'MOCK_PROFDATA' > "$out"
+"#,
+    );
+
+    let escaped_filename = rustauto_targets::json::escape_json_string(source_filename);
+    let llvm_json = format!(
+        r#"{{"type":"llvm.coverage.json.export","version":"3.1.0","data":[{{"files":[{{"filename":{escaped_filename},"segments":[[10,1,4,true,true,false],[11,1,2,true,true,false]],"branches":[[10,8,10,21,3,1,0,0,4]],"mcdc_records":[[10,8,10,63,0,0,0,0,5,[true,true,false]]],"summary":{{"lines":{{"count":2,"covered":2,"percent":100.0}},"branches":{{"count":2,"covered":2,"notcovered":0,"percent":100.0}},"mcdc":{{"count":3,"covered":2,"notcovered":1,"percent":66.67}}}}}}],"totals":{{"lines":{{"count":2,"covered":2,"percent":100.0}},"branches":{{"count":2,"covered":2,"notcovered":0,"percent":100.0}},"mcdc":{{"count":3,"covered":2,"notcovered":1,"percent":66.67}}}}}}]}}"#
+    );
+    let llvm_cov_script = format!(
+        r#"#!/bin/sh
+set -eu
+subcmd="$1"
+shift
+case "$subcmd" in
+  report)
+    printf 'Filename Regions Missed Cover Functions Missed Executed Lines Missed Cover Branches Missed Cover MC/DC Missed Cover\n'
+    printf 'TOTAL 7 0 100.00%% 1 0 100.00%% 2 0 100.00%% 2 0 100.00%% 3 1 66.67%%\n'
+    ;;
+  show)
+    outdir=""
+    for a in "$@"; do
+      case "$a" in
+        --output-dir=*) outdir="${{a#--output-dir=}}" ;;
+      esac
+    done
+    mkdir -p "$outdir"
+    printf '<html><body>MC/DC</body></html>\n' > "$outdir/index.html"
+    ;;
+  export)
+    fmt=""
+    for a in "$@"; do
+      case "$a" in
+        --format=*) fmt="${{a#--format=}}" ;;
+      esac
+    done
+    if [ "$fmt" = "lcov" ]; then
+      printf 'SF:src/fault_handler.rs\nDA:10,4\nend_of_record\n'
+    else
+      printf '%s\n' '{llvm_json}'
+    fi
+    ;;
+  *)
+    echo "unexpected llvm-cov subcmd: $subcmd" >&2
+    exit 1
+    ;;
+esac
+"#
+    );
+    write_executable(&bin_dir.join("llvm-cov"), &llvm_cov_script);
+    root.to_path_buf()
+}
+
+#[test]
+fn justifications_waiver_passes_default_mcdc_gate_and_writes_audit_bundle_and_waiver_register() {
+    let tmp = env::temp_dir().join("rustauto_cov_cli_waiver_pass_test");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // Offline path: source file does not exist on host filesystem.
+    let tc_dir = create_mock_toolchain_with_partial_mcdc(
+        &tmp.join("tc"),
+        "/offline/build/src/fault_handler.rs",
+    );
+    let elf = tmp.join("app.elf");
+    fs::write(&elf, b"\x7fELFmock").unwrap();
+    let profraw = tmp.join("run.profraw");
+    fs::write(&profraw, make_valid_profraw()).unwrap();
+
+    // 1. Without --justifications, default --min-mcdc 100.0 fails (raw 66.67%).
+    let out_no_waiver = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf.to_str().unwrap(),
+            "--profraw",
+            profraw.to_str().unwrap(),
+            "--runner",
+            "none",
+            "--toolchain-dir",
+            tc_dir.to_str().unwrap(),
+            "--out-dir",
+            tmp.join("out_no_waiver").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_no_waiver.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_no_waiver.stderr).contains("66.67%"),
+        "stderr={}",
+        String::from_utf8_lossy(&out_no_waiver.stderr)
+    );
+
+    // 2. With valid approved --justifications waiver and offline source_anchor:
+    //    - Without --allow-unverified-offline-anchors, must fail closed.
+    //    - With --allow-unverified-offline-anchors, default --min-mcdc 100.0 passes!
+    let waiver_path = tmp.join("waivers.json");
+    fs::write(
+        &waiver_path,
+        r#"{
+          "schema_version": 1,
+          "waivers": [
+            {
+              "id": "WAIVER-FAULT-001",
+              "file": "src/fault_handler.rs",
+              "line_start": 10,
+              "line_end": 10,
+              "kind": "mcdc_condition",
+              "condition_index": 2,
+              "source_anchor": "if hw_fault && !safe_state",
+              "category": "hardware_fault",
+              "rationale": "Hardware ECC double-bit fault cannot trigger under QEMU.",
+              "author": "alice@safety.example",
+              "reviewer": "bob@assessor.example",
+              "approval_date": "2027-01-01",
+              "approved": true,
+              "status": "approved"
+            }
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let out_offline_blocked = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf.to_str().unwrap(),
+            "--profraw",
+            profraw.to_str().unwrap(),
+            "--runner",
+            "none",
+            "--toolchain-dir",
+            tc_dir.to_str().unwrap(),
+            "--out-dir",
+            tmp.join("out_offline_blocked").to_str().unwrap(),
+            "--justifications",
+            waiver_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_offline_blocked.status.code(), Some(1));
+    let blocked_stderr = String::from_utf8_lossy(&out_offline_blocked.stderr);
+    assert!(
+        blocked_stderr.contains("WAIVER-FAULT-001")
+            && blocked_stderr.contains("--allow-unverified-offline-anchors"),
+        "expected fail-closed offline anchor diagnostic, got:\n{blocked_stderr}"
+    );
+
+    let bundle_dir = tmp.join("bundle");
+    let json_out = tmp.join("report.json");
+    let out_pass = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf.to_str().unwrap(),
+            "--profraw",
+            profraw.to_str().unwrap(),
+            "--runner",
+            "none",
+            "--toolchain-dir",
+            tc_dir.to_str().unwrap(),
+            "--out-dir",
+            tmp.join("out_pass").to_str().unwrap(),
+            "--justifications",
+            waiver_path.to_str().unwrap(),
+            "--allow-unverified-offline-anchors",
+            "--audit-bundle",
+            bundle_dir.to_str().unwrap(),
+            "--json-out",
+            json_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_pass.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out_pass.stdout),
+        String::from_utf8_lossy(&out_pass.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&out_pass.stdout);
+    assert!(
+        stdout.contains("100.00% adjusted") && stdout.contains("raw 66.67%"),
+        "expected both raw and adjusted MC/DC in stdout:\n{stdout}"
+    );
+
+    // Verify CoverageReport JSON preserves raw coverage and reports adjusted coverage + waivers.
+    let rep_val = parse_json(&fs::read_to_string(&json_out).unwrap()).unwrap();
+    let robj = rep_val.as_object().unwrap();
+    assert_eq!(robj.get("passed").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        robj.get("coverage")
+            .and_then(JsonValue::as_object)
+            .and_then(|c| c.get("mcdc_percent"))
+            .and_then(JsonValue::as_f64),
+        Some(66.67)
+    );
+    assert_eq!(
+        robj.get("adjusted_coverage")
+            .and_then(JsonValue::as_object)
+            .and_then(|c| c.get("mcdc_percent"))
+            .and_then(JsonValue::as_f64),
+        Some(100.0)
+    );
+
+    // Verify audit-manifest.json contains raw coverage, adjusted coverage, and waiver register.
+    let manifest_val =
+        parse_json(&fs::read_to_string(bundle_dir.join("audit-manifest.json")).unwrap()).unwrap();
+    let mobj = manifest_val.as_object().unwrap();
+    assert_eq!(
+        mobj.get("coverage")
+            .and_then(JsonValue::as_object)
+            .and_then(|c| c.get("mcdc_percent"))
+            .and_then(JsonValue::as_f64),
+        Some(66.67)
+    );
+    assert_eq!(
+        mobj.get("adjusted_coverage")
+            .and_then(JsonValue::as_object)
+            .and_then(|c| c.get("mcdc_percent"))
+            .and_then(JsonValue::as_f64),
+        Some(100.0)
+    );
+    let m_entries = mobj
+        .get("waivers")
+        .and_then(JsonValue::as_object)
+        .and_then(|w| w.get("entries"))
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(m_entries.len(), 1);
+    let first_entry = m_entries[0].as_object().unwrap();
+    assert_eq!(
+        first_entry.get("id").and_then(JsonValue::as_str),
+        Some("WAIVER-FAULT-001")
+    );
+    assert_eq!(
+        first_entry.get("reviewer").and_then(JsonValue::as_str),
+        Some("bob@assessor.example")
+    );
+    assert_eq!(
+        first_entry
+            .get("source_anchor_status")
+            .and_then(JsonValue::as_str),
+        Some("unverified_offline")
+    );
+
+    // Verify standalone waiver-register.json in audit bundle.
+    let reg_path = bundle_dir.join("waiver-register.json");
+    assert!(reg_path.is_file(), "waiver-register.json must be written");
+    let reg_val = parse_json(&fs::read_to_string(&reg_path).unwrap()).unwrap();
+    let reg_obj = reg_val.as_object().unwrap();
+    assert_eq!(
+        reg_obj
+            .get("raw_coverage")
+            .and_then(JsonValue::as_object)
+            .and_then(|c| c.get("mcdc_percent"))
+            .and_then(JsonValue::as_f64),
+        Some(66.67)
+    );
+    assert_eq!(
+        reg_obj
+            .get("adjusted_coverage")
+            .and_then(JsonValue::as_object)
+            .and_then(|c| c.get("mcdc_percent"))
+            .and_then(JsonValue::as_f64),
+        Some(100.0)
+    );
+    assert_eq!(
+        reg_obj
+            .get("waivers")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn justifications_fail_closed_on_unapproved_empty_rationale_duplicate_already_covered_and_drifted_anchor()
+ {
+    let tmp = env::temp_dir().join("rustauto_cov_cli_waiver_fail_test");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let src_file = tmp.join("fault_handler.rs");
+    let mut src_lines = vec!["// padding"; 9];
+    src_lines.push("if sensor_ok && !hw_fault && mode_active {");
+    src_lines.push("    return true;");
+    fs::write(&src_file, src_lines.join("\n")).unwrap();
+
+    let tc_dir =
+        create_mock_toolchain_with_partial_mcdc(&tmp.join("tc"), src_file.to_str().unwrap());
+    let elf = tmp.join("app.elf");
+    fs::write(&elf, b"\x7fELFmock").unwrap();
+    let profraw = tmp.join("run.profraw");
+    fs::write(&profraw, make_valid_profraw()).unwrap();
+
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "unapproved",
+            "W-UNAPPROVED",
+            r#"{"schema_version":1,"waivers":[{"id":"W-UNAPPROVED","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"category":"defensive_code","rationale":"Needs review","author":"alice","reviewer":"bob","approval_date":"2027-01-01","approved":false,"status":"approved"}]}"#,
+        ),
+        (
+            "empty_rationale",
+            "W-EMPTY-RAT",
+            r#"{"schema_version":1,"waivers":[{"id":"W-EMPTY-RAT","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"category":"defensive_code","rationale":"   ","author":"alice","reviewer":"bob","approval_date":"2027-01-01","approved":true,"status":"approved"}]}"#,
+        ),
+        (
+            "duplicate_id",
+            "W-DUP-ID",
+            r#"{"schema_version":1,"waivers":[{"id":"W-DUP-ID","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"category":"defensive_code","rationale":"A","author":"alice","reviewer":"bob","approval_date":"2027-01-01","approved":true,"status":"approved"},{"id":"W-DUP-ID","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"category":"defensive_code","rationale":"B","author":"alice","reviewer":"bob","approval_date":"2027-01-01","approved":true,"status":"approved"}]}"#,
+        ),
+        (
+            "already_covered",
+            "W-COVERED",
+            r#"{"schema_version":1,"waivers":[{"id":"W-COVERED","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":0,"category":"defensive_code","rationale":"Already covered condition","author":"alice","reviewer":"bob","approval_date":"2027-01-01","approved":true,"status":"approved"}]}"#,
+        ),
+        (
+            "drifted_anchor",
+            "W-STALE-ANCHOR",
+            r#"{"schema_version":1,"waivers":[{"id":"W-STALE-ANCHOR","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"source_anchor":"if refactored_expression","category":"defensive_code","rationale":"Drifted after refactor","author":"alice","reviewer":"bob","approval_date":"2027-01-01","approved":true,"status":"approved"}]}"#,
+        ),
+        (
+            "expired_waiver",
+            "W-EXPIRED",
+            r#"{"schema_version":1,"waivers":[{"id":"W-EXPIRED","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"category":"defensive_code","rationale":"Temporary waiver","author":"alice","reviewer":"bob","approval_date":"2020-01-01","expires_on":"2020-06-01","approved":true,"status":"approved"}]}"#,
+        ),
+    ];
+
+    for (name, expected_id, json_body) in cases {
+        let wpath = tmp.join(format!("{name}.json"));
+        fs::write(&wpath, json_body).unwrap();
+        let out = Command::new(bin_path())
+            .args([
+                "--elf",
+                elf.to_str().unwrap(),
+                "--profraw",
+                profraw.to_str().unwrap(),
+                "--runner",
+                "none",
+                "--toolchain-dir",
+                tc_dir.to_str().unwrap(),
+                "--out-dir",
+                tmp.join(format!("out_{name}")).to_str().unwrap(),
+                "--justifications",
+                wpath.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "case={name} expected exit 1, stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_id),
+            "case={name} stderr must name waiver ID '{expected_id}', got:\n{stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
