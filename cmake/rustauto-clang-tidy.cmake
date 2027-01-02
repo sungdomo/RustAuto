@@ -11,6 +11,7 @@
 #     COMPLIANCE_MATRIX "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.compliance.json"
 #     COMPLIANCE_MATRIX_MD "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.compliance.md"
 #     DEVIATION_REGISTER "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.deviations.json"
+#     DEVIATION_PERMITS "${CMAKE_CURRENT_SOURCE_DIR}/deviation-permits.json"
 #     STRICT_DEVIATIONS
 #   )
 
@@ -93,7 +94,7 @@ function(rustauto_add_clang_tidy TARGET_NAME)
   set(oneValueArgs
     PRESET CONFIG BUILD_DIR TEXT SARIF HEADER_FILTER JOBS
     COMPLIANCE_MATRIX COMPLIANCE_MATRIX_MD COMPLIANCE_MATRIX_CSV
-    DEVIATION_REGISTER TAXONOMY SUPPRESSIONS
+    DEVIATION_REGISTER DEVIATION_PERMITS TAXONOMY SUPPRESSIONS
   )
   set(multiValueArgs SOURCES EXTRA_ARGS)
   cmake_parse_arguments(RACT "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
@@ -187,7 +188,7 @@ function(rustauto_add_clang_tidy TARGET_NAME)
 
   list(LENGTH _sources _num_sources)
   set(_use_report_wrapper FALSE)
-  if(RACT_TEXT OR RACT_SARIF OR RACT_COMPLIANCE_MATRIX OR RACT_COMPLIANCE_MATRIX_MD OR RACT_COMPLIANCE_MATRIX_CSV OR RACT_DEVIATION_REGISTER OR RACT_STRICT_DEVIATIONS OR RACT_TAXONOMY OR RACT_SUPPRESSIONS)
+  if(RACT_TEXT OR RACT_SARIF OR RACT_COMPLIANCE_MATRIX OR RACT_COMPLIANCE_MATRIX_MD OR RACT_COMPLIANCE_MATRIX_CSV OR RACT_DEVIATION_REGISTER OR RACT_DEVIATION_PERMITS OR RACT_STRICT_DEVIATIONS OR RACT_TAXONOMY OR RACT_SUPPRESSIONS)
     if(NOT RUSTAUTO_CLANG_TIDY_REPORT OR NOT EXISTS "${RUSTAUTO_CLANG_TIDY_REPORT}")
       message(FATAL_ERROR
         "rustauto_add_clang_tidy(${TARGET_NAME}): clang-tidy-report.py is required for TEXT/SARIF/compliance export "
@@ -245,6 +246,9 @@ function(rustauto_add_clang_tidy TARGET_NAME)
     endif()
     if(RACT_DEVIATION_REGISTER)
       list(APPEND _cmd "--deviation-register" "${RACT_DEVIATION_REGISTER}")
+    endif()
+    if(RACT_DEVIATION_PERMITS)
+      list(APPEND _cmd "--deviation-permits" "${RACT_DEVIATION_PERMITS}")
     endif()
     if(RACT_STRICT_DEVIATIONS)
       list(APPEND _cmd "--strict-deviations")

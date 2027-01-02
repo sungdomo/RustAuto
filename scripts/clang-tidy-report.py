@@ -530,15 +530,17 @@ def scan_nolint_text(source_text: str, file_label: str) -> list[dict[str, object
                 continue
 
             rationale = _clean_rationale(match.group("rest") or "")
-            has_rationale = bool(re.search(r"[A-Za-z0-9]", rationale))
+            rat_info = _compliance.validate_rationale(rationale)
             entry: dict[str, object] = {
                 "file": file_label,
                 "line": line_no,
                 "end_line": None,
                 "directive": directive,
                 "checks": checks,
-                "rationale": rationale,
-                "has_rationale": has_rationale,
+                "rationale": str(rat_info["rationale"]),
+                "has_rationale": bool(rat_info["valid"]),
+                "rationale_error": str(rat_info["reason"]),
+                "permit_ids": list(rat_info["permit_ids"]),
             }
             entries.append(entry)
             if directive == "NOLINTBEGIN":
@@ -1034,11 +1036,27 @@ def _build_sarif_taxonomies(
     )
 
 
+def load_deviation_permits(
+    path: str | Path,
+    *,
+    taxonomy_catalog: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Load and validate a version-controlled JSON deviation permit catalog."""
+    return _compliance.load_deviation_permits(
+        path,
+        taxonomy_catalog=taxonomy_catalog,
+        checks_field="clang_tidy_checks",
+    )
+
+
 def build_sarif(
     records: list[dict[str, object]],
     tool_version: str = "22.1.8",
     taxonomy_catalog: dict[str, object] | None = None,
     nolint_entries: list[dict[str, object]] | None = None,
+    permit_catalog: dict[str, object] | None = None,
+    as_of_date: str | None = None,
+    enabled_checks: set[str] | frozenset[str] | None = None,
 ) -> dict[str, object]:
     """Build a SARIF 2.1.0 document enriched with taxonomies, relationships, and suppressions."""
     catalog = taxonomy_catalog if taxonomy_catalog is not None else load_taxonomy_catalog()
@@ -1053,6 +1071,10 @@ def build_sarif(
         wildcard_rule_id="nolint-all",
         default_directive="NOLINT",
         missing_justification="Missing rationale comment",
+        permit_catalog=permit_catalog,
+        as_of_date=as_of_date,
+        enabled_checks=enabled_checks,
+        checks_field="clang_tidy_checks",
     )
 
 
@@ -1119,6 +1141,10 @@ def build_deviation_register(
     taxonomy_catalog: dict[str, object],
     config_file: str | None = None,
     strict_mode: bool = False,
+    permit_catalog: dict[str, object] | None = None,
+    as_of_date: str | None = None,
+    enabled_checks: set[str] | frozenset[str] | None = None,
+    records: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     """Build a combined ISO 26262-6 deviation register covering preset and inline suppressions."""
     return _compliance.build_deviation_register(
@@ -1128,6 +1154,11 @@ def build_deviation_register(
         config_file=config_file,
         strict_mode=strict_mode,
         inline_count_key="inline_nolint",
+        permit_catalog=permit_catalog,
+        as_of_date=as_of_date,
+        enabled_checks=enabled_checks,
+        checks_field="clang_tidy_checks",
+        records=records,
     )
 
 
@@ -1592,6 +1623,119 @@ def run_self_test() -> int:
             if rc_strict_ok != 0:
                 print(f"ERROR: expected rc=0 for --strict-deviations when rationale is present, got {rc_strict_ok}", file=sys.stderr)
                 return 1
+
+            # 6. Single-character rationale ('1'), Mandatory suppression, permit validation, expiry, and unmatched NOLINTBEGIN.
+            trivial_src = tmp_path / "trivial_rationale.cpp"
+            trivial_src.write_text("int x = 0; // NOLINT(bugprone-narrowing-conversions) 1\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_trivial = main(["--clang-tidy", str(fake_tidy), "-j", "1", "--strict-deviations", str(trivial_src)])
+            if rc_trivial != 1:
+                print(f"ERROR: expected rc=1 for single-character rationale '1', got {rc_trivial}", file=sys.stderr)
+                return 1
+
+            mandatory_src = tmp_path / "mandatory_suppress.cpp"
+            mandatory_src.write_text(
+                "int *p = nullptr; // NOLINT(clang-analyzer-core.NullDereference) -- DEV-2027-001 forbidden\n",
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_mand = main(
+                    [
+                        "--clang-tidy",
+                        str(fake_tidy),
+                        "-j",
+                        "1",
+                        "--compliance-matrix",
+                        str(mat_json),
+                        str(mandatory_src),
+                    ]
+                )
+            if rc_mand != 1:
+                print(f"ERROR: expected rc=1 for Mandatory rule suppression, got {rc_mand}", file=sys.stderr)
+                return 1
+            mand_mat = json.loads(mat_json.read_text(encoding="utf-8"))
+            exp34 = [r for r in mand_mat["rules"] if r["standard"] == "SEI-CERT-C" and r["rule_id"] == "EXP34-C"][0]
+            if exp34["status"] != "fail" or exp34["mandatory_violation"] < 1:
+                print(f"ERROR: expected EXP34-C status=fail and mandatory_violation>=1, got {exp34}", file=sys.stderr)
+                return 1
+
+            permits_file = tmp_path / "permits.json"
+            permits_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0.0",
+                        "permits": [
+                            {
+                                "permit_id": "DEV-2027-010",
+                                "status": "approved",
+                                "checks": ["bugprone-narrowing-conversions"],
+                                "scope": ["permit_ok.cpp"],
+                                "approver": "Safety Manager",
+                                "approved_date": "2027-01-01",
+                                "expires_on": "2027-12-31",
+                                "justification": "Bounded 12-bit ADC sample",
+                            }
+                        ],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            permit_ok_src = tmp_path / "permit_ok.cpp"
+            permit_ok_src.write_text(
+                "int x = 0; // NOLINT(bugprone-narrowing-conversions) -- DEV-2027-010 bounded ADC cast\n",
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_perm_ok = main(
+                    [
+                        "--clang-tidy",
+                        str(fake_tidy),
+                        "-j",
+                        "1",
+                        "--deviation-permits",
+                        str(permits_file),
+                        "--as-of-date",
+                        "2027-06-01",
+                        "--strict-deviations",
+                        str(permit_ok_src),
+                    ]
+                )
+            if rc_perm_ok != 0:
+                print(f"ERROR: expected rc=0 for valid active permit, got {rc_perm_ok}", file=sys.stderr)
+                return 1
+
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_perm_exp = main(
+                    [
+                        "--clang-tidy",
+                        str(fake_tidy),
+                        "-j",
+                        "1",
+                        "--deviation-permits",
+                        str(permits_file),
+                        "--as-of-date",
+                        "2028-01-01",
+                        "--strict-deviations",
+                        str(permit_ok_src),
+                    ]
+                )
+            if rc_perm_exp != 1:
+                print(f"ERROR: expected rc=1 for expired permit, got {rc_perm_exp}", file=sys.stderr)
+                return 1
+
+            unmatched_src = tmp_path / "unmatched_begin.cpp"
+            unmatched_src.write_text(
+                "// NOLINTBEGIN(bugprone-narrowing-conversions) -- bounded hardware conversion\nint y = 0;\n",
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_unmatched = main(
+                    ["--clang-tidy", str(fake_tidy), "-j", "1", "--strict-deviations", str(unmatched_src)]
+                )
+            if rc_unmatched != 1:
+                print(f"ERROR: expected rc=1 for unmatched NOLINTBEGIN, got {rc_unmatched}", file=sys.stderr)
+                return 1
         finally:
             if old_log is None:
                 os.environ.pop("FAKE_TIDY_LOG", None)
@@ -1655,9 +1799,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Write combined preset + inline NOLINT deviation register JSON to this file.",
     )
     parser.add_argument(
+        "--deviation-permits",
+        help="Path to version-controlled JSON deviation permit catalog.",
+    )
+    parser.add_argument(
+        "--as-of-date",
+        help="Reference date (YYYY-MM-DD) used to evaluate deviation permit expiry (default: today).",
+    )
+    parser.add_argument(
         "--strict-deviations",
         action="store_true",
-        help="Fail with non-zero exit code if any inline NOLINT directive lacks a rationale comment.",
+        help="Fail with non-zero exit code if any inline NOLINT lacks a substantive rationale, fails permit validation, or is stale.",
     )
     parser.add_argument(
         "--extra-arg",
@@ -1691,6 +1843,7 @@ def main(argv: list[str] | None = None) -> int:
             args.compliance_matrix_md,
             args.compliance_matrix_csv,
             args.deviation_register,
+            args.deviation_permits,
             args.strict_deviations,
         )
     )
@@ -1698,11 +1851,17 @@ def main(argv: list[str] | None = None) -> int:
 
     catalog: dict[str, object] | None = None
     suppression_manifest: dict[str, object] | None = None
+    permit_catalog: dict[str, object] | None = None
+    eval_date_str: str | None = None
     try:
+        if args.as_of_date is not None:
+            eval_date_str = _compliance.parse_as_of_date(args.as_of_date).isoformat()
         if args.taxonomy is not None or needs_compliance:
             catalog = load_taxonomy_catalog(args.taxonomy, args.config_file)
         if args.suppressions is not None or needs_compliance:
             suppression_manifest = load_suppression_manifest(args.suppressions, args.config_file)
+        if args.deviation_permits is not None:
+            permit_catalog = load_deviation_permits(args.deviation_permits, taxonomy_catalog=catalog)
     except (FileNotFoundError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -1788,18 +1947,35 @@ def main(argv: list[str] | None = None) -> int:
         suppression_scan_error = True
         nolint_entries = []
 
-    missing_rationale_entries = [e for e in nolint_entries if not e.get("has_rationale")]
     outcome = _compliance.classify_analysis_outcome(
         worker_outcomes,
         error_rule_prefixes=("clang-diagnostic",),
         suppression_scan_error=suppression_scan_error,
     )
 
+    enabled_checks: set[str] | None = None
+    has_wildcard_nolint = any(
+        any(_compliance.is_wildcard_check(str(c)) for c in entry.get("checks", []))
+        for entry in nolint_entries
+    )
+    if outcome.allow_compliance_artifacts and (
+        needs_matrix
+        or (has_wildcard_nolint and (args.strict_deviations or args.deviation_register or args.deviation_permits))
+    ):
+        try:
+            enabled_checks = query_enabled_checks(args, args.sources)
+        except (OSError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return outcome.first_nonzero_rc if outcome.first_nonzero_rc != 0 else 1
+
     if args.sarif:
         sarif_doc = build_sarif(
             records,
             taxonomy_catalog=catalog,
             nolint_entries=nolint_entries,
+            permit_catalog=permit_catalog,
+            as_of_date=eval_date_str,
+            enabled_checks=enabled_checks,
         )
         sarif_path = Path(args.sarif)
         sarif_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1822,11 +1998,6 @@ def main(argv: list[str] | None = None) -> int:
         return outcome.resolve_exit_code()
 
     if needs_matrix:
-        try:
-            enabled_checks = query_enabled_checks(args, args.sources)
-        except (OSError, RuntimeError) as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return outcome.first_nonzero_rc if outcome.first_nonzero_rc != 0 else 1
         matrix = build_compliance_matrix(
             records,
             catalog,
@@ -1849,30 +2020,115 @@ def main(argv: list[str] | None = None) -> int:
             csv_path.parent.mkdir(parents=True, exist_ok=True)
             csv_path.write_text(format_compliance_matrix_csv(matrix), encoding="utf-8")
 
+    dev_reg = build_deviation_register(
+        suppression_manifest,
+        nolint_entries,
+        catalog,
+        config_file=args.config_file,
+        strict_mode=bool(args.strict_deviations),
+        permit_catalog=permit_catalog,
+        as_of_date=eval_date_str,
+        enabled_checks=enabled_checks,
+        records=records,
+    )
     if args.deviation_register:
-        dev_reg = build_deviation_register(
-            suppression_manifest,
-            nolint_entries,
-            catalog,
-            config_file=args.config_file,
-            strict_mode=bool(args.strict_deviations),
-        )
         dev_path = Path(args.deviation_register)
         dev_path.parent.mkdir(parents=True, exist_ok=True)
         dev_path.write_text(json.dumps(dev_reg, indent=2) + "\n", encoding="utf-8")
 
-    if args.strict_deviations and missing_rationale_entries:
+    has_mandatory_violation = False
+    enforcement_failed = False
+    mandatory_violations = dev_reg.get("mandatory_violations", [])
+    if isinstance(mandatory_violations, list) and mandatory_violations:
+        has_mandatory_violation = True
+        for item in mandatory_violations:
+            if item.get("source") == "preset":
+                print(
+                    f"ERROR: preset suppression '{item['check_id']}' violates Mandatory rule(s): "
+                    f"{'; '.join(item.get('validation_errors', []))}",
+                    file=sys.stderr,
+                )
+            else:
+                checks = ", ".join(str(c) for c in item.get("checks", ["*"]))
+                print(
+                    f"ERROR: {item['file']}:{item['line']}: {item['directive']}({checks}) "
+                    f"violates Mandatory rule(s): {'; '.join(item.get('validation_errors', []))}",
+                    file=sys.stderr,
+                )
+
+    raw_missing = dev_reg.get("missing_rationale", [])
+    missing_rationale_entries = raw_missing if isinstance(raw_missing, list) else []
+
+    if args.strict_deviations:
         for entry in missing_rationale_entries:
             checks = ", ".join(str(c) for c in entry.get("checks", ["*"]))
+            reason_err = entry.get("rationale_error")
+            if not reason_err or reason_err == "missing rationale":
+                reason_err = "lacks a rationale comment"
             print(
                 f"ERROR: {entry['file']}:{entry['line']}: {entry['directive']}({checks}) "
-                "lacks a rationale comment (--strict-deviations).",
+                f"{reason_err} (--strict-deviations).",
                 file=sys.stderr,
             )
+            enforcement_failed = True
+        for entry in dev_reg.get("stale_suppressions", []):
+            print(
+                f"ERROR: {entry['file']}:{entry['line']}: stale suppression ({entry['kind']}): "
+                f"{entry['message']} (--strict-deviations).",
+                file=sys.stderr,
+            )
+            enforcement_failed = True
+
+    if args.deviation_permits is not None or args.strict_deviations:
+        flag_label = "--strict-deviations" if args.strict_deviations else "--deviation-permits"
+        for entry in dev_reg.get("invalid_permits", []):
+            if entry.get("source") == "preset":
+                print(
+                    f"ERROR: preset suppression '{entry['check_id']}' failed permit validation: "
+                    f"{'; '.join(entry.get('validation_errors', []))} ({flag_label}).",
+                    file=sys.stderr,
+                )
+            else:
+                checks = ", ".join(str(c) for c in entry.get("checks", ["*"]))
+                print(
+                    f"ERROR: {entry['file']}:{entry['line']}: {entry['directive']}({checks}) "
+                    f"failed permit validation ({entry.get('permit_status')}): "
+                    f"{'; '.join(entry.get('validation_errors', []))} ({flag_label}).",
+                    file=sys.stderr,
+                )
+            enforcement_failed = True
+        for entry in dev_reg.get("expired_permits", []):
+            if entry.get("source") == "catalog":
+                print(
+                    f"ERROR: {entry.get('reason', 'expired catalog permit')} ({flag_label}).",
+                    file=sys.stderr,
+                )
+            elif entry.get("source") == "preset":
+                print(
+                    f"ERROR: preset suppression '{entry['check_id']}' references expired permit "
+                    f"'{entry.get('permit_id')}' (expired {entry.get('expires_on')}) ({flag_label}).",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"ERROR: {entry['file']}:{entry['line']}: permit '{entry.get('permit_id')}' "
+                    f"expired on {entry.get('expires_on')} ({flag_label}).",
+                    file=sys.stderr,
+                )
+            enforcement_failed = True
+        for entry in dev_reg.get("stale_permits", []):
+            print(
+                f"ERROR: stale deviation permit '{entry['permit_id']}' has zero matching source suppressions "
+                f"({flag_label}).",
+                file=sys.stderr,
+            )
+            enforcement_failed = True
 
     return outcome.resolve_exit_code(
         strict_deviations=bool(args.strict_deviations),
         has_missing_rationale=bool(missing_rationale_entries),
+        has_mandatory_violation=has_mandatory_violation,
+        has_deviation_error=enforcement_failed,
     )
 
 
