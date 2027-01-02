@@ -25,7 +25,6 @@ pub fn render_vscode_settings(
     rustup_toolchain: &str,
     assets: &ResolvedAssets,
 ) -> String {
-    let svd_path = escape_quoted(&resolved_svd_path(target, assets));
     let tc = escape_quoted(rustup_toolchain);
     let mut entries = Vec::new();
 
@@ -74,17 +73,15 @@ pub fn render_vscode_settings(
             triple = target.triple,
         ));
 
-        if !template.is_cmake() {
-            entries.push(
-                r#"  "rust-analyzer.check.command": "clippy",
+        entries.push(
+            r#"  "rust-analyzer.check.command": "clippy",
   "rust-analyzer.check.allTargets": false,
   "rust-analyzer.check.extraArgs": [
     "--offline"
   ],
   "rust-analyzer.procMacro.enable": true"#
-                    .to_string(),
-            );
-        }
+                .to_string(),
+        );
     }
 
     if matches!(
@@ -103,8 +100,6 @@ pub fn render_vscode_settings(
   ]"#
         ));
     }
-
-    entries.push(format!("  \"rustauto.svdFile\": \"{svd_path}\""));
 
     format!("{{\n{}\n}}\n", entries.join(",\n"))
 }
@@ -234,28 +229,23 @@ pub fn render_vscode_tasks_with_cores(
             if template == TemplateKind::CFfi {
                 let clang_tidy =
                     escape_quoted(&path_str(&assets.prefix_dir.join("bin").join("clang-tidy")));
-                let abi_arg = if target.abi == "ccrh" {
-                    "        \"-mabi=ccrh\",\n"
-                } else {
-                    ""
-                };
                 tasks.push(format!(
                     r#"    {{
       "label": "RustAuto: Analyze (clang-tidy)",
       "type": "shell",
-      "command": "{clang_tidy}",
+      "command": "python3",
       "args": [
-        "csrc/native_c.c",
-        "csrc/native_cpp.cpp",
-        "--",
-        "--target={llvm_target}",
-        "-mcpu={cpu}",
-{abi_arg}        "-ffreestanding",
-        "-Icsrc"
+        "-c",
+        "import json, os, pathlib, subprocess, sys; db = json.loads(pathlib.Path('target/rustauto/compile_commands.json').read_text(encoding='utf-8')); files = list(dict.fromkeys(os.path.join(e['directory'], e['file']) if e.get('directory') and not os.path.isabs(e['file']) else e['file'] for e in db if e.get('file'))); sys.exit(subprocess.call([sys.argv[1], '-p', 'target/rustauto', *files]) if files else 0)",
+        "{clang_tidy}"
       ],
-      "problemMatcher": []
-    }}"#,
-                    llvm_target = target.llvm_target,
+      "dependsOn": [
+        "{TASK_BUILD_DEBUG}"
+      ],
+      "problemMatcher": [
+        "$gcc"
+      ]
+    }}"#
                 ));
             }
         }
@@ -657,6 +647,7 @@ pub fn render_vscode_launch_with_cores(
     let debug_program = artifacts.vscode_debug_elf();
     let release_program = artifacts.vscode_release_elf();
     let gdb_helper = resolved_gdb_helper_path(assets);
+    let svd_file = escape_quoted(&resolved_svd_path(target, assets));
     let launch_setup = render_launch_setup_commands(target, Some(entry_sym), &gdb_helper);
     let attach_setup = render_launch_setup_commands(target, None, &gdb_helper);
     let port = profile.gdb_port;
@@ -674,7 +665,7 @@ pub fn render_vscode_launch_with_cores(
       "miDebuggerPath": "gdb-multiarch",
       "miDebuggerServerAddress": "localhost:{port}",
       "stopAtEntry": false,
-      "svdFile": "${{config:rustauto.svdFile}}",
+      "svdFile": "{svd_file}",
       "setupCommands": [
 {launch_setup}
       ]
@@ -692,7 +683,7 @@ pub fn render_vscode_launch_with_cores(
       "miDebuggerPath": "gdb-multiarch",
       "miDebuggerServerAddress": "localhost:{port}",
       "stopAtEntry": false,
-      "svdFile": "${{config:rustauto.svdFile}}",
+      "svdFile": "{svd_file}",
       "setupCommands": [
 {launch_setup}
       ]
@@ -709,7 +700,7 @@ pub fn render_vscode_launch_with_cores(
       "miDebuggerPath": "gdb-multiarch",
       "miDebuggerServerAddress": "localhost:{port}",
       "stopAtEntry": false,
-      "svdFile": "${{config:rustauto.svdFile}}",
+      "svdFile": "{svd_file}",
       "setupCommands": [
 {attach_setup}
       ]
@@ -746,7 +737,7 @@ pub fn render_vscode_launch_with_cores(
       "miDebuggerPath": "gdb-multiarch",
       "miDebuggerServerAddress": "localhost:{core_port}",
       "stopAtEntry": false,
-      "svdFile": "${{config:rustauto.svdFile}}",
+      "svdFile": "{svd_file}",
       "setupCommands": [
 {core_setup}
       ]

@@ -845,6 +845,17 @@ fn scaffolds_valid_paths_with_spaces_and_quotes() {
 
     let settings = fs::read_to_string(dest.join(".vscode/settings.json")).unwrap();
     assert!(settings.contains(r#"my prefix \"quoted\""#));
+    assert!(!settings.contains("rustauto.svdFile"));
+    rustauto_targets::json::parse_json(&settings).expect("settings.json must be valid JSON");
+
+    let launch = fs::read_to_string(dest.join(".vscode/launch.json")).unwrap();
+    assert!(launch.contains(r#"my prefix \"quoted\""#));
+    assert!(!launch.contains("${config:rustauto.svdFile}"));
+    rustauto_targets::json::parse_json(&launch).expect("launch.json must be valid JSON");
+
+    let tasks = fs::read_to_string(dest.join(".vscode/tasks.json")).unwrap();
+    assert!(tasks.contains(r#"my prefix \"quoted\""#));
+    rustauto_targets::json::parse_json(&tasks).expect("tasks.json must be valid JSON");
 }
 
 #[test]
@@ -1194,14 +1205,45 @@ fn validates_json_and_prelaunch_task_wiring_across_all_templates_and_architectur
         let settings_json = rustauto_targets::json::parse_json(&settings_raw)
             .unwrap_or_else(|e| panic!("invalid settings.json for {dir_name}: {e}"));
         let settings_obj = settings_json.as_object().unwrap();
-        let svd_setting = settings_obj
-            .get("rustauto.svdFile")
-            .and_then(|v| v.as_str())
-            .unwrap_or_else(|| panic!("{dir_name}: settings.json missing rustauto.svdFile"));
         assert!(
-            svd_setting.ends_with(".svd"),
-            "{dir_name}: unexpected rustauto.svdFile '{svd_setting}'"
+            !settings_obj.contains_key("rustauto.svdFile"),
+            "{dir_name}: settings.json must not contain unregistered rustauto.svdFile"
         );
+        if template != TemplateKind::Workspace {
+            assert_eq!(
+                settings_obj
+                    .get("rust-analyzer.check.command")
+                    .and_then(|v| v.as_str()),
+                Some("clippy"),
+                "{dir_name}: missing rust-analyzer.check.command"
+            );
+            assert_eq!(
+                settings_obj
+                    .get("rust-analyzer.check.allTargets")
+                    .and_then(|v| v.as_bool()),
+                Some(false),
+                "{dir_name}: missing rust-analyzer.check.allTargets=false"
+            );
+            let extra_args: Vec<&str> = settings_obj
+                .get("rust-analyzer.check.extraArgs")
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("{dir_name}: missing rust-analyzer.check.extraArgs"))
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert_eq!(
+                extra_args,
+                vec!["--offline"],
+                "{dir_name}: unexpected rust-analyzer.check.extraArgs"
+            );
+            assert_eq!(
+                settings_obj
+                    .get("rust-analyzer.procMacro.enable")
+                    .and_then(|v| v.as_bool()),
+                Some(true),
+                "{dir_name}: missing rust-analyzer.procMacro.enable=true"
+            );
+        }
 
         let ext_raw = fs::read_to_string(dest.join(".vscode/extensions.json")).unwrap();
         let ext_json = rustauto_targets::json::parse_json(&ext_raw)
@@ -1240,6 +1282,62 @@ fn validates_json_and_prelaunch_task_wiring_across_all_templates_and_architectur
             labels.contains(&"RustAuto: Build Debug"),
             "{dir_name}: missing build debug task"
         );
+        if template == TemplateKind::CFfi {
+            let tidy_task = tasks_arr
+                .iter()
+                .find(|t| {
+                    t.as_object()
+                        .and_then(|m| m.get("label"))
+                        .and_then(|v| v.as_str())
+                        == Some("RustAuto: Analyze (clang-tidy)")
+                })
+                .unwrap_or_else(|| panic!("{dir_name}: missing C FFI clang-tidy task"))
+                .as_object()
+                .unwrap();
+            let depends_on: Vec<&str> = tidy_task
+                .get("dependsOn")
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("{dir_name}: clang-tidy task missing dependsOn"))
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert_eq!(
+                depends_on,
+                vec!["RustAuto: Build Debug"],
+                "{dir_name}: clang-tidy task must depend on RustAuto: Build Debug"
+            );
+            let matchers: Vec<&str> = tidy_task
+                .get("problemMatcher")
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("{dir_name}: clang-tidy task missing problemMatcher"))
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert_eq!(
+                matchers,
+                vec!["$gcc"],
+                "{dir_name}: clang-tidy task must use $gcc problemMatcher"
+            );
+            let args: Vec<&str> = tidy_task
+                .get("args")
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| panic!("{dir_name}: clang-tidy task missing args"))
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert!(
+                args.iter()
+                    .any(|a| a.contains("target/rustauto/compile_commands.json")
+                        && a.contains("'-p', 'target/rustauto'")),
+                "{dir_name}: clang-tidy task must drive clang-tidy -p target/rustauto from compile_commands.json: {args:?}"
+            );
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a.contains("csrc/native_c.c") || a.contains("csrc/native_cpp.cpp")),
+                "{dir_name}: clang-tidy task must not hardcode starter C/C++ files: {args:?}"
+            );
+        }
         if board == BoardMode::Qemu {
             assert!(
                 labels.contains(&"RustAuto: QEMU GDB Server (Debug)"),
@@ -1288,10 +1386,13 @@ fn validates_json_and_prelaunch_task_wiring_across_all_templates_and_architectur
         let mut saw_crash_attach = false;
         for config in configs {
             let obj = config.as_object().unwrap();
-            assert_eq!(
-                obj.get("svdFile").and_then(|v| v.as_str()),
-                Some("${config:rustauto.svdFile}"),
-                "{dir_name}: launch config missing svdFile binding"
+            let svd_file = obj
+                .get("svdFile")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("{dir_name}: launch config missing svdFile"));
+            assert!(
+                svd_file.ends_with(".svd") && !svd_file.contains("${config:rustauto.svdFile}"),
+                "{dir_name}: expected resolved svdFile path, got '{svd_file}'"
             );
             let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
             if name.starts_with("Crash Attach (No Reset)") {
@@ -2082,7 +2183,25 @@ fn render_clangd_and_vscode_settings_use_compilation_databases_and_link_rust_dsp
         assert!(cmake_settings.contains("\"rust_dsp/Cargo.toml\""));
         assert!(cmake_settings.contains("\"rust-analyzer.server.extraEnv\""));
         assert!(cmake_settings.contains("\"RUSTUP_TOOLCHAIN\": \"rustauto-0.4.0\""));
+        assert!(cmake_settings.contains("\"rust-analyzer.check.command\": \"clippy\""));
+        assert!(cmake_settings.contains("\"rust-analyzer.check.allTargets\": false"));
+        assert!(cmake_settings.contains("\"--offline\""));
+        assert!(cmake_settings.contains("\"rust-analyzer.procMacro.enable\": true"));
         assert!(cmake_settings.contains("--compile-commands-dir=${workspaceFolder}/build"));
+        assert!(!cmake_settings.contains("rustauto.svdFile"));
+
+        let autosar_settings = templates::render_vscode_settings(
+            target,
+            TemplateKind::AutosarSwc,
+            "rustauto-0.4.0",
+            &assets,
+        );
+        assert!(autosar_settings.contains("\"rust_swc/Cargo.toml\""));
+        assert!(autosar_settings.contains("\"rust-analyzer.check.command\": \"clippy\""));
+        assert!(autosar_settings.contains("\"rust-analyzer.check.allTargets\": false"));
+        assert!(autosar_settings.contains("\"--offline\""));
+        assert!(autosar_settings.contains("\"rust-analyzer.procMacro.enable\": true"));
+        assert!(!autosar_settings.contains("rustauto.svdFile"));
 
         let cffi_settings = templates::render_vscode_settings(
             target,
@@ -2093,7 +2212,123 @@ fn render_clangd_and_vscode_settings_use_compilation_databases_and_link_rust_dsp
         assert!(
             cffi_settings.contains("--compile-commands-dir=${workspaceFolder}/target/rustauto")
         );
+        assert!(!cffi_settings.contains("rustauto.svdFile"));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn c_ffi_clang_tidy_task_reads_compile_commands_and_handles_spaces() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root_guard =
+        PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "cffi_clang_tidy_exec").unwrap();
+    let root = root_guard.path().to_path_buf();
+    let prefix = make_mock_prefix(&root);
+    let args_log = root.join("clang_tidy_args.txt");
+
+    let stub_tidy = prefix.join("bin").join("clang-tidy");
+    fs::write(
+        &stub_tidy,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&stub_tidy).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&stub_tidy, perms).unwrap();
+
+    let dest = root.join("ecu-cffi");
+    scaffold_project(&CliConfig {
+        project_dir: dest.clone(),
+        package_name: Some("ecu-cffi".to_string()),
+        target: Some("rh850-g4mh-unknown-none-ccrh".to_string()),
+        template: TemplateKind::CFfi,
+        board: Some(BoardMode::Silicon),
+        cpu: None,
+        cores: None,
+        prefix: Some(prefix),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto-0.4.0".to_string()),
+        debuggers: DebuggerSelection::none(),
+        vendor_crates: false,
+        force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    })
+    .unwrap();
+
+    let db_dir = dest.join("target").join("rustauto");
+    fs::create_dir_all(&db_dir).unwrap();
+    let spaced_file = dest.join("csrc").join("my sensor driver.c");
+    let compile_db = format!(
+        r#"[
+  {{"directory": "{dir}", "file": "csrc/native_c.c", "arguments": ["clang", "-mabi=ccrh", "-c", "csrc/native_c.c"]}},
+  {{"directory": "{dir}", "file": "{spaced}", "arguments": ["clang", "-mabi=ccrh", "-c", "{spaced}"]}},
+  {{"directory": "{dir}", "file": "csrc/native_c.c", "arguments": ["clang", "-mabi=ccrh", "-c", "csrc/native_c.c"]}}
+]
+"#,
+        dir = templates::escape_quoted(&dest.display().to_string()),
+        spaced = templates::escape_quoted(&spaced_file.display().to_string()),
+    );
+    fs::write(db_dir.join("compile_commands.json"), compile_db).unwrap();
+
+    let tasks_raw = fs::read_to_string(dest.join(".vscode/tasks.json")).unwrap();
+    let tasks_json = rustauto_targets::json::parse_json(&tasks_raw).unwrap();
+    let tidy_task = tasks_json
+        .as_object()
+        .unwrap()
+        .get("tasks")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| {
+            t.as_object()
+                .and_then(|m| m.get("label"))
+                .and_then(|v| v.as_str())
+                == Some("RustAuto: Analyze (clang-tidy)")
+        })
+        .unwrap()
+        .as_object()
+        .unwrap();
+
+    let cmd = tidy_task.get("command").unwrap().as_str().unwrap();
+    let args: Vec<&str> = tidy_task
+        .get("args")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+
+    let status = std::process::Command::new(cmd)
+        .args(&args)
+        .current_dir(&dest)
+        .status()
+        .expect("execute generated clang-tidy task command");
+    assert!(status.success(), "generated clang-tidy task failed");
+
+    let recorded: Vec<String> = fs::read_to_string(&args_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            "-p".to_string(),
+            "target/rustauto".to_string(),
+            dest.join("csrc/native_c.c").display().to_string(),
+            spaced_file.display().to_string(),
+        ]
+    );
 }
 
 #[test]
@@ -4132,11 +4367,15 @@ fn scaffolds_svd_views_gdb_trap_decoders_and_vendor_sfr_views_across_all_cpu_pro
         // 1. .vscode/settings.json & launch.json SVD binding, trap breakpoints, and crash attach
         let settings = fs::read_to_string(dest.join(".vscode/settings.json")).unwrap();
         assert!(
-            settings.contains(svd_suffix),
-            "{tag}: settings.json missing SVD suffix {svd_suffix}:\n{settings}"
+            !settings.contains("rustauto.svdFile"),
+            "{tag}: settings.json must not contain unregistered rustauto.svdFile:\n{settings}"
         );
         let launch = fs::read_to_string(dest.join(".vscode/launch.json")).unwrap();
-        assert!(launch.contains("\"svdFile\": \"${config:rustauto.svdFile}\""));
+        assert!(
+            launch.contains(svd_suffix),
+            "{tag}: launch.json missing direct SVD suffix {svd_suffix}:\n{launch}"
+        );
+        assert!(!launch.contains("${config:rustauto.svdFile}"));
         assert!(launch.contains("Crash Attach (No Reset)"));
         assert!(launch.contains("bsp/common/rustauto_gdb.py"));
         for sym in trap_syms {
@@ -5622,8 +5861,7 @@ fn vscode_settings_and_written_files_match_exact_snapshots_across_all_templates(
   "rust-analyzer.check.extraArgs": [
     "--offline"
   ],
-  "rust-analyzer.procMacro.enable": true,
-  "rustauto.svdFile": "{svd_tc37x}"
+  "rust-analyzer.procMacro.enable": true
 }}
 "#
         )
@@ -5650,8 +5888,7 @@ fn vscode_settings_and_written_files_match_exact_snapshots_across_all_templates(
     "--background-index",
     "--compile-commands-dir=${{workspaceFolder}}/target/rustauto",
     "--query-driver={clang_glob}"
-  ],
-  "rustauto.svdFile": "{svd_tc37x}"
+  ]
 }}
 "#
     );
@@ -5670,13 +5907,18 @@ fn vscode_settings_and_written_files_match_exact_snapshots_across_all_templates(
   "rust-analyzer.server.extraEnv": {{
     "RUSTUP_TOOLCHAIN": "rustauto-0.4.0"
   }},
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.check.allTargets": false,
+  "rust-analyzer.check.extraArgs": [
+    "--offline"
+  ],
+  "rust-analyzer.procMacro.enable": true,
   "clangd.path": "{clangd_path}",
   "clangd.arguments": [
     "--background-index",
     "--compile-commands-dir=${{workspaceFolder}}/build",
     "--query-driver={clang_glob}"
-  ],
-  "rustauto.svdFile": "{svd_tc37x}"
+  ]
 }}
 "#
         )
@@ -5892,6 +6134,15 @@ fn vscode_settings_and_written_files_match_exact_snapshots_across_all_templates(
         assert_eq!(
             actual_settings, expected_settings,
             "{dir_name}: .vscode/settings.json byte-identical mismatch"
+        );
+        let actual_launch = fs::read_to_string(dest.join(".vscode/launch.json")).unwrap();
+        assert!(
+            actual_launch.contains(&format!("\"svdFile\": \"{svd_tc37x}\"")),
+            "{dir_name}: .vscode/launch.json missing direct svdFile path"
+        );
+        assert!(
+            !actual_launch.contains("${config:rustauto.svdFile}"),
+            "{dir_name}: .vscode/launch.json must not reference rustauto.svdFile"
         );
     }
 }
