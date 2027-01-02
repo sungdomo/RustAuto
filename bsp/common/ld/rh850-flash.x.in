@@ -239,74 +239,25 @@ SECTIONS
   __LOCAL_RAM_USED = ALIGN(__STACK_BEGIN - ORIGIN(LOCAL_RAM), 8);
 
   /* Per-PE global Local RAM views (PE0_LRAM..PE3_LRAM) placed after self-mapped LOCAL_RAM usage */
-  .data_pe0 (ORIGIN(PE0_LRAM) + __LOCAL_RAM_USED) : ALIGN(4)
+{{@for PE in local_ram_pes}}
+  .data_pe{{PE}} (ORIGIN(PE{{PE}}_LRAM) + __LOCAL_RAM_USED) : ALIGN(4)
   {
-    __DATA_PE0_BEGIN = .;
-    *(.data_pe0 .data_pe0.*)
+    __DATA_PE{{PE}}_BEGIN = .;
+    *(.data_pe{{PE}} .data_pe{{PE}}.*)
     . = ALIGN(4);
-    __DATA_PE0_END = .;
-  } > PE0_LRAM AT > CFLASH
-  __DATA_PE0_LMA = LOADADDR(.data_pe0);
+    __DATA_PE{{PE}}_END = .;
+  } > PE{{PE}}_LRAM AT > CFLASH
+  __DATA_PE{{PE}}_LMA = LOADADDR(.data_pe{{PE}});
 
-  .bss_pe0 (NOLOAD) : ALIGN(4)
+  .bss_pe{{PE}} (NOLOAD) : ALIGN(4)
   {
-    __BSS_PE0_BEGIN = .;
-    *(.bss_pe0 .bss_pe0.*)
+    __BSS_PE{{PE}}_BEGIN = .;
+    *(.bss_pe{{PE}} .bss_pe{{PE}}.*)
     . = ALIGN(4);
-    __BSS_PE0_END = .;
-  } > PE0_LRAM
+    __BSS_PE{{PE}}_END = .;
+  } > PE{{PE}}_LRAM
 
-  .data_pe1 (ORIGIN(PE1_LRAM) + __LOCAL_RAM_USED) : ALIGN(4)
-  {
-    __DATA_PE1_BEGIN = .;
-    *(.data_pe1 .data_pe1.*)
-    . = ALIGN(4);
-    __DATA_PE1_END = .;
-  } > PE1_LRAM AT > CFLASH
-  __DATA_PE1_LMA = LOADADDR(.data_pe1);
-
-  .bss_pe1 (NOLOAD) : ALIGN(4)
-  {
-    __BSS_PE1_BEGIN = .;
-    *(.bss_pe1 .bss_pe1.*)
-    . = ALIGN(4);
-    __BSS_PE1_END = .;
-  } > PE1_LRAM
-
-  .data_pe2 (ORIGIN(PE2_LRAM) + __LOCAL_RAM_USED) : ALIGN(4)
-  {
-    __DATA_PE2_BEGIN = .;
-    *(.data_pe2 .data_pe2.*)
-    . = ALIGN(4);
-    __DATA_PE2_END = .;
-  } > PE2_LRAM AT > CFLASH
-  __DATA_PE2_LMA = LOADADDR(.data_pe2);
-
-  .bss_pe2 (NOLOAD) : ALIGN(4)
-  {
-    __BSS_PE2_BEGIN = .;
-    *(.bss_pe2 .bss_pe2.*)
-    . = ALIGN(4);
-    __BSS_PE2_END = .;
-  } > PE2_LRAM
-
-  .data_pe3 (ORIGIN(PE3_LRAM) + __LOCAL_RAM_USED) : ALIGN(4)
-  {
-    __DATA_PE3_BEGIN = .;
-    *(.data_pe3 .data_pe3.*)
-    . = ALIGN(4);
-    __DATA_PE3_END = .;
-  } > PE3_LRAM AT > CFLASH
-  __DATA_PE3_LMA = LOADADDR(.data_pe3);
-
-  .bss_pe3 (NOLOAD) : ALIGN(4)
-  {
-    __BSS_PE3_BEGIN = .;
-    *(.bss_pe3 .bss_pe3.*)
-    . = ALIGN(4);
-    __BSS_PE3_END = .;
-  } > PE3_LRAM
-
+{{@endfor}}
   /* Secondary shared Cluster RAM (CLUSTER1_RAM) sections */
   .cluster1_data : ALIGN(4)
   {

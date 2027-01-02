@@ -42,13 +42,90 @@ int main(void) {
   errno = 0;
   assert(ra_strtoll("  -9223372036854775808", &end, 10) == LLONG_MIN && errno == 0 && *end == '\0');
   errno = 0;
-  assert(ra_strtoll("9223372036854775807", &end, 10) == LLONG_MAX && errno == 0 && *end == '\0');
+  assert(ra_strtoll("  +9223372036854775807", &end, 10) == LLONG_MAX && errno == 0 && *end == '\0');
   errno = 0;
-  assert(ra_strtoll("9223372036854775808", &end, 10) == LLONG_MAX && errno == ERANGE);
+  assert(ra_strtoll("9223372036854775808xyz", &end, 10) == LLONG_MAX && errno == ERANGE && strcmp(end, "xyz") == 0);
+  errno = 0;
+  assert(ra_strtoll("-9223372036854775809tail", &end, 10) == LLONG_MIN && errno == ERANGE && strcmp(end, "tail") == 0);
   errno = 0;
   assert(ra_strtoull("0xFFFFFFFFFFFFFFFF", &end, 0) == ULLONG_MAX && errno == 0 && *end == '\0');
   errno = 0;
-  assert(ra_strtoull("18446744073709551616", &end, 10) == ULLONG_MAX && errno == ERANGE);
+  assert(ra_strtoull("18446744073709551615", &end, 10) == ULLONG_MAX && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoull("18446744073709551616end", &end, 10) == ULLONG_MAX && errno == ERANGE && strcmp(end, "end") == 0);
+
+  /* Invalid bases */
+  errno = 0;
+  assert(ra_strtoull("123", &end, 1) == 0ULL && errno == EINVAL && strcmp(end, "123") == 0);
+  errno = 0;
+  assert(ra_strtoll("123", &end, 37) == 0LL && errno == EINVAL && strcmp(end, "123") == 0);
+  errno = 0;
+  assert(ra_strtoll("123", &end, -1) == 0LL && errno == EINVAL && strcmp(end, "123") == 0);
+
+  /* "0x" / "0X" without hex digits and no-digit inputs */
+  errno = 0;
+  assert(ra_strtoull("0x", &end, 0) == 0ULL && errno == 0 && strcmp(end, "x") == 0);
+  errno = 0;
+  assert(ra_strtoll("0Xzz", &end, 16) == 0LL && errno == 0 && strcmp(end, "Xzz") == 0);
+  errno = 0;
+  assert(ra_strtoll("-0x", &end, 0) == 0LL && errno == 0 && strcmp(end, "x") == 0);
+  const char *no_digits = "   -";
+  errno = 0;
+  assert(ra_strtoll(no_digits, &end, 10) == 0LL && errno == 0 && end == no_digits);
+  errno = 0;
+  assert(ra_strtoull(no_digits, &end, 10) == 0ULL && errno == 0 && end == no_digits);
+
+  /* Negative unsigned wrap and negative unsigned overflow */
+  errno = 0;
+  assert(ra_strtoull("-1", &end, 10) == ULLONG_MAX && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoull("-0", &end, 10) == 0ULL && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoull("-42", &end, 10) == (0ULL - 42ULL) && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoull("-18446744073709551615", &end, 10) == 1ULL && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoull("-18446744073709551616neg", &end, 10) == ULLONG_MAX && errno == ERANGE && strcmp(end, "neg") == 0);
+
+  /* Base 8 (auto-detected, explicit, bounds, and overflow with trailing digits) */
+  errno = 0;
+  assert(ra_strtoll("077", &end, 0) == 63LL && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoll("-077", &end, 0) == -63LL && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoull("07558", &end, 0) == 0755ULL && errno == 0 && strcmp(end, "8") == 0);
+  errno = 0;
+  assert(ra_strtoull("1777777777777777777777", &end, 8) == ULLONG_MAX && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoull("017777777777777777777770xyz", &end, 0) == ULLONG_MAX && errno == ERANGE && strcmp(end, "xyz") == 0);
+  errno = 0;
+  assert(ra_strtoll("-7777777777777777777770tail", &end, 8) == LLONG_MIN && errno == ERANGE && strcmp(end, "tail") == 0);
+
+  /* Base 16 (explicit, mixed case, exact bounds, and overflow with trailing digits) */
+  errno = 0;
+  assert(ra_strtoull("DeadBeef12345678", &end, 16) == 0xdeadbeef12345678ULL && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoll("-0x8000000000000000", &end, 0) == LLONG_MIN && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoll("-0x8000000000000001", &end, 0) == LLONG_MIN && errno == ERANGE && *end == '\0');
+  errno = 0;
+  assert(ra_strtoull("0x10000000000000000rest", &end, 0) == ULLONG_MAX && errno == ERANGE && strcmp(end, "rest") == 0);
+
+  /* Base 36 and many overflowed trailing digits */
+  errno = 0;
+  assert(ra_strtoull("zZ", &end, 36) == (35ULL * 36ULL + 35ULL) && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoll("-10", &end, 36) == -36LL && errno == 0 && *end == '\0');
+  errno = 0;
+  assert(ra_strtoull("zzzzzzzzzzzzzzzzzzzzzz!", &end, 36) == ULLONG_MAX && errno == ERANGE && strcmp(end, "!") == 0);
+  errno = 0;
+  assert(ra_strtoll("999999999999999999999999999999abc", &end, 10) == LLONG_MAX && errno == ERANGE && strcmp(end, "abc") == 0);
+  errno = 0;
+  assert(ra_strtoll("-999999999999999999999999999999abc", &end, 10) == LLONG_MIN && errno == ERANGE && strcmp(end, "abc") == 0);
+  errno = 0;
+  assert(ra_strtoull("999999999999999999999999999999abc", &end, 10) == ULLONG_MAX && errno == ERANGE && strcmp(end, "abc") == 0);
+  assert(ra_strtoll("0x10", NULL, 0) == 16LL);
+  assert(ra_strtoull("077", NULL, 0) == 63ULL);
 
   /* strtod / strtof differential against host */
   const char *floats[] = {

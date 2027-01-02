@@ -24,8 +24,6 @@ const RSP_MEM_CHUNK_MAX: usize = 4096;
 const RSP_MEM_CHUNK_MIN: usize = 256;
 const RSP_MEM_WRITE_CHUNK_MAX: usize = 1024;
 const RSP_MEM_WRITE_CHUNK_MIN: usize = 64;
-const MAX_GDB_LOAD_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
-const MAX_GDB_TOTAL_LOAD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_QEMU_STDERR_BYTES: usize = 16 * 1024;
 
 /// Pure-Rust ELF32 symbol lookup over `.symtab` + `.strtab`.
@@ -382,83 +380,7 @@ pub fn write_rsp_memory(
     Ok(())
 }
 
-pub fn extract_elf32_load_segments(elf_bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, String> {
-    let (_hdr, phdrs) = rustauto_elf::parse_elf32(elf_bytes)?;
-    let mut validated: Vec<(u32, &[u8], usize)> = Vec::new();
-    let mut total_memsz: usize = 0;
-
-    for (idx, ph) in phdrs.iter().enumerate() {
-        if ph.p_type != rustauto_elf::PT_LOAD {
-            continue;
-        }
-        if ph.p_memsz < ph.p_filesz {
-            return Err(format!(
-                "invalid PT_LOAD segment {idx}: p_filesz (0x{:x}) > p_memsz (0x{:x})",
-                ph.p_filesz, ph.p_memsz
-            ));
-        }
-        if ph.p_memsz == 0 {
-            continue;
-        }
-        let memsz = ph.p_memsz as usize;
-        if memsz > MAX_GDB_LOAD_SEGMENT_BYTES {
-            return Err(format!(
-                "PT_LOAD segment {idx} p_memsz ({memsz} bytes) exceeds per-segment limit ({MAX_GDB_LOAD_SEGMENT_BYTES} bytes)"
-            ));
-        }
-        total_memsz = total_memsz.checked_add(memsz).ok_or_else(|| {
-            format!(
-                "PT_LOAD segment {idx} cumulative p_memsz overflow (limit {MAX_GDB_TOTAL_LOAD_BYTES} bytes)"
-            )
-        })?;
-        if total_memsz > MAX_GDB_TOTAL_LOAD_BYTES {
-            return Err(format!(
-                "PT_LOAD segment {idx} cumulative p_memsz ({total_memsz} bytes) exceeds total limit ({MAX_GDB_TOTAL_LOAD_BYTES} bytes)"
-            ));
-        }
-        let last_offset = ph.p_memsz - 1;
-        if ph.p_paddr.checked_add(last_offset).is_none() {
-            return Err(format!(
-                "PT_LOAD segment {idx} physical address wraps 32-bit space (p_paddr=0x{:08x}, p_memsz=0x{:x})",
-                ph.p_paddr, ph.p_memsz
-            ));
-        }
-        if ph.p_vaddr.checked_add(last_offset).is_none() {
-            return Err(format!(
-                "PT_LOAD segment {idx} virtual address wraps 32-bit space (p_vaddr=0x{:08x}, p_memsz=0x{:x})",
-                ph.p_vaddr, ph.p_memsz
-            ));
-        }
-        let off = ph.p_offset as usize;
-        let filesz = ph.p_filesz as usize;
-        let end = off
-            .checked_add(filesz)
-            .ok_or_else(|| format!("PT_LOAD segment {idx} file offset overflow"))?;
-        let payload = elf_bytes
-            .get(off..end)
-            .ok_or_else(|| format!("PT_LOAD segment {idx} extends past EOF"))?;
-        let load_addr = if ph.p_paddr != 0 {
-            ph.p_paddr
-        } else {
-            ph.p_vaddr
-        };
-        validated.push((load_addr, payload, memsz));
-    }
-
-    let mut segments = Vec::with_capacity(validated.len());
-    for (idx, (load_addr, payload, memsz)) in validated.into_iter().enumerate() {
-        let mut data = Vec::new();
-        data.try_reserve_exact(memsz).map_err(|e| {
-            format!("failed to allocate {memsz} bytes for PT_LOAD segment {idx}: {e}")
-        })?;
-        data.extend_from_slice(payload);
-        if memsz > payload.len() {
-            data.resize(memsz, 0);
-        }
-        segments.push((load_addr, data));
-    }
-    Ok(segments)
-}
+pub use rustauto_elf::extract_elf32_load_segments;
 
 /// Fallback length source when a `RAPR` v1 header is absent at the buffer address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
