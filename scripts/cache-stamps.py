@@ -209,6 +209,7 @@ def _group_specs() -> list[dict]:
         ("Cargo.lock", False),
         ("mk/common.mk", False),
         ("mk/build.mk", False),
+        ("bsp/common/gdb/python_loader_and_connect.gdb.in", False),
         ("bsp/common/ld/targets.json", False),
         ("bsp/rh850-u2x/memory.x", False),
     ]
