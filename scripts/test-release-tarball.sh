@@ -18,8 +18,10 @@ Clean-room smoke test for a self-contained RustAuto binary release tarball:
      rustauto-runner, clippy-driver, cargo-clippy, rustfmt, cargo-fmt,
      rust-analyzer-proc-macro-srv), helper scripts (lsl-to-ld.py,
      rlink-to-ld.py, cargo-stack-check.sh, verify-tricore-flash-elf.py,
-     clang-tidy-report.py, run-qkit.py), rust-src, and all ten target sysroots
-     (6 no_std with HAL/profiler libs + 4 std).
+     clang-tidy-report.py, clippy-report.py, run-qkit.py,
+     verify-traceability.py, test-fls-validation.py, test-core-alloc.py,
+     audit-target-libs.py), staged validation sources, rust-src, and all ten
+     target sysroots (6 no_std with HAL/profiler libs + 4 std).
   4. Verifies that corrupting a file causes install-toolchain.sh to fail
      before creating or modifying the target prefix.
   5. Verifies versioned install into isolated RUSTAUTO_HOME (toolchains/<ver>,
@@ -164,7 +166,17 @@ for manifest_entry in \
   "./scripts/verify-tricore-flash-elf.py" \
   "./scripts/clang-tidy-report.py" \
   "./scripts/clippy-report.py" \
-  "./scripts/run-qkit.py"; do
+  "./scripts/run-qkit.py" \
+  "./scripts/verify-traceability.py" \
+  "./scripts/test-fls-validation.py" \
+  "./scripts/test-core-alloc.py" \
+  "./scripts/audit-target-libs.py" \
+  "./toolchain/share/rustauto/validation/val_fls_suite.rs" \
+  "./toolchain/share/rustauto/validation/val_fls_panic_abort.rs" \
+  "./toolchain/share/rustauto/validation/val_fls_stack_canary.rs" \
+  "./toolchain/share/rustauto/validation/val_compiler_builtins.rs" \
+  "./toolchain/share/rustauto/validation/val_core_alloc_suite.rs" \
+  "./toolchain/share/rustauto/validation/nostd_test_harness.rs"; do
   if ! grep -Fq "  ${manifest_entry}" "${PKG_DIR}/MANIFEST.sha256"; then
     echo "ERROR: MANIFEST.sha256 missing expected entry '${manifest_entry}'." >&2
     exit 1
