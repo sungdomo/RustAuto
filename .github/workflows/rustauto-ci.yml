@@ -329,6 +329,8 @@ jobs:
                build-safety-tools package-release package-toolchain
 
       - name: Clean-Room Binary Tarball Install & Smoke Test
+        env:
+          RUSTAUTO_USE_PIGZ: "1"
         run: |
           bash scripts/test-release-tarball.sh "build/release/rustauto-${RUSTAUTO_VERSION}-linux-x86_64-full.tar.gz"
 

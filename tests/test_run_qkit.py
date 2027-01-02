@@ -1228,6 +1228,109 @@ class TestRunQkit(unittest.TestCase):
             self.assertIn("QKIT-SAFETY-CHECK-CLANG", md_text)
             self.assertIn("QKIT-REPRO-COMPILE-CLANG", md_text)
 
+    def test_audit_manifest_dir_content_addressed_skips_shared_cache_and_replays_unique_tuples(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = root / "toolchain"
+            self._create_mock_clang_prefix(prefix)
+
+            manifest_dir = root / "safety-audit"
+            manifest_dir.mkdir()
+
+            records = [
+                (
+                    "rustc-0123456789abcdef.json",
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="rustc",
+                        target="tricore-tc18-unknown-none-eabi",
+                        validated_flags=[
+                            "-C panic=abort",
+                            "-C opt-level=2",
+                            "-C overflow-checks=yes",
+                            "--remap-path-prefix=/customer/src=/src",
+                            "-Z emit-stack-sizes",
+                        ],
+                    ),
+                ),
+                (
+                    "clang-1122334455667788.json",
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="clang",
+                        target="tricore-unknown-none-eabi",
+                        validated_flags=[
+                            "-O2",
+                            "-fstack-size-section",
+                            "-ffile-prefix-map=/customer/src=/src",
+                        ],
+                    ),
+                ),
+                (
+                    "clang++-8877665544332211.json",
+                    self._make_manifest(
+                        prefix,
+                        compiler_kind="clang++",
+                        target="tricore-unknown-none-eabi",
+                        validated_flags=[
+                            "-Oz",
+                            "-fno-exceptions",
+                            "-fno-rtti",
+                            "-fstack-size-section",
+                            "-ffile-prefix-map=/customer/src=/src",
+                        ],
+                    ),
+                ),
+            ]
+            for name, doc in records:
+                (manifest_dir / name).write_text(json.dumps(doc), encoding="utf-8")
+
+            # Shared directory-mode sidecar cache written by rustauto-safety-check must be skipped.
+            (manifest_dir / ".audit.cache.json").write_text(
+                json.dumps({"schema_version": "1", "entries": {}}),
+                encoding="utf-8",
+            )
+
+            out_dir = root / "qkit_out"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--prefix",
+                    str(prefix),
+                    "--out-dir",
+                    str(out_dir),
+                    "--audit-manifest-dir",
+                    str(manifest_dir),
+                    "--source-date-epoch",
+                    "1735689600",
+                ],
+                cwd=ROOT_DIR,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            doc = json.loads((out_dir / "TQR.json").read_text(encoding="utf-8"))
+            self.assertEqual(doc["verdict"], "PASS")
+            gates = {g["id"]: g for g in doc["gates"]}
+            self.assertEqual(gates["QKIT-PROJECT-MANIFEST"]["status"], "PASS")
+            pq = doc["project_qualification"]
+            self.assertEqual(len(pq["manifests"]), 3)
+            self.assertEqual(len(pq["flag_matrix"]), 3)
+            replayed_kinds = {row["compiler_kind"] for row in pq["flag_matrix"]}
+            self.assertEqual(replayed_kinds, {"rustc", "clang", "clang++"})
+            for row in pq["flag_matrix"]:
+                self.assertEqual(row["status"], "PASS")
+                self.assertEqual(row["safety_check"], "PASS")
+                self.assertIsNotNone(row["repro_sha256"])
+
     def test_audit_manifest_fails_closed_on_tampered_or_disallowed_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

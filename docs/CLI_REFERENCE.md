@@ -422,29 +422,35 @@ rustauto-safety-check <rustc|clang|clang++> <compiler-args...>
 | `RUSTAUTO_SAFETY_PROFILE` | Validation profile: `auto` (default), `debug`, `integration`, or `release` |
 | `RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS` | Set to `1` to permit builds with overflow checks disabled |
 | `RUSTAUTO_ACK_HOST_ONLY_TARGET` | Set to `1` to acknowledge targets with host-only verification status |
-| `RUSTAUTO_AUDIT_MANIFEST` | File path to write a JSON validation audit manifest |
+| `RUSTAUTO_AUDIT_MANIFEST` | Single file path to write a JSON validation audit manifest (use for single-invocation commands; mutually exclusive with `RUSTAUTO_AUDIT_MANIFEST_DIR`) |
+| `RUSTAUTO_AUDIT_MANIFEST_DIR` | Directory path to write one content-addressed `<compiler_kind>-<sha256_prefix>.json` audit manifest per unique invocation (recommended for Cargo and multi-unit C/C++ builds; shares `.audit.cache.json`; mutually exclusive with `RUSTAUTO_AUDIT_MANIFEST`) |
 | `RUSTAUTO_AUDIT_CACHE` | Enable (`1`, default) or disable (`0`) audit manifest caching |
 
 ### Offline Examples
 
 Release builds on `#![no_std]` safety targets require `overflow-checks = true` in `[profile.release]` (or `-C overflow-checks=yes`), `--remap-path-prefix`, and `-Z emit-stack-sizes`. Projects scaffolded with `cargo rustauto-new` (and the bundled `examples/cargo-nostd-demo` / `examples/cargo-c-ffi-demo` demos) preconfigure these flags in `Cargo.toml` and `.cargo/config.toml`.
 
+For Cargo workspaces and mixed Rust + C/C++ (`rustauto-cc`) builds, use `RUSTAUTO_AUDIT_MANIFEST_DIR` so concurrent `rustc`, `clang`, and `clang++` invocations never overwrite each other. Clean the directory (`rm -rf target/safety-audit`) before a fresh qualification build so stale manifests from earlier builds are not replayed by `scripts/run-qkit.py --audit-manifest-dir`.
+
 ```bash
 # Enforce ISO 26262-8 release safety flags in a project preconfigured by `cargo rustauto-new`
+rm -rf target/safety-audit
 RUSTC_WRAPPER=rustauto-safety-check \
 RUSTAUTO_SAFETY_PROFILE=release \
-RUSTAUTO_AUDIT_MANIFEST=target/safety-audit.json \
+RUSTAUTO_AUDIT_MANIFEST_DIR=target/safety-audit \
   cargo build --offline --release --target tricore-tc18-unknown-none-eabi
 
 # Or pass mandatory release flags explicitly via RUSTFLAGS for an unconfigured project
+rm -rf target/safety-audit
 RUSTFLAGS="-C overflow-checks=yes --remap-path-prefix=$(pwd)=/src -Z emit-stack-sizes" \
 RUSTC_WRAPPER=rustauto-safety-check \
 RUSTAUTO_SAFETY_PROFILE=release \
-RUSTAUTO_AUDIT_MANIFEST=target/safety-audit.json \
+RUSTAUTO_AUDIT_MANIFEST_DIR=target/safety-audit \
   cargo build --offline --release --target tricore-tc18-unknown-none-eabi
 
-# Wrap a standalone Clang invocation directly
-rustauto-safety-check clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -ffreestanding -fstack-size-section -ffile-prefix-map=$(pwd)=/src -c driver.c -o driver.o
+# Wrap a standalone Clang invocation directly (single-file manifest)
+RUSTAUTO_AUDIT_MANIFEST=target/driver-audit.json \
+  rustauto-safety-check clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -ffreestanding -fstack-size-section -ffile-prefix-map=$(pwd)=/src -c driver.c -o driver.o
 ```
 
 ---

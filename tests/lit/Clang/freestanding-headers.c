@@ -21,6 +21,9 @@ _Static_assert(sizeof(size_t) == 4, "size_t must be 32-bit");
 _Static_assert(sizeof(ptrdiff_t) == 4, "ptrdiff_t must be 32-bit");
 _Static_assert(sizeof(intptr_t) == 4, "intptr_t must be 32-bit");
 _Static_assert(sizeof(uint64_t) == 8, "uint64_t must be 64-bit");
+_Static_assert(sizeof(_Atomic uint64_t) == 8, "_Atomic uint64_t must be 64-bit");
+_Static_assert(_Alignof(_Atomic uint64_t) == 8,
+               "_Atomic uint64_t must be 8-byte aligned (MaxAtomicPromoteWidth=64)");
 _Static_assert(FLT_MANT_DIG == 24, "IEEE-754 binary32");
 _Static_assert(DBL_MANT_DIG == 53, "IEEE-754 binary64");
 

@@ -554,6 +554,7 @@ class TestCliUtil(unittest.TestCase):
                 "RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS",
                 "RUSTAUTO_ACK_HOST_ONLY_TARGET",
                 "RUSTAUTO_AUDIT_MANIFEST",
+                "RUSTAUTO_AUDIT_MANIFEST_DIR",
                 "RUSTAUTO_AUDIT_CACHE",
             ),
         )
@@ -563,6 +564,7 @@ class TestCliUtil(unittest.TestCase):
             "RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS": "1",
             "RUSTAUTO_ACK_HOST_ONLY_TARGET": "1",
             "RUSTAUTO_AUDIT_MANIFEST": "/tmp/m.json",
+            "RUSTAUTO_AUDIT_MANIFEST_DIR": "/tmp/audit-dir",
             "RUSTAUTO_AUDIT_CACHE": "1",
         }
         cleaned = cli_util.clean_safety_env(

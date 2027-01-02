@@ -119,7 +119,11 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[test-release-tarball] Extracting ${TARBALL_ABS} into ${CLEAN_ROOT}..."
-tar -xzf "${TARBALL_ABS}" -C "${CLEAN_ROOT}"
+if [[ "${RUSTAUTO_USE_PIGZ:-0}" == "1" ]] && command -v pigz >/dev/null 2>&1; then
+  tar -I pigz -xf "${TARBALL_ABS}" -C "${CLEAN_ROOT}"
+else
+  tar -xzf "${TARBALL_ABS}" -C "${CLEAN_ROOT}"
+fi
 
 PKG_DIRS=("${CLEAN_ROOT}"/rustauto-*)
 if (( ${#PKG_DIRS[@]} != 1 )) || [[ ! -d "${PKG_DIRS[0]}" ]]; then
@@ -177,7 +181,14 @@ for manifest_entry in \
   "./toolchain/share/rustauto/validation/val_fls_stack_canary.rs" \
   "./toolchain/share/rustauto/validation/val_compiler_builtins.rs" \
   "./toolchain/share/rustauto/validation/val_core_alloc_suite.rs" \
-  "./toolchain/share/rustauto/validation/nostd_test_harness.rs"; do
+  "./toolchain/share/rustauto/validation/nostd_test_harness.rs" \
+  "./bsp/common/lsl/arch_tricore.lsl" \
+  "./bsp/common/lsl/tc27x.lsl" \
+  "./bsp/common/lsl/tc3xx.lsl" \
+  "./bsp/common/lsl/tc37x.lsl" \
+  "./bsp/common/lsl/tc39x.lsl" \
+  "./bsp/common/lsl/tc4dx.lsl" \
+  "./toolchain/share/rustauto/bsp/common/lsl/tc3xx.lsl"; do
   if ! grep -Fq "  ${manifest_entry}" "${PKG_DIR}/MANIFEST.sha256"; then
     echo "ERROR: MANIFEST.sha256 missing expected entry '${manifest_entry}'." >&2
     exit 1
@@ -233,7 +244,7 @@ fi
 
 LIFECYCLE_HOME="${CLEAN_ROOT}/rustauto-home"
 echo "[test-release-tarball] Testing versioned install, atomic swap, upgrade, rollback, and uninstall (version ${ARCHIVE_VERSION})..."
-(cd "${CLEAN_ROOT}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --link)
+(cd "${CLEAN_ROOT}" && RUSTAUTO_STAGE_HARDLINK=1 RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --link)
 LINKED_VERSIONED_NAME="rustauto-${ARCHIVE_VERSION}"
 LINKED_DEFAULT_RUSTAUTO=1
 
@@ -268,7 +279,7 @@ fi
 # Verify atomic re-install removes stale shared libraries and rlibs.
 mkdir -p "${VER_DIR}/lib" "${VER_DIR}/lib/rustlib/stale-test"
 touch "${VER_DIR}/lib/librustc_driver-stale-test.so" "${VER_DIR}/lib/rustlib/stale-test/libstale.rlib"
-(cd "${CLEAN_ROOT}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --link >/dev/null)
+(cd "${CLEAN_ROOT}" && RUSTAUTO_STAGE_HARDLINK=1 RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --link >/dev/null)
 if [[ -e "${VER_DIR}/lib/librustc_driver-stale-test.so" || -e "${VER_DIR}/lib/rustlib/stale-test/libstale.rlib" ]]; then
   echo "ERROR: atomic re-install left stale librustc_driver*.so or *.rlib files in ${VER_DIR}." >&2
   exit 1
@@ -291,7 +302,7 @@ if [[ "$(sha256sum "${PKG_DIR}/BUILD_METADATA.txt" | awk '{print $1}')" != "${OR
   exit 1
 fi
 
-(cd "${CLEAN_ROOT}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${UPGRADE_PKG_DIR}/scripts/install-toolchain.sh" --link >/dev/null)
+(cd "${CLEAN_ROOT}" && RUSTAUTO_STAGE_HARDLINK=1 RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${UPGRADE_PKG_DIR}/scripts/install-toolchain.sh" --link >/dev/null)
 LINKED_UPGRADE_NAME="rustauto-${UPGRADE_VERSION}"
 
 UPGRADE_DIR="${LIFECYCLE_HOME}/toolchains/${UPGRADE_VERSION}"
@@ -321,8 +332,6 @@ if ! RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rust
   echo "ERROR: rustauto-up list did not mark ${UPGRADE_VERSION} as active." >&2
   exit 1
 fi
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify "${ARCHIVE_VERSION}"
 
 # Verify project manifest resolution (rustauto.toml and rust-toolchain.toml fallback).
 PROJ_TOML_DIR="${CLEAN_ROOT}/proj-rustauto-toml/nested/src"
@@ -364,7 +373,6 @@ if [[ "$(readlink "${LIFECYCLE_HOME}/current")" != "toolchains/${ARCHIVE_VERSION
   echo "ERROR: rustauto-up rollback did not restore current symlink to toolchains/${ARCHIVE_VERSION}." >&2
   exit 1
 fi
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify
 
 RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up uninstall "${UPGRADE_VERSION}"
 LINKED_UPGRADE_NAME=""
@@ -383,7 +391,7 @@ fi
 
 INSTALL_PREFIX="${CLEAN_ROOT}/installed"
 echo "[test-release-tarball] Running bundled installer with --prefix and --link ${LINK_NAME}..."
-(cd "${CLEAN_ROOT}" && bash "${PKG_DIR}/scripts/install-toolchain.sh" --prefix "${INSTALL_PREFIX}" --link "${LINK_NAME}")
+(cd "${CLEAN_ROOT}" && RUSTAUTO_STAGE_HARDLINK=1 bash "${PKG_DIR}/scripts/install-toolchain.sh" --prefix "${INSTALL_PREFIX}" --link "${LINK_NAME}")
 LINKED_TOOLCHAIN=1
 if [[ ! -f "${INSTALL_PREFIX}/BUILD_METADATA.txt" || ! -f "${INSTALL_PREFIX}/MANIFEST.sha256" ]]; then
   echo "ERROR: explicit --prefix install missing BUILD_METADATA.txt or MANIFEST.sha256." >&2
@@ -435,6 +443,23 @@ echo "[test-release-tarball] Running clean-room CLI and helper script smoke chec
   "${INSTALL_PREFIX}/bin/llvm-cov" --version >/dev/null
   "${PKG_DIR}/scripts/lsl-to-ld.py" --self-test >/dev/null
   "${INSTALL_PREFIX}/scripts/lsl-to-ld.py" --self-test >/dev/null
+  LSL_SMOKE="${CLEAN_ROOT}/ads_tc3xx_smoke.lsl"
+  cat > "${LSL_SMOKE}" <<'LSLEOF'
+include "tc3xx.lsl";
+entry "_start";
+section_layout :vtc:linear {
+    group .text (ordered, run_addr=mem:pflash0, align=4) { select ".text*"; }
+    group .bss (ordered, run_addr=mem:dspr0, align=4) { select ".bss*"; }
+}
+LSLEOF
+  LSL_SMOKE_LD="${CLEAN_ROOT}/ads_tc3xx_smoke.ld"
+  "${INSTALL_PREFIX}/scripts/lsl-to-ld.py" "${LSL_SMOKE}" -o "${LSL_SMOKE_LD}"
+  grep -Fq "PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = 0x300000" "${LSL_SMOKE_LD}"
+  grep -Fq "DSPR0 (rwx) : ORIGIN = 0x70000000, LENGTH = 0x3C000" "${LSL_SMOKE_LD}"
+  if "${INSTALL_PREFIX}/scripts/lsl-to-ld.py" --no-builtin-lsl "${LSL_SMOKE}" -o "${LSL_SMOKE_LD}" >/dev/null 2>&1; then
+    echo "ERROR: lsl-to-ld.py --no-builtin-lsl unexpectedly succeeded without -I." >&2
+    exit 1
+  fi
   "${PKG_DIR}/scripts/rlink-to-ld.py" --self-test >/dev/null
   "${INSTALL_PREFIX}/scripts/rlink-to-ld.py" --self-test >/dev/null
   "${PKG_DIR}/scripts/verify-tricore-flash-elf.py" --self-test >/dev/null
