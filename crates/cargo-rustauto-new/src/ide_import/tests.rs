@@ -525,7 +525,7 @@ fn imports_e2studio_and_csplus_rh850_projects_with_sub_translation() {
     .unwrap();
     fs::write(
         cs_src.join("rlink.sub"),
-        "-start=.text,.rodata/00000000,.data,.bss/FDE00000\n-entry=_start\n",
+        "-start=.text,.rodata/00000000,.data,.bss/FEDD8000\n-entry=_start\n",
     )
     .unwrap();
     let mtpj = cs_src.join("BodyCtrl.mtpj");
@@ -583,6 +583,14 @@ fn imports_e2studio_and_csplus_rh850_projects_with_sub_translation() {
     assert!(cs_cmake.contains("-funsigned-char"));
     assert!(cs_dest.join("debug_csplus.mtpj").is_file());
     assert!(cs_dest.join("debug_csplus.py").is_file());
+    if repo_root().join("scripts/rlink-to-ld.py").is_file() {
+        let cs_ld_path = cs_dest.join("linker/rlink.ld");
+        assert!(cs_ld_path.is_file());
+        let cs_ld = fs::read_to_string(&cs_ld_path).unwrap();
+        assert!(cs_ld.contains("ORIGIN = 0xFEDD8000"));
+        assert!(cs_ld.contains("ORIGIN = 0xFEE00000"));
+        assert!(!cs_ld.contains("0xFF320080"));
+    }
     assert!(cs_summary.warnings.iter().any(|w| w.contains("-Xpack=4")));
 }
 
