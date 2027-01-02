@@ -1023,7 +1023,7 @@ class TestClangTidyReportFailClosed(unittest.TestCase):
                 "permit_id": "DEV-2027-100",
                 "status": "approved",
                 "rules": ["SEI-CERT-C:INT31-C"],
-                "scope": ["*sensor.cpp"],
+                "scope": ["sensor.cpp"],
                 "approver": "Safety Lead",
                 "approved_date": "2027-01-01",
                 "expires_on": "2027-12-31",
@@ -1126,6 +1126,50 @@ class TestClangTidyReportFailClosed(unittest.TestCase):
             cmake_text = (ROOT_DIR / "cmake" / "rustauto-clang-tidy.cmake").read_text(encoding="utf-8")
             self.assertIn("DEVIATION_PERMITS", cmake_text)
             self.assertIn("--deviation-permits", cmake_text)
+
+            # 5. --deviation-permits is enforced WITHOUT --strict-deviations (expired, not_yet_effective, stale).
+            res_exp_no_strict = self._run_cli(
+                [
+                    "--clang-tidy",
+                    str(mock_tidy),
+                    "--deviation-permits",
+                    str(permits_p),
+                    "--as-of-date",
+                    "2028-01-01",
+                    str(src),
+                ]
+            )
+            self.assertEqual(res_exp_no_strict.returncode, 1)
+
+            res_early_no_strict = self._run_cli(
+                [
+                    "--clang-tidy",
+                    str(mock_tidy),
+                    "--deviation-permits",
+                    str(permits_p),
+                    "--as-of-date",
+                    "2026-12-31",
+                    str(src),
+                ]
+            )
+            self.assertEqual(res_early_no_strict.returncode, 1)
+
+            # 6. Permits targeting Mandatory rules or wildcard checks fail catalog load (exit 2).
+            for bad_label, bad_item in (
+                ("mandatory_rule", {**base_permit, "rules": ["SEI-CERT-C:EXP34-C"]}),
+                ("wildcard_check", {**base_permit, "rules": [], "checks": ["bugprone-*"]}),
+            ):
+                bad_p = write_permits([bad_item])
+                res_bad_p = self._run_cli(
+                    [
+                        "--clang-tidy",
+                        str(mock_tidy),
+                        "--deviation-permits",
+                        str(bad_p),
+                        str(src),
+                    ]
+                )
+                self.assertEqual(res_bad_p.returncode, 2, msg=bad_label)
 
 
 if __name__ == "__main__":

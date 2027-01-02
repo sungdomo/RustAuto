@@ -1160,9 +1160,17 @@ def discover_enabled_lints(
     )
 
 
-def load_deviation_permits(path: str | Path) -> dict[str, object]:
+def load_deviation_permits(
+    path: str | Path,
+    *,
+    taxonomy_catalog: dict[str, object] | None = None,
+) -> dict[str, object]:
     """Load and validate a version-controlled JSON deviation permit catalog."""
-    return _compliance.load_deviation_permits(path)
+    return _compliance.load_deviation_permits(
+        path,
+        taxonomy_catalog=taxonomy_catalog,
+        checks_field="clippy_lints",
+    )
 
 
 def build_sarif(
@@ -1778,7 +1786,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.suppressions is not None or needs_compliance:
             suppression_manifest = load_suppression_manifest(args.suppressions, args.manifest_path)
         if args.deviation_permits is not None:
-            permit_catalog = load_deviation_permits(args.deviation_permits)
+            permit_catalog = load_deviation_permits(args.deviation_permits, taxonomy_catalog=catalog)
     except (FileNotFoundError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -1919,8 +1927,8 @@ def main(argv: list[str] | None = None) -> int:
                     )
             return 1
 
+        enforcement_failed = False
         if args.strict_deviations:
-            strict_failed = False
             for entry in dev_reg.get("missing_rationale", []):
                 checks = ", ".join(str(c) for c in entry.get("checks", ["*"]))
                 reason_err = entry.get("rationale_error") or "lacks a substantive rationale"
@@ -1929,12 +1937,22 @@ def main(argv: list[str] | None = None) -> int:
                     f"{reason_err} (--strict-deviations).",
                     file=sys.stderr,
                 )
-                strict_failed = True
+                enforcement_failed = True
+            for entry in dev_reg.get("stale_suppressions", []):
+                print(
+                    f"ERROR: {entry['file']}:{entry['line']}: stale suppression ({entry['kind']}): "
+                    f"{entry['message']} (--strict-deviations).",
+                    file=sys.stderr,
+                )
+                enforcement_failed = True
+
+        if args.deviation_permits is not None or args.strict_deviations:
+            flag_label = "--strict-deviations" if args.strict_deviations else "--deviation-permits"
             for entry in dev_reg.get("invalid_permits", []):
                 if entry.get("source") == "preset":
                     print(
                         f"ERROR: preset suppression '{entry['check_id']}' failed permit validation: "
-                        f"{'; '.join(entry.get('validation_errors', []))} (--strict-deviations).",
+                        f"{'; '.join(entry.get('validation_errors', []))} ({flag_label}).",
                         file=sys.stderr,
                     )
                 else:
@@ -1942,45 +1960,39 @@ def main(argv: list[str] | None = None) -> int:
                     print(
                         f"ERROR: {entry['file']}:{entry['line']}: {entry['directive']}({checks}) "
                         f"failed permit validation ({entry.get('permit_status')}): "
-                        f"{'; '.join(entry.get('validation_errors', []))} (--strict-deviations).",
+                        f"{'; '.join(entry.get('validation_errors', []))} ({flag_label}).",
                         file=sys.stderr,
                     )
-                strict_failed = True
+                enforcement_failed = True
             for entry in dev_reg.get("expired_permits", []):
                 if entry.get("source") == "catalog":
                     print(
-                        f"ERROR: {entry.get('reason', 'expired catalog permit')} (--strict-deviations).",
+                        f"ERROR: {entry.get('reason', 'expired catalog permit')} ({flag_label}).",
                         file=sys.stderr,
                     )
                 elif entry.get("source") == "preset":
                     print(
                         f"ERROR: preset suppression '{entry['check_id']}' references expired permit "
-                        f"'{entry.get('permit_id')}' (expired {entry.get('expires_on')}) (--strict-deviations).",
+                        f"'{entry.get('permit_id')}' (expired {entry.get('expires_on')}) ({flag_label}).",
                         file=sys.stderr,
                     )
                 else:
                     print(
                         f"ERROR: {entry['file']}:{entry['line']}: permit '{entry.get('permit_id')}' "
-                        f"expired on {entry.get('expires_on')} (--strict-deviations).",
+                        f"expired on {entry.get('expires_on')} ({flag_label}).",
                         file=sys.stderr,
                     )
-                strict_failed = True
+                enforcement_failed = True
             for entry in dev_reg.get("stale_permits", []):
                 print(
                     f"ERROR: stale deviation permit '{entry['permit_id']}' has zero matching source suppressions "
-                    "(--strict-deviations).",
+                    f"({flag_label}).",
                     file=sys.stderr,
                 )
-                strict_failed = True
-            for entry in dev_reg.get("stale_suppressions", []):
-                print(
-                    f"ERROR: {entry['file']}:{entry['line']}: stale suppression ({entry['kind']}): "
-                    f"{entry['message']} (--strict-deviations).",
-                    file=sys.stderr,
-                )
-                strict_failed = True
-            if strict_failed:
-                return 1
+                enforcement_failed = True
+
+        if enforcement_failed:
+            return 1
 
     return 0
 

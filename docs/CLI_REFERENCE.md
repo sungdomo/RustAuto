@@ -662,7 +662,7 @@ python3 scripts/clang-tidy-report.py --self-test
 | `--compliance-matrix-md <path>` | Write ISO 26262-6 compliance matrix Markdown report to `<path>` |
 | `--compliance-matrix-csv <path>` | Write ISO 26262-6 compliance matrix CSV report to `<path>` |
 | `--deviation-register <path>` | Write combined preset + inline `NOLINT` deviation register JSON to `<path>` |
-| `--deviation-permits <path>` | Path to version-controlled JSON deviation permit catalog |
+| `--deviation-permits <path>` | Path to version-controlled JSON deviation permit catalog (enforced on its own without requiring `--strict-deviations`) |
 | `--as-of-date <YYYY-MM-DD>` | Reference date used to evaluate deviation permit expiry (default: today) |
 | `--strict-deviations` | Fail with exit code `1` if any inline `NOLINT` directive lacks a substantive rationale, fails permit validation, or is stale |
 | `--extra-arg <arg>` | Additional argument forwarded directly to `clang-tidy` (repeatable) |
@@ -725,7 +725,7 @@ python3 scripts/clippy-report.py --self-test
 | `--compliance-matrix-md <path>` | Write ISO 26262-6 compliance matrix Markdown report to `<path>` |
 | `--compliance-matrix-csv <path>` | Write ISO 26262-6 compliance matrix CSV report to `<path>` |
 | `--deviation-register <path>` | Write combined preset + inline `#[allow]`/`#[expect]` deviation register JSON to `<path>` |
-| `--deviation-permits <path>` | Path to version-controlled JSON deviation permit catalog |
+| `--deviation-permits <path>` | Path to version-controlled JSON deviation permit catalog (enforced on its own without requiring `--strict-deviations`) |
 | `--as-of-date <YYYY-MM-DD>` | Reference date used to evaluate deviation permit expiry (default: today) |
 | `--strict-deviations` | Fail with exit code `1` if any inline `#[allow(...)]`, `#![allow(...)]`, `#[expect(...)]`, or `#![expect(...)]` lacks a substantive rationale, fails permit validation, or is stale |
 | `--extra-arg <arg>` | Additional argument forwarded directly to `cargo clippy` (repeatable) |
