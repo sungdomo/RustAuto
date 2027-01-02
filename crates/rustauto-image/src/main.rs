@@ -1100,7 +1100,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
 const UNIX_O_NOFOLLOW: i32 = 0x20000;
 
 #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
-const UNIX_O_NOFOLLOW: i32 = 0x10000;
+const UNIX_O_NOFOLLOW: i32 = 0x8000;
 
 #[cfg(any(
     target_os = "macos",
