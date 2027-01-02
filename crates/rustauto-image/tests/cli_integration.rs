@@ -1155,11 +1155,32 @@ elif mode == "fail":
     );
     fs::write(&manifest_path, manifest_json).unwrap();
 
+    // Without --allow-manifest-signers, manifest image.signatures must be refused.
+    let out_manifest_denied = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--manifest",
+            &manifest_path.display().to_string(),
+            "--bin",
+            &bin_manifest.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_manifest_denied.status.code(), Some(1));
+    let denied_err = String::from_utf8_lossy(&out_manifest_denied.stderr);
+    assert!(
+        denied_err.contains("--allow-manifest-signers"),
+        "{denied_err}"
+    );
+    assert!(!bin_manifest.exists());
+
+    // With explicit --allow-manifest-signers opt-in, manifest signer runs and matches CLI output.
     let out_manifest = Command::new(BIN)
         .arg(&elf_path)
         .args([
             "--manifest",
             &manifest_path.display().to_string(),
+            "--allow-manifest-signers",
             "--bin",
             &bin_manifest.display().to_string(),
         ])
@@ -1220,7 +1241,14 @@ elif mode == "fail":
     // Verify --help advertises all new flags.
     let help = Command::new(BIN).arg("--help").output().unwrap();
     let help_text = String::from_utf8_lossy(&help.stdout);
-    for flag in ["--remap", "--align", "--patch", "--hash", "--sign"] {
+    for flag in [
+        "--remap",
+        "--align",
+        "--patch",
+        "--hash",
+        "--sign",
+        "--allow-manifest-signers",
+    ] {
         assert!(help_text.contains(flag), "missing {flag} in --help");
     }
 }

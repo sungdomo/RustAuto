@@ -973,6 +973,11 @@ fn parse_signature_entry(
     if cmd_str.trim().is_empty() {
         return Err(format!("manifest '{prefix}.cmd' must not be empty"));
     }
+    if cmd_str.contains('\0') {
+        return Err(format!(
+            "manifest '{prefix}.cmd' must not contain NUL bytes"
+        ));
+    }
 
     let mut args = Vec::new();
     match obj.get("args") {
@@ -991,6 +996,11 @@ fn parse_signature_entry(
                         item.type_name()
                     )
                 })?;
+                if s.contains('\0') {
+                    return Err(format!(
+                        "manifest '{prefix}.args[{arg_idx}]' must not contain NUL bytes"
+                    ));
+                }
                 args.push(s.to_string());
             }
         }

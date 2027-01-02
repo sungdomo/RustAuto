@@ -12,8 +12,10 @@ use rustauto_targets::cli::{
 };
 use std::env;
 use std::ffi::OsStr;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process;
 
@@ -99,6 +101,7 @@ struct SignSpec {
 struct CliConfig {
     inputs: Vec<InputSpec>,
     manifest_path: Option<PathBuf>,
+    allow_manifest_signers: bool,
     hex_out: Option<PathBuf>,
     srec_out: Option<PathBuf>,
     bin_out: Option<PathBuf>,
@@ -160,6 +163,8 @@ Inputs:
 Options:
   --manifest <PATH>         Load image settings (format, remaps, gap_fills, align, patches,
                             crc/crcs, hashes, signatures) from a JSON manifest.
+  --allow-manifest-signers  Allow external signer commands declared in manifest image.signatures
+                            (disabled by default for security).
   --hex <PATH>              Write Intel HEX (I32HEX) image to <PATH>.
   --srec <PATH>             Write Motorola S-Record image to <PATH>.
   --bin <PATH>              Write raw binary (.bin) image to <PATH>.
@@ -704,6 +709,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut positional_elf: Option<PathBuf> = None;
     let mut inputs: Vec<InputSpec> = Vec::new();
     let mut manifest_path: Option<PathBuf> = None;
+    let mut allow_manifest_signers = false;
     let mut hex_out: Option<PathBuf> = None;
     let mut srec_out: Option<PathBuf> = None;
     let mut bin_out: Option<PathBuf> = None;
@@ -760,6 +766,13 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                     return Err("--manifest path must not be empty".to_string());
                 }
                 manifest_path = Some(PathBuf::from(val));
+            }
+            ArgToken::Flag {
+                name: "--allow-manifest-signers",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--allow-manifest-signers", inline_value)?;
+                allow_manifest_signers = true;
             }
             ArgToken::Flag {
                 name: "--hex",
@@ -1036,6 +1049,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     Ok(ParseOutcome::Run(Box::new(CliConfig {
         inputs: all_inputs,
         manifest_path,
+        allow_manifest_signers,
         hex_out,
         srec_out,
         bin_out,
@@ -1067,48 +1081,233 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     })))
 }
 
-fn reject_symlinks_in_output_path(path: &Path) -> Result<(), String> {
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x20000;
+
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const UNIX_O_NOFOLLOW: i32 = 0x10000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+#[cfg(target_os = "macos")]
+fn default_allowed_system_prefix_symlinks() -> &'static [&'static Path] {
+    // On macOS, /var -> private/var, /tmp -> private/tmp, and /etc -> private/etc
+    // are root-owned system symlinks on the signed system volume.
+    &[Path::new("/var"), Path::new("/tmp"), Path::new("/etc")]
+}
+
+#[cfg(not(target_os = "macos"))]
+fn default_allowed_system_prefix_symlinks() -> &'static [&'static Path] {
+    &[]
+}
+
+fn validate_and_normalize_output_path_with_allowed_prefixes(
+    path: &Path,
+    allowed_system_prefixes: &[&Path],
+) -> Result<PathBuf, String> {
     let mut cur = PathBuf::new();
+    let mut missing_depth: usize = 0;
+    let mut cur_is_non_dir_file = false;
+
     for comp in path.components() {
         match comp {
-            Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
-            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+            Component::Prefix(prefix) => {
+                cur.push(prefix.as_os_str());
+                cur_is_non_dir_file = false;
+            }
+            Component::RootDir => {
+                cur.push(Component::RootDir.as_os_str());
+                cur_is_non_dir_file = false;
+            }
             Component::CurDir => {}
-            Component::ParentDir => cur.push(".."),
+            Component::ParentDir => {
+                if missing_depth > 0 {
+                    cur.pop();
+                    missing_depth -= 1;
+                    cur_is_non_dir_file = false;
+                } else {
+                    if cur_is_non_dir_file {
+                        return Err(format!(
+                            "output path {} has non-directory parent {}",
+                            path.display(),
+                            cur.display()
+                        ));
+                    }
+                    match cur.components().next_back() {
+                        Some(Component::Normal(_)) => {
+                            cur.pop();
+                        }
+                        Some(Component::RootDir | Component::Prefix(_)) => {}
+                        Some(Component::ParentDir | Component::CurDir) | None => {
+                            cur.push("..");
+                        }
+                    }
+                    cur_is_non_dir_file = false;
+                }
+            }
             Component::Normal(seg) => {
+                if missing_depth == 0 && cur_is_non_dir_file {
+                    return Err(format!(
+                        "output path {} has non-directory parent {}",
+                        path.display(),
+                        cur.display()
+                    ));
+                }
                 cur.push(seg);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
+                if missing_depth > 0 {
+                    missing_depth += 1;
+                } else {
+                    match fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                if allowed_system_prefixes.contains(&cur.as_path()) {
+                                    cur_is_non_dir_file = false;
+                                } else {
+                                    return Err(format!(
+                                        "refusing to write output through or to symbolic link {}",
+                                        cur.display()
+                                    ));
+                                }
+                            } else {
+                                cur_is_non_dir_file = !meta.file_type().is_dir();
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            missing_depth = 1;
+                            cur_is_non_dir_file = false;
+                        }
+                        Err(e) => {
                             return Err(format!(
-                                "refusing to write output through or to symbolic link {}",
+                                "failed to inspect output path {}: {e}",
                                 cur.display()
                             ));
                         }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                    Err(e) => {
-                        return Err(format!(
-                            "failed to inspect output path {}: {e}",
-                            cur.display()
-                        ));
                     }
                 }
             }
         }
     }
-    Ok(())
+
+    if cur.as_os_str().is_empty() || cur.file_name().is_none() {
+        return Err(format!(
+            "refusing to write output to non-regular file {}",
+            path.display()
+        ));
+    }
+
+    if missing_depth == 0 {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to write output through or to symbolic link {}",
+                        cur.display()
+                    ));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(format!(
+                        "refusing to write output to non-regular file {}",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect output path {}: {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+
+    Ok(cur)
+}
+
+fn validate_and_normalize_output_path(path: &Path) -> Result<PathBuf, String> {
+    validate_and_normalize_output_path_with_allowed_prefixes(
+        path,
+        default_allowed_system_prefix_symlinks(),
+    )
 }
 
 fn write_output(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    reject_symlinks_in_output_path(path)?;
-    if let Some(parent) = path.parent()
+    let safe_path = validate_and_normalize_output_path(path)?;
+    if let Some(parent) = safe_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
     }
-    fs::write(path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true);
+    #[cfg(unix)]
+    if UNIX_O_NOFOLLOW != 0 {
+        opts.custom_flags(UNIX_O_NOFOLLOW);
+    }
+
+    let mut file = opts
+        .open(&safe_path)
+        .map_err(|e| format!("failed to open output {}: {e}", safe_path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect output {}: {e}", safe_path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing to write output to non-regular file {}",
+            safe_path.display()
+        ));
+    }
+    file.set_len(0)
+        .map_err(|e| format!("failed to truncate {}: {e}", safe_path.display()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("failed to write {}: {e}", safe_path.display()))
 }
 
 fn canonical_manifest_root(manifest_path: &Path) -> Result<PathBuf, String> {
@@ -1241,9 +1440,9 @@ fn resolve_confined_manifest_output(
                             cur.display()
                         ));
                     }
-                    if is_last && meta.file_type().is_dir() {
+                    if is_last && !meta.file_type().is_file() {
                         return Err(format!(
-                            "manifest '{field}' '{}' points to a directory",
+                            "manifest '{field}' '{}' must be a regular file",
                             rel_path.display()
                         ));
                     }
@@ -1534,6 +1733,12 @@ fn apply_manifest(
     }
 
     if !manifest.signatures.is_empty() {
+        if !cfg.allow_manifest_signers {
+            return Err(
+                "manifest 'image.signatures' defines external signer command(s), which are disabled by default for security; pass --allow-manifest-signers to opt in"
+                    .to_string(),
+            );
+        }
         let mut combined = Vec::with_capacity(manifest.signatures.len() + cfg.sign_specs.len());
         for ms in &manifest.signatures {
             let target = if let Some(addr) = ms.addr {
@@ -2820,6 +3025,159 @@ mod tests {
         let err = write_output(&nested_out, b"ESCAPED").unwrap_err();
         assert!(err.contains("symbolic link"), "{err}");
         assert!(!outside_dir.join("sub").exists());
+
+        // 4. Deterministic bypass attempt via nonexistent/../symlink_file and nonexistent/deep/../../linked_dir/out.bin.
+        let bypass_file = work_dir.join("nonexistent").join("..").join("target.bin");
+        let err = write_output(&bypass_file, b"BYPASSED").unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+        assert_eq!(fs::read(&canary).unwrap(), b"ORIGINAL");
+        assert!(!work_dir.join("nonexistent").exists());
+
+        let bypass_dir = work_dir
+            .join("nonexistent")
+            .join("deep")
+            .join("..")
+            .join("..")
+            .join("linked_dir")
+            .join("sub")
+            .join("out.bin");
+        let err = write_output(&bypass_dir, b"BYPASSED").unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+        assert!(!outside_dir.join("sub").exists());
+        assert!(!work_dir.join("nonexistent").exists());
+
+        // 5. Non-regular files (existing directory and FIFO) must be rejected without blocking or writing.
+        let existing_dir = work_dir.join("existing_dir");
+        fs::create_dir_all(&existing_dir).unwrap();
+        let err = write_output(&existing_dir, b"DIR").unwrap_err();
+        assert!(err.contains("non-regular file"), "{err}");
+
+        let fifo_path = work_dir.join("output.fifo");
+        let mkfifo_status = process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should be available on unix");
+        assert!(mkfifo_status.success());
+        let err = write_output(&fifo_path, b"FIFO").unwrap_err();
+        assert!(err.contains("non-regular file"), "{err}");
+
+        // 6. Allowed system prefix symlinks (simulating macOS /var -> /private/var and /tmp -> /private/tmp)
+        // permit writing beneath the prefix while still rejecting nested symlinks and the prefix itself.
+        let private_var = tmp.path().join("private_var");
+        fs::create_dir_all(private_var.join("sub")).unwrap();
+        let sys_var_link = tmp.path().join("var_prefix");
+        symlink(&private_var, &sys_var_link).unwrap();
+
+        let allowed_out = sys_var_link.join("sub").join("ok.bin");
+        let normalized = validate_and_normalize_output_path_with_allowed_prefixes(
+            &allowed_out,
+            &[sys_var_link.as_path()],
+        )
+        .unwrap();
+        assert_eq!(normalized, allowed_out);
+
+        // The allowed prefix itself must still be rejected as a final output target.
+        let err = validate_and_normalize_output_path_with_allowed_prefixes(
+            &sys_var_link,
+            &[sys_var_link.as_path()],
+        )
+        .unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+
+        // A symlink nested beneath the allowed prefix must still be rejected.
+        let nested_link = private_var.join("sub").join("escape.bin");
+        symlink(&canary, &nested_link).unwrap();
+        let nested_via_prefix = sys_var_link.join("sub").join("escape.bin");
+        let err = validate_and_normalize_output_path_with_allowed_prefixes(
+            &nested_via_prefix,
+            &[sys_var_link.as_path()],
+        )
+        .unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+    }
+
+    #[test]
+    fn manifest_signatures_require_explicit_opt_in_flag() {
+        use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec};
+        use rustauto_elf::{EM_TRICORE, ET_EXEC};
+        use rustauto_targets::temp_fs::PrivateTempDir;
+
+        let tmp = PrivateTempDir::new("rustauto-image-manifest-sig-optin").unwrap();
+        let elf_path = tmp.path().join("app.elf");
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &[0x11; 64]));
+        fs::write(&elf_path, b.build()).unwrap();
+
+        let marker = tmp.path().join("signer_ran.marker");
+        let signer_script = tmp.path().join("sign.py");
+        fs::write(
+            &signer_script,
+            format!(
+                "import pathlib, sys\npathlib.Path({:?}).write_text('ran')\n_ = sys.stdin.buffer.read()\nsys.stdout.buffer.write(bytes([0x5A]) * 16)\n",
+                marker.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let manifest_path = tmp.path().join("sig.json");
+        fs::write(
+            &manifest_path,
+            format!(
+                r#"{{
+  "schema_version": 1,
+  "image": {{
+    "format": "bin",
+    "signatures": [
+      {{
+        "range": "0x80000000..0x80000010",
+        "addr": "0x80000010",
+        "cmd": "python3",
+        "args": ["{}"],
+        "sig_len": 16
+      }}
+    ]
+  }}
+}}"#,
+                signer_script.display().to_string().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let out_bin = tmp.path().join("out.bin");
+        let ParseOutcome::Run(cfg_denied) = parse_args(&to_vec(&[
+            elf_path.to_str().unwrap(),
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--bin",
+            out_bin.to_str().unwrap(),
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+        let err = run(&cfg_denied).unwrap_err();
+        assert!(err.contains("--allow-manifest-signers"), "{err}");
+        assert!(
+            !marker.exists(),
+            "manifest signer must not execute without opt-in"
+        );
+        assert!(!out_bin.exists());
+
+        let ParseOutcome::Run(cfg_allowed) = parse_args(&to_vec(&[
+            elf_path.to_str().unwrap(),
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--allow-manifest-signers",
+            "--bin",
+            out_bin.to_str().unwrap(),
+        ]))
+        .unwrap() else {
+            panic!("expected Run outcome");
+        };
+        run(&cfg_allowed).unwrap();
+        assert!(marker.exists(), "manifest signer should run with opt-in");
+        let written = fs::read(&out_bin).unwrap();
+        assert_eq!(&written[0x10..0x20], &[0x5Au8; 16]);
     }
 
     #[cfg(unix)]
