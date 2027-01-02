@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <malloc.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,10 @@ static int check_pattern(const uint8_t *p, size_t n, uint8_t seed) {
 }
 
 static int is_aligned8(const void *p) { return (((uintptr_t)p) & 7u) == 0u; }
+
+static int is_aligned(const void *p, size_t alignment) {
+  return (((uintptr_t)p) & (alignment - 1u)) == 0u;
+}
 
 int main(void) {
   /* 1. Zero-size and NULL edge cases */
@@ -226,6 +231,142 @@ int main(void) {
   if (!check_pattern(full, 12288u, 0xEEu))
     return 81;
   free(full);
+
+  /* 10. memalign and aligned_alloc alignment, non-multiple size, and prefix split */
+  uint8_t *nudger = (uint8_t *)malloc(16u);
+  if (!nudger)
+    return 90;
+  fill_pattern(nudger, 16u, 0x21u);
+
+  const size_t over_aligns[] = {8u, 16u, 32u, 64u, 128u, 256u, 512u};
+  const size_t n_over = sizeof(over_aligns) / sizeof(over_aligns[0]);
+  uint8_t *over_ptrs[sizeof(over_aligns) / sizeof(over_aligns[0])];
+  for (size_t i = 0u; i < n_over; ++i) {
+    size_t al = over_aligns[i];
+    size_t sz = al < 32u ? 32u : al;
+    over_ptrs[i] = (uint8_t *)aligned_alloc(al, sz);
+    if (!over_ptrs[i] || !is_aligned(over_ptrs[i], al))
+      return 91;
+    fill_pattern(over_ptrs[i], sz, (uint8_t)(0x40u + i));
+  }
+
+  uint8_t *ma_nonmult = (uint8_t *)memalign(128u, 19u);
+  if (!ma_nonmult || !is_aligned(ma_nonmult, 128u))
+    return 92;
+  fill_pattern(ma_nonmult, 19u, 0x5Au);
+
+  if (!check_pattern(nudger, 16u, 0x21u) ||
+      !check_pattern(ma_nonmult, 19u, 0x5Au))
+    return 93;
+  for (size_t i = 0u; i < n_over; ++i) {
+    size_t al = over_aligns[i];
+    size_t sz = al < 32u ? 32u : al;
+    if (!check_pattern(over_ptrs[i], sz, (uint8_t)(0x40u + i)))
+      return 94;
+    free(over_ptrs[i]);
+  }
+  free(ma_nonmult);
+  free(nudger);
+
+  /* 11. Fragmented-bin reuse and O(1) guaranteed-bin jump */
+  uint8_t *frag_slots[12];
+  uint8_t *frag_guards[12];
+  for (size_t i = 0u; i < 12u; ++i) {
+    frag_slots[i] = (uint8_t *)malloc(64u);
+    frag_guards[i] = (uint8_t *)malloc(16u);
+    if (!frag_slots[i] || !frag_guards[i])
+      return 100;
+    fill_pattern(frag_guards[i], 16u, (uint8_t)(0x60u + i));
+  }
+  for (size_t i = 0u; i < 12u; ++i) {
+    free(frag_slots[i]);
+    frag_slots[i] = NULL;
+  }
+
+  uint8_t *frag_aa = (uint8_t *)aligned_alloc(64u, 64u);
+  uint8_t *frag_ma = (uint8_t *)memalign(128u, 48u);
+  if (!frag_aa || !is_aligned(frag_aa, 64u) || !frag_ma ||
+      !is_aligned(frag_ma, 128u))
+    return 101;
+  fill_pattern(frag_aa, 64u, 0x6Cu);
+  fill_pattern(frag_ma, 48u, 0x6Du);
+
+  for (size_t i = 0u; i < 12u; ++i) {
+    if (!check_pattern(frag_guards[i], 16u, (uint8_t)(0x60u + i)))
+      return 102;
+  }
+  if (!check_pattern(frag_aa, 64u, 0x6Cu) ||
+      !check_pattern(frag_ma, 48u, 0x6Du))
+    return 103;
+  free(frag_ma);
+  free(frag_aa);
+  for (size_t i = 0u; i < 12u; ++i)
+    free(frag_guards[i]);
+
+  /* 12. Near-OOM fallback when only lower bins (< guaranteed_bin) hold a fit */
+  uint8_t *cand_aligned = (uint8_t *)aligned_alloc(128u, 128u);
+  uint8_t *cand_guard = (uint8_t *)malloc(16u);
+  if (!cand_aligned || !is_aligned(cand_aligned, 128u) || !cand_guard)
+    return 110;
+  fill_pattern(cand_guard, 16u, 0xA1u);
+
+  uint8_t *decoys[12];
+  uint8_t *dguards[12];
+  for (size_t i = 0u; i < 12u; ++i) {
+    decoys[i] = (uint8_t *)malloc(128u);
+    dguards[i] = (uint8_t *)malloc(16u);
+    if (!decoys[i] || !dguards[i])
+      return 111;
+    fill_pattern(dguards[i], 16u, (uint8_t)(0xA2u + i));
+  }
+
+  /* Drain all blocks >= 256 B so fit_bin and guaranteed_bin are empty. */
+  uint8_t *drain[80];
+  size_t n_drain = 0u;
+  while (n_drain < 80u) {
+    uint8_t *blk = (uint8_t *)malloc(256u);
+    if (!blk)
+      break;
+    drain[n_drain++] = blk;
+  }
+
+  /* Free aligned candidate first, then unaligned decoys so it sits > 4 deep. */
+  free(cand_aligned);
+  for (size_t i = 0u; i < 12u; ++i) {
+    if (!is_aligned(decoys[i], 128u)) {
+      free(decoys[i]);
+      decoys[i] = NULL;
+    }
+  }
+
+  uint8_t *fallback = (uint8_t *)aligned_alloc(128u, 128u);
+  if (!fallback || !is_aligned(fallback, 128u))
+    return 112;
+  fill_pattern(fallback, 128u, 0xCCu);
+  if (!check_pattern(fallback, 128u, 0xCCu) ||
+      !check_pattern(cand_guard, 16u, 0xA1u))
+    return 113;
+
+  free(fallback);
+  for (size_t i = 0u; i < n_drain; ++i)
+    free(drain[i]);
+  for (size_t i = 0u; i < 12u; ++i) {
+    if (decoys[i])
+      free(decoys[i]);
+    if (!check_pattern(dguards[i], 16u, (uint8_t)(0xA2u + i)))
+      return 114;
+    free(dguards[i]);
+  }
+  free(cand_guard);
+
+  /* Verify full coalescing after aligned allocation tests */
+  uint8_t *full2 = (uint8_t *)malloc(12288u);
+  if (!full2 || !is_aligned8(full2))
+    return 115;
+  fill_pattern(full2, 12288u, 0xEFu);
+  if (!check_pattern(full2, 12288u, 0xEFu))
+    return 116;
+  free(full2);
 
   return 0;
 }

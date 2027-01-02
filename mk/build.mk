@@ -93,7 +93,7 @@ $(STAMP_DIR)/tricore-hal.stamp: $(TRICORE_HAL_RLIBS)
 
 build-tricore-hal: $(STAMP_DIR)/tricore-hal.stamp ## Build TriCore HAL crate into sysroots
 
-$(STAMP_DIR)/c-runtime.stamp: scripts/build-c-runtime.py $(C_RUNTIME_SRCS) $(COMPILER_RT_SRCS) $(C_RUNTIME_TOOLS) $(FORCE_PREREQ)
+$(STAMP_DIR)/c-runtime.stamp: scripts/build-c-runtime.py scripts/cli_util.py $(C_RUNTIME_SRCS) $(COMPILER_RT_SRCS) $(C_RUNTIME_TOOLS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	python3 scripts/build-c-runtime.py $(C_RUNTIME_BUILD_FLAGS)
 	@touch $@
