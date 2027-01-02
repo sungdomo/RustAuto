@@ -1120,6 +1120,18 @@ class TestElf32Util(unittest.TestCase):
 
             bad_json_p = td / "bad_manifest.json"
             bad_json_p.write_text("{malformed json", encoding="utf-8")
+            array_json_p = td / "array_manifest.json"
+            array_json_p.write_text("[]", encoding="utf-8")
+            scalar_json_p = td / "scalar_manifest.json"
+            scalar_json_p.write_text("42", encoding="utf-8")
+
+            for manifest_p, expected_type in (
+                (array_json_p, "list"),
+                (scalar_json_p, "int"),
+            ):
+                with self.assertRaises(mod.VerificationError) as ctx:
+                    mod.verify_flash_elf(elf_p, dis_p, crc_manifest=manifest_p)
+                self.assertIn(expected_type, str(ctx.exception))
 
             cli_failure_cases = [
                 (
@@ -1157,6 +1169,32 @@ class TestElf32Util(unittest.TestCase):
                         str(dis_p),
                         "--crc-manifest",
                         str(bad_json_p),
+                    ],
+                ),
+                (
+                    "array JSON crc-manifest",
+                    [
+                        sys.executable,
+                        str(script),
+                        "--elf",
+                        str(elf_p),
+                        "--dis",
+                        str(dis_p),
+                        "--crc-manifest",
+                        str(array_json_p),
+                    ],
+                ),
+                (
+                    "scalar JSON crc-manifest",
+                    [
+                        sys.executable,
+                        str(script),
+                        "--elf",
+                        str(elf_p),
+                        "--dis",
+                        str(dis_p),
+                        "--crc-manifest",
+                        str(scalar_json_p),
                     ],
                 ),
             ]

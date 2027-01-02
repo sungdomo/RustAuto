@@ -469,6 +469,10 @@ def verify_flash_elf(
     # 9. Optionally verify LSL-declared post-link CRC checksum slots.
     if crc_manifest is not None:
         manifest_data = json.loads(crc_manifest.read_text(encoding="utf-8"))
+        _require(
+            isinstance(manifest_data, dict),
+            f"LSL CRC manifest must be a JSON object, got {type(manifest_data).__name__}",
+        )
         try:
             elf32_util.patch_elf32_crcs(
                 elf_bytes,
