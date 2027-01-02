@@ -1091,14 +1091,17 @@ fn resolve_libraries_and_objects(
             || trimmed.ends_with(".a")
             || trimmed.ends_with(".lib");
         if looks_like_path {
-            if !stage.stage_file_ref(trimmed, VendoredBinaryKind::StaticLibrary)? {
+            if stage.stage_file_ref(trimmed, VendoredBinaryKind::StaticLibrary)? {
+                continue;
+            }
+            if trimmed.contains('/') || trimmed.contains('\\') {
                 stage.warnings.push(ImportWarning {
                     category: "missing-library".to_string(),
                     message: format!("Referenced static library '{trimmed}' was not found"),
                     remediation: "Copy the archive into imported/libs/ and add it to target_link_libraries in CMakeLists.txt.".to_string(),
                 });
+                continue;
             }
-            continue;
         }
 
         let short_name = trimmed.strip_prefix("-l").unwrap_or(trimmed).trim();
@@ -1844,8 +1847,9 @@ pub fn prepare_import_with_roots(
             override_warnings.push(ImportWarning {
                 category: "resource-override".to_string(),
                 message: format!(
-                    "Eclipse {} override for '{}' did not match any imported source file",
-                    if ov.is_folder { "folderInfo" } else { "fileInfo" },
+                    "{} {} override for '{}' did not match any imported source file",
+                    project.ide.display_name(),
+                    if ov.is_folder { "folder" } else { "file" },
                     ov.resource_path
                 ),
                 remediation: "Verify the file or folder is not excluded and apply any required per-file properties manually in CMakeLists.txt.".to_string(),

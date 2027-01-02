@@ -682,7 +682,7 @@ fn translate_ccrh_flag(flag: &str) -> SingleFlagOutcome {
             flags: vec!["-O3".to_string()],
             note: Some("Mapped CC-RH -Omax to Clang '-O3'".to_string()),
         },
-        "-goptimize" | "-Xdebug" => SingleFlagOutcome::Compile {
+        "-goptimize" | "-Xdebug" | "-Xdebug_info" | "-g_line" => SingleFlagOutcome::Compile {
             flags: vec!["-g".to_string()],
             note: Some("Mapped CC-RH debug flag to Clang '-g'".to_string()),
         },
@@ -714,19 +714,100 @@ fn translate_ccrh_flag(flag: &str) -> SingleFlagOutcome {
             flags: vec!["-Werror".to_string()],
             note: Some("Mapped CC-RH -Xwarning_error to '-Werror'".to_string()),
         },
+        "-optimize=symbol_delete" => SingleFlagOutcome::Link {
+            flags: vec!["-Wl,--gc-sections".to_string()],
+            note: Some("Mapped rlink -optimize=symbol_delete to LLD '-Wl,--gc-sections'".to_string()),
+        },
+        "-nologo" | "-nomessage" | "-noprelink" => SingleFlagOutcome::HandledByToolchain(
+            format!("CC-RH/rlink '{flag}' is not needed under Clang/LLD"),
+        ),
+        "-list" => SingleFlagOutcome::Unmapped(
+            "rlink '-list' without a path has no direct LLD flag; add '-Wl,-Map=<name>.map' to CMakeLists.txt if a link map is required.".to_string(),
+        ),
+        "-stack" => SingleFlagOutcome::Unmapped(
+            "Use 'rustauto-stack-analyzer' for static worst-case stack and call-graph analysis instead of rlink '-stack'.".to_string(),
+        ),
+        _ if flag.starts_with("-list=") => {
+            let raw_map = &flag["-list=".len()..];
+            match validate_safe_map_path(raw_map) {
+                Some(normalized) => SingleFlagOutcome::Link {
+                    flags: vec![format!("-Wl,-Map={normalized}")],
+                    note: Some("Mapped rlink -list=<map> to LLD '-Wl,-Map=<map>'".to_string()),
+                },
+                None => SingleFlagOutcome::Unmapped(format!(
+                    "Rejected unsafe rlink map flag '{flag}': map path must be a safe relative path within the build directory. Configure a safe '-Wl,-Map=<name>.map' option manually in CMakeLists.txt if needed."
+                )),
+            }
+        }
+        _ if flag.starts_with("-entry=") => {
+            let sym = &flag["-entry=".len()..];
+            if is_valid_linker_symbol_name(sym) {
+                SingleFlagOutcome::Link {
+                    flags: vec![format!("-Wl,-e,{sym}")],
+                    note: Some(format!("Mapped rlink -entry={sym} to LLD '-Wl,-e,{sym}'")),
+                }
+            } else {
+                SingleFlagOutcome::Unmapped(format!(
+                    "Rejected unsafe rlink entry symbol flag '{flag}': symbol name must use only [A-Za-z0-9_.$] and not start with '-' or '@'."
+                ))
+            }
+        }
+        _ if flag.starts_with("-form=") => SingleFlagOutcome::HandledByToolchain(
+            "Output image format (SREC/HEX/BIN) is handled by rustauto-image in CMakeLists.txt"
+                .to_string(),
+        ),
+        _ if flag.starts_with("-output=") => SingleFlagOutcome::HandledByToolchain(
+            "Output artifact path is managed by CMake target configuration".to_string(),
+        ),
+        _ if flag.starts_with("-device=") => SingleFlagOutcome::HandledByToolchain(
+            "Target device selection is managed by RUSTAUTO_CPU in CMakePresets.json".to_string(),
+        ),
+        _ if flag.starts_with("-Xpreprocess=") => SingleFlagOutcome::HandledByToolchain(
+            "Clang preprocesses .S assembly sources automatically".to_string(),
+        ),
+        _ if flag.starts_with("-Xasm_path=") => SingleFlagOutcome::Unmapped(
+            "CC-RH assembler search path '-Xasm_path' should be added as an ASM include directory in CMakeLists.txt if assembly .include directives depend on it.".to_string(),
+        ),
+        _ if flag.starts_with("-Xfpu=") || flag == "-Xnofpu" => SingleFlagOutcome::Unmapped(
+            "CC-RH FPU mode is controlled by RUSTAUTO_CPU / target features in CMakePresets.json; verify single vs double precision settings.".to_string(),
+        ),
+        _ if flag.starts_with("-start=")
+            || flag.starts_with("-rom=")
+            || flag.starts_with("-fsymbol=")
+            || flag.starts_with("-vect=") =>
+        {
+            SingleFlagOutcome::Unmapped(format!(
+                "rlink layout flag '{flag}' should be represented in the translated GNU linker script (see scripts/rlink-to-ld.py)."
+            ))
+        }
         _ if flag.starts_with("-Xpack=") => SingleFlagOutcome::Unmapped(
             "CC-RH -Xpack affects struct packing globally; use explicit __attribute__((packed)) or #pragma pack in affected headers.".to_string(),
         ),
         _ if flag.starts_with("-Xmisra") => SingleFlagOutcome::Unmapped(
             "Enable RustAuto clang-tidy preset ('cmake --preset analyze') instead of CC-RH -Xmisra.".to_string(),
         ),
-        _ if flag.starts_with("-Xreg_mode=") => SingleFlagOutcome::Unmapped(
-            "CC-RH -Xreg_mode controls RH850 register reservation; verify ABI compatibility and consider --target rh850-*-unknown-none-ccrh.".to_string(),
-        ),
+        _ if flag.starts_with("-Xreg_mode=")
+            || flag.starts_with("-Xep=")
+            || flag.starts_with("-Xgp=")
+            || flag.starts_with("-Xr4=") =>
+        {
+            SingleFlagOutcome::Unmapped(
+                "CC-RH register/SDA reservation option affects RH850 ABI; verify ABI compatibility and consider --target rh850-*-unknown-none-ccrh.".to_string(),
+            )
+        }
         _ => SingleFlagOutcome::Unmapped(format!(
-            "Unmapped Renesas CC-RH option '{flag}': review CC-RH compiler manual and add equivalent Clang/LLD flag to CMakeLists.txt if required."
+            "Unmapped Renesas CC-RH option '{flag}': review CC-RH compiler/assembler/rlink manual and add equivalent Clang/LLD flag to CMakeLists.txt if required."
         )),
     }
+}
+
+fn is_valid_linker_symbol_name(sym: &str) -> bool {
+    !sym.is_empty()
+        && !sym.starts_with('-')
+        && !sym.starts_with('@')
+        && sym
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
 }
 
 fn split_flag_tokens(raw: &str) -> Vec<String> {
