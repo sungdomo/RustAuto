@@ -583,7 +583,9 @@ def JMP_r : InstRH16<(outs), (ins GPR:$reg1), "jmp [$reg1]", []> {
 
 def : Pat<(brind (i32 GPR:$reg1)), (JMP_r GPR:$reg1)>;
 
-let Uses = [R31], isReturn = 1, isTerminator = 1, isBarrier = 1 in
+// Omit Uses = [R31] so ShrinkWrap does not treat every return block as using
+// callee-saved R31; R31 is reserved and restored by the epilogue when needed.
+let isReturn = 1, isTerminator = 1, isBarrier = 1 in
 def RET_LP : InstRH16<(outs), (ins), "jmp [r31]", [(RH850RetGlue)]> {
   let Inst{15-11} = 0b00000;
   let Inst{10-5}  = 0b000011;
