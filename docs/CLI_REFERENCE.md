@@ -117,7 +117,7 @@ cargo-rustauto-new <PATH> [OPTIONS]
 | `<PATH>` | Destination directory for the new project (required) |
 | `-t`, `--target <TRIPLE>` | Target triple (default: `tricore-tc162-unknown-none-eabi`, or `tricore-tc162-unknown-rustauto-eabi` for `--template std`) |
 | `--template <KIND>` | Starter template: `nostd` (default), `std`, `c-ffi`, `cmake-cpp`, `autosar-swc` (enables `-DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON` in `CMakePresets.json`), `multicore` (`no_std`-only; enables `bringup-flash-smp` and `SyncBarrier` entry points for TriCore `CPU0..5` / RH850 `PE0..3`), or `workspace` (`no_std`-only Cargo workspace with host-testable `crates/core` library and bare-metal `crates/firmware` or per-core `crates/core0..N` members) |
-| `--board <MODE>` | Target board profile: `qemu`, `iss` (RH850-only Renesas ISS), `silicon`, or `ram-hil` (default: `qemu` for TriCore, `silicon` for RH850) |
+| `--board <MODE>` | Target board profile: `qemu`, `iss` (RH850-only Renesas ISS), `silicon`, or `ram-hil` (default: `qemu` for single-core templates, `silicon` for `--template multicore`) |
 | `--cpu <CPU>` | Override CPU derivative (validated against target catalog) |
 | `--cores <N>` | Number of SMP cores to configure in debugger and VS Code files (default: `1`; validated against target CPU core limit) |
 | `--name <NAME>` | Override Cargo package / project name (default: `<PATH>` basename) |
@@ -182,7 +182,7 @@ cargo rustauto-new migrated-e2 --from-ide ./legacy-e2studio --ide e2studio --tar
 
 ## 3. `rustauto-runner`
 
-Cargo runner and standalone launcher for executing TriCore and RH850 ELF32 images on QEMU (`qemu-system-tricore`), remote GDB servers, or external simulator commands. Scaffolded QEMU projects configure `runner = "rustauto-runner"` in `.cargo/config.toml` so `cargo run --offline --release` executes the built ELF automatically.
+Cargo runner and standalone launcher for executing TriCore and RH850 ELF32 images on QEMU (`qemu-system-tricore` / `qemu-system-rh850`), remote GDB servers, or external simulator commands. Scaffolded QEMU projects configure `runner = "rustauto-runner --cpu <cpu>"` in `.cargo/config.toml` so `cargo run --offline --release` executes the built ELF automatically.
 
 ### Usage
 
@@ -195,9 +195,9 @@ cargo run --offline --release [-- [OPTIONS]]
 
 | Flag | Description |
 | :--- | :--- |
-| `--backend <BACKEND>` | Execution backend: `qemu`, `gdb`, `external`, `renesas-iss` (alias `iss`), or `e2-gdb` (alias `e2`) (default: `qemu` for TriCore, required for RH850) |
-| `--machine <NAME>` | QEMU TriCore machine model (default: `tricore_testboard`) |
-| `--cpu <CPU>` | Target/QEMU CPU model (default: `tc37x`) |
+| `--backend <BACKEND>` | Execution backend: `qemu`, `gdb`, `external`, `renesas-iss` (alias `iss`), or `e2-gdb` (alias `e2`) (default: `qemu` for TriCore and RH850) |
+| `--machine <NAME>` | QEMU machine model (default: `tricore_testboard` for TriCore, `rh850-u2b` for RH850) |
+| `--cpu <CPU>` | Target/QEMU CPU model (default: `tc37x` for TriCore, `g4mh2` for RH850 QEMU; maps `rh850g4mh`/`rh850g4mh-fxu`/`rh850g3m`/`rh850g3kh` to `g4mh2`) |
 | `--smp <N>` | QEMU SMP core count (default: `1`, env: `RUSTAUTO_QEMU_SMP`; passes `-smp <N>` to QEMU when `N > 1`) |
 | `--timeout-ms <MS>` | Batch run timeout in milliseconds (default: `5000`; ignored in interactive GDB modes) |
 | `--symbol <NAME>` | Halt symbol name to inspect/break at (default: `_halt`) |
@@ -240,8 +240,9 @@ cargo run --offline --release [-- [OPTIONS]]
 | `RUSTAUTO_E2_SERVER_BIN` | Override `e2-server-gdb` executable path for `--backend e2-gdb` |
 | `RUSTAUTO_E2_GDB_TARGET` | Default remote E2 GDB server address (`<HOST:PORT>`) for `--backend e2-gdb` |
 | `RUSTAUTO_QEMU_BIN` | Override `qemu-system-tricore` executable path |
-| `RUSTAUTO_QEMU_MACHINE` | Default QEMU TriCore machine model |
-| `RUSTAUTO_QEMU_CPU` | Default QEMU TriCore CPU model |
+| `RUSTAUTO_QEMU_RH850_BIN` | Override `qemu-system-rh850` executable path (also checked via `QEMU_RH850`) |
+| `RUSTAUTO_QEMU_MACHINE` | Default QEMU machine model (`tricore_testboard` for TriCore, `rh850-u2b` for RH850) |
+| `RUSTAUTO_QEMU_CPU` | Default QEMU CPU model (`tc37x` for TriCore, `g4mh2` for RH850) |
 | `RUSTAUTO_QEMU_SMP` | Default QEMU SMP core count (integer `>= 1`; passes `-smp <N>` when `> 1`) |
 | `RUSTAUTO_QEMU_TIMEOUT_MS` | Default batch run timeout in milliseconds |
 | `RUSTAUTO_QEMU_QUIET` | Set to `1`/`true`/`yes` to suppress target RTT console streaming |

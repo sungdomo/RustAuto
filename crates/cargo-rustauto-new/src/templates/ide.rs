@@ -516,11 +516,12 @@ pub fn render_vscode_tasks_with_cores(
     }
 
     if board == BoardMode::Qemu {
-        let smp_args = if cores > 1 && target.arch != Architecture::TriCore {
-            format!("\n        \"--smp\",\n        \"{cores}\",")
-        } else {
-            String::new()
-        };
+        let smp_args =
+            if cores > 1 && !matches!(target.arch, Architecture::TriCore | Architecture::Rh850) {
+                format!("\n        \"--smp\",\n        \"{cores}\",")
+            } else {
+                String::new()
+            };
         for (label, depends_on, elf_path) in [
             (TASK_QEMU_GDB_DEBUG, TASK_BUILD_DEBUG, debug_elf),
             (TASK_QEMU_GDB_RELEASE, TASK_BUILD_RELEASE, release_elf),

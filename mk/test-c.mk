@@ -218,7 +218,6 @@ test-cmake-validation-board:
 	for spec in \
 		"tricore-rustauto.cmake:tc37x:iss" \
 		"tricore-rustauto.cmake:tc37x:bogus" \
-		"rh850-rustauto.cmake:rh850g4mh:qemu" \
 		"rh850-rustauto.cmake:rh850g4mh:bogus"; do \
 		old_ifs="$$IFS"; IFS=:; set -- $$spec; IFS="$$old_ifs"; \
 		tc="$$1"; cpu="$$2"; board="$$3"; \
@@ -249,6 +248,7 @@ test-cmake-validation-board:
 		"tricore-rustauto.cmake:tc37x:ram-hil:tricore-tc3xx/memory.x:none" \
 		"tricore-rustauto.cmake:tc49x:silicon:tricore-tc4xx/memory.x:0xEDFCDA6Cu" \
 		"tricore-rustauto.cmake:tc49x:ram-hil:tricore-tc4xx/ram-hil.x:none" \
+		"rh850-rustauto.cmake:rh850g4mh:qemu:rh850-u2x/memory.x:none" \
 		"rh850-rustauto.cmake:rh850g4mh:iss:rh850-u2x/memory.x:none" \
 		"rh850-rustauto.cmake:rh850g4mh:silicon:rh850-u2x/memory.x:0xFFFFFFFFu" \
 		"rh850-rustauto.cmake:rh850g4mh:ram-hil:rh850-u2x/ram-hil-u2b.x:none"; do \
