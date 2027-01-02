@@ -369,16 +369,36 @@ int main(void) {
   const double rem_pairs[][2] = {
       {5.1, 3.0}, {-5.1, 3.0}, {5.1, -3.0}, {1.0, 2.0}, {3.0, 2.0},
       {-1.0, 2.0}, {-3.0, 2.0}, {2.0, 2.0}, {-2.0, 2.0}, {1e20, 3.0},
-      {0x1.0p-1070, 0x1.0p-1072}, {0x1.fffffffffffffp1023, 0x1.0p1023}};
+      {0x1.0p-1070, 0x1.0p-1072}, {0x1.fffffffffffffp1023, 0x1.0p1023},
+      {0x1.fffffffffffffp1023, 0x1.0p-1074},
+      {-0x1.fffffffffffffp1023, 0x1.0p-1074},
+      {0x1.fffffffffffffp1023, 0x1.8p-1073},
+      {-0x1.fffffffffffffp1023, 0x1.8p-1073},
+      {0x1.5555555555555p1023, 0x1.3p-1070},
+      {1e308, 1e-308}, {-1e308, 1e-308},
+      {0x1.0000000000001p-1022, 0x1.0p-1022}};
   for (size_t i = 0; i < sizeof(rem_pairs) / sizeof(rem_pairs[0]); ++i) {
     double x = rem_pairs[i][0], y = rem_pairs[i][1];
     assert(f64_bits(ra_remainder(x, y)) == f64_bits(remainder(x, y)));
   }
   assert(isnan(ra_remainder(1.0, 0.0)) && isnan(ra_remainder((double)INFINITY, 2.0)));
   assert(ra_remainder(3.5, (double)INFINITY) == 3.5);
-  assert(f32_bits(ra_remainderf(3.0f, 2.0f)) == f32_bits(remainderf(3.0f, 2.0f)));
-  assert(f32_bits(ra_remainderf(1.0f, 2.0f)) == f32_bits(remainderf(1.0f, 2.0f)));
-  assert(f32_bits(ra_remainderf(-2.0f, 2.0f)) == f32_bits(remainderf(-2.0f, 2.0f)));
+  const float remf_pairs[][2] = {
+      {3.0f, 2.0f}, {1.0f, 2.0f}, {-2.0f, 2.0f}, {5.1f, 3.0f}, {-5.1f, 3.0f},
+      {1e20f, 3.0f}, {1e38f, 1e-38f}, {-1e38f, 1e-38f},
+      {0x1.0p-145f, 0x1.0p-147f},
+      {0x1.fffffep127f, 0x1.0p-149f},
+      {-0x1.fffffep127f, 0x1.0p-149f},
+      {0x1.fffffcp127f, 0x1.8p-148f},
+      {-0x1.fffffcp127f, 0x1.8p-148f},
+      {0x1.555554p127f, 0x1.4p-146f},
+      {0x1.000002p-126f, 0x1.0p-126f}};
+  for (size_t i = 0; i < sizeof(remf_pairs) / sizeof(remf_pairs[0]); ++i) {
+    float x = remf_pairs[i][0], y = remf_pairs[i][1];
+    assert(f32_bits(ra_remainderf(x, y)) == f32_bits(remainderf(x, y)));
+  }
+  assert(isnan(ra_remainderf(1.0f, 0.0f)) && isnan(ra_remainderf(INFINITY, 2.0f)));
+  assert(ra_remainderf(3.5f, INFINITY) == 3.5f);
 
   /* scalbn / scalbnf */
   assert(ra_scalbn(1.5, 4) == 24.0 && ra_scalbn(1.5, -2) == 0.375);
