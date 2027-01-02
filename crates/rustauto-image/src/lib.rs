@@ -16,7 +16,10 @@ pub mod srec;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use rustauto_elf::{EM_TRICORE, EM_V800, ET_EXEC, PT_LOAD, find_symbol_values_elf32, parse_elf32};
+use rustauto_elf::{
+    EM_TRICORE, EM_V800, ET_EXEC, PT_LOAD, ResolvedLoadableSymbol, parse_elf32,
+    resolve_loadable_symbols_elf32,
+};
 
 pub use bin::{BinOptions, DEFAULT_MAX_BIN_BYTES, encode_bin};
 pub use crc::{Crc16Profile, Crc32Profile, CrcEndianness, CrcProfile};
@@ -823,21 +826,47 @@ impl FlashImage {
         Ok(cur_start as u32)
     }
 
+    fn contains_span(&self, addr: u32, width: u64) -> bool {
+        if width == 0 {
+            return false;
+        }
+        let Some(end) = u64::from(addr).checked_add(width) else {
+            return false;
+        };
+        if end > 0x1_0000_0000 {
+            return false;
+        }
+        let idx = self.regions.partition_point(|r| r.start <= addr);
+        idx > 0 && end <= self.regions[idx - 1].end()
+    }
+
     fn resolve_target_addr(
         &self,
         target: &CrcTarget,
-        resolved_symbols: &HashMap<&str, u32>,
+        resolved_symbols: &HashMap<&str, ResolvedLoadableSymbol>,
         width: u64,
         kind: &str,
     ) -> Result<u32, String> {
         match target {
             CrcTarget::Address(addr) => Ok(*addr),
             CrcTarget::Symbol(sym) => {
-                let raw_addr = resolved_symbols.get(sym.as_str()).copied().ok_or_else(|| {
+                let sym_info = resolved_symbols.get(sym.as_str()).ok_or_else(|| {
                     format!("{kind} target symbol '{sym}' not found in ELF32 symbol table")
                 })?;
-                self.remap_symbol_span(raw_addr, width)
-                    .map_err(|err| format!("{kind} target symbol '{sym}': {err}"))
+                sym_info
+                    .validate_span(sym, width)
+                    .map_err(|err| format!("{kind} target {err}"))?;
+                let target_addr = self
+                    .remap_symbol_span(sym_info.lma, width)
+                    .map_err(|err| format!("{kind} target symbol '{sym}': {err}"))?;
+                let target_end = u64::from(target_addr) + width;
+                if !self.contains_span(target_addr, width) {
+                    return Err(format!(
+                        "{kind} target symbol '{sym}' (VMA 0x{:08x}, LMA 0x{:08x}) write span 0x{target_addr:08x}..0x{target_end:08x} ({width} bytes) falls outside loaded flash regions",
+                        sym_info.vma, sym_info.lma
+                    ));
+                }
+                Ok(target_addr)
             }
         }
     }
@@ -1832,7 +1861,7 @@ fn resolve_symbols_across_elfs<'a>(
     elf_sources: &[ElfSource<'_>],
     sym_names: &[&'a str],
     kind: &str,
-) -> Result<HashMap<&'a str, u32>, String> {
+) -> Result<HashMap<&'a str, ResolvedLoadableSymbol>, String> {
     if sym_names.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1843,12 +1872,14 @@ fn resolve_symbols_across_elfs<'a>(
         ));
     }
 
-    let mut matches_per_sym: Vec<Vec<(&str, u32)>> = vec![Vec::new(); sym_names.len()];
+    let mut matches_per_sym: Vec<Vec<(&str, ResolvedLoadableSymbol)>> =
+        vec![Vec::new(); sym_names.len()];
     for elf in elf_sources {
-        let values = find_symbol_values_elf32(elf.bytes, sym_names)?;
+        let values = resolve_loadable_symbols_elf32(elf.bytes, sym_names)
+            .map_err(|err| format!("{kind} target in '{}': {err}", elf.source))?;
         for (matches, value) in matches_per_sym.iter_mut().zip(values) {
-            if let Some(addr) = value {
-                matches.push((elf.source, addr));
+            if let Some(sym_info) = value {
+                matches.push((elf.source, sym_info));
             }
         }
     }
@@ -1861,14 +1892,14 @@ fn resolve_symbols_across_elfs<'a>(
                     "{kind} target symbol '{sym}' not found in ELF32 symbol table"
                 ));
             }
-            [(_, addr)] => {
-                resolved.insert(sym, *addr);
+            [(_, sym_info)] => {
+                resolved.insert(sym, sym_info.clone());
             }
             _ => {
-                matches.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+                matches.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.lma.cmp(&b.1.lma)));
                 let details: Vec<String> = matches
                     .iter()
-                    .map(|(src, addr)| format!("'{src}' (0x{addr:08x})"))
+                    .map(|(src, sym_info)| format!("'{src}' (0x{:08x})", sym_info.lma))
                     .collect();
                 return Err(format!(
                     "{kind} target symbol '{sym}' is ambiguous across multiple ELF32 inputs: {}",
@@ -1952,6 +1983,37 @@ mod tests {
     fn build_tricore_flash_elf_with_crc_slot() -> Vec<u8> {
         let code: Vec<u8> = (0u8..32).collect();
         let rodata = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
+        let crc_slot = [0xFFu8; 4];
+        let bmhd = Tc4xxBmhd::new_orig(BMI_TC4XX_DEFAULT, 0x8000_0000).to_bytes();
+
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.entry(0x8000_0000)
+            .flags(0x0008_0000)
+            // Intentionally add segments out of address order to verify deterministic sorting.
+            .add_phdr(ProgramHeaderSpec::load_bytes(TC4XX_UCB_BMHD0_ORIG, &bmhd))
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_00FC, &crc_slot))
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0040, &rodata))
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+        b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+        let mut ro_sec = SectionSpec::progbits(".rodata", &rodata);
+        ro_sec.sh_addr = 0x8000_0040;
+        ro_sec.sh_flags = SHF_ALLOC;
+        b.add_section(ro_sec);
+        let crc_idx = b.add_text_section(".crc", 0x8000_00FC, SHF_ALLOC, &crc_slot);
+        b.add_symbol(SymbolSpec {
+            name: "__app_crc32".to_string(),
+            st_value: 0x8000_00FC,
+            st_size: 4,
+            st_info: (STB_GLOBAL << 4) | 1, // STB_GLOBAL | STT_OBJECT
+            st_other: 0,
+            st_shndx: crc_idx,
+        });
+        b.build()
+    }
+
+    fn build_tricore_flash_elf() -> Vec<u8> {
+        let code: Vec<u8> = (0u8..32).collect();
+        let rodata = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
         let bmhd = Tc4xxBmhd::new_orig(BMI_TC4XX_DEFAULT, 0x8000_0000).to_bytes();
 
         let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
@@ -1961,19 +2023,11 @@ mod tests {
             .add_phdr(ProgramHeaderSpec::load_bytes(TC4XX_UCB_BMHD0_ORIG, &bmhd))
             .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0040, &rodata))
             .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
-        let text_idx = b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+        b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
         let mut ro_sec = SectionSpec::progbits(".rodata", &rodata);
         ro_sec.sh_addr = 0x8000_0040;
         ro_sec.sh_flags = SHF_ALLOC;
         b.add_section(ro_sec);
-        b.add_symbol(SymbolSpec {
-            name: "__app_crc32".to_string(),
-            st_value: 0x8000_00FC,
-            st_size: 4,
-            st_info: (STB_GLOBAL << 4) | 1, // STB_GLOBAL | STT_OBJECT
-            st_other: 0,
-            st_shndx: text_idx,
-        });
         b.build()
     }
 
@@ -1991,7 +2045,7 @@ mod tests {
 
     #[test]
     fn tricore_elf_roundtrips_ihex_srec_and_bin_deterministically() {
-        let elf = build_tricore_flash_elf_with_crc_slot();
+        let elf = build_tricore_flash_elf();
         let img = FlashImage::from_elf32(&elf).unwrap();
         assert_eq!(img.arch_label(), "tricore");
         assert_eq!(img.entry(), 0x8000_0000);
@@ -2492,15 +2546,17 @@ mod tests {
         let build_elf_with_sym = |addr: u32, sym_addr: u32| -> Vec<u8> {
             let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
             b.entry(addr)
-                .add_phdr(ProgramHeaderSpec::load_bytes(addr, b"123456789"));
-            let idx = b.add_text_section(".text", addr, SHF_ALLOC | SHF_EXECINSTR, b"123456789");
+                .add_phdr(ProgramHeaderSpec::load_bytes(addr, b"123456789"))
+                .add_phdr(ProgramHeaderSpec::load_bytes(sym_addr, &[0xFF; 4]));
+            b.add_text_section(".text", addr, SHF_ALLOC | SHF_EXECINSTR, b"123456789");
+            let crc_idx = b.add_text_section(".crc", sym_addr, SHF_ALLOC, &[0xFF; 4]);
             b.add_symbol(SymbolSpec {
                 name: "__shared_crc".to_string(),
                 st_value: sym_addr,
                 st_size: 4,
                 st_info: (STB_GLOBAL << 4) | 1,
                 st_other: 0,
-                st_shndx: idx,
+                st_shndx: crc_idx,
             });
             b.build()
         };
@@ -3186,9 +3242,12 @@ mod tests {
     fn patch_and_hash_validate_targets_symbols_overlaps_and_windows() {
         let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
         let code = [0x10u8; 32];
+        let hash_slot = [0xFFu8; 32];
         b.entry(0x8000_0000)
-            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code))
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0040, &hash_slot));
         let idx = b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+        let hash_idx = b.add_text_section(".hash", 0x8000_0040, SHF_ALLOC, &hash_slot);
         b.add_symbol(SymbolSpec {
             name: "__fw_version".to_string(),
             st_value: 0x8000_0008,
@@ -3203,7 +3262,7 @@ mod tests {
             st_size: 32,
             st_info: (STB_GLOBAL << 4) | 1,
             st_other: 0,
-            st_shndx: idx,
+            st_shndx: hash_idx,
         });
         let elf = b.build();
         let elf_sources = [ElfSource {
@@ -3532,7 +3591,7 @@ mod tests {
             ("__app_crc32", 0x8000_007C, 4),
             ("__app_sha256", 0x8000_0080, 32),
             ("__app_sig", 0x8000_00A0, 64),
-            ("__straddle", 0x8000_00FE, 4),
+            ("__straddle", 0x8000_007E, 4),
         ] {
             b.add_symbol(SymbolSpec {
                 name: name.to_string(),
@@ -3745,5 +3804,370 @@ mod tests {
             )
             .unwrap();
         assert_eq!(relocated_hash[0].target_addr, Some(0xA002_0080));
+    }
+
+    fn build_relocated_data_elf(data_vaddr: u32, data_lma: u32) -> Vec<u8> {
+        use rustauto_elf::test_support::SegmentPayload;
+        use rustauto_elf::{PF_R, PF_W, SHF_WRITE, SHN_UNDEF};
+
+        let code = [0xAAu8; 0x40];
+        let data = [0x55u8; 0x100];
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code))
+            .add_phdr(ProgramHeaderSpec {
+                p_type: PT_LOAD,
+                p_offset: None,
+                p_vaddr: data_vaddr,
+                p_paddr: data_lma,
+                p_filesz: data.len() as u32,
+                p_memsz: 0x200, // 0x100 .data + 0x100 .bss tail
+                p_flags: PF_R | PF_W,
+                p_align: 4,
+                payload: SegmentPayload::Bytes(data.to_vec()),
+            });
+
+        b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+        let data_idx = b.add_text_section(".data", data_vaddr, SHF_ALLOC | SHF_WRITE, &data);
+        // Elf32Builder emits: [0: NULL, 1: .text, 2: .data, 3: .symtab, 4: .strtab, 5: .shstrtab, 6..: extra sections]
+        b.add_section(SectionSpec::nobits(
+            ".bss",
+            SHF_ALLOC | SHF_WRITE,
+            data_vaddr + 0x100,
+            0x100,
+        ));
+        let bss_idx: u16 = 6;
+        b.add_section(SectionSpec::progbits(".comment", b"RustAuto"));
+        let comment_idx: u16 = 7;
+
+        for (name, vma, size, shndx) in [
+            ("g_cal_patch", data_vaddr + 0x10, 4u32, data_idx),
+            ("g_cal_crc32", data_vaddr + 0x20, 4, data_idx),
+            ("g_cal_sha256", data_vaddr + 0x40, 32, data_idx),
+            ("g_cal_sig", data_vaddr + 0x80, 64, data_idx),
+            ("g_straddle_unsized", data_vaddr + 0xFE, 0, data_idx),
+            ("g_past_filesz", data_vaddr + 0x104, 4, data_idx),
+            ("g_bss_var", data_vaddr + 0x110, 4, bss_idx),
+            ("g_comment_sym", 0, 4, comment_idx),
+            ("g_undef_sym", 0, 0, SHN_UNDEF),
+        ] {
+            b.add_symbol(SymbolSpec {
+                name: name.to_string(),
+                st_value: vma,
+                st_size: size,
+                st_info: (STB_GLOBAL << 4) | 1,
+                st_other: 0,
+                st_shndx: shndx,
+            });
+        }
+        b.build()
+    }
+
+    #[test]
+    fn relocated_data_symbol_resolves_to_lma_across_patch_crc_hash_sign_and_remap() {
+        let elf = build_relocated_data_elf(0x7000_0000, 0x8000_1000);
+        let elf_sources = [ElfSource {
+            source: "ecu.elf",
+            bytes: &elf,
+        }];
+
+        let mut img = FlashImage::from_elf32(&elf).unwrap();
+        assert_eq!(img.regions().len(), 2);
+        assert_eq!(img.regions()[0].start, 0x8000_0000);
+        assert_eq!(img.regions()[1].start, 0x8000_1000);
+
+        // 1. Patch relocated symbol -> writes to LMA 0x8000_1010, adds zero RAM regions.
+        let patch_res = img
+            .apply_patches(
+                &elf_sources,
+                &[PatchBlockConfig {
+                    target: CrcTarget::Symbol("g_cal_patch".to_string()),
+                    bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(patch_res[0].target_addr, 0x8000_1010);
+        assert_eq!(img.regions().len(), 2);
+        assert_eq!(
+            &img.regions()[1].data[0x10..0x14],
+            &[0xDE, 0xAD, 0xBE, 0xEF]
+        );
+
+        // 2. CRC over .text -> writes to LMA 0x8000_1020.
+        let crc_res = img
+            .apply_crc_blocks(
+                &elf_sources,
+                &[CrcBlockConfig {
+                    range: AddressRange::parse("0x80000000..0x80000040").unwrap(),
+                    target: CrcTarget::Symbol("g_cal_crc32".to_string()),
+                    profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                    endianness: CrcEndianness::Little,
+                    fill_byte: 0xFF,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(crc_res[0].target_addr, 0x8000_1020);
+        assert_eq!(img.regions().len(), 2);
+        let expected_crc = rustauto_bmhd::ieee802_3_crc32(&[0xAAu8; 0x40]);
+        assert_eq!(
+            &img.regions()[1].data[0x20..0x24],
+            &expected_crc.to_le_bytes()
+        );
+
+        // 3. Hash over .text -> writes to LMA 0x8000_1040.
+        let hash_res = img
+            .apply_hash_blocks(
+                &elf_sources,
+                &[HashBlockConfig {
+                    algo: HashAlgo::Sha256,
+                    range: AddressRange::parse("0x80000000..0x80000040").unwrap(),
+                    target: Some(CrcTarget::Symbol("g_cal_sha256".to_string())),
+                    out_path: None,
+                    fill_byte: 0xFF,
+                }],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(hash_res[0].target_addr, Some(0x8000_1040));
+        assert_eq!(img.regions().len(), 2);
+        let expected_hash = sha256(&[0xAAu8; 0x40]);
+        assert_eq!(&img.regions()[1].data[0x40..0x60], &expected_hash);
+
+        // 4. Sign over .text -> writes to LMA 0x8000_1080.
+        let sign_res = img
+            .apply_sign_blocks(
+                &elf_sources,
+                &[SignBlockConfig {
+                    range: AddressRange::parse("0x80000000..0x80000040").unwrap(),
+                    target: CrcTarget::Symbol("g_cal_sig".to_string()),
+                    cmd: "python3".to_string(),
+                    args: vec![
+                        "-c".to_string(),
+                        "import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write(bytes([0xC3]) * 64)".to_string(),
+                    ],
+                    sig_len: 64,
+                    input_mode: SignInputMode::Digest,
+                    handoff: SignHandoff::Stdin,
+                    fill_byte: 0xFF,
+                }],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(sign_res[0].target_addr, 0x8000_1080);
+        assert_eq!(img.regions().len(), 2);
+        assert_eq!(&img.regions()[1].data[0x80..0xC0], &[0xC3u8; 64]);
+
+        // Zero RAM regions injected.
+        assert!(img.regions().iter().all(|r| r.start >= 0x8000_0000));
+
+        // 5. Remaps run on physical LMA (0x8000_1010 -> 0xA000_1010), not runtime VMA.
+        img.apply_remap(&RemapSpec::Offset { delta: 0x2000_0000 })
+            .unwrap();
+        let remapped_patch = img
+            .apply_patches(
+                &elf_sources,
+                &[PatchBlockConfig {
+                    target: CrcTarget::Symbol("g_cal_patch".to_string()),
+                    bytes: vec![0x01, 0x02, 0x03, 0x04],
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(remapped_patch[0].target_addr, 0xA000_1010);
+        assert_eq!(img.regions().len(), 2);
+        assert_eq!(
+            &img.regions()[1].data[0x10..0x14],
+            &[0x01, 0x02, 0x03, 0x04]
+        );
+    }
+
+    #[test]
+    fn rejects_bss_noload_undef_and_p_filesz_straddling_symbols_without_mutating() {
+        let elf = build_relocated_data_elf(0x7000_0000, 0x8000_1000);
+        let elf_sources = [ElfSource {
+            source: "ecu.elf",
+            bytes: &elf,
+        }];
+        let mut img = FlashImage::from_elf32(&elf).unwrap();
+        let snap = img.clone();
+
+        // 1. SHT_NOBITS (.bss) symbol rejected.
+        let bss_err = img
+            .apply_patches(
+                &elf_sources,
+                &[PatchBlockConfig {
+                    target: CrcTarget::Symbol("g_bss_var".to_string()),
+                    bytes: vec![1, 2, 3, 4],
+                }],
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            bss_err.contains("patch")
+                && bss_err.contains("g_bss_var")
+                && bss_err.contains("SHT_NOBITS"),
+            "{bss_err}"
+        );
+        assert_eq!(img, snap);
+
+        // 2. Non-SHF_ALLOC (.comment) symbol rejected.
+        let comment_err = img
+            .apply_crc_blocks(
+                &elf_sources,
+                &[CrcBlockConfig {
+                    range: AddressRange::parse("0x80000000..0x80000040").unwrap(),
+                    target: CrcTarget::Symbol("g_comment_sym".to_string()),
+                    profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                    endianness: CrcEndianness::Little,
+                    fill_byte: 0xFF,
+                }],
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            comment_err.contains("CRC")
+                && comment_err.contains("g_comment_sym")
+                && comment_err.contains("non-SHF_ALLOC"),
+            "{comment_err}"
+        );
+        assert_eq!(img, snap);
+
+        // 3. Symbol outside p_vaddr..p_vaddr + p_filesz rejected.
+        let past_err = img
+            .apply_hash_blocks(
+                &elf_sources,
+                &[HashBlockConfig {
+                    algo: HashAlgo::Sha256,
+                    range: AddressRange::parse("0x80000000..0x80000040").unwrap(),
+                    target: Some(CrcTarget::Symbol("g_past_filesz".to_string())),
+                    out_path: None,
+                    fill_byte: 0xFF,
+                }],
+                &[],
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            past_err.contains("hash")
+                && past_err.contains("g_past_filesz")
+                && past_err.contains("PT_LOAD"),
+            "{past_err}"
+        );
+        assert_eq!(img, snap);
+
+        // 4. Write span straddling the end of p_filesz rejected before any mutation.
+        let straddle_err = img
+            .apply_patches(
+                &elf_sources,
+                &[
+                    PatchBlockConfig {
+                        target: CrcTarget::Symbol("g_cal_patch".to_string()),
+                        bytes: vec![0x99; 4],
+                    },
+                    PatchBlockConfig {
+                        target: CrcTarget::Symbol("g_straddle_unsized".to_string()),
+                        bytes: vec![1, 2, 3, 4],
+                    },
+                ],
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            straddle_err.contains("patch")
+                && straddle_err.contains("g_straddle_unsized")
+                && straddle_err.contains("p_filesz"),
+            "{straddle_err}"
+        );
+        assert_eq!(img, snap);
+
+        // 5. Undefined (SHN_UNDEF) symbol returns not-found error without mutating.
+        let undef_err = img
+            .apply_patches(
+                &elf_sources,
+                &[PatchBlockConfig {
+                    target: CrcTarget::Symbol("g_undef_sym".to_string()),
+                    bytes: vec![1, 2, 3, 4],
+                }],
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            undef_err.contains("patch")
+                && undef_err.contains("g_undef_sym")
+                && undef_err.contains("not found"),
+            "{undef_err}"
+        );
+        assert_eq!(img, snap);
+    }
+
+    #[test]
+    fn sidecar_elf32_resolves_relocated_symbols_for_ihex_and_srec_images() {
+        let elf = build_relocated_data_elf(0x7000_0000, 0x8000_1000);
+        let elf_sources = [ElfSource {
+            source: "sidecar.elf",
+            bytes: &elf,
+        }];
+        let base = FlashImage::from_elf32(&elf).unwrap();
+        let ihex = base.to_ihex(&IhexOptions::default()).unwrap();
+        let srec = base.to_srec(&SrecOptions::default()).unwrap();
+
+        for mut img in [
+            FlashImage::from_ihex(&ihex).unwrap(),
+            FlashImage::from_srec(&srec).unwrap(),
+        ] {
+            let patch = img
+                .apply_patches(
+                    &elf_sources,
+                    &[PatchBlockConfig {
+                        target: CrcTarget::Symbol("g_cal_patch".to_string()),
+                        bytes: vec![0x42, 0x43, 0x44, 0x45],
+                    }],
+                    None,
+                )
+                .unwrap();
+            assert_eq!(patch[0].target_addr, 0x8000_1010);
+            assert_eq!(img.regions().len(), 2);
+            assert_eq!(
+                img.read_range(AddressRange::parse("0x80001010..0x80001014").unwrap(), 0)
+                    .unwrap(),
+                vec![0x42, 0x43, 0x44, 0x45]
+            );
+        }
+    }
+
+    #[test]
+    fn multi_elf_ambiguity_reports_physical_lmas_for_relocated_symbols() {
+        let elf_a = build_relocated_data_elf(0x7000_0000, 0x8000_1000);
+        let elf_b = build_relocated_data_elf(0x7000_0000, 0x8002_1000);
+        let mut img = FlashImage::from_elf32(&elf_a).unwrap();
+
+        let err = img
+            .apply_patches(
+                &[
+                    ElfSource {
+                        source: "slot_b.elf",
+                        bytes: &elf_b,
+                    },
+                    ElfSource {
+                        source: "slot_a.elf",
+                        bytes: &elf_a,
+                    },
+                ],
+                &[PatchBlockConfig {
+                    target: CrcTarget::Symbol("g_cal_patch".to_string()),
+                    bytes: vec![1, 2, 3, 4],
+                }],
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("ambiguous")
+                && err.contains("'slot_a.elf' (0x80001010), 'slot_b.elf' (0x80021010)"),
+            "{err}"
+        );
     }
 }
