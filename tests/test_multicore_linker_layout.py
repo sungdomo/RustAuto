@@ -492,6 +492,10 @@ class TestMulticoreLinkerLayout(unittest.TestCase):
             (".shared_bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 32, 4),
             (".noinit", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 16, 4),
             (".shared_noinit", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 20, 4),
+            (".autosar_data_qm", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, b"\x55" * 16, 4),
+            (".autosar_bss_asil_a", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 24, 4),
+            (".autosar_noinit_qm", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 12, 4),
+            (".autosar_noinit_asil_d", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 16, 4),
             (".cluster1_data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, b"\x77" * 32, 4),
             (".cluster1_bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 48, 4),
             (".cluster1_noinit", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 16, 4),
@@ -522,12 +526,22 @@ class TestMulticoreLinkerLayout(unittest.TestCase):
             self.assertEqual(syms["__CRAM_BEGIN"], 0xFE000000)
             self.assertEqual(syms["__CRAM_END"], 0xFE060000)
             self.assertEqual(syms["__CRAM_NOINIT_BEGIN"], syms["__NOINIT_BEGIN"])
-            self.assertEqual(syms["__CRAM_NOINIT_END"], syms["__SHARED_NOINIT_END"])
+            self.assertEqual(syms["__CRAM_NOINIT_END"], syms["__AUTOSAR_NOINIT_ASIL_D_END"])
             self.assertLess(syms["__CRAM_BEGIN"], syms["__CRAM_NOINIT_BEGIN"])
+            self.assertLess(syms["__AUTOSAR_DATA_QM_BEGIN"], syms["__AUTOSAR_DATA_QM_END"])
+            self.assertLessEqual(syms["__AUTOSAR_DATA_QM_END"], syms["__CRAM_NOINIT_BEGIN"])
+            self.assertLess(syms["__AUTOSAR_BSS_ASIL_A_BEGIN"], syms["__AUTOSAR_BSS_ASIL_A_END"])
+            self.assertLessEqual(syms["__AUTOSAR_BSS_ASIL_A_END"], syms["__CRAM_NOINIT_BEGIN"])
             self.assertLess(syms["__NOINIT_BEGIN"], syms["__NOINIT_END"])
             self.assertEqual(syms["__NOINIT_END"], syms["__SHARED_NOINIT_BEGIN"])
-            self.assertLess(syms["__SHARED_NOINIT_BEGIN"], syms["__CRAM_NOINIT_END"])
+            self.assertLessEqual(syms["__SHARED_NOINIT_END"], syms["__AUTOSAR_NOINIT_QM_BEGIN"])
+            self.assertLess(syms["__AUTOSAR_NOINIT_QM_BEGIN"], syms["__AUTOSAR_NOINIT_QM_END"])
+            self.assertLess(syms["__AUTOSAR_NOINIT_ASIL_D_BEGIN"], syms["__CRAM_NOINIT_END"])
             self.assertLess(syms["__CRAM_NOINIT_END"], syms["__CRAM_END"])
+            qm_data = _get_section(elf, ".autosar_data_qm")
+            assert qm_data is not None
+            self.assertLess(_section_lma(elf, qm_data), 0x00600000)
+            self.assertEqual(syms["__AUTOSAR_DATA_QM_LMA"], _section_lma(elf, qm_data))
             self.assertEqual(syms["__CRAM1_BEGIN"], 0xFE100000)
             self.assertEqual(syms["__CRAM1_END"], 0xFE160000)
             self.assertLess(syms["__CRAM1_BEGIN"], syms["__CLUSTER1_NOINIT_BEGIN"])
@@ -567,6 +581,42 @@ class TestMulticoreLinkerLayout(unittest.TestCase):
                     0,
                     msg=f"rustauto-size reported 0 bytes in {reg_name}",
                 )
+
+            # Also verify RH850 RAM-HIL layout preserves .autosar_data_* before __CRAM_BEGIN
+            # and places all .autosar_noinit_* inside [__CRAM_NOINIT_BEGIN, __CRAM_NOINIT_END).
+            ram_hil_script = ROOT / "bsp/rh850-u2x/ram-hil-u2b.x"
+            ram_hil_sections: list[tuple[str, int, int, bytes, int]] = [
+                (".vectortable", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x00" * 64, 512),
+                (".text._start", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"\x90" * 32, 4),
+                (".shared_data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, b"\x44" * 16, 4),
+                (".autosar_data_qm", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, b"\x55" * 16, 4),
+                (".shared_bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 16, 4),
+                (".autosar_bss_asil_b", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 16, 4),
+                (".noinit", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 16, 4),
+                (".shared_noinit", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 16, 4),
+                (".autosar_noinit_qm", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 16, 4),
+                (".autosar_noinit_asil_d", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, b"\x00" * 16, 4),
+            ]
+            ram_obj = td_path / "rh850_ram_hil.o"
+            ram_elf_path = td_path / "rh850_ram_hil.elf"
+            ram_obj.write_bytes(_build_elf32_relocatable(ram_hil_sections, entry_sec_index=2))
+            ram_proc = subprocess.run(
+                [str(ld_lld), "-T", str(ram_hil_script), "-o", str(ram_elf_path), str(ram_obj)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(ram_proc.returncode, 0, msg=f"RH850 RAM-HIL ld.lld failed: {ram_proc.stderr}")
+            ram_elf = elf32_util.parse_elf32_bytes(ram_elf_path.read_bytes(), path=str(ram_elf_path))
+            ram_syms = ram_elf.symbols()
+            self.assertLessEqual(ram_syms["__AUTOSAR_DATA_QM_END"], ram_syms["__CRAM_BEGIN"])
+            self.assertGreaterEqual(ram_syms["__AUTOSAR_BSS_ASIL_B_BEGIN"], ram_syms["__CRAM_BEGIN"])
+            self.assertLessEqual(ram_syms["__AUTOSAR_BSS_ASIL_B_END"], ram_syms["__CRAM_NOINIT_BEGIN"])
+            self.assertEqual(ram_syms["__CRAM_NOINIT_BEGIN"], ram_syms["__NOINIT_BEGIN"])
+            self.assertEqual(ram_syms["__CRAM_NOINIT_END"], ram_syms["__AUTOSAR_NOINIT_ASIL_D_END"])
+            self.assertLess(ram_syms["__AUTOSAR_NOINIT_QM_BEGIN"], ram_syms["__AUTOSAR_NOINIT_QM_END"])
+            self.assertLess(ram_syms["__AUTOSAR_NOINIT_ASIL_D_BEGIN"], ram_syms["__CRAM_NOINIT_END"])
+            self.assertLessEqual(ram_syms["__CRAM_NOINIT_END"], ram_syms["__CRAM_END"])
 
     def test_rh850_startup_initializes_cluster1_ecc_and_multicore_ram_before_release(self) -> None:
         inc = (ROOT / "bsp/common/rh850_startup.inc").read_text(encoding="utf-8")

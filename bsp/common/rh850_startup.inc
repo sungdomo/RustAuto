@@ -202,6 +202,24 @@
 .Ldata_done_\@:
 .endm
 
+.macro rh850_copy_autosar_data
+	/* Copy AUTOSAR MPU safety partition initialized data from CFLASH to CLUSTER_RAM. */
+	rh850_copy_range __AUTOSAR_DATA_QM_LMA, __AUTOSAR_DATA_QM_BEGIN, __AUTOSAR_DATA_QM_END
+	rh850_copy_range __AUTOSAR_DATA_ASIL_A_LMA, __AUTOSAR_DATA_ASIL_A_BEGIN, __AUTOSAR_DATA_ASIL_A_END
+	rh850_copy_range __AUTOSAR_DATA_ASIL_B_LMA, __AUTOSAR_DATA_ASIL_B_BEGIN, __AUTOSAR_DATA_ASIL_B_END
+	rh850_copy_range __AUTOSAR_DATA_ASIL_C_LMA, __AUTOSAR_DATA_ASIL_C_BEGIN, __AUTOSAR_DATA_ASIL_C_END
+	rh850_copy_range __AUTOSAR_DATA_ASIL_D_LMA, __AUTOSAR_DATA_ASIL_D_BEGIN, __AUTOSAR_DATA_ASIL_D_END
+.endm
+
+.macro rh850_zero_autosar_bss
+	/* Zero AUTOSAR MPU safety partition BSS sections in CLUSTER_RAM. */
+	rh850_zero_range __AUTOSAR_BSS_QM_BEGIN, __AUTOSAR_BSS_QM_END
+	rh850_zero_range __AUTOSAR_BSS_ASIL_A_BEGIN, __AUTOSAR_BSS_ASIL_A_END
+	rh850_zero_range __AUTOSAR_BSS_ASIL_B_BEGIN, __AUTOSAR_BSS_ASIL_B_END
+	rh850_zero_range __AUTOSAR_BSS_ASIL_C_BEGIN, __AUTOSAR_BSS_ASIL_C_END
+	rh850_zero_range __AUTOSAR_BSS_ASIL_D_BEGIN, __AUTOSAR_BSS_ASIL_D_END
+.endm
+
 .macro rh850_init_shared_ram
 	/* Copy shared Cluster RAM initialized data from __SHARED_DATA_LMA. */
 	mov __SHARED_DATA_LMA, r6
@@ -227,6 +245,9 @@
 	addi 4, r7, r7
 	jr .Lshared_bss_loop_\@
 .Lshared_bss_done_\@:
+
+	rh850_copy_autosar_data
+	rh850_zero_autosar_bss
 .endm
 
 .macro rh850_init_pe_ram lma_sym, data_begin, data_end, bss_begin, bss_end

@@ -84,6 +84,9 @@ _start:
 	jr .Lshared_bss_loop
 .Lshared_bss_done:
 
+	/* Zero-initialize AUTOSAR MPU partition BSS sections in Cluster RAM. */
+	rh850_zero_autosar_bss
+
 	rh850_init_base_regs
 
 	rh850_run_init_array

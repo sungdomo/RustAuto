@@ -381,10 +381,8 @@ SECTIONS
     . = ALIGN(4);
     __SHARED_NOINIT_END = .;
   } > CLUSTER_RAM
-  __CRAM_NOINIT_BEGIN = __NOINIT_BEGIN;
-  __CRAM_NOINIT_END   = __SHARED_NOINIT_END;
 
-  /* AUTOSAR MPU safety partition non-initialized RAM (4-byte aligned) */
+  /* AUTOSAR MPU safety partition non-initialized RAM (4-byte aligned, preserved on warm reset) */
 
   .autosar_noinit_qm (NOLOAD) : ALIGN(4)
   {
@@ -425,6 +423,8 @@ SECTIONS
     . = ALIGN(4);
     __AUTOSAR_NOINIT_ASIL_D_END = .;
   } > CLUSTER_RAM
+  __CRAM_NOINIT_BEGIN = __NOINIT_BEGIN;
+  __CRAM_NOINIT_END   = __AUTOSAR_NOINIT_ASIL_D_END;
 
   /DISCARD/ :
   {

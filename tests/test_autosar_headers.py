@@ -7,6 +7,7 @@ import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -201,6 +202,21 @@ class TestAutosarHeaderDistribution(unittest.TestCase):
                     expected_lines,
                     msg=f"{style_name} + {hdr} pragma mismatch",
                 )
+
+    def test_memmap_headers_match_generator(self) -> None:
+        gen_script = ROOT / "scripts" / "gen-autosar-memmap.py"
+        self.assertTrue(gen_script.is_file(), "missing scripts/gen-autosar-memmap.py")
+        proc = subprocess.run(
+            [sys.executable, str(gen_script), "--check", "--root", str(ROOT)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"gen-autosar-memmap.py --check failed:\n{proc.stderr}\n{proc.stdout}",
+        )
 
     def test_unknown_macros_trigger_error_in_all_memmap_headers(self) -> None:
         for hdr, macro, err_substr in (

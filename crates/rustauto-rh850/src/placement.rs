@@ -153,8 +153,14 @@ macro_rules! gp_sbss {
     };
 }
 
-/// Place one or more `static` items into the `ep` (`r30`)-relative short-offset
-/// tiny data section (`.tdata` in `LOCAL_RAM`).
+/// Place one or more zero-initialized or runtime-initialized `static` items
+/// into the `ep` (`r30`)-relative short-offset tiny data section (`.tdata` in
+/// `LOCAL_RAM`).
+///
+/// `.tdata` is a `(NOLOAD)` section in `bsp/rh850-u2x/memory.x` that is
+/// zero-initialized during `rh850_zero_local_ram_ecc` and is **not** copied
+/// from `CFLASH`. Do not rely on non-zero static initializers in `.tdata`; use
+/// [`gp_sdata!`] or [`autosar_var_fast_init!`] for initialized small data.
 #[macro_export]
 macro_rules! ep_tdata {
     ($($item:item)+) => {
