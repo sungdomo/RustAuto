@@ -2703,6 +2703,42 @@ rustflags = ["-C", "link-arg=-Ttc18-debug.ld"]
 }
 
 #[test]
+fn eval_cfg_predicate_enforces_max_cfg_depth() {
+    let facts = TargetCfgFacts::from_target_triple("tricore-tc18-unknown-none-eabi");
+
+    // Nesting at exactly MAX_CFG_DEPTH (64) succeeds.
+    let at_limit = format!(
+        "cfg({}target_os = \"none\"{})",
+        "not(".repeat(64),
+        ")".repeat(64)
+    );
+    assert_eq!(eval_cfg_predicate(&at_limit, &facts), Ok(true));
+
+    // Nesting above MAX_CFG_DEPTH (65 > 64) returns an explicit depth error.
+    let over_limit = format!(
+        "cfg({}target_os = \"none\"{})",
+        "not(".repeat(65),
+        ")".repeat(65)
+    );
+    let err = eval_cfg_predicate(&over_limit, &facts)
+        .expect_err("expected cfg nesting > 64 to fail with depth error");
+    assert!(
+        err.contains("maximum depth"),
+        "unexpected error for depth > 64: {err}"
+    );
+
+    let header_over_limit = format!("target.'{over_limit}'");
+    assert!(
+        section_matches_target_with_cfg(
+            &header_over_limit,
+            "tricore-tc18-unknown-none-eabi",
+            &facts,
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn cargo_config_target_precedence_and_manifest_path_ancestor_chain() {
     let _tmp_guard = PrivateTempDir::new("rustauto_cov_target_precedence").unwrap();
     let tmp = _tmp_guard.path().to_path_buf();
@@ -3040,10 +3076,11 @@ rustflags = ["-C", "link-arg=--from-rustc-cfg"]
         use std::os::unix::fs::PermissionsExt;
 
         let mock_rustc = tmp.join("mock-rustc");
+        fs::write(tmp.join("cwd-marker"), "ok").unwrap();
         fs::write(
             &mock_rustc,
             r#"#!/bin/sh
-if [ "$1" = "--print" ] && [ "$2" = "cfg" ] && [ "$3" = "--target" ] && [ "$4" = "tricore-tc18-unknown-none-eabi" ]; then
+if [ -f ./cwd-marker ] && [ "$1" = "--print" ] && [ "$2" = "cfg" ] && [ "$3" = "--target" ] && [ "$4" = "tricore-tc18-unknown-none-eabi" ]; then
   printf 'custom_rustc_flag\ntarget_arch="tricore"\ntarget_os="none"\ntarget_abi="eabi"\ntarget_feature="tc18"\n'
   exit 0
 fi

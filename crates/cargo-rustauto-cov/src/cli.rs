@@ -1193,9 +1193,10 @@ impl TargetCfgFacts {
 
     /// Resolve cfg facts by invoking `rustc --print cfg --target <target>` when
     /// `rustc` exists on disk, falling back to triple-derived facts otherwise.
-    pub fn resolve(target: &str, rustc: &Path) -> Self {
+    pub fn resolve(target: &str, rustc: &Path, cwd: &Path) -> Self {
         if rustc.is_file()
             && let Ok(output) = Command::new(rustc)
+                .current_dir(cwd)
                 .args(["--print", "cfg", "--target", target])
                 .output()
             && output.status.success()
@@ -1691,7 +1692,7 @@ where
     // rustflags defined across the ancestor `.cargo/config(.toml)` and
     // `$CARGO_HOME` hierarchy because setting `CARGO_ENCODED_RUSTFLAGS`
     // overrides Cargo config rustflags.
-    let cfg_facts = TargetCfgFacts::resolve(&effective_target, &tc.rustc);
+    let cfg_facts = TargetCfgFacts::resolve(&effective_target, &tc.rustc, cwd);
     let start_dir = cargo_config_start_dir(cfg.manifest_path.as_deref(), cwd);
     let config_paths = discover_cargo_config_paths(&start_dir, cwd, &get_env);
     let mut flag_parts: Vec<String> = Vec::new();
