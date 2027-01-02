@@ -3275,3 +3275,319 @@ fn test_single_core_svlcx_trap_handler_not_double_counted_as_auto_root() {
     assert_eq!(rep.system_worst_stack_bytes, 64 + 128);
     assert_eq!(rep.system_worst_csa_frames, 1 + 2);
 }
+
+fn encode_rh850_jr22(pc: u32, target: u32) -> [u8; 4] {
+    let disp = (target as i64 - pc as i64) as u32 & 0x3F_FFFE;
+    let hw0: u16 = 0x0780 | ((disp >> 16) as u16 & 0x3F);
+    let hw1: u16 = (disp & 0xFFFF) as u16;
+    let mut out = [0u8; 4];
+    out[0..2].copy_from_slice(&hw0.to_le_bytes());
+    out[2..4].copy_from_slice(&hw1.to_le_bytes());
+    out
+}
+
+fn encode_rh850_jr32(pc: u32, target: u32) -> [u8; 6] {
+    let disp = (target as i64 - pc as i64) as i32;
+    let mut out = [0u8; 6];
+    out[0..2].copy_from_slice(&0x02E0u16.to_le_bytes());
+    out[2..6].copy_from_slice(&disp.to_le_bytes());
+    out
+}
+
+#[test]
+fn test_parse_core_id_prefixes_and_bounds() {
+    let cfg = parse_config_json(
+        r#"{
+            "isrs": [
+                {"symbol": "isr_a", "priority": 1, "core": "pe0"},
+                {"symbol": "isr_b", "priority": 2, "cores": ["PE1", "core2", "tc3", "cpu4", 255]}
+            ],
+            "isr_cores": {
+                "isr_c": "pe3",
+                "isr_d": ["core0", 12]
+            },
+            "cores": {
+                "pe0": {"entries": ["rust_main"], "max_ustack": 2048},
+                "pe1": {"entries": ["rust_main_pe1"], "ustack_budget_bytes": 1024},
+                "core2": {"max_ustack": 512},
+                "tc5": {"max_csa": 16},
+                "255": {"max_ustack": 256}
+            }
+        }"#,
+    )
+    .expect("valid pe/core/cpu/tc and 0..=255 core IDs must parse");
+
+    assert_eq!(cfg.isr_cores["isr_a"], vec![0]);
+    assert_eq!(cfg.isr_cores["isr_b"], vec![1, 2, 3, 4, 255]);
+    assert_eq!(cfg.isr_cores["isr_c"], vec![3]);
+    assert_eq!(cfg.isr_cores["isr_d"], vec![0, 12]);
+    assert_eq!(cfg.cores[&0].ustack_budget_bytes, Some(2048));
+    assert_eq!(cfg.cores[&1].ustack_budget_bytes, Some(1024));
+    assert_eq!(cfg.cores[&2].ustack_budget_bytes, Some(512));
+    assert_eq!(cfg.cores[&5].csa_budget_frames, Some(16));
+    assert_eq!(cfg.cores[&255].ustack_budget_bytes, Some(256));
+
+    for bad in [
+        r#"{"cores": {"pe": {}}}"#,
+        r#"{"cores": {"pe-1": {}}}"#,
+        r#"{"cores": {"pe+1": {}}}"#,
+        r#"{"cores": {"pe256": {}}}"#,
+        r#"{"cores": {"gpu0": {}}}"#,
+        r#"{"cores": {"": {}}}"#,
+        r#"{"isr_cores": {"isr_a": 256}}"#,
+        r#"{"isr_cores": {"isr_a": -1}}"#,
+    ] {
+        assert!(
+            parse_config_json(bad).is_err(),
+            "expected malformed core config to be rejected: {bad}"
+        );
+    }
+}
+
+#[test]
+fn test_rh850_multicore_vector_discovery_unified_stack_and_config_binding() {
+    let mut eb = ElfBuilder::new(EM_V800);
+    eb.text_base = 0x0000_2000;
+    eb.stack_sec_size = Some(512);
+
+    // Entry points for PE0 and PE1, plus _start (slot 0 RESET must be skipped).
+    let start_addr = eb.add_func("_start", &[0x7F, 0x00]);
+    let pe0_addr = eb.add_func("rust_main", &[0x7F, 0x00]);
+    let pe1_addr = eb.add_func("rust_main_pe1", &[0x7F, 0x00]);
+
+    // Overridden trap and EIINT handlers.
+    let syserr_addr = eb.add_func("syserr_override", &[0x7F, 0x00]);
+    let hvtrap_addr = eb.add_func("hvtrap_override", &[0x7F, 0x00]);
+    let eiint0_addr = eb.add_func("eiint0_override", &[0x7F, 0x00]);
+    let can_rx_addr = eb.add_func("can_rx_isr", &[0x7F, 0x00]);
+    let timer_addr = eb.add_func("timer_isr", &[0x7F, 0x00]);
+
+    // Weak default halt handlers and trampolines (must be filtered out).
+    // _default_exception_handler: halt (0x07E0, 0x0120)
+    let def_exc_addr = eb.add_func("_default_exception_handler", &[0xE0, 0x07, 0x20, 0x01]);
+    // _default_eiint_handler: halt
+    let def_eiint_addr = eb.add_func("_default_eiint_handler", &[0xE0, 0x07, 0x20, 0x01]);
+    // _fetrap_handler: mov 3, r10 (0x5203) ; jr _default_exception_handler
+    let fetrap_pc = def_eiint_addr + 4;
+    let mut fetrap_code = Vec::new();
+    fetrap_code.extend_from_slice(&(0x5200u16 | 3).to_le_bytes());
+    fetrap_code.extend_from_slice(&encode_rh850_jr22(fetrap_pc + 2, def_exc_addr));
+    let fetrap_addr = eb.add_func("_fetrap_handler", &fetrap_code);
+    assert_eq!(fetrap_addr, fetrap_pc);
+    // _eiint_ch1_stub: jr _default_eiint_handler
+    let ch1_stub_pc = fetrap_addr + fetrap_code.len() as u32;
+    let ch1_stub_code = encode_rh850_jr22(ch1_stub_pc, def_eiint_addr);
+    let ch1_stub_addr = eb.add_func("_eiint_ch1_stub", &ch1_stub_code);
+    assert_eq!(ch1_stub_addr, ch1_stub_pc);
+
+    eb.add_stack_size(start_addr, 32);
+    eb.add_stack_size(pe0_addr, 200);
+    eb.add_stack_size(pe1_addr, 160);
+    eb.add_stack_size(syserr_addr, 48);
+    eb.add_stack_size(hvtrap_addr, 96);
+    eb.add_stack_size(eiint0_addr, 80);
+    eb.add_stack_size(can_rx_addr, 128);
+    eb.add_stack_size(timer_addr, 144);
+    eb.add_stack_size(def_exc_addr, 1024);
+    eb.add_stack_size(def_eiint_addr, 1024);
+    eb.add_stack_size(fetrap_addr, 1024);
+    eb.add_stack_size(ch1_stub_addr, 1024);
+
+    // .vectortable: 32 slots at 16-byte stride at 0x0000_0000.
+    let vtab_addr = 0x0000_0000u32;
+    let mut vtab = vec![0u8; 32 * 16];
+    // Slot 0 (RESET): jr _start -> skipped
+    vtab[0..4].copy_from_slice(&encode_rh850_jr22(vtab_addr, start_addr));
+    // Slot 1 (SYSERR): jr disp22 -> syserr_override (Trap)
+    vtab[16..20].copy_from_slice(&encode_rh850_jr22(vtab_addr + 16, syserr_addr));
+    // Slot 2 (HVTRAP): jr disp32 -> hvtrap_override (HypervisorTrap)
+    vtab[32..38].copy_from_slice(&encode_rh850_jr32(vtab_addr + 32, hvtrap_addr));
+    // Slot 3 (FETRAP): jr disp22 -> _fetrap_handler (weak stub -> filtered out)
+    vtab[48..52].copy_from_slice(&encode_rh850_jr22(vtab_addr + 48, fetrap_addr));
+    // Slot 16 (EIINT0): jr disp22 -> eiint0_override (Interrupt, prio 0)
+    vtab[16 * 16..16 * 16 + 4]
+        .copy_from_slice(&encode_rh850_jr22(vtab_addr + 16 * 16, eiint0_addr));
+    // Slot 17 (EIINT1): jr disp22 -> _default_exception_handler (filtered out)
+    vtab[17 * 16..17 * 16 + 4]
+        .copy_from_slice(&encode_rh850_jr22(vtab_addr + 17 * 16, def_exc_addr));
+    eb.add_raw_section(RawSection {
+        name: ".vectortable".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+        sh_addr: vtab_addr,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: vtab,
+    });
+
+    // .eiint_table: 16 entries of 32-bit LE handler addresses.
+    let mut eiint_tbl = vec![0u8; 16 * 4];
+    eiint_tbl[0..4].copy_from_slice(&def_eiint_addr.to_le_bytes()); // filtered out
+    eiint_tbl[4..8].copy_from_slice(&ch1_stub_addr.to_le_bytes()); // filtered out
+    eiint_tbl[5 * 4..5 * 4 + 4].copy_from_slice(&can_rx_addr.to_le_bytes()); // ch 5
+    eiint_tbl[12 * 4..12 * 4 + 4].copy_from_slice(&timer_addr.to_le_bytes()); // ch 12
+    eb.add_raw_section(RawSection {
+        name: ".eiint_table".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC,
+        sh_addr: 0x0000_0400,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: eiint_tbl,
+    });
+
+    let elf = eb.build();
+
+    // 1) Without --config: conservative shared attribution across pe0 and pe1.
+    //    pe0: user=200 + isrs=(80+128+144=352) + worst_trap=96 => 648 B > 512 B (FAIL)
+    //    pe1: user=160 + isrs=(80+128+144=352) + worst_trap=96 => 608 B > 512 B (FAIL)
+    let rep = analyze_elf_with_config(&elf, &AnalyzerConfig::default()).unwrap();
+    assert_eq!(rep.arch, "rh850");
+    assert_eq!(rep.traps.len(), 2);
+    assert_eq!(rep.traps[0].symbol, "syserr_override");
+    assert_eq!(rep.traps[0].table_kind, VectorTableKind::Trap);
+    assert_eq!(rep.traps[0].trap_class, 1);
+    assert_eq!(rep.traps[0].worst_csa_frames, 0);
+    assert_eq!(rep.traps[1].symbol, "hvtrap_override");
+    assert_eq!(rep.traps[1].table_kind, VectorTableKind::HypervisorTrap);
+    assert_eq!(rep.traps[1].trap_class, 2);
+    assert_eq!(rep.traps[1].worst_csa_frames, 0);
+
+    assert_eq!(rep.isrs.len(), 3);
+    assert_eq!(rep.isrs[0].symbol, "eiint0_override");
+    assert_eq!(rep.isrs[0].priority, 0);
+    assert_eq!(rep.isrs[0].worst_csa_frames, 0);
+    assert_eq!(rep.isrs[1].symbol, "can_rx_isr");
+    assert_eq!(rep.isrs[1].priority, 5);
+    assert_eq!(rep.isrs[1].worst_csa_frames, 0);
+    assert_eq!(rep.isrs[2].symbol, "timer_isr");
+    assert_eq!(rep.isrs[2].priority, 12);
+    assert_eq!(rep.isrs[2].worst_csa_frames, 0);
+
+    assert_eq!(rep.cores.len(), 2);
+    let pe0 = &rep.cores[0];
+    let pe1 = &rep.cores[1];
+    assert_eq!(pe0.name, "pe0");
+    assert_eq!(pe1.name, "pe1");
+    assert!(pe0.unified_stack);
+    assert!(pe1.unified_stack);
+    assert_eq!(pe0.entries, vec!["rust_main"]);
+    assert_eq!(pe1.entries, vec!["rust_main_pe1"]);
+    assert_eq!(pe0.worst_ustack_bytes, 200);
+    assert_eq!(pe0.worst_isr_stack_bytes, 80 + 128 + 144);
+    assert_eq!(pe0.worst_trap_stack_bytes, 96);
+    assert_eq!(pe0.worst_total_stack_bytes(), 200 + 352 + 96);
+    assert_eq!(pe0.worst_csa_frames, 0);
+    assert_eq!(pe0.elf_ustack_budget_bytes, Some(512));
+    assert!(!pe0.budget_passed());
+    assert!(!pe1.budget_passed());
+    assert!(!rep.budget_passed());
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.contains(".vectortable") && d.contains("pe0, pe1")),
+        "expected shared .vectortable diagnostic for pe0, pe1; got {:?}",
+        rep.diagnostics
+    );
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.contains(".eiint_table") && d.contains("pe0, pe1")),
+        "expected shared .eiint_table diagnostic for pe0, pe1; got {:?}",
+        rep.diagnostics
+    );
+
+    // Deterministic JSON, CSV, DOT, SARIF rendering.
+    let json = render_json(&rep);
+    assert_eq!(json, render_json(&rep));
+    assert!(parse_json(&json).is_ok());
+    assert!(json.contains("\"name\": \"pe0\""));
+    assert!(json.contains("\"unified_stack\": true"));
+    assert!(json.contains("\"worst_total_stack_bytes\": 648"));
+
+    let csv = render_csv(&rep);
+    assert_eq!(csv, render_csv(&rep));
+    assert!(csv.contains("core,pe0,,,648,0,,,512,,,false,false,false,false,fail,"));
+
+    let sarif = render_sarif(&rep, Some("rh850.elf"));
+    assert_eq!(sarif, render_sarif(&rep, Some("rh850.elf")));
+    assert!(parse_json(&sarif).is_ok());
+    assert!(sarif.contains("RUSTAUTO-STACK-008"));
+    assert!(sarif.contains("Core 'pe0' stack budget exceeded: 648 B > 512 B"));
+
+    let dot = render_dot(&rep);
+    assert_eq!(dot, render_dot(&rep));
+
+    // 2) With --config binding ISRs to specific PEs using pe0/pe1 keys:
+    //    pe0: user=200 + can_rx_isr(128) + worst_trap(96) = 424 B <= 512 B (PASS)
+    //    pe1: user=160 + eiint0_override(80) + timer_isr(144) + worst_trap(96) = 480 B <= 512 B (PASS)
+    let cfg = parse_config_json(
+        r#"{
+            "isr_cores": {
+                "can_rx_isr": "pe0",
+                "eiint0_override": ["pe1"],
+                "timer_isr": "pe1"
+            }
+        }"#,
+    )
+    .unwrap();
+    let rep_bound = analyze_elf_with_config(&elf, &cfg).unwrap();
+    assert_eq!(rep_bound.cores[0].worst_isr_stack_bytes, 128);
+    assert_eq!(rep_bound.cores[0].worst_total_stack_bytes(), 200 + 128 + 96);
+    assert_eq!(rep_bound.cores[1].worst_isr_stack_bytes, 80 + 144);
+    assert_eq!(
+        rep_bound.cores[1].worst_total_stack_bytes(),
+        160 + 80 + 144 + 96
+    );
+    assert!(rep_bound.cores[0].budget_passed());
+    assert!(rep_bound.cores[1].budget_passed());
+    assert!(rep_bound.budget_passed());
+}
+
+#[test]
+fn test_rh850_ccrh_secondary_mains_and_per_pe_stack_sections() {
+    let mut eb = ElfBuilder::new(EM_V800);
+    eb.text_base = 0x0000_2000;
+    let m0 = eb.add_func("_rust_main", &[0x7F, 0x00]);
+    let m1 = eb.add_func("_rust_main_pe1", &[0x7F, 0x00]);
+    let m2 = eb.add_func("_rust_main_pe2", &[0x7F, 0x00]);
+    let m3 = eb.add_func("_rust_main_pe3", &[0x7F, 0x00]);
+    eb.add_stack_size(m0, 512);
+    eb.add_stack_size(m1, 256);
+    eb.add_stack_size(m2, 384);
+    eb.add_stack_size(m3, 600);
+
+    for (pe, size) in [(0, 1024usize), (1, 512), (2, 512), (3, 512)] {
+        eb.add_raw_section(RawSection {
+            name: format!(".stack_pe{pe}"),
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC | SHF_WRITE,
+            sh_addr: 0xFDE0_0000,
+            sh_link: 0,
+            sh_info: 0,
+            sh_entsize: 0,
+            data: vec![0u8; size],
+        });
+    }
+
+    let rep = analyze_elf_with_config(&eb.build(), &AnalyzerConfig::default()).unwrap();
+    assert_eq!(rep.cores.len(), 4);
+    assert_eq!(
+        rep.cores
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["pe0", "pe1", "pe2", "pe3"]
+    );
+    assert_eq!(rep.cores[0].entries, vec!["_rust_main"]);
+    assert_eq!(rep.cores[1].entries, vec!["_rust_main_pe1"]);
+    assert_eq!(rep.cores[2].entries, vec!["_rust_main_pe2"]);
+    assert_eq!(rep.cores[3].entries, vec!["_rust_main_pe3"]);
+    assert!(rep.cores[0].budget_passed());
+    assert!(rep.cores[1].budget_passed());
+    assert!(rep.cores[2].budget_passed());
+    assert!(!rep.cores[3].budget_passed()); // 600 > 512
+    assert!(!rep.budget_passed());
+}
