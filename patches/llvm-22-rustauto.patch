@@ -686,7 +686,7 @@ new file mode 100644
 index 000000000..5eb34b797
 --- /dev/null
 +++ b/clang/lib/Basic/Targets/RH850.h
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,97 @@
 +//===--- RH850.h - Declare RH850 target feature support ---------*- C++ -*-===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -735,7 +735,8 @@ index 000000000..5eb34b797
 +    IntPtrType = SignedInt;
 +    PtrDiffType = SignedInt;
 +    SigAtomicType = SignedInt;
-+    MaxAtomicPromoteWidth = MaxAtomicInlineWidth = 32;
++    MaxAtomicPromoteWidth = 64;
++    MaxAtomicInlineWidth = 32;
 +    if (Triple.getEnvironmentName().equals_insensitive("ccrh"))
 +      ABI = "ccrh";
 +    resetDataLayout();
@@ -921,7 +922,7 @@ new file mode 100644
 index 000000000..951805013
 --- /dev/null
 +++ b/clang/lib/Basic/Targets/TriCore.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,95 @@
 +//===--- TriCore.h - Declare TriCore target feature support -----*- C++ -*-===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -968,7 +969,8 @@ index 000000000..951805013
 +    IntPtrType = SignedInt;
 +    PtrDiffType = SignedInt;
 +    SigAtomicType = SignedInt;
-+    MaxAtomicPromoteWidth = MaxAtomicInlineWidth = 32;
++    MaxAtomicPromoteWidth = 64;
++    MaxAtomicInlineWidth = 32;
 +    resetDataLayout();
 +  }
 +

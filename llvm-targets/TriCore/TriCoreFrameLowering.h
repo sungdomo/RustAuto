@@ -32,6 +32,9 @@ public:
                                 MachineBasicBlock::iterator I) const override;
 
   bool hasReservedCallFrame(const MachineFunction &MF) const override;
+  bool enableShrinkWrapping(const MachineFunction &MF) const override;
+  int getInitialCFAOffset(const MachineFunction &MF) const override;
+  Register getInitialCFARegister(const MachineFunction &MF) const override;
   bool needsLowerContextSave(const MachineFunction &MF) const;
 
 protected:

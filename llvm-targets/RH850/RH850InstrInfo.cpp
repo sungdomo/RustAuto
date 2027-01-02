@@ -100,6 +100,32 @@ void RH850InstrInfo::storeRegToStackSlot(
       MFI.getObjectAlign(FrameIndex));
 
   if (RH850::WRRegClass.hasSubClassEq(RC)) {
+    Align EffAlign = MFI.getObjectAlign(FrameIndex);
+    if (MFI.isFixedObjectIndex(FrameIndex) ||
+        !MF.getSubtarget().getRegisterInfo()->canRealignStack(MF))
+      EffAlign = std::min(EffAlign, Align(4));
+
+    if (EffAlign >= Align(16)) {
+      BuildMI(MBB, I, DL, get(RH850::STV_QW))
+          .addReg(SrcReg, getKillRegState(IsKill))
+          .addFrameIndex(FrameIndex)
+          .addImm(0)
+          .addMemOperand(MMO)
+          .setMIFlags(Flags);
+      return;
+    }
+    if (EffAlign >= Align(8)) {
+      for (unsigned Half = 0; Half < 2; ++Half) {
+        BuildMI(MBB, I, DL, get(RH850::STV_DW))
+            .addImm(Half)
+            .addReg(SrcReg, getKillRegState(IsKill && Half == 1))
+            .addFrameIndex(FrameIndex)
+            .addImm(Half * 8)
+            .addMemOperand(MMO)
+            .setMIFlags(Flags);
+      }
+      return;
+    }
     for (unsigned Lane = 0; Lane < 4; ++Lane) {
       BuildMI(MBB, I, DL, get(RH850::STV_W))
           .addImm(Lane)
@@ -136,6 +162,35 @@ void RH850InstrInfo::loadRegFromStackSlot(
       MFI.getObjectAlign(FrameIndex));
 
   if (RH850::WRRegClass.hasSubClassEq(RC)) {
+    Align EffAlign = MFI.getObjectAlign(FrameIndex);
+    if (MFI.isFixedObjectIndex(FrameIndex) ||
+        !MF.getSubtarget().getRegisterInfo()->canRealignStack(MF))
+      EffAlign = std::min(EffAlign, Align(4));
+
+    if (EffAlign >= Align(16)) {
+      BuildMI(MBB, I, DL, get(RH850::LDV_QW), DestReg)
+          .addFrameIndex(FrameIndex)
+          .addImm(0)
+          .addMemOperand(MMO)
+          .setMIFlags(Flags);
+      return;
+    }
+    if (EffAlign >= Align(8)) {
+      BuildMI(MBB, I, DL, get(RH850::LDV_DW), DestReg)
+          .addImm(1)
+          .addFrameIndex(FrameIndex)
+          .addImm(0)
+          .addMemOperand(MMO)
+          .setMIFlags(Flags);
+      BuildMI(MBB, I, DL, get(RH850::LDV_DW_LANE), DestReg)
+          .addReg(DestReg)
+          .addImm(2)
+          .addFrameIndex(FrameIndex)
+          .addImm(8)
+          .addMemOperand(MMO)
+          .setMIFlags(Flags);
+      return;
+    }
     BuildMI(MBB, I, DL, get(RH850::LDV_W), DestReg)
         .addImm(1)
         .addFrameIndex(FrameIndex)

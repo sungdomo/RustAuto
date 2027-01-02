@@ -299,6 +299,21 @@ class TestReleasePackaging(unittest.TestCase):
                 check=True,
             )
 
+            # Verify bundled AURIX LSL library is packaged into the release archive
+            extracted_pkg = extract_dir / "rustauto-0.4.0-linux-x86_64"
+            for lsl_name in (
+                "arch_tricore.lsl",
+                "tc27x.lsl",
+                "tc3xx.lsl",
+                "tc37x.lsl",
+                "tc39x.lsl",
+                "tc4dx.lsl",
+            ):
+                self.assertTrue(
+                    (extracted_pkg / "bsp" / "common" / "lsl" / lsl_name).is_file(),
+                    f"release archive missing bsp/common/lsl/{lsl_name}",
+                )
+
             # 2. Run with pigz hidden from PATH (forces gzip -n fallback)
             no_pigz_path = _make_path_without_pigz(root / "no_pigz_bin")
             env_gzip = base_env.copy()
@@ -848,6 +863,13 @@ class TestReleasePackaging(unittest.TestCase):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("# stub\n", encoding="utf-8")
 
+            shutil.copytree(ROOT_DIR / "bsp" / "common" / "lsl", pkg_dir / "bsp" / "common" / "lsl")
+            shutil.copytree(ROOT_DIR / "bsp" / "common" / "lsl", share_dir / "bsp" / "common" / "lsl")
+            shutil.copy2(ROOT_DIR / "scripts" / "lsl-to-ld.py", pkg_dir / "scripts" / "lsl-to-ld.py")
+            shutil.copy2(ROOT_DIR / "scripts" / "lsl-to-ld.py", tc_dir / "scripts" / "lsl-to-ld.py")
+            shutil.copy2(ROOT_DIR / "scripts" / "elf32_util.py", pkg_dir / "scripts" / "elf32_util.py")
+            shutil.copy2(ROOT_DIR / "scripts" / "elf32_util.py", tc_dir / "scripts" / "elf32_util.py")
+
             for tgt in NOSTD_TARGETS:
                 for base in (tc_dir / "lib" / "rustlib" / tgt / "lib", pkg_dir / "sysroot" / tgt):
                     base.mkdir(parents=True, exist_ok=True)
@@ -1031,7 +1053,7 @@ class TestReleasePackaging(unittest.TestCase):
             self.assertTrue(all(line.startswith("--verify ") for line in dwarf_lines))
 
             # Verify exactly 2 shell --verify runs (upgrade version, --prefix);
-            # post-rollback verification is executed via native rustauto-up verify.
+            # offline archive round-trip verification is executed via native rustauto-up verify.
             verify_lines = [
                 line for line in res.stdout.splitlines() if "Verifying installed toolchain integrity" in line
             ]
@@ -1321,6 +1343,12 @@ class TestReleasePackaging(unittest.TestCase):
             for req_share in (
                 "bsp/common/tricore_startup.inc",
                 "bsp/common/rh850_startup.inc",
+                "bsp/common/lsl/arch_tricore.lsl",
+                "bsp/common/lsl/tc27x.lsl",
+                "bsp/common/lsl/tc3xx.lsl",
+                "bsp/common/lsl/tc37x.lsl",
+                "bsp/common/lsl/tc39x.lsl",
+                "bsp/common/lsl/tc4dx.lsl",
                 "bsp/tricore-tc3xx/start.s",
                 "bsp/tricore-tc3xx/memory.x",
                 "bsp/tricore-tc4xx/start.s",

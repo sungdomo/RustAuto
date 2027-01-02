@@ -583,7 +583,9 @@ def JMP_r : InstRH16<(outs), (ins GPR:$reg1), "jmp [$reg1]", []> {
 
 def : Pat<(brind (i32 GPR:$reg1)), (JMP_r GPR:$reg1)>;
 
-let Uses = [R31], isReturn = 1, isTerminator = 1, isBarrier = 1 in
+// Omit Uses = [R31] so ShrinkWrap does not treat every return block as using
+// callee-saved R31; R31 is reserved and restored by the epilogue when needed.
+let isReturn = 1, isTerminator = 1, isBarrier = 1 in
 def RET_LP : InstRH16<(outs), (ins), "jmp [r31]", [(RH850RetGlue)]> {
   let Inst{15-11} = 0b00000;
   let Inst{10-5}  = 0b000011;
@@ -2554,6 +2556,25 @@ def LDV_DW : InstRH48<(outs WR:$wreg3),
   bits<5>  reg1;
   bits<5>  wreg3;
   bits<16> disp;
+  let Inst{47-35} = disp{15-3};
+  let Inst{34-32} = 0b000;
+  let Inst{31-27} = wreg3;
+  let Inst{26-23} = 0b0110;
+  let Inst{22-21} = imm2;
+  let Inst{20-16} = 0b11101;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = reg1;
+}
+
+def LDV_DW_LANE : InstRH48<(outs WR:$wreg3),
+                           (ins WR:$wreg3_in, uimm2:$imm2, GPR:$reg1, simm16:$disp),
+                           "ldv.dw $imm2, $disp[$reg1], $wreg3", []> {
+  bits<2>  imm2;
+  bits<5>  reg1;
+  bits<5>  wreg3;
+  bits<16> disp;
+  let isCodeGenOnly = 1;
+  let Constraints = "$wreg3 = $wreg3_in";
   let Inst{47-35} = disp{15-3};
   let Inst{34-32} = 0b000;
   let Inst{31-27} = wreg3;

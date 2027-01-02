@@ -423,6 +423,15 @@ build/c-runtime-host/stack_protector_override_test: $(wildcard tests/runtime/sta
 	@mkdir -p $(@D)
 	$(HOST_CC) -O2 -Wall -Werror tests/runtime/stack_protector_override_test.c build/c-runtime-host/stack_protector.o -o $@
 
+build/c-runtime-host/atomic64_irqhook.o: runtime/c/src/atomic64.c $(C_RUNTIME_HOST_HDRS) $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) $(C_RUNTIME_HOST_CFLAGS) -DRUSTAUTO_LOCK_TEST_HOOKS \
+		-c runtime/c/src/atomic64.c -o $@
+
+build/c-runtime-host/atomic64_test: $(wildcard tests/runtime/atomic64_test.c) build/c-runtime-host/atomic64_irqhook.o $(FORCE_PREREQ)
+	@mkdir -p $(@D)
+	$(HOST_CC) -O2 -Wall -Werror -pthread tests/runtime/atomic64_test.c build/c-runtime-host/atomic64_irqhook.o -o $@
+
 build/c-runtime-host/autosar_headers_test.o: $(wildcard tests/runtime/autosar_headers_test.c) $(wildcard runtime/c/include/autosar/*.h) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	$(HOST_CC) -std=c11 -O2 -ffreestanding -nostdlibinc -isystem runtime/c/include/autosar \
@@ -507,7 +516,8 @@ C_RUNTIME_HOST_TESTS := \
 	autosar_headers_test \
 	cxxabi_rtti_test \
 	stack_protector_test \
-	stack_protector_override_test
+	stack_protector_override_test \
+	atomic64_test
 
 C_RUNTIME_HOST_TEST_TARGETS := $(addprefix test-c-runtime-host-,$(C_RUNTIME_HOST_TESTS))
 .PHONY: $(C_RUNTIME_HOST_TEST_TARGETS)

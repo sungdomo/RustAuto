@@ -42,12 +42,103 @@ SECTIONS
   .text : ALIGN(4)
   {
     KEEP(*(.text._start))
-    *(.text .text.*)
+    *(.text .text.* .text_fast .text_fast.*)
   } > CFLASH
 
   .rodata : ALIGN(4)
   {
-    *(.rodata .rodata.*)
+    *(.rodata .rodata.* .srodata .srodata.*)
+  } > CFLASH
+
+  .cal_overlay : ALIGN(4)
+  {
+    __CAL_OVERLAY_BEGIN = .;
+    *(.cal_overlay .cal_overlay.*)
+    . = ALIGN(4);
+    __CAL_OVERLAY_END = .;
+  } > CFLASH
+  __CAL_OVERLAY_LMA = LOADADDR(.cal_overlay);
+
+  /* AUTOSAR MPU safety partition code & const sections (4-byte aligned) */
+
+  .autosar_code_qm : ALIGN(4)
+  {
+    __AUTOSAR_CODE_QM_BEGIN = .;
+    *(.autosar_code_qm .autosar_code_qm.*)
+    . = ALIGN(4);
+    __AUTOSAR_CODE_QM_END = .;
+  } > CFLASH
+
+  .autosar_const_qm : ALIGN(4)
+  {
+    __AUTOSAR_CONST_QM_BEGIN = .;
+    *(.autosar_const_qm .autosar_const_qm.*)
+    . = ALIGN(4);
+    __AUTOSAR_CONST_QM_END = .;
+  } > CFLASH
+
+  .autosar_code_asil_a : ALIGN(4)
+  {
+    __AUTOSAR_CODE_ASIL_A_BEGIN = .;
+    *(.autosar_code_asil_a .autosar_code_asil_a.*)
+    . = ALIGN(4);
+    __AUTOSAR_CODE_ASIL_A_END = .;
+  } > CFLASH
+
+  .autosar_const_asil_a : ALIGN(4)
+  {
+    __AUTOSAR_CONST_ASIL_A_BEGIN = .;
+    *(.autosar_const_asil_a .autosar_const_asil_a.*)
+    . = ALIGN(4);
+    __AUTOSAR_CONST_ASIL_A_END = .;
+  } > CFLASH
+
+  .autosar_code_asil_b : ALIGN(4)
+  {
+    __AUTOSAR_CODE_ASIL_B_BEGIN = .;
+    *(.autosar_code_asil_b .autosar_code_asil_b.*)
+    . = ALIGN(4);
+    __AUTOSAR_CODE_ASIL_B_END = .;
+  } > CFLASH
+
+  .autosar_const_asil_b : ALIGN(4)
+  {
+    __AUTOSAR_CONST_ASIL_B_BEGIN = .;
+    *(.autosar_const_asil_b .autosar_const_asil_b.*)
+    . = ALIGN(4);
+    __AUTOSAR_CONST_ASIL_B_END = .;
+  } > CFLASH
+
+  .autosar_code_asil_c : ALIGN(4)
+  {
+    __AUTOSAR_CODE_ASIL_C_BEGIN = .;
+    *(.autosar_code_asil_c .autosar_code_asil_c.*)
+    . = ALIGN(4);
+    __AUTOSAR_CODE_ASIL_C_END = .;
+  } > CFLASH
+
+  .autosar_const_asil_c : ALIGN(4)
+  {
+    __AUTOSAR_CONST_ASIL_C_BEGIN = .;
+    *(.autosar_const_asil_c .autosar_const_asil_c.*)
+    . = ALIGN(4);
+    __AUTOSAR_CONST_ASIL_C_END = .;
+  } > CFLASH
+
+  .autosar_code_asil_d : ALIGN(4)
+  {
+    __AUTOSAR_CODE_ASIL_D_BEGIN = .;
+    *(.autosar_code_asil_d .autosar_code_asil_d.*)
+    . = ALIGN(4);
+    __AUTOSAR_CODE_ASIL_D_END = .;
+  } > CFLASH
+
+  .autosar_const_asil_d : ALIGN(4)
+  {
+    __AUTOSAR_CONST_ASIL_D_BEGIN = .;
+    *(.autosar_const_asil_d .autosar_const_asil_d.*)
+    . = ALIGN(4);
+    __AUTOSAR_CONST_ASIL_D_END = .;
   } > CFLASH
 
   .init_array : ALIGN(4)
@@ -159,12 +250,101 @@ SECTIONS
   } > CLUSTER_RAM AT > CFLASH
   __SHARED_DATA_LMA = LOADADDR(.shared_data);
 
+  /* AUTOSAR MPU safety partition initialized data (4-byte aligned) */
+
+  .autosar_data_qm : ALIGN(4)
+  {
+    __AUTOSAR_DATA_QM_BEGIN = .;
+    *(.autosar_data_qm .autosar_data_qm.*)
+    . = ALIGN(4);
+    __AUTOSAR_DATA_QM_END = .;
+  } > CLUSTER_RAM AT > CFLASH
+  __AUTOSAR_DATA_QM_LMA = LOADADDR(.autosar_data_qm);
+
+  .autosar_data_asil_a : ALIGN(4)
+  {
+    __AUTOSAR_DATA_ASIL_A_BEGIN = .;
+    *(.autosar_data_asil_a .autosar_data_asil_a.*)
+    . = ALIGN(4);
+    __AUTOSAR_DATA_ASIL_A_END = .;
+  } > CLUSTER_RAM AT > CFLASH
+  __AUTOSAR_DATA_ASIL_A_LMA = LOADADDR(.autosar_data_asil_a);
+
+  .autosar_data_asil_b : ALIGN(4)
+  {
+    __AUTOSAR_DATA_ASIL_B_BEGIN = .;
+    *(.autosar_data_asil_b .autosar_data_asil_b.*)
+    . = ALIGN(4);
+    __AUTOSAR_DATA_ASIL_B_END = .;
+  } > CLUSTER_RAM AT > CFLASH
+  __AUTOSAR_DATA_ASIL_B_LMA = LOADADDR(.autosar_data_asil_b);
+
+  .autosar_data_asil_c : ALIGN(4)
+  {
+    __AUTOSAR_DATA_ASIL_C_BEGIN = .;
+    *(.autosar_data_asil_c .autosar_data_asil_c.*)
+    . = ALIGN(4);
+    __AUTOSAR_DATA_ASIL_C_END = .;
+  } > CLUSTER_RAM AT > CFLASH
+  __AUTOSAR_DATA_ASIL_C_LMA = LOADADDR(.autosar_data_asil_c);
+
+  .autosar_data_asil_d : ALIGN(4)
+  {
+    __AUTOSAR_DATA_ASIL_D_BEGIN = .;
+    *(.autosar_data_asil_d .autosar_data_asil_d.*)
+    . = ALIGN(4);
+    __AUTOSAR_DATA_ASIL_D_END = .;
+  } > CLUSTER_RAM AT > CFLASH
+  __AUTOSAR_DATA_ASIL_D_LMA = LOADADDR(.autosar_data_asil_d);
+
   .shared_bss (NOLOAD) : ALIGN(4)
   {
     __SHARED_BSS_BEGIN = .;
     *(.shared_bss .shared_bss.*)
     . = ALIGN(4);
     __SHARED_BSS_END = .;
+  } > CLUSTER_RAM
+
+  /* AUTOSAR MPU safety partition zero-initialized BSS (4-byte aligned) */
+
+  .autosar_bss_qm (NOLOAD) : ALIGN(4)
+  {
+    __AUTOSAR_BSS_QM_BEGIN = .;
+    *(.autosar_bss_qm .autosar_bss_qm.*)
+    . = ALIGN(4);
+    __AUTOSAR_BSS_QM_END = .;
+  } > CLUSTER_RAM
+
+  .autosar_bss_asil_a (NOLOAD) : ALIGN(4)
+  {
+    __AUTOSAR_BSS_ASIL_A_BEGIN = .;
+    *(.autosar_bss_asil_a .autosar_bss_asil_a.*)
+    . = ALIGN(4);
+    __AUTOSAR_BSS_ASIL_A_END = .;
+  } > CLUSTER_RAM
+
+  .autosar_bss_asil_b (NOLOAD) : ALIGN(4)
+  {
+    __AUTOSAR_BSS_ASIL_B_BEGIN = .;
+    *(.autosar_bss_asil_b .autosar_bss_asil_b.*)
+    . = ALIGN(4);
+    __AUTOSAR_BSS_ASIL_B_END = .;
+  } > CLUSTER_RAM
+
+  .autosar_bss_asil_c (NOLOAD) : ALIGN(4)
+  {
+    __AUTOSAR_BSS_ASIL_C_BEGIN = .;
+    *(.autosar_bss_asil_c .autosar_bss_asil_c.*)
+    . = ALIGN(4);
+    __AUTOSAR_BSS_ASIL_C_END = .;
+  } > CLUSTER_RAM
+
+  .autosar_bss_asil_d (NOLOAD) : ALIGN(4)
+  {
+    __AUTOSAR_BSS_ASIL_D_BEGIN = .;
+    *(.autosar_bss_asil_d .autosar_bss_asil_d.*)
+    . = ALIGN(4);
+    __AUTOSAR_BSS_ASIL_D_END = .;
   } > CLUSTER_RAM
 
   .noinit (NOLOAD) : ALIGN(4)
@@ -182,8 +362,50 @@ SECTIONS
     . = ALIGN(4);
     __SHARED_NOINIT_END = .;
   } > CLUSTER_RAM
+
+  /* AUTOSAR MPU safety partition non-initialized RAM (4-byte aligned, preserved on warm reset) */
+
+  .autosar_noinit_qm (NOLOAD) : ALIGN(4)
+  {
+    __AUTOSAR_NOINIT_QM_BEGIN = .;
+    *(.autosar_noinit_qm .autosar_noinit_qm.*)
+    . = ALIGN(4);
+    __AUTOSAR_NOINIT_QM_END = .;
+  } > CLUSTER_RAM
+
+  .autosar_noinit_asil_a (NOLOAD) : ALIGN(4)
+  {
+    __AUTOSAR_NOINIT_ASIL_A_BEGIN = .;
+    *(.autosar_noinit_asil_a .autosar_noinit_asil_a.*)
+    . = ALIGN(4);
+    __AUTOSAR_NOINIT_ASIL_A_END = .;
+  } > CLUSTER_RAM
+
+  .autosar_noinit_asil_b (NOLOAD) : ALIGN(4)
+  {
+    __AUTOSAR_NOINIT_ASIL_B_BEGIN = .;
+    *(.autosar_noinit_asil_b .autosar_noinit_asil_b.*)
+    . = ALIGN(4);
+    __AUTOSAR_NOINIT_ASIL_B_END = .;
+  } > CLUSTER_RAM
+
+  .autosar_noinit_asil_c (NOLOAD) : ALIGN(4)
+  {
+    __AUTOSAR_NOINIT_ASIL_C_BEGIN = .;
+    *(.autosar_noinit_asil_c .autosar_noinit_asil_c.*)
+    . = ALIGN(4);
+    __AUTOSAR_NOINIT_ASIL_C_END = .;
+  } > CLUSTER_RAM
+
+  .autosar_noinit_asil_d (NOLOAD) : ALIGN(4)
+  {
+    __AUTOSAR_NOINIT_ASIL_D_BEGIN = .;
+    *(.autosar_noinit_asil_d .autosar_noinit_asil_d.*)
+    . = ALIGN(4);
+    __AUTOSAR_NOINIT_ASIL_D_END = .;
+  } > CLUSTER_RAM
   __CRAM_NOINIT_BEGIN = __NOINIT_BEGIN;
-  __CRAM_NOINIT_END   = __SHARED_NOINIT_END;
+  __CRAM_NOINIT_END   = __AUTOSAR_NOINIT_ASIL_D_END;
 
   .heap (NOLOAD) : ALIGN(8)
   {

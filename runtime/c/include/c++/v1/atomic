@@ -60,6 +60,12 @@ inline constexpr bool is_native_lock_free_v =
     (sizeof(T) == 1u || sizeof(T) == 2u || sizeof(T) == 4u) &&
     (alignof(T) >= sizeof(T));
 
+/* 8-byte atomics lower to libc.a __atomic_*_8 libcalls with C _Atomic ABI parity
+ * (no embedded lock_ field; 8-byte aligned to match _Atomic uint64_t even when
+ * the target sets LongLongAlign = 32). */
+template <typename T>
+inline constexpr bool is_libcall_atomic8_v = (sizeof(T) == 8u);
+
 inline int load_order(memory_order order) noexcept {
   if (order == memory_order::release)
     return __ATOMIC_RELAXED;
@@ -84,7 +90,9 @@ inline int fail_order(memory_order order) noexcept {
   return static_cast<int>(order);
 }
 
-template <typename T, bool NativeLockFree = is_native_lock_free_v<T>>
+template <typename T,
+          bool NativeLockFree = is_native_lock_free_v<T>,
+          bool LibcallAtomic8 = is_libcall_atomic8_v<T>>
 class atomic_storage {
   alignas(T) T val_{};
 
@@ -152,9 +160,148 @@ public:
   }
 };
 
-/* Lock-based fallback for > 32-bit types (avoids unresolved __atomic_*_8 libcalls). */
+/* 8-byte specialization backed by libc.a __atomic_*_8 libcalls (C _Atomic ABI parity). */
 template <typename T>
-class atomic_storage<T, false> {
+class atomic_storage<T, false, true> {
+  alignas(8) T val_{};
+
+public:
+  static constexpr bool is_always_lock_free = false;
+
+  constexpr atomic_storage() noexcept = default;
+  constexpr atomic_storage(T desired) noexcept : val_(desired) {}
+
+  bool is_lock_free() const noexcept { return false; }
+
+  void store(T desired, memory_order order = memory_order::seq_cst) noexcept {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Watomic-alignment"
+#endif
+    __atomic_store(&val_, &desired, store_order(order));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+  }
+
+  T load(memory_order order = memory_order::seq_cst) const noexcept {
+    T out{};
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Watomic-alignment"
+#endif
+    __atomic_load(&val_, &out, load_order(order));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+    return out;
+  }
+
+  T exchange(T desired, memory_order order = memory_order::seq_cst) noexcept {
+    T out{};
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Watomic-alignment"
+#endif
+    __atomic_exchange(&val_, &desired, &out, static_cast<int>(order));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+    return out;
+  }
+
+  bool compare_exchange_weak(T &expected, T desired, memory_order success,
+                             memory_order failure) noexcept {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Watomic-alignment"
+#endif
+    return __atomic_compare_exchange(&val_, &expected, &desired, true,
+                                     static_cast<int>(success),
+                                     fail_order(failure));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+  }
+
+  bool compare_exchange_strong(T &expected, T desired, memory_order success,
+                               memory_order failure) noexcept {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Watomic-alignment"
+#endif
+    return __atomic_compare_exchange(&val_, &expected, &desired, false,
+                                     static_cast<int>(success),
+                                     fail_order(failure));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_add(T arg, memory_order order = memory_order::seq_cst) noexcept {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Watomic-alignment"
+#endif
+    return __atomic_fetch_add(&val_, arg, static_cast<int>(order));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_sub(T arg, memory_order order = memory_order::seq_cst) noexcept {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Watomic-alignment"
+#endif
+    return __atomic_fetch_sub(&val_, arg, static_cast<int>(order));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_and(T arg, memory_order order = memory_order::seq_cst) noexcept {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Watomic-alignment"
+#endif
+    return __atomic_fetch_and(&val_, arg, static_cast<int>(order));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_or(T arg, memory_order order = memory_order::seq_cst) noexcept {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Watomic-alignment"
+#endif
+    return __atomic_fetch_or(&val_, arg, static_cast<int>(order));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+  }
+
+  template <typename U = T, typename = enable_if_t<is_integral_v<U> && !is_same_v<U, bool>>>
+  T fetch_xor(T arg, memory_order order = memory_order::seq_cst) noexcept {
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Watomic-alignment"
+#endif
+    return __atomic_fetch_xor(&val_, arg, static_cast<int>(order));
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+  }
+};
+
+/* Lock-based fallback for > 8-byte or non-standard-sized types. */
+template <typename T>
+class atomic_storage<T, false, false> {
   mutable uint32_t lock_ = 0u;
   T val_{};
 

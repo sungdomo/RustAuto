@@ -845,20 +845,24 @@ stage_archive_extras() {
   mkdir -p "${dest_dir}/scripts"
   for helper in "${HELPER_SCRIPTS[@]}"; do
     if [[ ! -x "${dest_dir}/scripts/${helper}" ]]; then
+      rm -f "${dest_dir}/scripts/${helper}"
       cp -pf "${ROOT_DIR}/scripts/${helper}" "${dest_dir}/scripts/${helper}"
     fi
   done
   for helper_mod in "${HELPER_MODULES[@]}"; do
     if [[ ! -f "${dest_dir}/scripts/${helper_mod}" ]]; then
       mkdir -p "$(dirname "${dest_dir}/scripts/${helper_mod}")"
+      rm -f "${dest_dir}/scripts/${helper_mod}"
       cp -pf "${ROOT_DIR}/scripts/${helper_mod}" "${dest_dir}/scripts/${helper_mod}"
     fi
   done
 
   if [[ -f "${BUILD_METADATA_FILE}" && ! -f "${dest_dir}/BUILD_METADATA.txt" ]]; then
+    rm -f "${dest_dir}/BUILD_METADATA.txt"
     cp -pf "${BUILD_METADATA_FILE}" "${dest_dir}/BUILD_METADATA.txt"
   fi
   if [[ -f "${ROOT_DIR}/SBOM.spdx.json" && ! -f "${dest_dir}/SBOM.spdx.json" ]]; then
+    rm -f "${dest_dir}/SBOM.spdx.json"
     cp -pf "${ROOT_DIR}/SBOM.spdx.json" "${dest_dir}/SBOM.spdx.json"
   fi
 
@@ -962,7 +966,15 @@ install_from_archive() {
     mkdir -p "${parent_dir}"
 
     STAGE_DIR="$(mktemp -d "${parent_dir}/.rustauto-stage.XXXXXX")"
-    cp -a "${PREBUILT_DIR}/." "${STAGE_DIR}/"
+    if [[ "${RUSTAUTO_STAGE_HARDLINK:-0}" == "1" ]]; then
+      if ! cp -al "${PREBUILT_DIR}/." "${STAGE_DIR}/" 2>/dev/null; then
+        rm -rf "${STAGE_DIR}"
+        STAGE_DIR="$(mktemp -d "${parent_dir}/.rustauto-stage.XXXXXX")"
+        cp -a "${PREBUILT_DIR}/." "${STAGE_DIR}/"
+      fi
+    else
+      cp -a "${PREBUILT_DIR}/." "${STAGE_DIR}/"
+    fi
 
     stage_archive_extras "${STAGE_DIR}"
 

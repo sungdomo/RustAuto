@@ -94,6 +94,20 @@ if mode == "warning":
     }))
     sys.exit(0)
 
+if mode == "warning-crash":
+    print(json.dumps({
+        "reason": "compiler-message",
+        "message": {
+            "rendered": "warning: casting `f32` to `u32` may truncate\\n",
+            "message": "casting `f32` to `u32` may truncate",
+            "code": {"code": "clippy::cast_possible_truncation"},
+            "level": "warning",
+            "spans": [{"file_name": "src/main.rs", "line_start": 45, "column_start": 14, "is_primary": True}],
+        },
+    }))
+    print("error: internal compiler crash after warning", file=sys.stderr)
+    sys.exit(101)
+
 print(json.dumps({"reason": "build-finished", "success": True}))
 sys.exit(0)
 """
@@ -1036,6 +1050,165 @@ class TestClippyReport(unittest.TestCase):
             self.assertEqual(sources, [])
             self.assertIn("WARNING:", stderr_buf.getvalue())
             self.assertIn("does-not-exist", stderr_buf.getvalue())
+
+    def test_denied_lint_writes_artifacts_and_reports_strict_deviations(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_cargo = tmp / "mock-cargo"
+            _write_mock_cargo(mock_cargo)
+
+            crate_dir = tmp / "denied_lint_crate"
+            (crate_dir / "src").mkdir(parents=True)
+            manifest = crate_dir / "Cargo.toml"
+            manifest.write_text(
+                '[package]\nname = "denied_lint_crate"\nversion = "0.1.0"\nedition = "2024"\n\n'
+                '[lints.clippy]\nunwrap_used = "deny"\nexpect_used = "deny"\n',
+                encoding="utf-8",
+            )
+            (crate_dir / "src" / "main.rs").write_text(
+                "#[allow(clippy::expect_used)]\n"
+                "fn main() { let _ = Some(1u32).unwrap(); }\n",
+                encoding="utf-8",
+            )
+
+            txt_out = tmp / "clippy.txt"
+            sarif_out = tmp / "clippy.sarif"
+            mat_json = tmp / "matrix.json"
+            mat_md = tmp / "matrix.md"
+            mat_csv = tmp / "matrix.csv"
+            dev_json = tmp / "deviations.json"
+
+            res = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--text",
+                    str(txt_out),
+                    "--sarif",
+                    str(sarif_out),
+                    "--compliance-matrix",
+                    str(mat_json),
+                    "--compliance-matrix-md",
+                    str(mat_md),
+                    "--compliance-matrix-csv",
+                    str(mat_csv),
+                    "--deviation-register",
+                    str(dev_json),
+                    "--strict-deviations",
+                ],
+                env_overrides={"MOCK_CARGO_MODE": "lint-fail"},
+            )
+            self.assertEqual(res.returncode, 101)
+            self.assertTrue(txt_out.is_file())
+            self.assertTrue(sarif_out.is_file())
+            self.assertTrue(mat_json.is_file())
+            self.assertTrue(mat_md.is_file())
+            self.assertTrue(mat_csv.is_file())
+            self.assertTrue(dev_json.is_file())
+            self.assertIn("src/main.rs:1:", res.stderr)
+            self.assertIn("(--strict-deviations)", res.stderr)
+
+            mat_doc = json.loads(mat_json.read_text(encoding="utf-8"))
+            self.assertFalse(mat_doc["analysis_error"])
+            by_key = {(r["standard"], r["rule_id"]): r for r in mat_doc["rules"]}
+            self.assertEqual(by_key[("SAFETY-CRITICAL-RUST", "SCR-PANIC-01")]["status"], "fail")
+
+            dev_doc = json.loads(dev_json.read_text(encoding="utf-8"))
+            self.assertEqual(dev_doc["summary"]["missing_rationale_count"], 1)
+
+    def test_gating_parity_with_clang_tidy_report(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_cargo = tmp / "mock-cargo"
+            _write_mock_cargo(mock_cargo)
+
+            src_c = tmp / "unit.c"
+            src_c.write_text("int f(void) { return 0; }\n", encoding="utf-8")
+            mock_tidy = tmp / "mock-clang-tidy"
+            mock_tidy.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "if '--list-checks' in sys.argv[1:]:\n"
+                "    print('Enabled checks:')\n"
+                "    print('    cert-err33-c')\n"
+                "    sys.exit(0)\n"
+                "mode = os.environ.get('MOCK_TIDY_MODE', 'lint-fail')\n"
+                "if mode == 'lint-fail':\n"
+                f"    print('{src_c}:1:5: error: ignoring return value [cert-err33-c,-warnings-as-errors]')\n"
+                "    sys.exit(1)\n"
+                "if mode == 'compile-error':\n"
+                f"    print('{src_c}:1:5: error: expected expression [clang-diagnostic-error]')\n"
+                "    sys.exit(1)\n"
+                "if mode == 'warning-crash':\n"
+                f"    print('{src_c}:1:5: warning: ignoring return value [cert-err33-c]')\n"
+                "    print('clang-tidy: fatal crash after warning', file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "print('clang-tidy: fatal crash', file=sys.stderr)\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            mock_tidy.chmod(mock_tidy.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            for mode, expect_artifacts in (
+                ("lint-fail", True),
+                ("compile-error", False),
+                ("warning-crash", False),
+                ("tool-crash", False),
+            ):
+                clippy_mat = tmp / f"clippy-{mode}.mat.json"
+                clippy_dev = tmp / f"clippy-{mode}.dev.json"
+                clippy_sarif = tmp / f"clippy-{mode}.sarif"
+                res_clippy = self._run_cli(
+                    [
+                        "--cargo",
+                        str(mock_cargo),
+                        "--manifest-path",
+                        str(NOSTD_DEMO_TOML),
+                        "--sarif",
+                        str(clippy_sarif),
+                        "--compliance-matrix",
+                        str(clippy_mat),
+                        "--deviation-register",
+                        str(clippy_dev),
+                    ],
+                    env_overrides={"MOCK_CARGO_MODE": mode},
+                )
+
+                ct_mat = tmp / f"ct-{mode}.mat.json"
+                ct_dev = tmp / f"ct-{mode}.dev.json"
+                ct_sarif = tmp / f"ct-{mode}.sarif"
+                ct_env = os.environ.copy()
+                ct_env["MOCK_TIDY_MODE"] = mode
+                res_ct = subprocess.run(
+                    [
+                        sys.executable,
+                        str(CLANG_TIDY_SCRIPT),
+                        "--clang-tidy",
+                        str(mock_tidy),
+                        "--sarif",
+                        str(ct_sarif),
+                        "--compliance-matrix",
+                        str(ct_mat),
+                        "--deviation-register",
+                        str(ct_dev),
+                        str(src_c),
+                    ],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    env=ct_env,
+                )
+
+                self.assertNotEqual(res_clippy.returncode, 0, msg=mode)
+                self.assertNotEqual(res_ct.returncode, 0, msg=mode)
+                self.assertTrue(clippy_sarif.is_file(), msg=mode)
+                self.assertTrue(ct_sarif.is_file(), msg=mode)
+                self.assertEqual(clippy_mat.exists(), expect_artifacts, msg=mode)
+                self.assertEqual(clippy_dev.exists(), expect_artifacts, msg=mode)
+                self.assertEqual(ct_mat.exists(), expect_artifacts, msg=mode)
+                self.assertEqual(ct_dev.exists(), expect_artifacts, msg=mode)
 
 
 if __name__ == "__main__":

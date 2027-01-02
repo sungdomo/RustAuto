@@ -2678,7 +2678,7 @@ mod tests {
             ("__app_crc32", 0x8000_007C, 4),
             ("__app_sha256", 0x8000_0080, 32),
             ("__app_sig", 0x8000_00A0, 64),
-            ("__straddle", 0x8000_00FE, 4),
+            ("__straddle", 0x8000_007E, 4),
         ] {
             b.add_symbol(SymbolSpec {
                 name: name.to_string(),
