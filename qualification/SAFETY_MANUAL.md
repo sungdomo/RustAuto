@@ -122,9 +122,10 @@ empty_loop = "deny"
 | `no_std` determinism & hygiene | `clippy::mem_forget`, `clippy::large_stack_arrays`, `clippy::empty_loop`, `unused_must_use`, `dead_code`, `unreachable_code` | ISO 26262-6:2018 Table 1 (`1d`, `1e`), `SAFETY-CRITICAL-RUST` (`SCR-NOSTD-01`, `SCR-ERR-01`, `SCR-DEAD-01`), `FLS` (`FLS-Ch15`) |
 
 - **Freestanding `#![no_std]` Preset Suppression Manifest (`qualification/clippy/nostd-automotive.suppressions.json`)**: Documents globally excluded stylistic or host-only Clippy lints (`clippy::std_instead_of_core`, `clippy::blanket_clippy_restriction_lints`, `clippy::implicit_return`, `clippy::missing_inline_in_public_items`, `clippy::arbitrary_source_item_ordering`, `clippy::module_name_repetitions`) with target scope, ISO 26262-6 reference, and rationale.
-- **ISO 26262-6 Compliance Artifacts & Inline Suppression Auditing (`scripts/clippy-report.py`)**:
-  - Invokes `cargo clippy --message-format=json` and shares the exact SARIF 2.1.0, JSON/Markdown/CSV compliance matrix, and deviation register builders in `scripts/rustauto_tools/compliance.py` with `scripts/clang-tidy-report.py`.
-  - Scans crate `.rs` source files for `#[allow(...)]`, `#![allow(...)]`, `#[expect(...)]`, and `#![expect(...)]` attributes; with `--strict-deviations`, any inline suppression lacking a `reason = "..."` attribute or trailing rationale comment (`// ...` or `/* ... */`) fails CI with exit code `1`.
+- **ISO 26262-6 Compliance Artifacts, Mandatory Rule Guard & Deviation Permit Auditing (`scripts/clippy-report.py`)**:
+  - Invokes `cargo clippy --message-format=json` and shares the exact SARIF 2.1.0, JSON/Markdown/CSV compliance matrix, deviation permit validator, and deviation register builders in `scripts/rustauto_tools/compliance.py` with `scripts/clang-tidy-report.py`.
+  - **Mandatory Rule Blocking**: Any preset or inline suppression targeting a rule with `category: "Mandatory"` in `qualification/clippy/rule-taxonomies.json` (17 Mandatory rules) — as well as wildcard suppressions (`#[allow()]`, `#[allow(clippy::all)]`, `#[allow(clippy::restriction)]`, `#[allow(warnings)]`) whenever any enabled Mandatory rule exists — is rejected immediately with `status: "fail"`, a `mandatory_violation` counter in the compliance matrix, SARIF suppression status `rejected`, and exit code `1`.
+  - **Substantive Rationale & Deviation Permit Registry (`--deviation-permits`, `--as-of-date`, `--strict-deviations`)**: Scans crate `.rs` source files for `#[allow(...)]`, `#![allow(...)]`, `#[expect(...)]`, and `#![expect(...)]` attributes. Under `--strict-deviations`, every Required or Advisory inline suppression must carry a substantive rationale (minimum 12 non-whitespace characters and 2 words); single-character or trivial placeholders such as `"x"` fail CI with exit code `1`. When `--deviation-permits <path>` is supplied, every inline suppression must also cite an `approved`, unexpired (evaluated against `--as-of-date <YYYY-MM-DD>`, defaulting to today), in-scope permit ID; missing, unknown, `draft`, `revoked`, expired, out-of-scope, or unused (stale) permits, as well as Rust `unfulfilled_lint_expectations` diagnostics, are recorded in the deviation register and fail `--strict-deviations` with exit code `1`.
   - **Opt-In Enforcement**: `rustauto-safety-check` remains focused on fast compiler flag validation so incremental builds pay zero Clippy overhead unless the user invokes `scripts/clippy-report.py` or `cargo clippy` directly.
 
 Run target-aware formatting and full Rust ISO 26262-6 compliance reporting with the staged RustAuto toolchain (`clippy-driver`, `cargo-clippy`, `rustfmt`, `cargo-fmt`, `rust-src`, `rust-analyzer-proc-macro-srv`, `clangd`, and `clang-tidy` are bundled in the release archive; see `docs/IDE_SETUP.md` for VS Code, `clangd`, and `clang-tidy` templates):
@@ -133,7 +134,7 @@ Run target-aware formatting and full Rust ISO 26262-6 compliance reporting with 
 # Formatting check
 cargo fmt --check
 
-# Full ISO 26262-6 Rust compliance pack export (SARIF + compliance matrix + deviation register + strict suppression audit)
+# Full ISO 26262-6 Rust compliance pack export (SARIF + compliance matrix + deviation register + permit registry)
 python3 scripts/clippy-report.py \
   --manifest-path examples/cargo-nostd-demo/Cargo.toml \
   --target tricore-tc18-unknown-none-eabi \
@@ -143,7 +144,31 @@ python3 scripts/clippy-report.py \
   --compliance-matrix-md build/audit/rust-compliance-matrix.md \
   --compliance-matrix-csv build/audit/rust-compliance-matrix.csv \
   --deviation-register build/audit/rust-deviation-register.json \
+  --deviation-permits qualification/deviation-permits.json \
+  --as-of-date 2027-01-01 \
   --strict-deviations
+```
+
+- **Centralized Deviation Permit JSON Schema (`--deviation-permits` / CMake `DEVIATION_PERMITS`)**:
+  - Version-controlled JSON catalog shared by both `scripts/clippy-report.py` and `scripts/clang-tidy-report.py`. Each entry in `"permits"` requires `permit_id` (unique string, e.g. `DEV-2027-001`), `status` (`"approved"`, `"draft"`, or `"revoked"`), non-empty `rules` and/or `checks` list, `scope` (non-empty list of file globs), `approver`, `approved_date` (`YYYY-MM-DD`), `expires_on` (`YYYY-MM-DD`), and `justification`:
+
+```json
+{
+  "schema_version": "1.0.0",
+  "permits": [
+    {
+      "permit_id": "DEV-2027-001",
+      "status": "approved",
+      "rules": ["SEI-CERT-C:INT31-C"],
+      "checks": ["bugprone-narrowing-conversions"],
+      "scope": ["src/*.cpp", "include/*.h"],
+      "approver": "Jane Doe (Safety Manager)",
+      "approved_date": "2027-01-01",
+      "expires_on": "2027-12-31",
+      "justification": "Bounded 12-bit ADC sample safely fits in uint16_t"
+    }
+  ]
+}
 ```
 
 - **ISO 26262-6 / FLS Coverage Boundary**: Clippy and `rustc` enforce an automated safety-critical Rust subset, **but do NOT provide full ISO 26262-6 or FLS verification on their own**. Rules not provable by Clippy are explicitly marked `external_analyzer_required` (worst-case stack/CSA budgeting via `rustauto-stack-analyzer --strict`, WCET, and multi-core concurrency/memory-ordering proofs) or `manual_review_required` (semantic soundness of `unsafe` blocks, MMIO volatility, and inline assembly clobbers) and NEVER report `pass`.
@@ -172,7 +197,7 @@ For C11 and C++17 firmware modules (standalone CMake projects and mixed Rust + C
   - **Rule-Taxonomy Catalog (`cmake/clang-tidy/rule-taxonomies.json`)**: Versioned catalog mapping active `clang-tidy` checks to `SEI-CERT-C`, `SEI-CERT-CPP`, `AUTOSAR-CPP14`, and partial `MISRA-C-2012` rule IDs with `Mandatory`, `Required`, or `Advisory` categories.
   - **Enriched SARIF 2.1.0 (`--sarif` / CMake `SARIF`)**: Populates `runs[].taxonomies`, `tool.driver.supportedTaxonomies`, per-rule `relationships`, and `results[].suppressions` (`kind: "inSource"`) for inline `NOLINT`, `NOLINTNEXTLINE`, and `NOLINTBEGIN`/`NOLINTEND` directives.
   - **Compliance Matrix (`--compliance-matrix`, `--compliance-matrix-md`, `--compliance-matrix-csv` / CMake `COMPLIANCE_MATRIX`, `COMPLIANCE_MATRIX_MD`, `COMPLIANCE_MATRIX_CSV`)**: Emits per-rule and per-standard `pass`, `fail`, `suppressed`, and `external_analyzer_required` counts in JSON, Markdown, and CSV.
-  - **Deviation Register & Strict CI Enforcement (`--deviation-register`, `--strict-deviations` / CMake `DEVIATION_REGISTER`, `STRICT_DEVIATIONS`)**: Merges preset suppression manifests with scanned inline `NOLINT*` directives; when `--strict-deviations` (or CMake `STRICT_DEVIATIONS`) is enabled, any inline `NOLINT`, `NOLINTNEXTLINE`, or `NOLINTBEGIN` lacking a trailing rationale comment causes a non-zero exit code.
+  - **Deviation Register, Mandatory Rule Guard & Strict CI Enforcement (`--deviation-register`, `--deviation-permits`, `--as-of-date`, `--strict-deviations` / CMake `DEVIATION_REGISTER`, `DEVIATION_PERMITS`, `STRICT_DEVIATIONS`)**: Merges preset suppression manifests with scanned inline `NOLINT*` directives. Any preset or inline suppression targeting one of the 7 `Mandatory` rules in `cmake/clang-tidy/rule-taxonomies.json` (or bare `NOLINT`/`NOLINT(*)` when any enabled Mandatory rule exists) fails immediately with exit code `1` and `status: "fail"` in the compliance matrix. When `--strict-deviations` (or CMake `STRICT_DEVIATIONS`) is enabled, every inline `NOLINT`, `NOLINTNEXTLINE`, or `NOLINTBEGIN` must provide a substantive rationale (minimum 12 non-whitespace characters and 2 words), unmatched `NOLINTBEGIN` directives fail CI, and when `--deviation-permits` / `DEVIATION_PERMITS` is supplied, every inline suppression must cite an approved, unexpired, in-scope permit with zero stale permits in the catalog.
 - **Opt-In Enforcement**: `rustauto-safety-check` intentionally remains focused on fast compiler flag validation so incremental builds pay zero AST-parsing overhead unless the user opts in via `-DRUSTAUTO_ENABLE_CLANG_TIDY=ON` or invokes `clang-tidy` directly.
 
 ```bash
@@ -184,7 +209,7 @@ cmake -S examples/cmake-cpp-demo -B build/cmake-tidy-tc49x \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build/cmake-tidy-tc49x --target dsp_c_clang_tidy cmake_cpp_demo.elf_clang_tidy
 
-# Standalone ISO 26262-6 compliance pack export (SARIF + compliance matrix + deviation register + strict NOLINT audit)
+# Standalone ISO 26262-6 compliance pack export (SARIF + compliance matrix + deviation register + permit registry)
 python3 scripts/clang-tidy-report.py \
   --clang-tidy build/toolchain/bin/clang-tidy \
   --config-file cmake/clang-tidy/cpp17-automotive.clang-tidy \
@@ -192,6 +217,8 @@ python3 scripts/clang-tidy-report.py \
   --compliance-matrix build/audit/compliance-matrix.json \
   --compliance-matrix-md build/audit/compliance-matrix.md \
   --deviation-register build/audit/deviation-register.json \
+  --deviation-permits qualification/deviation-permits.json \
+  --as-of-date 2027-01-01 \
   --strict-deviations \
   examples/cmake-cpp-demo/src/main.cpp
 

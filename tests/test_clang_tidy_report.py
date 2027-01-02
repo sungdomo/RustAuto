@@ -914,6 +914,219 @@ class TestClangTidyReportFailClosed(unittest.TestCase):
             self.assertEqual(rows[1]["category"], "'-Advisory")
             self.assertEqual(rows[1]["notes"], '\'=a,"b"')
 
+    def test_mandatory_blocking_and_wildcard_nolint_with_enabled_mandatory(self) -> None:
+        catalog = CTR.load_taxonomy_catalog(TAXONOMY_PATH)
+        # 1. Preset suppression on a Mandatory check fails compliance matrix.
+        bad_preset = {
+            "schema_version": "1.0.0",
+            "preset": "bad",
+            "suppressions": [
+                {
+                    "check_id": "clang-analyzer-core.NullDereference",
+                    "scope": "global_preset",
+                    "targets": [],
+                    "iso26262_reference": "EXP34-C",
+                    "rationale": "Attempting to disable mandatory null dereference check",
+                    "mapped_rules": [],
+                }
+            ],
+        }
+        mat_preset = CTR.build_compliance_matrix(
+            [],
+            catalog,
+            suppression_manifest=bad_preset,
+            enabled_checks={"clang-analyzer-core.NullDereference"},
+        )
+        by_key = {(r["standard"], r["rule_id"]): r for r in mat_preset["rules"]}
+        self.assertEqual(by_key[("SEI-CERT-C", "EXP34-C")]["status"], "fail")
+        self.assertGreaterEqual(by_key[("SEI-CERT-C", "EXP34-C")]["mandatory_violation"], 1)
+        self.assertGreaterEqual(mat_preset["summary"]["mandatory_violation"], 1)
+
+        # 2. Inline Mandatory suppression and bare NOLINT with enabled Mandatory rule fail CLI with exit code 1.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_tidy = tmp / "mock-clang-tidy"
+            _write_mock_clang_tidy(mock_tidy)
+            src = tmp / "mand.c"
+            mat_p = tmp / "matrix.json"
+            dev_p = tmp / "dev.json"
+            sarif_p = tmp / "out.sarif"
+
+            src.write_text(
+                "int f(int *p) { return *p; } // NOLINT(clang-analyzer-core.NullDereference) -- DEV-2027-001 bypass\n",
+                encoding="utf-8",
+            )
+            res_mand = self._run_cli(
+                [
+                    "--clang-tidy",
+                    str(mock_tidy),
+                    "--sarif",
+                    str(sarif_p),
+                    "--compliance-matrix",
+                    str(mat_p),
+                    "--deviation-register",
+                    str(dev_p),
+                    str(src),
+                ],
+                env_overrides={"MOCK_TIDY_CHECKS": "clang-analyzer-core.NullDereference,cert-err33-c"},
+            )
+            self.assertEqual(res_mand.returncode, 1)
+            mat_doc = json.loads(mat_p.read_text(encoding="utf-8"))
+            rows = {(r["standard"], r["rule_id"]): r for r in mat_doc["rules"]}
+            self.assertEqual(rows[("SEI-CERT-C", "EXP34-C")]["status"], "fail")
+            self.assertGreaterEqual(rows[("SEI-CERT-C", "EXP34-C")]["mandatory_violation"], 1)
+            sarif_doc = json.loads(sarif_p.read_text(encoding="utf-8"))
+            in_src = [r for r in sarif_doc["runs"][0]["results"] if "suppressions" in r]
+            self.assertEqual(in_src[0]["suppressions"][0]["status"], "rejected")
+
+            # Bare // NOLINT when a Mandatory check is enabled must be rejected.
+            src.write_text("int f(void) { return 0; } // NOLINT -- attempting wildcard suppression\n", encoding="utf-8")
+            res_wild = self._run_cli(
+                [
+                    "--clang-tidy",
+                    str(mock_tidy),
+                    "--compliance-matrix",
+                    str(mat_p),
+                    "--deviation-register",
+                    str(dev_p),
+                    "--strict-deviations",
+                    str(src),
+                ],
+                env_overrides={"MOCK_TIDY_CHECKS": "clang-analyzer-core.NullDereference,cert-err33-c"},
+            )
+            self.assertEqual(res_wild.returncode, 1)
+            dev_doc = json.loads(dev_p.read_text(encoding="utf-8"))
+            self.assertGreaterEqual(dev_doc["summary"]["mandatory_violations"], 1)
+
+    def test_rationale_permits_expiry_unmatched_nolintbegin_and_cmake_arg(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_tidy = tmp / "mock-clang-tidy"
+            _write_mock_clang_tidy(mock_tidy)
+            src = tmp / "sensor.cpp"
+            dev_p = tmp / "dev.json"
+            sarif_p = tmp / "out.sarif"
+
+            # 1. Single-character rationale "1" fails --strict-deviations.
+            src.write_text("int x = 0; // NOLINT(bugprone-narrowing-conversions) 1\n", encoding="utf-8")
+            res_one = self._run_cli(["--clang-tidy", str(mock_tidy), "--strict-deviations", str(src)])
+            self.assertEqual(res_one.returncode, 1)
+            self.assertIn("insufficient rationale", res_one.stderr)
+
+            # 2. Permit validation: approved active passes; expired, revoked, out-of-scope, missing, stale fail.
+            def write_permits(permits_list: list[dict[str, object]]) -> Path:
+                p = tmp / "permits.json"
+                p.write_text(json.dumps({"schema_version": "1.0.0", "permits": permits_list}, indent=2), encoding="utf-8")
+                return p
+
+            base_permit: dict[str, object] = {
+                "permit_id": "DEV-2027-100",
+                "status": "approved",
+                "rules": ["SEI-CERT-C:INT31-C"],
+                "scope": ["*sensor.cpp"],
+                "approver": "Safety Lead",
+                "approved_date": "2027-01-01",
+                "expires_on": "2027-12-31",
+                "justification": "Bounded 12-bit ADC sample fits in uint16_t",
+            }
+            permits_p = write_permits([base_permit])
+            src.write_text(
+                "int x = 0; // NOLINT(bugprone-narrowing-conversions) -- DEV-2027-100 bounded 12-bit ADC sample\n",
+                encoding="utf-8",
+            )
+            res_ok = self._run_cli(
+                [
+                    "--clang-tidy",
+                    str(mock_tidy),
+                    "--sarif",
+                    str(sarif_p),
+                    "--deviation-register",
+                    str(dev_p),
+                    "--deviation-permits",
+                    str(permits_p),
+                    "--as-of-date",
+                    "2027-06-01",
+                    "--strict-deviations",
+                    str(src),
+                ]
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+            dev_doc = json.loads(dev_p.read_text(encoding="utf-8"))
+            self.assertEqual(dev_doc["inline_suppressions"][0]["permit_id"], "DEV-2027-100")
+            self.assertEqual(dev_doc["inline_suppressions"][0]["approver"], "Safety Lead")
+            self.assertEqual(dev_doc["inline_suppressions"][0]["permit_status"], "approved")
+            sarif_doc = json.loads(sarif_p.read_text(encoding="utf-8"))
+            in_src = [r for r in sarif_doc["runs"][0]["results"] if "suppressions" in r]
+            self.assertEqual(in_src[0]["suppressions"][0]["status"], "accepted")
+
+            # Expired permit fails.
+            res_exp = self._run_cli(
+                [
+                    "--clang-tidy",
+                    str(mock_tidy),
+                    "--deviation-register",
+                    str(dev_p),
+                    "--deviation-permits",
+                    str(permits_p),
+                    "--as-of-date",
+                    "2028-01-01",
+                    "--strict-deviations",
+                    str(src),
+                ]
+            )
+            self.assertEqual(res_exp.returncode, 1)
+            dev_doc = json.loads(dev_p.read_text(encoding="utf-8"))
+            self.assertEqual(dev_doc["summary"]["expired_permits"], 1)
+
+            # Out-of-scope, revoked, and stale permits fail.
+            for label, plist in (
+                ("out_of_scope", [{**base_permit, "scope": ["other/*.cpp"]}]),
+                ("revoked", [{**base_permit, "status": "revoked"}]),
+                ("stale", [base_permit, {**base_permit, "permit_id": "DEV-2027-999"}]),
+            ):
+                p_path = write_permits(plist)
+                res_fail = self._run_cli(
+                    [
+                        "--clang-tidy",
+                        str(mock_tidy),
+                        "--deviation-register",
+                        str(dev_p),
+                        "--deviation-permits",
+                        str(p_path),
+                        "--as-of-date",
+                        "2027-06-01",
+                        "--strict-deviations",
+                        str(src),
+                    ]
+                )
+                self.assertEqual(res_fail.returncode, 1, msg=f"expected failure for {label}")
+
+            # 3. Unmatched NOLINTBEGIN flagged as stale suppression.
+            unmatched = tmp / "unmatched.cpp"
+            unmatched.write_text(
+                "// NOLINTBEGIN(bugprone-narrowing-conversions) -- bounded hardware conversion\nint z = 0;\n",
+                encoding="utf-8",
+            )
+            res_unmatched = self._run_cli(
+                [
+                    "--clang-tidy",
+                    str(mock_tidy),
+                    "--deviation-register",
+                    str(dev_p),
+                    "--strict-deviations",
+                    str(unmatched),
+                ]
+            )
+            self.assertEqual(res_unmatched.returncode, 1)
+            dev_doc = json.loads(dev_p.read_text(encoding="utf-8"))
+            self.assertEqual(dev_doc["summary"]["stale_suppressions"], 1)
+            self.assertEqual(dev_doc["stale_suppressions"][0]["kind"], "unmatched_nolintbegin")
+
+            # 4. Verify CMake helper exposes DEVIATION_PERMITS -> --deviation-permits.
+            cmake_text = (ROOT_DIR / "cmake" / "rustauto-clang-tidy.cmake").read_text(encoding="utf-8")
+            self.assertIn("DEVIATION_PERMITS", cmake_text)
+            self.assertIn("--deviation-permits", cmake_text)
+
 
 if __name__ == "__main__":
     unittest.main()

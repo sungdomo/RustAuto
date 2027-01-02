@@ -7,11 +7,506 @@ deviation register generation shared across C/C++ and Rust static analysis.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import csv
+import datetime
 import fnmatch
 import io
 import json
 from pathlib import Path
+import re
+
+WILDCARD_CHECK_TOKENS: frozenset[str] = frozenset(
+    {
+        "*",
+        "allow-all",
+        "nolint-all",
+        "warnings",
+        "clippy::all",
+        "clippy::restriction",
+    }
+)
+
+VALID_PERMIT_STATUSES: frozenset[str] = frozenset({"approved", "draft", "revoked"})
+
+DEFAULT_PERMIT_ID_RE = re.compile(
+    r"\b(?:DEV|PERMIT|PERM|WAIVER|DPR)-[A-Z0-9]+(?:-[A-Z0-9]+)*\b"
+)
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+MIN_RATIONALE_NON_WS_CHARS = 12
+MIN_RATIONALE_WORDS = 2
+
+
+def is_wildcard_check(check_id: str) -> bool:
+    """Return True if check_id represents a wildcard/catch-all suppression token."""
+    return check_id.strip() in WILDCARD_CHECK_TOKENS
+
+
+def parse_as_of_date(value: str | datetime.date | None = None) -> datetime.date:
+    """Parse an ISO YYYY-MM-DD evaluation date, defaulting to today when omitted."""
+    if value is None:
+        return datetime.date.today()
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    raw = str(value).strip()
+    if not ISO_DATE_RE.match(raw):
+        raise ValueError(f"Invalid --as-of-date '{value}': expected YYYY-MM-DD format")
+    try:
+        return datetime.date.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid --as-of-date '{value}': {exc}") from exc
+
+
+def extract_permit_ids(
+    rationale: str,
+    known_permit_ids: Iterable[str] | None = None,
+) -> list[str]:
+    """Extract referenced deviation permit IDs from a rationale string in first-seen order."""
+    found: list[str] = []
+    seen: set[str] = set()
+    if not rationale:
+        return found
+
+    if known_permit_ids:
+        known_matches: list[tuple[int, str]] = []
+        for pid in known_permit_ids:
+            pid_str = str(pid).strip()
+            if not pid_str:
+                continue
+            pattern = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(pid_str)}(?![A-Za-z0-9_-])")
+            m = pattern.search(rationale)
+            if m is not None:
+                known_matches.append((m.start(), pid_str))
+        known_matches.sort(key=lambda item: item[0])
+        for _pos, pid_str in known_matches:
+            if pid_str not in seen:
+                seen.add(pid_str)
+                found.append(pid_str)
+
+    for m in DEFAULT_PERMIT_ID_RE.finditer(rationale):
+        token = m.group(0)
+        if token not in seen:
+            seen.add(token)
+            found.append(token)
+
+    return found
+
+
+def validate_rationale(
+    rationale: str,
+    *,
+    min_non_ws: int = MIN_RATIONALE_NON_WS_CHARS,
+    min_words: int = MIN_RATIONALE_WORDS,
+    known_permit_ids: Iterable[str] | None = None,
+) -> dict[str, object]:
+    """Validate that a suppression rationale is substantive and extract referenced permit IDs.
+
+    Requires at least ``min_non_ws`` non-whitespace characters and ``min_words`` alphanumeric words.
+    """
+    text = " ".join(str(rationale or "").strip().split())
+    non_ws_count = sum(1 for ch in text if not ch.isspace())
+    words = [tok for tok in text.split() if any(ch.isalnum() for ch in tok)]
+    word_count = len(words)
+    is_valid = non_ws_count >= min_non_ws and word_count >= min_words
+    permit_ids = extract_permit_ids(text, known_permit_ids=known_permit_ids)
+    if is_valid:
+        reason = ""
+    elif not text:
+        reason = "missing rationale"
+    else:
+        reason = (
+            f"insufficient rationale ({non_ws_count} non-whitespace chars, {word_count} words; "
+            f"minimum {min_non_ws} non-whitespace characters and {min_words} words required)"
+        )
+    return {
+        "valid": is_valid,
+        "rationale": text,
+        "non_ws_chars": non_ws_count,
+        "word_count": word_count,
+        "permit_ids": permit_ids,
+        "reason": reason,
+    }
+
+
+def load_deviation_permits(path: str | Path) -> dict[str, object]:
+    """Load and validate a version-controlled JSON deviation permit catalog."""
+    p = Path(path)
+    data = load_json_dict(p, "deviation permit catalog")
+    raw_permits = data.get("permits")
+    if not isinstance(raw_permits, list):
+        raise ValueError(f"Invalid deviation permit catalog '{p}': expected a 'permits' list")
+
+    validated_permits: list[dict[str, object]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_permits):
+        if not isinstance(item, dict):
+            raise ValueError(f"Invalid deviation permit catalog '{p}': permits[{idx}] must be an object")
+
+        permit_id = item.get("permit_id")
+        if not isinstance(permit_id, str) or not permit_id.strip():
+            raise ValueError(f"Invalid deviation permit catalog '{p}': permits[{idx}] missing non-empty 'permit_id'")
+        permit_id = permit_id.strip()
+        if permit_id in seen_ids:
+            raise ValueError(f"Invalid deviation permit catalog '{p}': duplicate permit_id '{permit_id}'")
+        seen_ids.add(permit_id)
+
+        status = item.get("status")
+        if not isinstance(status, str) or status not in VALID_PERMIT_STATUSES:
+            raise ValueError(
+                f"Invalid deviation permit catalog '{p}': permit '{permit_id}' has invalid status {status!r} "
+                f"(expected one of {sorted(VALID_PERMIT_STATUSES)})"
+            )
+
+        raw_rules = item.get("rules")
+        raw_checks = item.get("checks")
+        if raw_rules is not None and (
+            not isinstance(raw_rules, list) or not all(isinstance(r, str) and r.strip() for r in raw_rules)
+        ):
+            raise ValueError(
+                f"Invalid deviation permit catalog '{p}': permit '{permit_id}' 'rules' must be a list of non-empty strings"
+            )
+        if raw_checks is not None and (
+            not isinstance(raw_checks, list) or not all(isinstance(c, str) and c.strip() for c in raw_checks)
+        ):
+            raise ValueError(
+                f"Invalid deviation permit catalog '{p}': permit '{permit_id}' 'checks' must be a list of non-empty strings"
+            )
+        rules_list = [r.strip() for r in raw_rules] if isinstance(raw_rules, list) else []
+        checks_list = [c.strip() for c in raw_checks] if isinstance(raw_checks, list) else []
+        if not rules_list and not checks_list:
+            raise ValueError(
+                f"Invalid deviation permit catalog '{p}': permit '{permit_id}' must specify non-empty 'rules' or 'checks'"
+            )
+
+        raw_scope = item.get("scope")
+        if (
+            not isinstance(raw_scope, list)
+            or not raw_scope
+            or not all(isinstance(s, str) and s.strip() for s in raw_scope)
+        ):
+            raise ValueError(
+                f"Invalid deviation permit catalog '{p}': permit '{permit_id}' must specify a non-empty 'scope' list of file globs"
+            )
+        scope_list = [s.strip() for s in raw_scope]
+
+        approver = item.get("approver")
+        if not isinstance(approver, str) or not approver.strip():
+            raise ValueError(
+                f"Invalid deviation permit catalog '{p}': permit '{permit_id}' missing non-empty 'approver'"
+            )
+
+        for date_field in ("approved_date", "expires_on"):
+            raw_date = item.get(date_field)
+            if not isinstance(raw_date, str) or not ISO_DATE_RE.match(raw_date.strip()):
+                raise ValueError(
+                    f"Invalid deviation permit catalog '{p}': permit '{permit_id}' has invalid '{date_field}' {raw_date!r} (expected YYYY-MM-DD)"
+                )
+            try:
+                datetime.date.fromisoformat(raw_date.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid deviation permit catalog '{p}': permit '{permit_id}' has invalid '{date_field}': {exc}"
+                ) from exc
+
+        justification = item.get("justification")
+        if not isinstance(justification, str) or not justification.strip():
+            raise ValueError(
+                f"Invalid deviation permit catalog '{p}': permit '{permit_id}' missing non-empty 'justification'"
+            )
+
+        validated_permits.append(
+            {
+                "permit_id": permit_id,
+                "status": status,
+                "rules": rules_list,
+                "checks": checks_list,
+                "scope": scope_list,
+                "approver": approver.strip(),
+                "approved_date": str(item["approved_date"]).strip(),
+                "expires_on": str(item["expires_on"]).strip(),
+                "justification": justification.strip(),
+            }
+        )
+
+    return {
+        "schema_version": str(data.get("schema_version", "1.0.0")),
+        "permits": validated_permits,
+    }
+
+
+def _file_matches_scope(file_path: str, scope_globs: list[str]) -> bool:
+    """Return True if file_path matches any file glob in scope_globs."""
+    norm_file = str(file_path).replace("\\", "/")
+    while norm_file.startswith("./"):
+        norm_file = norm_file[2:]
+    for raw_pat in scope_globs:
+        pat = str(raw_pat).replace("\\", "/")
+        while pat.startswith("./"):
+            pat = pat[2:]
+        if not pat:
+            continue
+        if fnmatch.fnmatchcase(norm_file, pat):
+            return True
+        if not pat.startswith("/") and norm_file.startswith("/"):
+            if fnmatch.fnmatchcase(norm_file, f"*/{pat}"):
+                return True
+    return False
+
+
+def _iter_enforceable_mandatory_rules(
+    taxonomy_catalog: dict[str, object],
+    checks_field: str | None = None,
+) -> list[tuple[str, str, list[str]]]:
+    """Return (standard, rule_id, mapped_checks) for all enforceable Mandatory rules in taxonomy_catalog."""
+    results: list[tuple[str, str, list[str]]] = []
+    raw_taxonomies = taxonomy_catalog.get("taxonomies", [])
+    if not isinstance(raw_taxonomies, list):
+        return results
+    candidate_fields = [checks_field] if checks_field else ["clang_tidy_checks", "clippy_lints"]
+    for tax in raw_taxonomies:
+        if not isinstance(tax, dict):
+            continue
+        std_name = str(tax.get("name", ""))
+        raw_taxa = tax.get("taxa", [])
+        if not isinstance(raw_taxa, list):
+            continue
+        for taxon in raw_taxa:
+            if not isinstance(taxon, dict):
+                continue
+            if str(taxon.get("category", "")) != "Mandatory":
+                continue
+            coverage = str(taxon.get("coverage", "enforced"))
+            if coverage in ("external_analyzer_required", "manual_review_required"):
+                continue
+            mapped: list[str] = []
+            for field in candidate_fields:
+                raw_checks = taxon.get(field)
+                if isinstance(raw_checks, list):
+                    mapped = [str(c) for c in raw_checks if isinstance(c, str)]
+                    if mapped:
+                        break
+            if mapped:
+                results.append((std_name, str(taxon.get("id", "")), mapped))
+    return results
+
+
+def _find_mandatory_rule_hits(
+    check_patterns: list[str],
+    taxonomy_catalog: dict[str, object],
+    *,
+    enabled_checks: set[str] | frozenset[str] | None = None,
+    checks_field: str | None = None,
+) -> list[dict[str, str]]:
+    """Return Mandatory taxonomy rules violated by check_patterns (including wildcard suppressions)."""
+    mandatory_rules = _iter_enforceable_mandatory_rules(taxonomy_catalog, checks_field=checks_field)
+    if not mandatory_rules:
+        return []
+
+    has_wildcard = any(is_wildcard_check(str(pat)) for pat in check_patterns)
+    explicit_patterns = [str(pat) for pat in check_patterns if not is_wildcard_check(str(pat))]
+
+    hits: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for std_name, rule_id, mapped_checks in mandatory_rules:
+        rule_enabled = (
+            True
+            if enabled_checks is None
+            else any(chk in enabled_checks for chk in mapped_checks)
+        )
+        matched = False
+        if has_wildcard and rule_enabled:
+            matched = True
+        elif explicit_patterns and any(
+            check_matches_pattern(chk, pat)
+            for pat in explicit_patterns
+            for chk in mapped_checks
+        ):
+            matched = True
+
+        if matched:
+            key = (std_name, rule_id)
+            if key not in seen:
+                seen.add(key)
+                hits.append({"standard": std_name, "rule_id": rule_id})
+    return hits
+
+
+def _permit_covers_checks(
+    permit: dict[str, object],
+    check_list: list[str],
+    taxonomy_catalog: dict[str, object],
+) -> bool:
+    """Return True if every check in check_list is covered by permit['checks'] or permit['rules']."""
+    permit_checks = [str(c) for c in permit.get("checks", [])] if isinstance(permit.get("checks"), list) else []
+    permit_rules = {str(r) for r in permit.get("rules", [])} if isinstance(permit.get("rules"), list) else set()
+
+    for chk in check_list:
+        if any(check_matches_pattern(chk, pat) for pat in permit_checks):
+            continue
+        if permit_rules:
+            mapped = resolve_check_mappings(chk, taxonomy_catalog)
+            if any(
+                str(m.get("rule_id", "")) in permit_rules
+                or f"{m.get('taxonomy', '')}:{m.get('rule_id', '')}" in permit_rules
+                for m in mapped
+            ):
+                continue
+        return False
+    return True
+
+
+def _build_permit_index(permit_catalog: dict[str, object] | None) -> dict[str, dict[str, object]]:
+    """Index permit_catalog['permits'] by permit_id."""
+    if not permit_catalog:
+        return {}
+    raw = permit_catalog.get("permits", [])
+    if not isinstance(raw, list):
+        return {}
+    return {
+        str(p["permit_id"]): p
+        for p in raw
+        if isinstance(p, dict) and p.get("permit_id")
+    }
+
+
+def evaluate_inline_suppression(
+    entry: dict[str, object],
+    taxonomy_catalog: dict[str, object],
+    *,
+    permit_catalog: dict[str, object] | None = None,
+    as_of_date: str | datetime.date | None = None,
+    enabled_checks: set[str] | frozenset[str] | None = None,
+    checks_field: str | None = None,
+) -> dict[str, object]:
+    """Evaluate a single inline suppression for Mandatory blocking, rationale, and permit validity."""
+    checks_raw = entry.get("checks", ["*"])
+    check_list = [str(c) for c in checks_raw] if isinstance(checks_raw, list) and checks_raw else ["*"]
+    file_path = str(entry.get("file", ""))
+    rationale = str(entry.get("rationale", ""))
+
+    permit_index = _build_permit_index(permit_catalog)
+    eval_date = parse_as_of_date(as_of_date)
+
+    rat_info = validate_rationale(rationale, known_permit_ids=permit_index.keys() or None)
+    has_rationale = bool(rat_info["valid"])
+    rationale_error = str(rat_info["reason"])
+    cited_permit_ids = [str(p) for p in rat_info["permit_ids"]]
+
+    mandatory_hits = _find_mandatory_rule_hits(
+        check_list,
+        taxonomy_catalog,
+        enabled_checks=enabled_checks,
+        checks_field=checks_field,
+    )
+    is_mandatory_violation = bool(mandatory_hits)
+
+    permit_id: str | None = cited_permit_ids[0] if cited_permit_ids else None
+    approver: str | None = None
+    expires_on: str | None = None
+    permit_status = "not_configured"
+    validation_errors: list[str] = []
+    matched_catalog_permit_ids: list[str] = []
+
+    if is_mandatory_violation:
+        rule_labels = ", ".join(f"{h['standard']}:{h['rule_id']}" for h in mandatory_hits)
+        validation_errors.append(f"suppression of Mandatory rule(s) is forbidden: {rule_labels}")
+        permit_status = "mandatory_forbidden"
+
+    if not has_rationale:
+        validation_errors.append(rationale_error)
+
+    if permit_catalog is not None:
+        if not cited_permit_ids:
+            if not is_mandatory_violation:
+                permit_status = "missing"
+            validation_errors.append("no deviation permit ID referenced in rationale")
+        else:
+            chosen_permit: dict[str, object] | None = None
+            chosen_status = "unknown"
+            chosen_errors: list[str] = []
+
+            for pid in cited_permit_ids:
+                p_obj = permit_index.get(pid)
+                if p_obj is None:
+                    if chosen_permit is None and not chosen_errors:
+                        chosen_status = "unknown"
+                        chosen_errors = [f"permit '{pid}' not found in deviation permit catalog"]
+                    continue
+
+                matched_catalog_permit_ids.append(pid)
+                p_status = str(p_obj["status"])
+                p_expires = datetime.date.fromisoformat(str(p_obj["expires_on"]))
+                p_errors: list[str] = []
+                cand_status = "approved"
+
+                if p_status == "revoked":
+                    cand_status = "revoked"
+                    p_errors.append(f"permit '{pid}' is revoked")
+                elif p_status != "approved":
+                    cand_status = p_status
+                    p_errors.append(f"permit '{pid}' has status '{p_status}' (must be 'approved')")
+
+                if eval_date > p_expires:
+                    if cand_status == "approved":
+                        cand_status = "expired"
+                    p_errors.append(f"permit '{pid}' expired on {p_obj['expires_on']} (as of {eval_date.isoformat()})")
+
+                if not _file_matches_scope(file_path, list(p_obj.get("scope", []))):
+                    if cand_status == "approved":
+                        cand_status = "out_of_scope"
+                    p_errors.append(f"file '{file_path}' is outside permit '{pid}' scope {p_obj['scope']}")
+
+                if not _permit_covers_checks(p_obj, check_list, taxonomy_catalog):
+                    if cand_status == "approved":
+                        cand_status = "rule_mismatch"
+                    p_errors.append(f"checks {check_list} are not authorized by permit '{pid}'")
+
+                if not p_errors:
+                    chosen_permit = p_obj
+                    chosen_status = "approved"
+                    chosen_errors = []
+                    permit_id = pid
+                    break
+                if chosen_permit is None:
+                    chosen_permit = p_obj
+                    chosen_status = cand_status
+                    chosen_errors = p_errors
+                    permit_id = pid
+
+            if chosen_permit is not None:
+                approver = str(chosen_permit["approver"])
+                expires_on = str(chosen_permit["expires_on"])
+            if not is_mandatory_violation:
+                permit_status = chosen_status
+            validation_errors.extend(chosen_errors)
+
+    # Determine SARIF suppression status: accepted ONLY when rationale, Mandatory guard, and permit all pass.
+    if is_mandatory_violation:
+        sarif_status = "rejected"
+    elif permit_status in ("revoked", "expired", "out_of_scope", "rule_mismatch", "unknown"):
+        sarif_status = "rejected"
+    elif permit_status in ("missing", "draft") or not has_rationale:
+        sarif_status = "underReview"
+    else:
+        sarif_status = "accepted"
+
+    return {
+        "has_rationale": has_rationale,
+        "rationale_error": rationale_error,
+        "cited_permit_ids": cited_permit_ids,
+        "matched_catalog_permit_ids": matched_catalog_permit_ids,
+        "mandatory_violation": is_mandatory_violation,
+        "mandatory_rules": mandatory_hits,
+        "permit_id": permit_id,
+        "approver": approver,
+        "expires_on": expires_on,
+        "permit_status": permit_status,
+        "validation_errors": validation_errors,
+        "sarif_status": sarif_status,
+    }
 
 
 def load_json_dict(path: Path, label: str) -> dict[str, object]:
@@ -171,6 +666,10 @@ def build_sarif(
     wildcard_rule_id: str = "nolint-all",
     default_directive: str = "NOLINT",
     missing_justification: str = "Missing rationale comment",
+    permit_catalog: dict[str, object] | None = None,
+    as_of_date: str | datetime.date | None = None,
+    enabled_checks: set[str] | frozenset[str] | None = None,
+    checks_field: str | None = None,
 ) -> dict[str, object]:
     """Build a SARIF 2.1.0 document enriched with taxonomies, relationships, and suppressions."""
     sarif_taxonomies, supported_taxonomies, taxon_index_map = build_sarif_taxonomies(
@@ -245,10 +744,39 @@ def build_sarif(
     for entry in supp_list:
         checks = entry.get("checks", ["*"])
         check_list = [str(c) for c in checks] if isinstance(checks, list) and checks else ["*"]
-        primary_rule = wildcard_rule_id if check_list[0] == "*" else check_list[0]
+        primary_rule = wildcard_rule_id if is_wildcard_check(check_list[0]) else check_list[0]
         directive = str(entry.get("directive", default_directive))
         rationale = str(entry.get("rationale", ""))
-        has_rationale = bool(entry.get("has_rationale", False))
+        eval_info = evaluate_inline_suppression(
+            entry,
+            taxonomy_catalog,
+            permit_catalog=permit_catalog,
+            as_of_date=as_of_date,
+            enabled_checks=enabled_checks,
+            checks_field=checks_field,
+        )
+        has_rationale = bool(eval_info["has_rationale"])
+        sarif_status = str(eval_info["sarif_status"])
+        validation_errors = [str(e) for e in eval_info["validation_errors"]]
+        if sarif_status == "accepted":
+            justification = rationale
+        elif validation_errors:
+            justification = f"{rationale} ({'; '.join(validation_errors)})" if rationale else "; ".join(validation_errors)
+        else:
+            justification = rationale if has_rationale else missing_justification
+        suppression_obj: dict[str, object] = {
+            "kind": "inSource",
+            "status": sarif_status,
+            "justification": justification,
+        }
+        if eval_info["permit_id"] is not None or permit_catalog is not None or eval_info["mandatory_violation"]:
+            suppression_obj["properties"] = {
+                "permit_id": eval_info["permit_id"],
+                "approver": eval_info["approver"],
+                "expires_on": eval_info["expires_on"],
+                "permit_status": eval_info["permit_status"],
+                "mandatory_violation": eval_info["mandatory_violation"],
+            }
         region: dict[str, object] = {"startLine": int(entry["line"])}
         if entry.get("end_line") is not None:
             region["endLine"] = int(entry["end_line"])
@@ -268,13 +796,7 @@ def build_sarif(
                         }
                     }
                 ],
-                "suppressions": [
-                    {
-                        "kind": "inSource",
-                        "status": "accepted" if has_rationale else "underReview",
-                        "justification": rationale if has_rationale else missing_justification,
-                    }
-                ],
+                "suppressions": [suppression_obj],
             }
         )
 
@@ -326,6 +848,7 @@ def _make_summary_bucket(include_manual_review: bool) -> dict[str, int]:
         "not_checked": 0,
         "analysis_error": 0,
         "external_analyzer_required": 0,
+        "mandatory_violation": 0,
     }
     if include_manual_review:
         bucket["manual_review_required"] = 0
@@ -413,11 +936,13 @@ def build_compliance_matrix(
                         enabled_mapped: list[str] = []
                         diag_count = 0
                         supp_count = 0
+                        mandatory_violation = 0
                     elif coverage == "external_analyzer_required" or not mapped_checks:
                         status = "external_analyzer_required"
                         enabled_mapped = []
                         diag_count = 0
                         supp_count = 0
+                        mandatory_violation = 0
                     else:
                         enabled_mapped = [c for c in mapped_checks if c in active_checks]
                         diag_count = sum(diag_counts_by_check.get(c, 0) for c in mapped_checks)
@@ -426,16 +951,33 @@ def build_compliance_matrix(
                             for pat in preset_patterns
                             if any(check_matches_pattern(c, pat) for c in mapped_checks)
                         )
-                        inline_hits = 0
+                        explicit_inline_hits = 0
+                        wildcard_inline_hits = 0
                         for entry in supp_list:
                             entry_checks = entry.get("checks", [])
-                            if isinstance(entry_checks, list) and any(
-                                any(check_matches_pattern(c, str(ec)) for c in mapped_checks)
+                            if not isinstance(entry_checks, list):
+                                continue
+                            has_wild = any(is_wildcard_check(str(ec)) for ec in entry_checks)
+                            explicit_match = any(
+                                not is_wildcard_check(str(ec))
+                                and any(check_matches_pattern(c, str(ec)) for c in mapped_checks)
                                 for ec in entry_checks
-                            ):
-                                inline_hits += 1
-                        supp_count = preset_hits + (inline_hits if enabled_mapped else 0)
-                        if diag_count > 0:
+                            )
+                            if explicit_match:
+                                explicit_inline_hits += 1
+                            elif has_wild:
+                                wildcard_inline_hits += 1
+                        if enabled_mapped:
+                            effective_inline_hits = explicit_inline_hits + wildcard_inline_hits
+                        elif category == "Mandatory":
+                            effective_inline_hits = explicit_inline_hits
+                        else:
+                            effective_inline_hits = 0
+                        supp_count = preset_hits + effective_inline_hits
+                        mandatory_violation = supp_count if category == "Mandatory" and supp_count > 0 else 0
+                        if mandatory_violation > 0:
+                            status = "fail"
+                        elif diag_count > 0:
                             status = "fail"
                         elif effective_analysis_error:
                             status = "analysis_error"
@@ -443,7 +985,7 @@ def build_compliance_matrix(
                             status = "suppressed"
                         elif not enabled_mapped:
                             status = "not_checked"
-                        elif inline_hits > 0:
+                        elif effective_inline_hits > 0:
                             status = "suppressed"
                         elif len(enabled_mapped) < len(mapped_checks):
                             status = "partially_checked"
@@ -461,13 +1003,16 @@ def build_compliance_matrix(
                         "enabled_checks": enabled_mapped,
                         "diagnostic_count": diag_count,
                         "suppression_count": supp_count,
+                        "mandatory_violation": mandatory_violation,
                         "notes": notes,
                     }
                     rule_rows.append(row)
                     std_counts["total_rules"] += 1
                     std_counts[status] += 1
+                    std_counts["mandatory_violation"] += mandatory_violation
                     overall_summary["total_rules"] += 1
                     overall_summary[status] += 1
+                    overall_summary["mandatory_violation"] += mandatory_violation
 
             standards_summary[std_name] = std_counts
 
@@ -511,12 +1056,18 @@ def format_compliance_matrix_markdown(
         f"- **Preset**: `{matrix.get('preset') or 'custom'}`",
         f"- **Config File**: `{matrix.get('config_file') or 'default'}`",
         f"- **Boundary Notice**: {matrix.get(boundary_notice_key, default_boundary_notice)}",
-        "",
-        "## Standard Summary",
-        "",
-        header,
-        divider,
     ]
+    if isinstance(summary, dict) and int(summary.get("mandatory_violation", 0)) > 0:
+        lines.append(f"- **Mandatory Violations**: {summary['mandatory_violation']}")
+    lines.extend(
+        [
+            "",
+            "## Standard Summary",
+            "",
+            header,
+            divider,
+        ]
+    )
     standards = matrix.get("standards", {})
     if isinstance(standards, dict):
         for std_name, counts in standards.items():
@@ -635,41 +1186,128 @@ def build_deviation_register(
     config_file: str | None = None,
     strict_mode: bool = False,
     inline_count_key: str = "inline_nolint",
+    permit_catalog: dict[str, object] | None = None,
+    as_of_date: str | datetime.date | None = None,
+    enabled_checks: set[str] | frozenset[str] | None = None,
+    checks_field: str | None = None,
+    records: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     """Build a combined ISO 26262-6 deviation register covering preset and inline suppressions."""
+    eval_date = parse_as_of_date(as_of_date)
+    permit_index = _build_permit_index(permit_catalog)
+    referenced_permit_ids: set[str] = set()
+
+    mandatory_violations: list[dict[str, object]] = []
+    invalid_permits: list[dict[str, object]] = []
+    expired_permits: list[dict[str, object]] = []
+    stale_permits: list[dict[str, object]] = []
+    stale_suppressions: list[dict[str, object]] = []
+
     preset_entries: list[dict[str, object]] = []
     raw_preset = suppression_manifest.get("suppressions", [])
     if isinstance(raw_preset, list):
         for item in raw_preset:
             if not isinstance(item, dict):
                 continue
-            preset_entries.append(
-                {
-                    "source": "preset",
-                    "check_id": str(item.get("check_id", "")),
-                    "scope": str(item.get("scope", "global_preset")),
-                    "targets": list(item.get("targets", [])),
-                    "iso26262_reference": str(item.get("iso26262_reference", "")),
-                    "rationale": str(item.get("rationale", "")),
-                    "mapped_rules": list(item.get("mapped_rules", [])),
-                }
+            check_id = str(item.get("check_id", ""))
+            mandatory_hits = _find_mandatory_rule_hits(
+                [check_id] if check_id else [],
+                taxonomy_catalog,
+                enabled_checks=enabled_checks,
+                checks_field=checks_field,
             )
+            is_mandatory_violation = bool(mandatory_hits)
+            raw_pid = item.get("permit_id")
+            preset_pid = str(raw_pid).strip() if isinstance(raw_pid, str) and raw_pid.strip() else None
+            approver: str | None = None
+            expires_on: str | None = None
+            permit_status = "not_configured" if permit_catalog is None else "preset_exempt"
+            p_errors: list[str] = []
+
+            if is_mandatory_violation:
+                permit_status = "mandatory_forbidden"
+                rule_labels = ", ".join(f"{h['standard']}:{h['rule_id']}" for h in mandatory_hits)
+                p_errors.append(f"preset suppression of Mandatory rule(s) is forbidden: {rule_labels}")
+
+            if permit_catalog is not None and preset_pid is not None:
+                p_obj = permit_index.get(preset_pid)
+                if p_obj is None:
+                    if not is_mandatory_violation:
+                        permit_status = "unknown"
+                    p_errors.append(f"permit '{preset_pid}' not found in deviation permit catalog")
+                else:
+                    referenced_permit_ids.add(preset_pid)
+                    approver = str(p_obj["approver"])
+                    expires_on = str(p_obj["expires_on"])
+                    p_stat = str(p_obj["status"])
+                    p_exp = datetime.date.fromisoformat(expires_on)
+                    cand_status = "approved"
+                    if p_stat == "revoked":
+                        cand_status = "revoked"
+                        p_errors.append(f"permit '{preset_pid}' is revoked")
+                    elif p_stat != "approved":
+                        cand_status = p_stat
+                        p_errors.append(f"permit '{preset_pid}' has status '{p_stat}' (must be 'approved')")
+                    if eval_date > p_exp:
+                        if cand_status == "approved":
+                            cand_status = "expired"
+                        p_errors.append(
+                            f"permit '{preset_pid}' expired on {expires_on} (as of {eval_date.isoformat()})"
+                        )
+                    if not is_mandatory_violation:
+                        permit_status = cand_status
+
+            preset_record: dict[str, object] = {
+                "source": "preset",
+                "check_id": check_id,
+                "scope": str(item.get("scope", "global_preset")),
+                "targets": list(item.get("targets", [])),
+                "iso26262_reference": str(item.get("iso26262_reference", "")),
+                "rationale": str(item.get("rationale", "")),
+                "mapped_rules": list(item.get("mapped_rules", [])),
+                "permit_id": preset_pid,
+                "approver": approver,
+                "expires_on": expires_on,
+                "permit_status": permit_status,
+                "mandatory_violation": is_mandatory_violation,
+                "mandatory_rules": mandatory_hits,
+                "validation_errors": p_errors,
+            }
+            preset_entries.append(preset_record)
+            if is_mandatory_violation:
+                mandatory_violations.append(preset_record)
+            elif permit_catalog is not None and preset_pid is not None:
+                if permit_status == "expired":
+                    expired_permits.append(preset_record)
+                elif permit_status != "approved":
+                    invalid_permits.append(preset_record)
 
     inline_entries: list[dict[str, object]] = []
     missing_rationale: list[dict[str, object]] = []
     for entry in inline_suppressions:
         checks = entry.get("checks", ["*"])
-        check_list = [str(c) for c in checks] if isinstance(checks, list) else ["*"]
+        check_list = [str(c) for c in checks] if isinstance(checks, list) and checks else ["*"]
         mapped_rules: list[dict[str, str]] = []
         seen_mapped: set[tuple[str, str]] = set()
         for chk in check_list:
-            if chk == "*":
+            if is_wildcard_check(chk):
                 continue
             for m in resolve_check_mappings(chk, taxonomy_catalog):
                 key = (str(m.get("taxonomy", "")), str(m.get("rule_id", "")))
                 if key not in seen_mapped:
                     seen_mapped.add(key)
                     mapped_rules.append({"standard": key[0], "rule_id": key[1]})
+
+        eval_info = evaluate_inline_suppression(
+            entry,
+            taxonomy_catalog,
+            permit_catalog=permit_catalog,
+            as_of_date=eval_date,
+            enabled_checks=enabled_checks,
+            checks_field=checks_field,
+        )
+        for pid in eval_info["matched_catalog_permit_ids"]:
+            referenced_permit_ids.add(str(pid))
 
         record: dict[str, object] = {
             "source": "inline",
@@ -679,25 +1317,122 @@ def build_deviation_register(
             "directive": str(entry["directive"]),
             "checks": check_list,
             "rationale": str(entry.get("rationale", "")),
-            "has_rationale": bool(entry.get("has_rationale", False)),
+            "has_rationale": bool(eval_info["has_rationale"]),
+            "rationale_error": str(eval_info["rationale_error"]),
             "mapped_rules": mapped_rules,
+            "permit_id": eval_info["permit_id"],
+            "approver": eval_info["approver"],
+            "expires_on": eval_info["expires_on"],
+            "permit_status": str(eval_info["permit_status"]),
+            "mandatory_violation": bool(eval_info["mandatory_violation"]),
+            "mandatory_rules": list(eval_info["mandatory_rules"]),
+            "validation_errors": list(eval_info["validation_errors"]),
         }
         inline_entries.append(record)
+
         if not record["has_rationale"]:
             missing_rationale.append(record)
+        if record["mandatory_violation"]:
+            mandatory_violations.append(record)
+        elif permit_catalog is not None:
+            p_stat = str(record["permit_status"])
+            if p_stat == "expired":
+                expired_permits.append(record)
+            elif p_stat != "approved":
+                invalid_permits.append(record)
+            # Also record expiry if permit was both e.g. out_of_scope/revoked AND expired.
+            if p_stat != "expired" and record["expires_on"]:
+                if eval_date > datetime.date.fromisoformat(str(record["expires_on"])):
+                    expired_permits.append(record)
+
+        # Unmatched NOLINTBEGIN directive without a closing NOLINTEND.
+        if str(entry.get("directive", "")) == "NOLINTBEGIN" and entry.get("end_line") is None:
+            stale_suppressions.append(
+                {
+                    "kind": "unmatched_nolintbegin",
+                    "file": str(entry["file"]),
+                    "line": int(entry["line"]),
+                    "directive": "NOLINTBEGIN",
+                    "checks": check_list,
+                    "message": "Unmatched NOLINTBEGIN directive without closing NOLINTEND",
+                }
+            )
+
+    # Rust unfulfilled_lint_expectations diagnostics indicate stale #[expect(...)] suppressions.
+    for rec in records or []:
+        if str(rec.get("rule_id", "")) == "unfulfilled_lint_expectations":
+            stale_suppressions.append(
+                {
+                    "kind": "unfulfilled_lint_expectations",
+                    "file": str(rec.get("file", "")),
+                    "line": int(rec.get("line", 0)),
+                    "directive": "#[expect]",
+                    "checks": ["unfulfilled_lint_expectations"],
+                    "message": str(rec.get("message", "unfulfilled lint expectation")),
+                }
+            )
+
+    # Catalog permits with zero matching source suppressions are reported as stale_permits.
+    if permit_catalog is not None:
+        raw_permits = permit_catalog.get("permits", [])
+        if isinstance(raw_permits, list):
+            for p_obj in raw_permits:
+                if not isinstance(p_obj, dict):
+                    continue
+                pid = str(p_obj.get("permit_id", ""))
+                if not pid:
+                    continue
+                p_exp_str = str(p_obj.get("expires_on", ""))
+                is_expired = bool(p_exp_str and eval_date > datetime.date.fromisoformat(p_exp_str))
+                if pid not in referenced_permit_ids:
+                    stale_entry: dict[str, object] = {
+                        "permit_id": pid,
+                        "status": str(p_obj.get("status", "")),
+                        "approver": str(p_obj.get("approver", "")),
+                        "approved_date": str(p_obj.get("approved_date", "")),
+                        "expires_on": p_exp_str,
+                        "scope": list(p_obj.get("scope", [])),
+                        "rules": list(p_obj.get("rules", [])),
+                        "checks": list(p_obj.get("checks", [])),
+                        "expired": is_expired,
+                        "reason": "zero matching source suppressions",
+                    }
+                    stale_permits.append(stale_entry)
+                    if is_expired:
+                        expired_permits.append(
+                            {
+                                "source": "catalog",
+                                "permit_id": pid,
+                                "approver": str(p_obj.get("approver", "")),
+                                "expires_on": p_exp_str,
+                                "permit_status": "expired",
+                                "reason": f"unused permit '{pid}' expired on {p_exp_str} (as of {eval_date.isoformat()})",
+                            }
+                        )
 
     return {
         "schema_version": "1.0.0",
         "config_file": config_file,
         "preset": suppression_manifest.get("preset"),
         "strict_mode": strict_mode,
+        "as_of_date": eval_date.isoformat(),
         "summary": {
             "total_deviations": len(preset_entries) + len(inline_entries),
             "preset_suppressions": len(preset_entries),
             inline_count_key: len(inline_entries),
             "missing_rationale_count": len(missing_rationale),
+            "mandatory_violations": len(mandatory_violations),
+            "invalid_permits": len(invalid_permits),
+            "expired_permits": len(expired_permits),
+            "stale_permits": len(stale_permits),
+            "stale_suppressions": len(stale_suppressions),
         },
         "preset_suppressions": preset_entries,
         "inline_suppressions": inline_entries,
         "missing_rationale": missing_rationale,
+        "mandatory_violations": mandatory_violations,
+        "invalid_permits": invalid_permits,
+        "expired_permits": expired_permits,
+        "stale_permits": stale_permits,
+        "stale_suppressions": stale_suppressions,
     }
