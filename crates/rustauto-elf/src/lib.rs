@@ -17,8 +17,9 @@ pub use dwarf::{
 
 pub mod memory;
 pub use memory::{
-    MemoryRegion, MemoryUsageReport, PlacementKind, RegionUsage, SectionPlacement, SymbolKind,
-    SymbolPlacement, UnmappedSection, analyze_elf32_memory, parse_linker_script_memory,
+    MemoryAnalysisOptions, MemoryRegion, MemoryUsageReport, PlacementKind, RegionUsage,
+    SectionPlacement, SymbolKind, SymbolPlacement, UnmappedSection, analyze_elf32_memory,
+    analyze_elf32_memory_with_options, parse_linker_script_memory,
 };
 
 pub const EM_V800: u16 = 36;
@@ -272,11 +273,12 @@ pub fn parse_elf32(bytes: &[u8]) -> Result<(Elf32Header, Vec<Elf32Phdr>), String
     Ok((hdr, phdrs))
 }
 
-pub fn validate_for_arch(
+pub(crate) fn validate_parsed_elf32(
     bytes: &[u8],
+    hdr: &Elf32Header,
+    phdrs: &[Elf32Phdr],
     arch: Architecture,
 ) -> Result<Elf32ValidationReport, String> {
-    let (hdr, phdrs) = parse_elf32(bytes)?;
     let expected_machine = match arch {
         Architecture::TriCore => EM_TRICORE,
         Architecture::Rh850 => EM_V800,
@@ -295,7 +297,7 @@ pub fn validate_for_arch(
 
     let mut load_segments = 0usize;
     let mut total_filesz = 0u32;
-    for ph in &phdrs {
+    for ph in phdrs {
         if ph.p_type == PT_LOAD {
             load_segments += 1;
             if ph.p_memsz < ph.p_filesz {
@@ -402,6 +404,14 @@ pub fn extract_elf32_load_segments(elf_bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>
         segments.push((load_addr, data));
     }
     Ok(segments)
+}
+
+pub fn validate_for_arch(
+    bytes: &[u8],
+    arch: Architecture,
+) -> Result<Elf32ValidationReport, String> {
+    let (hdr, phdrs) = parse_elf32(bytes)?;
+    validate_parsed_elf32(bytes, &hdr, &phdrs, arch)
 }
 
 pub fn parse_elf32_sections(bytes: &[u8], hdr: &Elf32Header) -> Result<Vec<Elf32Shdr>, String> {
@@ -726,6 +736,65 @@ mod tests {
         corrupted[0] = b'X';
         let err2 = validate_for_arch(&corrupted, Architecture::TriCore).unwrap_err();
         assert!(err2.contains("magic"), "{err2}");
+    }
+
+    #[test]
+    fn validate_parsed_elf32_matches_validate_for_arch_on_valid_and_invalid_inputs() {
+        let valid = build_minimal_exec_elf32(EM_TRICORE, 0, 0x8000_0000, 0x8000_0000, &[0; 4]);
+        let (hdr, phdrs) = parse_elf32(&valid).unwrap();
+        assert_eq!(
+            validate_parsed_elf32(&valid, &hdr, &phdrs, Architecture::TriCore),
+            validate_for_arch(&valid, Architecture::TriCore)
+        );
+        assert_eq!(
+            validate_parsed_elf32(&valid, &hdr, &phdrs, Architecture::Rh850),
+            validate_for_arch(&valid, Architecture::Rh850)
+        );
+
+        // Zero PT_LOAD segments on ET_EXEC.
+        let no_load = test_support::Elf32Builder::new(ET_EXEC, EM_TRICORE).build();
+        let (hdr, phdrs) = parse_elf32(&no_load).unwrap();
+        assert_eq!(
+            validate_parsed_elf32(&no_load, &hdr, &phdrs, Architecture::TriCore),
+            validate_for_arch(&no_load, Architecture::TriCore)
+        );
+
+        // PT_LOAD with p_memsz < p_filesz.
+        let mut bad_memsz_hdr = hdr.clone();
+        bad_memsz_hdr.e_type = ET_EXEC;
+        let bad_phdr = Elf32Phdr {
+            p_type: PT_LOAD,
+            p_offset: 0,
+            p_vaddr: 0x8000_0000,
+            p_paddr: 0x8000_0000,
+            p_filesz: 16,
+            p_memsz: 8,
+            p_flags: PF_R | PF_X,
+            p_align: 4,
+        };
+        let err = validate_parsed_elf32(&valid, &bad_memsz_hdr, &[bad_phdr], Architecture::TriCore)
+            .unwrap_err();
+        assert!(err.contains("p_memsz < p_filesz"), "{err}");
+
+        // PT_LOAD alignment mismatch.
+        let bad_align_phdr = Elf32Phdr {
+            p_type: PT_LOAD,
+            p_offset: 2,
+            p_vaddr: 0x8000_0000,
+            p_paddr: 0x8000_0000,
+            p_filesz: 4,
+            p_memsz: 4,
+            p_flags: PF_R | PF_X,
+            p_align: 4,
+        };
+        let err = validate_parsed_elf32(
+            &valid,
+            &bad_memsz_hdr,
+            &[bad_align_phdr],
+            Architecture::TriCore,
+        )
+        .unwrap_err();
+        assert!(err.contains("alignment mismatch"), "{err}");
     }
 
     fn build_test_rel_elf32(e_shstrndx_override: Option<u16>) -> Vec<u8> {
