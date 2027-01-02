@@ -310,7 +310,8 @@ bool TriCoreInstrInfo::reverseBranchCondition(
 }
 
 unsigned TriCoreInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
-  return rustauto::getInstSizeInBytesCommon(*this, MI, TriCore::CALLI32_d);
+  return rustauto::getInstSizeInBytesCommon(*this, MI,
+                                            TriCore::INSTRUCTION_LIST_END);
 }
 
 MachineBasicBlock *
@@ -379,26 +380,18 @@ void TriCoreInstrInfo::insertIndirectBranch(MachineBasicBlock &MBB,
   BuildMI(&MBB, DL, get(TriCore::JI16_a)).addReg(TriCore::A3);
 }
 
-bool TriCoreInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
-  MachineBasicBlock &MBB = *MI.getParent();
-  DebugLoc DL = MI.getDebugLoc();
-
-  if (MI.getOpcode() != TriCore::CALLI32_d)
-    return false;
-
-  Register TargetReg = MI.getOperand(0).getReg();
-  bool KillTarget = MI.getOperand(0).isKill();
-
-  BuildMI(MBB, MI, DL, get(TriCore::MOV_A32_rd), TriCore::A3)
-      .addReg(TargetReg, getKillRegState(KillTarget));
-
-  MachineInstrBuilder CallMIB =
-      BuildMI(MBB, MI, DL, get(TriCore::CALLI32_a)).addReg(TriCore::A3);
-  for (unsigned i = 1, e = MI.getNumOperands(); i != e; ++i)
-    CallMIB.add(MI.getOperand(i));
-
-  MI.eraseFromParent();
-  return true;
+std::optional<DestSourcePair>
+TriCoreInstrInfo::isCopyInstrImpl(const MachineInstr &MI) const {
+  switch (MI.getOpcode()) {
+  case TriCore::MOV16_rr:
+  case TriCore::MOV_AA16:
+  case TriCore::MOV_A16_rd:
+  case TriCore::MOV_A32_rd:
+  case TriCore::MOV_D32_ra:
+    return DestSourcePair{MI.getOperand(0), MI.getOperand(1)};
+  default:
+    return std::nullopt;
+  }
 }
 
 bool TriCoreInstrInfo::isTailCall(const MachineInstr &MI) const {

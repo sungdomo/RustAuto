@@ -810,11 +810,11 @@ rustauto-image verify <IMAGE> [OPTIONS]
 | `--crc-algo <ALGO>` | CRC profile: `ieee` (default), `autosar-p4`, `castagnoli`, `mpeg2`, `bzip2`, `crc16-ccitt`, `crc16-xmodem`, or `crc16-modbus` |
 | `--crc-endian <ENDIAN>` | Byte order for the checksum value: `little` (default) or `big` |
 | `--no-start-address` | Omit the Intel HEX type-05 start linear address record |
-| `--a2l-in <PATH>` | Input/template ASAP2 (`.a2l`) file to synchronize against loaded ELF32 input(s) via `rustauto-a2l` |
-| `--a2l-out <PATH>` | Write synchronized ASAP2 (`.a2l`) calibration output to `<PATH>` |
+| `--a2l-in <PATH>` | Input/template ASAP2 (`.a2l`) file to synchronize against loaded ELF32 input(s) via `rustauto-a2l`; resolves recursive `/include` graphs and shares `RECORD_LAYOUT` definitions across included files |
+| `--a2l-out <PATH>` | Write synchronized ASAP2 (`.a2l`) calibration output to `<PATH>`; when `--a2l-in` contains `/include` directives, included files are mirrored at their relative paths under the parent directory of `<PATH>` (use a separate output directory so source includes are not overwritten) |
 | `--a2l-sync-types` | Also synchronize mismatched `DATATYPE`, `MATRIX_DIM`, and `BIT_MASK` fields from DWARF metadata |
 | `--a2l-strict` | Fail if any referenced A2L symbol is missing, dead-stripped (`0xffffffff`), or type-mismatched |
-| `--json` | Emit a deterministic JSON summary of merged inputs, applied `remaps`, `align`, `patches`, `crc`/`crcs`, `hashes`, `signatures`, optional `a2l` sync summary, and `outputs` to stdout |
+| `--json` | Emit a deterministic JSON summary of merged inputs, applied `remaps`, `align`, `patches`, `crc`/`crcs`, `hashes`, `signatures`, optional `a2l` sync summary (including `files_processed` and `files_written`), and `outputs` (including every written `.a2l` file) to stdout |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
 

@@ -1,0 +1,58 @@
+{{HEADER_COMMENTS}}
+
+set pagination off
+set confirm off
+set print pretty on
+set disassemble-next-line auto
+{{@if has_tc18}}
+set $rustauto_tc18 = {{TC18_VALUE}}
+{{@endif}}
+
+define rustauto-regs
+  printf "=== {{REGS_TITLE}} ===\n"
+  {{REGS_CMD}}
+end
+document rustauto-regs
+{{REGS_DOC}}
+end
+{{@if has_mailbox}}
+
+define rustauto-mailbox
+  printf "=== {{MAILBOX_TITLE}} ===\n"
+  {{MAILBOX_CMD}}
+end
+document rustauto-mailbox
+{{MAILBOX_DOC}}
+end
+{{@endif}}
+
+{{RUSTAUTO_RTT}}
+
+{{@if has_connect_comments}}
+{{CONNECT_COMMENTS}}
+{{@endif}}
+define rustauto-connect
+  if $argc > 1
+    printf "Usage: rustauto-connect [host:port]\n"
+  else
+    if $argc == 1
+      target remote $arg0
+    else
+      target remote localhost:{{GDB_PORT}}
+    end
+{{CONNECT_BREAKPOINTS}}
+  end
+end
+document rustauto-connect
+Connect (or reconnect) to the remote GDB server (default: localhost:{{GDB_PORT}}) and set {{CONNECT_DOC_KIND}} breakpoints.
+Usage: rustauto-connect [host:port]
+end
+
+# Load RustAuto Python GDB decoders (rustauto-csa, rustauto-trap, rustauto-exc, rustauto-watch)
+# and auto-register Rust (lib/rustlib/etc/gdb_lookup.py) + C++17 (rustauto-cxx) pretty-printers.
+# To allow GDB to auto-load local scripts or toolchain printers when launching gdb-multiarch
+# directly (or use the bundled `rust-gdb` wrapper), add to ~/.gdbinit:
+#   add-auto-load-safe-path /path/to/rustauto/lib/rustlib/etc
+# If gdb-multiarch is built without Python support, GDB prints a warning below while
+# {{NO_PYTHON_ACTIVE_COMMANDS}} above remain active.
+{{PYTHON_LOADER_AND_CONNECT}}

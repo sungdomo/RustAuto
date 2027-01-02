@@ -1468,6 +1468,21 @@ def verify_static_contracts(root: Path) -> None:
         f"{gen_proc.stderr or gen_proc.stdout}"
     )
 
+    # 7. Verify generated BSP .gdbinit scripts match shared templates under bsp/common/gdb/.
+    gdb_gen_script = ROOT / "scripts/gen-bsp-gdbinit.py"
+    assert gdb_gen_script.is_file(), "Missing scripts/gen-bsp-gdbinit.py"
+    gdb_gen_proc = subprocess.run(
+        [sys.executable, str(gdb_gen_script), "--check", "--root", str(root)],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert gdb_gen_proc.returncode == 0, (
+        "Generated BSP GDB init template parity check failed:\n"
+        f"{gdb_gen_proc.stderr or gdb_gen_proc.stdout}"
+    )
+
 
 def run_self_test() -> None:
     """Verify static parity checks pass on the repo and reject mutated regressions."""
@@ -1653,6 +1668,12 @@ def run_self_test() -> None:
                 "bsp/tricore-tc4xx/aurix-tc4dx-illd.ld",
                 "/* TASKING/iLLD startup clear & copy tables */",
                 "/* manual edit without regenerating from template */",
+            ),
+            (
+                "gdbinit_template_drift",
+                "bsp/tricore-tc3xx/.gdbinit",
+                "set print pretty on",
+                "set print pretty off",
             ),
             (
                 "drop_rh850_ram_hil_shared_data",

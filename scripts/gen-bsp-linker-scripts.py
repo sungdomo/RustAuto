@@ -20,6 +20,10 @@ CONFIG_REL = "bsp/common/ld/targets.json"
 REGEN_CMD = "python3 scripts/gen-bsp-linker-scripts.py"
 
 _IF_RE = re.compile(r"^\{\{@if\s+([A-Za-z0-9_]+)\}\}\n(.*?)\{\{@endif\}\}\n?", re.M | re.S)
+_FOR_RE = re.compile(
+    r"^\{\{@for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([A-Za-z0-9_]+)\}\}\n(.*?)^\{\{@endfor\}\}\n?",
+    re.M | re.S,
+)
 _BLOCKS_RE = re.compile(
     r"^\{\{@blocks\s+([A-Za-z0-9_]+)\}\}\n(.*?)\{\{@endblocks\}\}",
     re.M | re.S,
@@ -60,6 +64,29 @@ def _expand_conditionals(text: str, flags: dict[str, bool]) -> str:
     return _IF_RE.sub(_replace, text)
 
 
+def _expand_loops(text: str, loops_cfg: dict[str, list[str]]) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        var_name = match.group(1)
+        list_key = match.group(2)
+        body = match.group(3)
+        if "{{@for" in body:
+            raise ValueError(f"Nested {{{{@for}}}} loops are not supported (loop '{list_key}')")
+        if list_key not in loops_cfg:
+            raise ValueError(f"Unknown template loop: {list_key}")
+        items = loops_cfg[list_key]
+        if not isinstance(items, list) or any(not isinstance(item, str) for item in items):
+            raise ValueError(f"Template loop '{list_key}' must be a list of strings")
+        placeholder = f"{{{{{var_name}}}}}"
+        return "".join(body.replace(placeholder, item) for item in items)
+
+    expanded = _FOR_RE.sub(_replace, text)
+    if "{{@for" in expanded:
+        raise ValueError("Unclosed or malformed {{@for}} directive")
+    if "{{@endfor" in expanded:
+        raise ValueError("Unexpected {{@endfor}} without matching {{@for}}")
+    return expanded
+
+
 def _expand_blocks(text: str, blocks_cfg: dict[str, list[str]]) -> str:
     def _replace(match: re.Match[str]) -> str:
         order_key = match.group(1)
@@ -92,6 +119,14 @@ def render_target(root: Path, target: dict[str, object]) -> str:
     template_text = template_path.read_text(encoding="utf-8")
 
     flags = {str(k): bool(v) for k, v in dict(target.get("flags", {})).items()}
+    raw_loops = target.get("loops", {})
+    if not isinstance(raw_loops, dict):
+        raise ValueError(f"Target '{target['output']}' loops configuration must be an object")
+    loops_cfg: dict[str, list[str]] = {}
+    for k, v in raw_loops.items():
+        if not isinstance(v, list) or any(not isinstance(item, str) for item in v):
+            raise ValueError(f"Template loop '{k}' must be a list of strings")
+        loops_cfg[str(k)] = list(v)
     blocks_cfg = {
         str(k): [str(item) for item in v]
         for k, v in dict(target.get("blocks", {})).items()
@@ -107,6 +142,7 @@ def render_target(root: Path, target: dict[str, object]) -> str:
         variables["MEMORY_REGIONS"] = _format_memory_regions(target["memory_groups"])
 
     rendered = _expand_conditionals(template_text, flags)
+    rendered = _expand_loops(rendered, loops_cfg)
     rendered = _expand_blocks(rendered, blocks_cfg)
 
     def _replace_var(match: re.Match[str]) -> str:
