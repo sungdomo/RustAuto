@@ -1,0 +1,118 @@
+{
+  "targets": [
+    {
+      "name": "tricore-tc3xx",
+      "output": "bsp/tricore-tc3xx/.gdbinit",
+      "template": "bsp/common/gdb/bsp_gdbinit.gdb.in",
+      "header_comments": [
+        "# RustAuto GDB Starter Init — Infineon AURIX TC3xx (TC1.6.2)",
+        "#",
+        "# Quick start with QEMU:",
+        "#   Terminal 1: RUSTAUTO_GDB=1 cargo +rustauto run --target tricore-tc162-unknown-none-eabi",
+        "#   Terminal 2: gdb-multiarch -x bsp/tricore-tc3xx/.gdbinit <path/to/firmware.elf>"
+      ],
+      "flags": {
+        "has_tc18": true,
+        "has_mailbox": false,
+        "has_connect_comments": true
+      },
+      "connect_comments": [
+        "# Connect to rustauto-runner QEMU GDB stub (default tcp::1234)",
+        "# Override for hardware probe (e.g. J-Link / OpenOCD on port 2331):",
+        "#   rustauto-connect localhost:2331"
+      ],
+      "connect_breakpoints": [
+        "rust_main",
+        "_halt",
+        "_default_trap_handler"
+      ],
+      "vars": {
+        "TC18_VALUE": "0",
+        "REGS_TITLE": "TriCore TC1.6.2 Key Registers",
+        "REGS_CMD": "info registers d2 d14 d15 a0 a1 a8 a9 a10 a11 pc psw pcxi fcx lcx",
+        "REGS_DOC": "Inspect TriCore return register (d2), trap class/TIN (d14/d15), SDA bases (a0/a1/a8/a9), stack (a10), return addr (a11), and CSA state.",
+        "GDB_PORT": "1234",
+        "CONNECT_DOC_KIND": "entry/trap",
+        "NO_PYTHON_ACTIVE_COMMANDS": "rustauto-regs, rustauto-rtt, and rustauto-connect",
+        "INITIAL_HELPER_CANDIDATES": "[]",
+        "STEP1_COMMENT": "Explicit toolchain environment prefixes (highest trust).",
+        "MISSING_HELPER_WARNING": "WARNING: RustAuto GDB Python helper (bsp/common/rustauto_gdb.py) not found (rustauto-regs remains available)"
+      }
+    },
+    {
+      "name": "tricore-tc4xx",
+      "output": "bsp/tricore-tc4xx/.gdbinit",
+      "template": "bsp/common/gdb/bsp_gdbinit.gdb.in",
+      "header_comments": [
+        "# RustAuto GDB Starter Init — Infineon AURIX TC4xx (TC1.8)",
+        "#",
+        "# Quick start with hardware GDB server (e.g. J-Link / OpenOCD on port 2331):",
+        "#   gdb-multiarch -x bsp/tricore-tc4xx/.gdbinit <path/to/firmware.elf>"
+      ],
+      "flags": {
+        "has_tc18": true,
+        "has_mailbox": true,
+        "has_connect_comments": false
+      },
+      "connect_breakpoints": [
+        "rust_main",
+        "_halt",
+        "_default_trap_handler",
+        "_default_hv_trap_handler"
+      ],
+      "vars": {
+        "TC18_VALUE": "1",
+        "REGS_TITLE": "TriCore TC1.8 Key Registers",
+        "REGS_CMD": "info registers d2 d14 d15 a0 a1 a8 a9 a10 a11 pc psw pcxi fcx lcx",
+        "REGS_DOC": "Inspect TriCore TC1.8 return register (d2), trap class/TIN (d14/d15), SDA bases (a0/a1/a8/a9), stack (a10), return addr (a11), and CSA registers.",
+        "MAILBOX_TITLE": "TC4xx RAM HIL Mailbox @ 0x70030000 (128B)",
+        "MAILBOX_CMD": "x/32wx 0x70030000",
+        "MAILBOX_DOC": "Dump the 128-byte TC4xx RAM-only HIL mailbox in DSPR0 (0x70030000).",
+        "GDB_PORT": "2331",
+        "CONNECT_DOC_KIND": "entry/trap",
+        "NO_PYTHON_ACTIVE_COMMANDS": "rustauto-regs, rustauto-mailbox, rustauto-rtt, and rustauto-connect",
+        "INITIAL_HELPER_CANDIDATES": "[]",
+        "STEP1_COMMENT": "Explicit toolchain environment prefixes (highest trust).",
+        "MISSING_HELPER_WARNING": "WARNING: RustAuto GDB Python helper (bsp/common/rustauto_gdb.py) not found (rustauto-regs remains available)"
+      }
+    },
+    {
+      "name": "rh850-u2x",
+      "output": "bsp/rh850-u2x/.gdbinit",
+      "template": "bsp/common/gdb/bsp_gdbinit.gdb.in",
+      "header_comments": [
+        "# RustAuto GDB Starter Init — Renesas RH850/U2x (G3M / G4MH)",
+        "#",
+        "# Quick start with Renesas E2 / Segger J-Link GDB Server on port 2331:",
+        "#   gdb-multiarch -x bsp/rh850-u2x/.gdbinit <path/to/firmware.elf>",
+        "#",
+        "# Automated RAM-only HIL execution:",
+        "#   python3 scripts/hil-u2b24e.py --elf <path/to/ram-hil.elf> --backend gdb --gdb-target localhost:2331"
+      ],
+      "flags": {
+        "has_tc18": false,
+        "has_mailbox": true,
+        "has_connect_comments": false
+      },
+      "connect_breakpoints": [
+        "rust_main",
+        "_halt",
+        "_default_exception_handler"
+      ],
+      "vars": {
+        "REGS_TITLE": "RH850 Key Registers",
+        "REGS_CMD": "info registers r3 r4 r5 r10 r30 r31 pc psw eiic feic eipc fepc",
+        "REGS_DOC": "Inspect RH850 stack (r3/sp), gp (r4), tp (r5), return/vector ID (r10), ep (r30), lp (r31), pc, psw, and exception cause/PC registers (eiic, feic, eipc, fepc).",
+        "MAILBOX_TITLE": "RH850/U2B HIL_MAILBOX @ 0xFDE00000 (64B)",
+        "MAILBOX_CMD": "x/16wx 0xFDE00000",
+        "MAILBOX_DOC": "Dump the 64-byte RH850/U2B RAM-only HIL_MAILBOX in LOCAL_RAM (0xFDE00000).",
+        "GDB_PORT": "2331",
+        "CONNECT_DOC_KIND": "entry/exception",
+        "NO_PYTHON_ACTIVE_COMMANDS": "rustauto-regs, rustauto-mailbox, rustauto-rtt, and rustauto-connect",
+        "INITIAL_HELPER_CANDIDATES": "[]",
+        "STEP1_COMMENT": "Explicit toolchain environment prefixes (highest trust).",
+        "MISSING_HELPER_WARNING": "WARNING: RustAuto GDB Python helper (bsp/common/rustauto_gdb.py) not found (rustauto-regs remains available)"
+      }
+    }
+  ]
+}

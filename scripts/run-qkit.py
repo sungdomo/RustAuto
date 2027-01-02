@@ -230,6 +230,63 @@ def _resolve_clang_multilib(target: str) -> tuple[str, str, str, str | None] | N
     return None
 
 
+def _validate_opt_levels(opt_levels: list[str]) -> list[str]:
+    allowed_opts = ", ".join(sorted(_ALLOWED_OPT_LEVELS))
+    allowed_clang = ", ".join(sorted(_ALLOWED_CLANG_OPT_FLAGS))
+    if not opt_levels:
+        raise ValueError(
+            "opt_levels must contain at least one level; "
+            f"allowed optimization levels: {allowed_opts}"
+        )
+    validated: list[str] = []
+    seen: set[str] = set()
+    for opt in opt_levels:
+        if not opt:
+            raise ValueError(
+                "empty optimization level entry in opt_levels; "
+                f"allowed optimization levels: {allowed_opts}"
+            )
+        if opt in seen:
+            raise ValueError(
+                f"duplicate optimization level '{opt}'; each optimization level may appear "
+                f"only once (allowed optimization levels: {allowed_opts})"
+            )
+        if opt not in _ALLOWED_OPT_LEVELS:
+            raise ValueError(
+                f"unqualified optimization level '{opt}'; "
+                f"allowed optimization levels: {allowed_opts}"
+            )
+        clang_flag = f"-O{opt}"
+        if clang_flag not in _ALLOWED_CLANG_OPT_FLAGS:
+            raise ValueError(
+                f"unqualified Clang optimization flag '{clang_flag}'; "
+                f"allowed Clang flags: {allowed_clang}"
+            )
+        seen.add(opt)
+        validated.append(opt)
+    return validated
+
+
+def _validate_qkit_inputs(
+    target: str,
+    opt_levels: list[str],
+    *,
+    with_clang: bool = False,
+) -> list[str]:
+    if target not in _QUALIFIED_RUSTC_TARGETS:
+        allowed_targets = ", ".join(sorted(_QUALIFIED_RUSTC_TARGETS))
+        raise ValueError(
+            f"unqualified target '{target}'; allowed targets: {allowed_targets}"
+        )
+    if with_clang and _resolve_clang_multilib(target) is None:
+        allowed_clang_targets = ", ".join(sorted(_QUALIFIED_CLANG_TARGETS))
+        raise ValueError(
+            f"unsupported Clang multilib profile for target '{target}'; "
+            f"allowed Clang targets: {allowed_clang_targets}"
+        )
+    return _validate_opt_levels(opt_levels)
+
+
 def _is_qualified_manifest_target(compiler_kind: str, target: str) -> bool:
     if "-rustauto-" in target:
         return False
@@ -671,6 +728,15 @@ def _gate_repro_compile(
     sem: threading.Semaphore | None = None,
 ) -> dict:
     gate_name = "Reproducible multi-opt compile, .stack_sizes, and syntax reject"
+    try:
+        opt_levels = _validate_qkit_inputs(target, opt_levels, with_clang=False)
+    except ValueError as exc:
+        return {
+            "id": "QKIT-REPRO-COMPILE",
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": str(exc),
+        }
     rustc = prefix / "bin" / "rustc"
     sysroot = prefix / "lib" / "rustlib" / target / "lib"
     if not rustc.is_file() or not os.access(rustc, os.X_OK):
@@ -692,8 +758,7 @@ def _gate_repro_compile(
     with tempfile.TemporaryDirectory(prefix="rustauto-qkit-cmp-") as td:
         base = Path(td)
         def _compile_opt_run(opt: str, run_idx: str) -> tuple[str | None, dict | None]:
-            work = base / f"opt_{opt}_{run_idx}"
-            work.mkdir(parents=True)
+            work = Path(tempfile.mkdtemp(prefix=f"opt_{opt}_{run_idx}_", dir=base))
             src = work / "qkit_sample.rs"
             out = work / "qkit_sample.o"
             src.write_text(CANONICAL_NOSTD_SRC, encoding="utf-8")
@@ -1074,6 +1139,15 @@ def _gate_repro_compile_clang(
 ) -> dict:
     gate_id = "QKIT-REPRO-COMPILE-CLANG"
     gate_name = "Reproducible Clang C11/C++17 multi-opt compile, .stack_sizes, and syntax reject"
+    try:
+        opt_levels = _validate_qkit_inputs(target, opt_levels, with_clang=True)
+    except ValueError as exc:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": str(exc),
+        }
     clang_bin = prefix / "bin" / "clang"
     clangxx_bin = prefix / "bin" / "clang++"
     if not clang_bin.is_file() or not os.access(clang_bin, os.X_OK):
@@ -1114,8 +1188,7 @@ def _gate_repro_compile_clang(
         base = Path(td)
 
         def _compile_probe(lang: str, opt: str, run_idx: str) -> tuple[str | None, dict | None]:
-            work = base / f"{lang}_O{opt}_{run_idx}"
-            work.mkdir(parents=True)
+            work = Path(tempfile.mkdtemp(prefix=f"{lang}_O{opt}_{run_idx}_", dir=base))
             is_cxx = lang == "cxx17"
             ext = ".cpp" if is_cxx else ".c"
             src = work / f"qkit_sample{ext}"
@@ -2563,6 +2636,7 @@ def run_qkit(
     workers = _default_jobs() if jobs is None else jobs
     if workers < 1:
         raise ValueError(f"jobs must be >= 1, got {workers}")
+    opt_levels = _validate_qkit_inputs(target, opt_levels, with_clang=with_clang)
 
     manifest_files = list(audit_manifests or [])
     manifest_dirs = list(audit_manifest_dirs or [])
@@ -2573,6 +2647,8 @@ def run_qkit(
             manifest_files, manifest_dirs
         )
     effective_with_clang = with_clang or manifest_has_clang
+    if effective_with_clang and not with_clang:
+        _validate_qkit_inputs(target, opt_levels, with_clang=True)
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3329,9 +3405,121 @@ def run_self_test() -> int:
             )
             return 1
 
+        # 5. Fail-closed input validation (run_qkit API, direct gates, and CLI main)
+        for label, bad_target, bad_opts in (
+            ("unqualified opt-level", target, ["3"]),
+            ("unqualified target", "x86_64-unknown-linux-gnu", ["2"]),
+            ("duplicate opt-levels", target, ["2", "2"]),
+            ("empty opt-levels", target, []),
+        ):
+            bad_out = root / f"out_invalid_{label.replace(' ', '_')}"
+            try:
+                run_qkit(
+                    prefix=prefix,
+                    out_dir=bad_out,
+                    target=bad_target,
+                    opt_levels=bad_opts,
+                    skip_compile=True,
+                    source_date_epoch=1735689600,
+                )
+            except ValueError:
+                pass
+            else:
+                print(
+                    f"[qkit-selftest] FAIL: run_qkit() did not raise ValueError for {label}",
+                    file=sys.stderr,
+                )
+                return 1
+            if (bad_out / "TQR.json").exists() or (bad_out / "TQR.md").exists():
+                print(
+                    f"[qkit-selftest] FAIL: run_qkit() emitted TQR for {label}",
+                    file=sys.stderr,
+                )
+                return 1
+
+        # 5b. Direct internal gate calls must fail closed without invoking compilers
+        sentinel = root / "compiler_invoked.sentinel"
+        sentinel_script = (
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            f"pathlib.Path({str(sentinel)!r}).write_text('invoked', encoding='utf-8')\n"
+            "sys.exit(0)\n"
+        )
+        _write_exec(prefix / "bin" / "rustc", sentinel_script)
+        _write_exec(prefix / "bin" / "clang", sentinel_script)
+        _write_exec(prefix / "bin" / "clang++", sentinel_script)
+        for bad_opts in (["3"], ["2", "2"]):
+            g_rust = _gate_repro_compile(prefix, target, bad_opts, jobs=1)
+            g_clang = _gate_repro_compile_clang(prefix, target, bad_opts, jobs=1)
+            if g_rust["status"] != "FAIL" or g_clang["status"] != "FAIL":
+                print(
+                    f"[qkit-selftest] FAIL: direct gate did not fail for opt_levels={bad_opts}: "
+                    f"rust={g_rust}, clang={g_clang}",
+                    file=sys.stderr,
+                )
+                return 1
+        if sentinel.exists():
+            print(
+                "[qkit-selftest] FAIL: direct gate invoked compiler on invalid opt_levels",
+                file=sys.stderr,
+            )
+            return 1
+
+        # 5c. CLI main() must exit 2, print allowed values, and emit no TQR artifacts
+        cli_cases = (
+            (
+                "cli_opt3",
+                ["--opt-levels", "3"],
+                "allowed optimization levels",
+            ),
+            (
+                "cli_opt3_clang",
+                ["--opt-levels", "3", "--with-clang"],
+                "allowed optimization levels",
+            ),
+            (
+                "cli_bad_target",
+                ["--target", "x86_64-unknown-linux-gnu"],
+                "allowed targets",
+            ),
+            (
+                "cli_dup_opt",
+                ["--opt-levels", "2,2"],
+                "duplicate optimization level",
+            ),
+        )
+        for case_name, extra_args, expected_substr in cli_cases:
+            cli_out = root / f"out_{case_name}"
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                cli_rc = main(
+                    [
+                        "--prefix",
+                        str(prefix),
+                        "--out-dir",
+                        str(cli_out),
+                        *extra_args,
+                    ]
+                )
+            err_text = stderr_buf.getvalue()
+            if cli_rc != 2 or expected_substr not in err_text:
+                print(
+                    f"[qkit-selftest] FAIL: CLI {case_name} expected rc=2 with "
+                    f"{expected_substr!r}, got rc={cli_rc}, stderr={err_text!r}",
+                    file=sys.stderr,
+                )
+                return 1
+            if (cli_out / "TQR.json").exists() or (cli_out / "TQR.md").exists():
+                print(
+                    f"[qkit-selftest] FAIL: CLI {case_name} emitted TQR artifacts",
+                    file=sys.stderr,
+                )
+                return 1
+
     print(
         "[qkit-selftest] PASS (incomplete skip, mock+clang+manifest pass, "
-        "tampered manifest fail, tampered self-test fail, bad safety-check fail)"
+        "tampered manifest fail, tampered self-test fail, bad safety-check fail, "
+        "fail-closed input validation)"
     )
     return 0
 
@@ -3454,9 +3642,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return run_self_test()
 
-    opt_levels = [o.strip() for o in args.opt_levels.split(",") if o.strip()]
-    if not opt_levels:
-        print("ERROR: --opt-levels must contain at least one level.", file=sys.stderr)
+    if not args.opt_levels.strip():
+        allowed_opts = ", ".join(sorted(_ALLOWED_OPT_LEVELS))
+        print(
+            "ERROR: --opt-levels must contain at least one level "
+            f"(allowed optimization levels: {allowed_opts}).",
+            file=sys.stderr,
+        )
+        return 2
+    raw_opt_levels = [o.strip() for o in args.opt_levels.split(",")]
+    try:
+        opt_levels = _validate_qkit_inputs(
+            args.target,
+            raw_opt_levels,
+            with_clang=args.with_clang,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
     with_fls = args.with_fls or args.full_qualification

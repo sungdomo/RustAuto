@@ -33,10 +33,11 @@ Clean-room smoke test for a self-contained RustAuto binary release tarball:
      clean-room CLI smoke invocations and rustauto-self-test.
   7. Verifies plain 'cargo fmt --check', 'cargo clippy', and
      'cargo build --offline --release' (via rust-toolchain.toml with no
-     +rustauto override) on examples/cargo-nostd-demo, examples/cargo-std-demo,
-     and examples/cargo-c-ffi-demo, and configures examples/cmake-cpp-demo
-     from the installed prefix with -DRUSTAUTO_ENABLE_STACK_CHECK=ON without
-     setting RUSTC or RUSTAUTO_TOOLCHAIN_DIR overrides (unless --skip-target-builds).
+     +rustauto override) on examples/cargo-nostd-demo, examples/cargo-c-ffi-demo,
+     examples/cargo-multicore-demo, and examples/cargo-std-demo, and configures
+     examples/cmake-cpp-demo from the installed prefix with
+     -DRUSTAUTO_ENABLE_STACK_CHECK=ON without setting RUSTC or
+     RUSTAUTO_TOOLCHAIN_DIR overrides (unless --skip-target-builds).
 EOF
 }
 
@@ -532,12 +533,30 @@ run_cargo_example_target() {
   )
   test -s "${elf}"
 
-  if [[ "${tgt}" == "tricore-tc18-unknown-none-eabi" ]]; then
+  if [[ "${tgt}" == "tricore-tc18-unknown-none-eabi" || "${example_name}" == "cargo-multicore-demo" ]]; then
     local sections
     sections="$(readelf -S "${elf}")"
-    if ! grep -q " 7000" <<< "${sections}" || grep -q " d000" <<< "${sections}"; then
-      echo "ERROR: unexpected section address layout in ${elf} for ${tgt} (expected 0x7000* DSPR0, no 0xd000*)." >&2
-      return 1
+    if [[ "${tgt}" == "tricore-tc18-unknown-none-eabi" ]]; then
+      if ! grep -q " 7000" <<< "${sections}" || grep -q " d000" <<< "${sections}"; then
+        echo "ERROR: unexpected section address layout in ${elf} for ${tgt} (expected 0x7000* DSPR0, no 0xd000*)." >&2
+        return 1
+      fi
+    fi
+    if [[ "${example_name}" == "cargo-multicore-demo" ]]; then
+      case "${tgt}" in
+        tricore-*)
+          if ! grep -q '\.dlmu_bss_tc0' <<< "${sections}"; then
+            echo "ERROR: missing .dlmu_bss_tc0 section in ${elf} for ${tgt}." >&2
+            return 1
+          fi
+          ;;
+        rh850-*)
+          if ! grep -q '\.shared_bss' <<< "${sections}"; then
+            echo "ERROR: missing .shared_bss section in ${elf} for ${tgt}." >&2
+            return 1
+          fi
+          ;;
+      esac
     fi
   fi
 
@@ -557,19 +576,20 @@ if (( SKIP_TARGET_BUILDS == 0 )); then
   BUILD_LOG_DIR="${CLEAN_ROOT}/cargo-build-logs"
   mkdir -p "${BUILD_LOG_DIR}"
 
-  check_cargo_example_fmt "cargo-nostd-demo"
-  check_cargo_example_fmt "cargo-std-demo"
-  check_cargo_example_fmt "cargo-c-ffi-demo"
+  for demo in "${BUNDLED_NOSTD_CARGO_DEMOS[@]}" "${BUNDLED_STD_CARGO_DEMOS[@]}"; do
+    check_cargo_example_fmt "${demo}"
+  done
 
   CARGO_BUILD_SPECS=()
-  for tgt in "${NOSTD_TARGETS[@]}"; do
-    CARGO_BUILD_SPECS+=("cargo-nostd-demo:nostd:${tgt}")
+  for demo in "${BUNDLED_NOSTD_CARGO_DEMOS[@]}"; do
+    for tgt in "${NOSTD_TARGETS[@]}"; do
+      CARGO_BUILD_SPECS+=("${demo}:${demo}:${tgt}")
+    done
   done
-  for tgt in "${STD_TARGETS[@]}"; do
-    CARGO_BUILD_SPECS+=("cargo-std-demo:std:${tgt}")
-  done
-  for tgt in "${NOSTD_TARGETS[@]}"; do
-    CARGO_BUILD_SPECS+=("cargo-c-ffi-demo:c-ffi:${tgt}")
+  for demo in "${BUNDLED_STD_CARGO_DEMOS[@]}"; do
+    for tgt in "${STD_TARGETS[@]}"; do
+      CARGO_BUILD_SPECS+=("${demo}:${demo}:${tgt}")
+    done
   done
 
   for spec in "${CARGO_BUILD_SPECS[@]}"; do

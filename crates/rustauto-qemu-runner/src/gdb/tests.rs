@@ -2,6 +2,7 @@ use super::mi::*;
 use super::script::*;
 use super::*;
 use crate::DEFAULT_RTT_POLL_INTERVAL_MS;
+use rustauto_elf::PT_LOAD;
 use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec, SegmentPayload};
 
 #[test]

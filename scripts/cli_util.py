@@ -8,7 +8,8 @@ actionable recovery hints instead of raw Python tracebacks.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import os
@@ -16,7 +17,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import Literal, NoReturn, overload
+from typing import Any, Literal, NoReturn, overload
 
 
 SAFETY_ENV_VARS: tuple[str, ...] = (
@@ -486,6 +487,65 @@ def sha256_file(path: str | Path, *, chunk_size: int = 1 << 20) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+def _resolve_path_key(path: str | Path) -> Path:
+    return Path(path).resolve()
+
+
+def cached_sha256_file(
+    path: Any,
+    cache: MutableMapping[Any, str],
+    *,
+    hasher: Callable[[Any], str] = sha256_file,
+    normalize_key: Callable[[Any], Any] | None = None,
+) -> str:
+    """Return the cached SHA-256 digest for ``path``, deduplicating via ``normalize_key``."""
+    resolve_key = _resolve_path_key if normalize_key is None else normalize_key
+    key = resolve_key(path)
+    digest = cache.get(key)
+    if digest is not None:
+        return digest
+    digest = hasher(key)
+    cache[key] = digest
+    return digest
+
+
+def prefetch_sha256(
+    paths: Iterable[Any],
+    cache: MutableMapping[Any, str],
+    *,
+    workers: int = 1,
+    hasher: Callable[[Any], str] = sha256_file,
+    normalize_key: Callable[[Any], Any] | None = None,
+    ignore_resolve_errors: bool = True,
+) -> None:
+    """Hash unique regular files into ``cache``, using a thread pool when ``workers > 1``."""
+    resolve_key = _resolve_path_key if normalize_key is None else normalize_key
+    unique_keys: list[Any] = []
+    seen: set[Any] = set()
+    for path in paths:
+        if ignore_resolve_errors:
+            try:
+                key = resolve_key(path)
+            except OSError:
+                continue
+        else:
+            key = resolve_key(path)
+        if key not in cache and key not in seen and os.path.isfile(key):
+            seen.add(key)
+            unique_keys.append(key)
+    if not unique_keys:
+        return
+    max_workers = max(1, workers)
+    if max_workers <= 1 or len(unique_keys) == 1:
+        for key in unique_keys:
+            cache[key] = hasher(key)
+        return
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_keys))) as pool:
+        futures = [(key, pool.submit(hasher, key)) for key in unique_keys]
+        for key, fut in futures:
+            cache[key] = fut.result()
 
 
 def clean_safety_env(
