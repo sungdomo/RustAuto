@@ -1688,7 +1688,12 @@ class TestCiCacheStamps(unittest.TestCase):
                 assert src is not None
                 (dest / cmd).symlink_to(src)
 
-        def _setup_build_rustc_ws(ws: Path, with_sccache: bool) -> tuple[Path, Path, Path, Path]:
+        def _setup_build_rustc_ws(
+            ws: Path,
+            with_sccache: bool,
+            with_ccache: bool = False,
+            stats_exit_code: int = 0,
+        ) -> tuple[Path, Path, Path, Path]:
             (ws / "scripts").mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT_DIR / "scripts/build-rustc.sh", ws / "scripts/build-rustc.sh")
             _write_file(ws / "build/llvm-rustc/bin/llvm-config", b"#!/bin/sh\necho 22.1.8\n", executable=True)
@@ -1710,14 +1715,18 @@ class TestCiCacheStamps(unittest.TestCase):
                         "  echo \"Compile requests 42\"\n"
                         "  echo \"Cache hits 37\"\n"
                         f"  : > \"{stats_marker}\"\n"
+                        f"  exit {stats_exit_code}\n"
                         "fi\n"
                     ).encode("utf-8"),
                     executable=True,
                 )
+            if with_ccache:
+                _write_file(clean_bin / "ccache", b"#!/bin/sh\nexit 1\n", executable=True)
             (ws / "home").mkdir(parents=True, exist_ok=True)
             return clean_bin, fake_cc, fake_cxx, stats_marker
 
-        # 1. sccache on PATH (default CI behavior): wires bootstrap.toml ccache + RUSTC_WRAPPER + stats.
+        # 1. sccache on PATH (default CI behavior): wires bootstrap.toml ccache = "sccache"
+        # without also setting outer RUSTC_WRAPPER (avoiding double-wrapping), plus stats.
         with tempfile.TemporaryDirectory(prefix="rustauto-build-rustc-sccache-") as td:
             ws = Path(td)
             clean_bin, fake_cc, fake_cxx, stats_marker = _setup_build_rustc_ws(ws, with_sccache=True)
@@ -1748,7 +1757,10 @@ class TestCiCacheStamps(unittest.TestCase):
             records = json.loads(log_path.read_text(encoding="utf-8"))
             self.assertEqual(len(records), 2)
             for rec in records:
-                self.assertEqual(rec["RUSTC_WRAPPER"], "sccache")
+                self.assertIsNone(
+                    rec["RUSTC_WRAPPER"],
+                    msg="outer RUSTC_WRAPPER must be unset when bootstrap.toml sets ccache = 'sccache'",
+                )
                 self.assertEqual(rec["CARGO_INCREMENTAL"], "0")
                 self.assertEqual(rec["BOOTSTRAP_SKIP_TARGET_SANITY"], "1")
             phase1_argv = records[0]["argv"]
@@ -1800,10 +1812,13 @@ class TestCiCacheStamps(unittest.TestCase):
                 self.assertEqual(rec["CARGO_INCREMENTAL"], "0")
             self.assertFalse(stats_marker.exists())
 
-        # 3. sccache absent from PATH (local contributor workstation).
-        with tempfile.TemporaryDirectory(prefix="rustauto-build-rustc-nosccache-") as td:
+        # 3. sccache absent from PATH even when ccache is installed (local contributor workstation):
+        # must NOT fall back to ccache = "ccache" (bootstrap passes it to Cargo as RUSTC_WRAPPER=ccache).
+        with tempfile.TemporaryDirectory(prefix="rustauto-build-rustc-ccache-only-") as td:
             ws = Path(td)
-            clean_bin, fake_cc, fake_cxx, stats_marker = _setup_build_rustc_ws(ws, with_sccache=False)
+            clean_bin, fake_cc, fake_cxx, stats_marker = _setup_build_rustc_ws(
+                ws, with_sccache=False, with_ccache=True
+            )
             log_path = ws / "xpy-log.json"
             env = {
                 "PATH": str(clean_bin),
@@ -1829,7 +1844,40 @@ class TestCiCacheStamps(unittest.TestCase):
                 self.assertIsNone(rec["RUSTC_WRAPPER"])
             self.assertFalse(stats_marker.exists())
 
-        # 4. mk/build.mk build-std-sysroot stays aligned with deduplicated targets and CARGO_INCREMENTAL=0.
+        # 4. Explicit RUSTC_WRAPPER=sccache: passes outer RUSTC_WRAPPER without setting
+        # bootstrap.toml ccache (no double-wrapping), and --show-stats failure does not fail the build.
+        with tempfile.TemporaryDirectory(prefix="rustauto-build-rustc-explicit-wrapper-") as td:
+            ws = Path(td)
+            clean_bin, fake_cc, fake_cxx, stats_marker = _setup_build_rustc_ws(
+                ws, with_sccache=True, stats_exit_code=2
+            )
+            log_path = ws / "xpy-log.json"
+            env = {
+                "PATH": str(clean_bin),
+                "HOME": str(ws / "home"),
+                "CC": str(fake_cc),
+                "CXX": str(fake_cxx),
+                "RUSTC_WRAPPER": "sccache",
+                "FAKE_XPY_LOG": str(log_path),
+            }
+            proc = subprocess.run(
+                ["bash", str(ws / "scripts/build-rustc.sh")],
+                cwd=ws,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            cfg = tomllib.loads((ws / "upstream/rust/bootstrap.toml").read_text(encoding="utf-8"))
+            self.assertNotIn("ccache", cfg["build"])
+            records = json.loads(log_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(records), 2)
+            for rec in records:
+                self.assertEqual(rec["RUSTC_WRAPPER"], "sccache")
+            self.assertTrue(stats_marker.is_file())
+
+        # 5. mk/build.mk build-std-sysroot stays aligned with deduplicated targets and CARGO_INCREMENTAL=0.
         with tempfile.TemporaryDirectory(prefix="rustauto-std-sysroot-mk-") as td:
             ws = Path(td)
             _prepare_mock_workspace(ws)

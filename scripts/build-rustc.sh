@@ -46,29 +46,30 @@ fi
 
 RUSTC_WRAPPER_BIN=""
 BOOTSTRAP_CCACHE=""
+SCCACHE_BIN=""
 if [[ -n "${RUSTC_WRAPPER+x}" ]]; then
   RUSTC_WRAPPER_BIN="${RUSTC_WRAPPER}"
-  if [[ -n "${RUSTC_WRAPPER_BIN}" && "$(basename -- "${RUSTC_WRAPPER_BIN}")" == "sccache" ]] && command -v sccache >/dev/null 2>&1; then
-    BOOTSTRAP_CCACHE="sccache"
+  if [[ -n "${RUSTC_WRAPPER_BIN}" && "$(basename -- "${RUSTC_WRAPPER_BIN}")" == "sccache" ]]; then
+    SCCACHE_BIN="${RUSTC_WRAPPER_BIN}"
   fi
 elif command -v sccache >/dev/null 2>&1; then
-  RUSTC_WRAPPER_BIN="sccache"
   BOOTSTRAP_CCACHE="sccache"
-elif command -v ccache >/dev/null 2>&1; then
-  BOOTSTRAP_CCACHE="ccache"
+  SCCACHE_BIN="sccache"
 fi
 
 if [[ -n "${RUSTC_WRAPPER_BIN}" ]]; then
   echo "[build-rustc] Using rustc wrapper: ${RUSTC_WRAPPER_BIN}"
 fi
 if [[ -n "${BOOTSTRAP_CCACHE}" ]]; then
-  echo "[build-rustc] Using bootstrap C/C++ cache: ${BOOTSTRAP_CCACHE}"
+  echo "[build-rustc] Using bootstrap compiler cache: ${BOOTSTRAP_CCACHE}"
 fi
 
 # Rust 1.101.0 bootstrap uses #[serde(deny_unknown_fields)] on bootstrap.toml
-# and has no [build] rustc-wrapper key; instead, x.py forwards an outer
-# RUSTC_WRAPPER env var to RUSTC_WRAPPER_REAL inside its internal rustc shim,
-# while [build] ccache = "sccache"|"ccache" (literal name) wraps C/C++ glue.
+# and has no [build] rustc-wrapper key. Instead, [build] ccache = "sccache"
+# wraps both rustc (via bootstrap's Cargo RUSTC_WRAPPER wiring) and C/C++ glue.
+# Never set both [build] ccache and outer RUSTC_WRAPPER (that double-wraps
+# sccache), and never set ccache = "ccache" (bootstrap passes it to Cargo as
+# RUSTC_WRAPPER=ccache, which fails on rustc).
 {
   cat <<EOF
 change-id = "ignore"
@@ -172,8 +173,8 @@ if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/lld" ]]; then
   cp -f "${ROOT_DIR}/build/llvm-rustc/bin/lld" "${RUST_LLD_DIR}/rust-lld"
 fi
 
-if [[ -n "${RUSTC_WRAPPER_BIN}" && "$(basename -- "${RUSTC_WRAPPER_BIN}")" == "sccache" ]]; then
-  "${RUSTC_WRAPPER_BIN}" --show-stats
+if [[ -n "${SCCACHE_BIN}" ]]; then
+  "${SCCACHE_BIN}" --show-stats || true
 fi
 
 echo "[build-rustc] Built stage-1 rustc. Next step: make install-toolchain"
