@@ -100,6 +100,8 @@ pub struct ManifestSignature {
     pub symbol: Option<String>,
     pub cmd: String,
     pub args: Vec<String>,
+    pub verify_cmd: Option<String>,
+    pub verify_args: Vec<String>,
     pub sig_len: usize,
     pub input_mode: SignInputMode,
     pub handoff: SignHandoff,
@@ -996,6 +998,44 @@ fn parse_signature_entry(
         }
     };
 
+    let verify_cmd = match obj.get("verify_cmd").or_else(|| obj.get("verify-cmd")) {
+        None | Some(JsonValue::Null) => None,
+        Some(val) => {
+            let s = val.as_str().ok_or_else(|| {
+                format!(
+                    "manifest '{prefix}.verify_cmd' must be a string or null, found {}",
+                    val.type_name()
+                )
+            })?;
+            if s.trim().is_empty() {
+                return Err(format!("manifest '{prefix}.verify_cmd' must not be empty"));
+            }
+            Some(s.to_string())
+        }
+    };
+
+    let mut verify_args = Vec::new();
+    match obj.get("verify_args").or_else(|| obj.get("verify-args")) {
+        None | Some(JsonValue::Null) => {}
+        Some(val) => {
+            let arr = val.as_array().ok_or_else(|| {
+                format!(
+                    "manifest '{prefix}.verify_args' must be an array of strings, found {}",
+                    val.type_name()
+                )
+            })?;
+            for (arg_idx, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    format!(
+                        "manifest '{prefix}.verify_args[{arg_idx}]' must be a string, found {}",
+                        item.type_name()
+                    )
+                })?;
+                verify_args.push(s.to_string());
+            }
+        }
+    }
+
     let fill_byte = parse_optional_fill_byte(obj, &format!("{prefix}.fill_byte"))?;
 
     Ok(ManifestSignature {
@@ -1004,6 +1044,8 @@ fn parse_signature_entry(
         symbol,
         cmd: cmd_str.to_string(),
         args,
+        verify_cmd,
+        verify_args,
         sig_len,
         input_mode,
         handoff,

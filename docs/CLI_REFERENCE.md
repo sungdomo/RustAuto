@@ -765,6 +765,8 @@ Zero-dependency ECU flash image generator that merges one or more ELF32 (`.elf`)
 
 ```bash
 rustauto-image [ELF_PATH] [--input <SPEC> ...] [OPTIONS]
+rustauto-image diff <LEFT> <RIGHT> [OPTIONS]
+rustauto-image verify <IMAGE> [OPTIONS]
 ```
 
 ### Deterministic Pipeline Order
@@ -825,12 +827,53 @@ External signers (HSM, PKCS#11, KMS, or OpenSSL wrappers) are executed directly 
 - **`handoff=file`**: Writes the payload to a private temporary file (`RUSTAUTO_SIGN_INPUT` / `{input}` placeholder in `arg`), expects the signer to write exact `sig-len` raw signature bytes to `RUSTAUTO_SIGN_OUTPUT` / `{output}` placeholder, and deletes temporary files on completion.
 - Fails with exit code `1` and a clear diagnostic if the signer exits non-zero or returns a byte count different from `sig-len`.
 
+### Subcommand: `diff`
+
+Compares any two flash images (`ELF32`, Intel HEX, Motorola S-Record, or addressed BIN `<PATH>@<ADDR>`) by physical address using a deterministic two-pointer sweep over sorted regions, eliminating record-layout false positives. Strictly read-only.
+
+| Flag | Description |
+| :--- | :--- |
+| `<LEFT> <RIGHT>` | Baseline and target flash images (`.elf`, `.hex`/`.ihex`, `.srec`/`.mot`/`.s19`/`.s28`/`.s37`, or `<PATH>@<ADDR>`) |
+| `--range <START..END>` | Restrict comparison to address window (`<START>..<END>` or `<START>..=<END>`) |
+| `--ignore-range <START..END>` | Exclude an address range from comparison (repeatable, e.g. calibration or timestamp slots) |
+| `--fill-byte <BYTE>` | Normalize unpopulated gaps against `<BYTE>` (e.g. `0xFF`) so gap-filled and unfilled images compare cleanly |
+| `--compare-entry` | Also compare image entry-point / start linear addresses |
+| `--json` | Emit deterministic machine-readable JSON diff report to stdout |
+| `-h`, `--help` | Print `diff` subcommand help and exit `0` |
+
+### Subcommand: `verify`
+
+Audits CRC-32 / CRC-16 checksums, FIPS 180-4 SHA-256 digests (embedded and/or sidecar files), and external signatures on an existing flash image without mutating any files.
+
+| Flag | Description |
+| :--- | :--- |
+| `<IMAGE>` | Primary flash image to verify (`.elf`, `.hex`/`.ihex`, `.srec`/`.mot`/`.s19`/`.s28`/`.s37`, or `<PATH>@<ADDR>`) |
+| `--input <SPEC>` | Add an additional image input to merge before verification (repeatable) |
+| `--elf <PATH>` | Optional ELF32 symbol source for resolving `symbol=<NAME>` targets (repeatable) |
+| `--manifest <PATH>` | Load `fill_byte`, `remaps`, `crc`/`crcs`, `hashes`, and `signatures` (entries declaring `verify_cmd`) from a JSON build manifest |
+| `--remap <SPEC>` | Record address remap for translating ELF32 symbol targets (repeatable) |
+| `--fill-byte <BYTE>` | Default fill byte for unpopulated gaps in verified ranges (default: `0xFF`) |
+| `--crc <SPEC>` | Verify a CRC-32 or CRC-16 block (repeatable; same `key=value` syntax as forward build) |
+| `--crc-range` / `--crc-addr` / `--crc-symbol` / `--crc-algo` / `--crc-endian` | Legacy single-CRC verification flags |
+| `--hash <SPEC>` | Verify a FIPS 180-4 SHA-256 digest against embedded bytes and/or a sidecar digest file (repeatable) |
+| `--verify-sign <SPEC>` | Invoke an external signature verifier directly without a shell (repeatable; same `key=value` syntax as `--sign`) |
+| `--json` | Emit deterministic machine-readable JSON verification report to stdout |
+| `-h`, `--help` | Print `verify` subcommand help and exit `0` |
+
+### External Signature Verifier Contract (`verify --verify-sign` / manifest `verify_cmd`)
+
+External signature verifiers are executed directly via `std::process::Command::new(cmd).args(args)` without invoking a shell (`sh -c`). Exit code `0` is treated as valid; any non-zero exit code fails verification cleanly with exit `1`.
+
+- **Environment variables** passed to every verifier invocation: `RUSTAUTO_VERIFY_MODE` (`digest` or `raw`), `RUSTAUTO_VERIFY_RANGE`, `RUSTAUTO_VERIFY_TARGET`, `RUSTAUTO_VERIFY_SIG_LEN`, `RUSTAUTO_VERIFY_DIGEST_HEX`, `RUSTAUTO_VERIFY_SIG_HEX`, and `RUSTAUTO_VERIFY_SIG` (path to a private temporary file holding the stored signature bytes).
+- **`handoff=stdin` (default)**: Writes the 32-byte SHA-256 digest (`input=digest`) or raw range bytes (`input=raw`) to child `stdin` and passes the stored signature via `RUSTAUTO_VERIFY_SIG` (and `{signature}` / `{sig}` placeholders in `arg`).
+- **`handoff=file`**: Writes the payload to `RUSTAUTO_VERIFY_INPUT` (`{input}` placeholder) and the stored signature to `RUSTAUTO_VERIFY_SIG` (`{signature}` / `{sig}` placeholder) inside a private temporary directory removed on completion.
+
 ### Exit Codes
 
 | Code | Meaning |
 | :---: | :--- |
-| `0` | Image generation succeeded (or `--help` / `--version` displayed) |
-| `1` | Input decode, address-overlap, remap/align overflow, symbol-resolution, CRC/hash/signer, or I/O error |
+| `0` | Image generation succeeded, `diff` found zero differences, `verify` passed all checks, or `--help` / `--version` displayed |
+| `1` | Build/decode/I/O error, `diff` found differences, or `verify` failed one or more checks |
 | `2` | Invalid command-line arguments |
 
 ### Offline Examples
@@ -869,6 +912,18 @@ rustauto-image \
   --a2l-out build/ecu_release.a2l \
   --a2l-strict \
   --srec release.srec \
+  --json
+
+# Compare an Intel HEX release against a Motorola S-Record baseline, ignoring calibration flash
+rustauto-image diff baseline.srec release.hex \
+  --ignore-range 0x80020000..0x80021000 \
+  --fill-byte 0xFF \
+  --json
+
+# Audit all CRCs, SHA-256 digests, and external signatures against the release manifest
+rustauto-image verify release.hex \
+  --manifest build/release_manifest.json \
+  --elf build/my-ecu-app.elf \
   --json
 ```
 

@@ -1357,3 +1357,362 @@ fn cli_remapped_symbol_targets_validate_window_overlaps_and_chained_boundaries()
         "{straddle_err}"
     );
 }
+
+#[test]
+fn cli_diff_compares_across_formats_with_ignore_range_fill_byte_and_json() {
+    let code: Vec<u8> = (0u8..64).collect();
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x8000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+    b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+    let elf = b.build();
+
+    let td = PrivateTempDir::new("rustauto-image-cli-diff").unwrap();
+    let elf_path = td.path().join("app.elf");
+    fs::write(&elf_path, &elf).unwrap();
+
+    let hex16 = td.path().join("img_w16.hex");
+    let srec32 = td.path().join("img_w32.srec");
+
+    // Generate HEX (width 16) and SREC (width 32) from the same ELF.
+    let gen_hex = Command::new(BIN)
+        .arg(&elf_path)
+        .args(["--hex", &hex16.display().to_string(), "--width", "16"])
+        .output()
+        .unwrap();
+    assert!(gen_hex.status.success());
+
+    let gen_srec = Command::new(BIN)
+        .arg(&elf_path)
+        .args(["--srec", &srec32.display().to_string(), "--width", "32"])
+        .output()
+        .unwrap();
+    assert!(gen_srec.status.success());
+
+    // 1. Equivalent images in different formats report zero differences and exit 0.
+    let eq_out = Command::new(BIN)
+        .args([
+            "diff",
+            &hex16.display().to_string(),
+            &srec32.display().to_string(),
+            "--compare-entry",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(eq_out.status.code(), Some(0));
+    let eq_stdout = String::from_utf8_lossy(&eq_out.stdout);
+    assert!(eq_stdout.contains("\"subcommand\":\"diff\""), "{eq_stdout}");
+    assert!(eq_stdout.contains("\"equal\":true"), "{eq_stdout}");
+    assert!(eq_stdout.contains("\"equal_bytes\":64"), "{eq_stdout}");
+    assert!(eq_stdout.contains("\"spans\":[]"), "{eq_stdout}");
+
+    // 2. Patch a calibration span in a second HEX image -> diff reports exact hex spans and exits 1.
+    let hex_mod = td.path().join("img_mod.hex");
+    let gen_mod = Command::new(BIN)
+        .args([
+            "--input",
+            &hex16.display().to_string(),
+            "--patch",
+            "addr=0x80000010,bytes=AABBCCDD",
+            "--hex",
+            &hex_mod.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(gen_mod.status.success());
+
+    let diff_out = Command::new(BIN)
+        .args([
+            "diff",
+            &hex16.display().to_string(),
+            &hex_mod.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(diff_out.status.code(), Some(1));
+    let diff_stdout = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(diff_stdout.contains("\"equal\":false"), "{diff_stdout}");
+    assert!(
+        diff_stdout.contains("\"range\":\"0x80000010..0x80000014\""),
+        "{diff_stdout}"
+    );
+    assert!(
+        diff_stdout.contains("\"modified_bytes\":4"),
+        "{diff_stdout}"
+    );
+
+    // 3. Ignoring the calibration range makes diff pass with exit 0.
+    let ign_out = Command::new(BIN)
+        .args([
+            "diff",
+            &hex16.display().to_string(),
+            &hex_mod.display().to_string(),
+            "--ignore-range",
+            "0x80000010..0x80000014",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ign_out.status.code(), Some(0));
+    let ign_stdout = String::from_utf8_lossy(&ign_out.stdout);
+    assert!(ign_stdout.contains("diff: MATCH"), "{ign_stdout}");
+
+    // 4. Gap-filled image vs unfilled image matches with --fill-byte 0xFF.
+    let hex_filled = td.path().join("img_filled.hex");
+    let gen_filled = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--gap-fill",
+            "0x80000000..0x80000080",
+            "--fill-byte",
+            "0xFF",
+            "--hex",
+            &hex_filled.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(gen_filled.status.success());
+
+    let fill_diff = Command::new(BIN)
+        .args([
+            "diff",
+            &hex16.display().to_string(),
+            &hex_filled.display().to_string(),
+            "--fill-byte",
+            "0xFF",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fill_diff.status.code(), Some(0));
+}
+
+#[test]
+fn cli_verify_validates_manifest_crc_sha256_and_external_signatures() {
+    let code: Vec<u8> = (0u8..64).collect();
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x8000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+    let text_idx = b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+    b.add_symbol(SymbolSpec {
+        name: "__app_crc32".to_string(),
+        st_value: 0x8000_007C,
+        st_size: 4,
+        st_info: (STB_GLOBAL << 4) | 1,
+        st_other: 0,
+        st_shndx: text_idx,
+    });
+    b.add_symbol(SymbolSpec {
+        name: "__app_sha256".to_string(),
+        st_value: 0x8000_0080,
+        st_size: 32,
+        st_info: (STB_GLOBAL << 4) | 1,
+        st_other: 0,
+        st_shndx: text_idx,
+    });
+    b.add_symbol(SymbolSpec {
+        name: "__app_sig".to_string(),
+        st_value: 0x8000_00A0,
+        st_size: 32,
+        st_info: (STB_GLOBAL << 4) | 1,
+        st_other: 0,
+        st_shndx: text_idx,
+    });
+    let elf = b.build();
+
+    let td = PrivateTempDir::new("rustauto-image-cli-verify").unwrap();
+    let elf_path = td.path().join("app.elf");
+    let hex_out = td.path().join("release.hex");
+    let sha_sidecar = td.path().join("release.sha256");
+    let signer_script = td.path().join("sign_echo.py");
+    let verifier_script = td.path().join("verify_echo.py");
+    let manifest_path = td.path().join("build.json");
+
+    fs::write(&elf_path, &elf).unwrap();
+    // Synthetic signer: echoes the 32-byte SHA-256 digest as the 32-byte signature.
+    fs::write(
+        &signer_script,
+        r#"import sys
+sys.stdout.buffer.write(sys.stdin.buffer.read())
+"#,
+    )
+    .unwrap();
+    // Synthetic verifier: compares payload from stdin against RUSTAUTO_VERIFY_SIG file.
+    fs::write(
+        &verifier_script,
+        r#"import os, sys
+payload = sys.stdin.buffer.read()
+sig = open(os.environ['RUSTAUTO_VERIFY_SIG'], 'rb').read()
+if payload != sig:
+    sys.stderr.write('signature invalid\n')
+    sys.exit(1)
+sys.exit(0)
+"#,
+    )
+    .unwrap();
+
+    let manifest_json = format!(
+        r#"{{
+  "schema_version": 1,
+  "image": {{
+    "format": "hex",
+    "fill_byte": "0xFF",
+    "gap_fills": ["0x80000000..0x8000007C"],
+    "crcs": [
+      {{
+        "profile": "ieee",
+        "range": "0x80000000..0x8000007C",
+        "symbol": "__app_crc32",
+        "endian": "little"
+      }},
+      {{
+        "profile": "crc16-ccitt",
+        "range": "0x80000000..0x8000007C",
+        "addr": "0x800000C0",
+        "endian": "big"
+      }}
+    ],
+    "hashes": [
+      {{
+        "algo": "sha256",
+        "range": "0x80000000..0x80000080",
+        "symbol": "__app_sha256",
+        "out": "{}"
+      }}
+    ],
+    "signatures": [
+      {{
+        "range": "0x80000000..0x800000A0",
+        "symbol": "__app_sig",
+        "cmd": "python3",
+        "args": ["{}"],
+        "verify_cmd": "python3",
+        "verify_args": ["{}"],
+        "sig_len": 32,
+        "input": "digest",
+        "handoff": "stdin"
+      }}
+    ]
+  }}
+}}"#,
+        sha_sidecar.display(),
+        signer_script.display(),
+        verifier_script.display(),
+    );
+    fs::write(&manifest_path, &manifest_json).unwrap();
+
+    // Build the signed image using the manifest.
+    let build_out = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--manifest",
+            &manifest_path.display().to_string(),
+            "--hex",
+            &hex_out.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_out.status.success(),
+        "build stderr: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    // 1. Verify unmodified image with the same manifest + ELF symbols -> exit 0.
+    let ok_out = Command::new(BIN)
+        .args([
+            "verify",
+            &hex_out.display().to_string(),
+            "--manifest",
+            &manifest_path.display().to_string(),
+            "--elf",
+            &elf_path.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "verify stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&ok_out.stderr),
+        String::from_utf8_lossy(&ok_out.stdout)
+    );
+    let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(
+        ok_stdout.contains("\"subcommand\":\"verify\""),
+        "{ok_stdout}"
+    );
+    assert!(ok_stdout.contains("\"passed\":true"), "{ok_stdout}");
+    assert!(ok_stdout.contains("\"total_checks\":4"), "{ok_stdout}");
+    assert!(ok_stdout.contains("\"failed_checks\":0"), "{ok_stdout}");
+
+    // 2. Flip a single byte in the covered range -> CRC, SHA-256, and signature fail with exit 1.
+    let corrupted_hex = td.path().join("corrupted.hex");
+    let corrupt_out = Command::new(BIN)
+        .args([
+            "--input",
+            &hex_out.display().to_string(),
+            "--patch",
+            "addr=0x80000004,bytes=FF",
+            "--hex",
+            &corrupted_hex.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(corrupt_out.status.success());
+
+    let fail_out = Command::new(BIN)
+        .args([
+            "verify",
+            &corrupted_hex.display().to_string(),
+            "--manifest",
+            &manifest_path.display().to_string(),
+            "--elf",
+            &elf_path.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail_out.status.code(), Some(1));
+    let fail_stdout = String::from_utf8_lossy(&fail_out.stdout);
+    assert!(fail_stdout.contains("[FAIL] crc ieee"), "{fail_stdout}");
+    assert!(fail_stdout.contains("expected "), "{fail_stdout}");
+    assert!(fail_stdout.contains("actual "), "{fail_stdout}");
+    assert!(fail_stdout.contains("[FAIL] hash sha256"), "{fail_stdout}");
+    assert!(fail_stdout.contains("[FAIL] sign"), "{fail_stdout}");
+    assert!(
+        fail_stdout.contains("verify: FAIL (4/4 checks failed)"),
+        "{fail_stdout}"
+    );
+
+    // 3. Explicit --verify-sign CLI flag works standalone without --manifest.
+    let sign_spec = format!(
+        "range=0x80000000..0x800000A0,symbol=__app_sig,cmd=python3,arg={},sig-len=32,input=digest,handoff=stdin",
+        verifier_script.display()
+    );
+    let standalone_ok = Command::new(BIN)
+        .args([
+            "verify",
+            &hex_out.display().to_string(),
+            "--elf",
+            &elf_path.display().to_string(),
+            "--verify-sign",
+            &sign_spec,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(standalone_ok.status.code(), Some(0));
+
+    let standalone_fail = Command::new(BIN)
+        .args([
+            "verify",
+            &corrupted_hex.display().to_string(),
+            "--elf",
+            &elf_path.display().to_string(),
+            "--verify-sign",
+            &sign_spec,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(standalone_fail.status.code(), Some(1));
+}
