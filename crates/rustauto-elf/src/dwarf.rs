@@ -29,16 +29,19 @@ const DW_TAG_CLASS_TYPE: u64 = 0x02;
 const DW_TAG_ENUMERATION_TYPE: u64 = 0x04;
 const DW_TAG_MEMBER: u64 = 0x0d;
 const DW_TAG_POINTER_TYPE: u64 = 0x0f;
+const DW_TAG_COMPILE_UNIT: u64 = 0x11;
 const DW_TAG_STRUCTURE_TYPE: u64 = 0x13;
 const DW_TAG_TYPEDEF: u64 = 0x16;
 const DW_TAG_UNION_TYPE: u64 = 0x17;
 const DW_TAG_SUBRANGE_TYPE: u64 = 0x21;
 const DW_TAG_BASE_TYPE: u64 = 0x24;
 const DW_TAG_CONST_TYPE: u64 = 0x26;
+const DW_TAG_SUBPROGRAM: u64 = 0x2e;
 const DW_TAG_VARIABLE: u64 = 0x34;
 const DW_TAG_VOLATILE_TYPE: u64 = 0x35;
 const DW_TAG_RESTRICT_TYPE: u64 = 0x37;
 const DW_TAG_NAMESPACE: u64 = 0x39;
+const DW_TAG_PARTIAL_UNIT: u64 = 0x3c;
 const DW_TAG_MODULE: u64 = 0x1e;
 const DW_TAG_ATOMIC_TYPE: u64 = 0x47;
 
@@ -48,6 +51,9 @@ const DW_AT_NAME: u64 = 0x03;
 const DW_AT_BYTE_SIZE: u64 = 0x0b;
 const DW_AT_BIT_OFFSET: u64 = 0x0c;
 const DW_AT_BIT_SIZE: u64 = 0x0d;
+const DW_AT_LOW_PC: u64 = 0x11;
+const DW_AT_HIGH_PC: u64 = 0x12;
+const DW_AT_COMP_DIR: u64 = 0x1b;
 const DW_AT_LOWER_BOUND: u64 = 0x22;
 const DW_AT_UPPER_BOUND: u64 = 0x2f;
 const DW_AT_ABSTRACT_ORIGIN: u64 = 0x31;
@@ -57,9 +63,17 @@ const DW_AT_DECLARATION: u64 = 0x3c;
 const DW_AT_ENCODING: u64 = 0x3e;
 const DW_AT_SPECIFICATION: u64 = 0x47;
 const DW_AT_TYPE: u64 = 0x49;
+const DW_AT_RANGES: u64 = 0x55;
 const DW_AT_DATA_BIT_OFFSET: u64 = 0x6b;
 const DW_AT_LINKAGE_NAME: u64 = 0x6e;
 const DW_AT_MIPS_LINKAGE_NAME: u64 = 0x2007;
+
+// DWARF v5 range list entry kinds
+const DW_RLE_END_OF_LIST: u8 = 0x00;
+const DW_RLE_BASE_ADDRESS: u8 = 0x05;
+const DW_RLE_START_END: u8 = 0x06;
+const DW_RLE_START_LENGTH: u8 = 0x07;
+const DW_RLE_OFFSET_PAIR: u8 = 0x04;
 
 // DWARF forms
 const DW_FORM_ADDR: u64 = 0x01;
@@ -257,6 +271,15 @@ pub struct DwarfVariable {
     pub type_offset: Option<usize>,
 }
 
+/// Compile unit metadata parsed from a `DW_TAG_compile_unit` or `DW_TAG_partial_unit` DIE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DwarfCompileUnit {
+    pub name: String,
+    pub comp_dir: Option<String>,
+    pub file_path: String,
+    pub ranges: Vec<(u32, u32)>,
+}
+
 /// Errors produced when resolving a symbol expression against DWARF debug info.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DwarfResolveError {
@@ -334,12 +357,14 @@ const fn is_consumed_tag(tag: u64) -> bool {
         tag,
         DW_TAG_ARRAY_TYPE
             | DW_TAG_CLASS_TYPE
+            | DW_TAG_COMPILE_UNIT
             | DW_TAG_ENUMERATION_TYPE
             | DW_TAG_MEMBER
             | DW_TAG_POINTER_TYPE
             | DW_TAG_STRUCTURE_TYPE
             | DW_TAG_TYPEDEF
             | DW_TAG_UNION_TYPE
+            | DW_TAG_SUBPROGRAM
             | DW_TAG_SUBRANGE_TYPE
             | DW_TAG_BASE_TYPE
             | DW_TAG_CONST_TYPE
@@ -348,6 +373,7 @@ const fn is_consumed_tag(tag: u64) -> bool {
             | DW_TAG_RESTRICT_TYPE
             | DW_TAG_NAMESPACE
             | DW_TAG_MODULE
+            | DW_TAG_PARTIAL_UNIT
             | DW_TAG_ATOMIC_TYPE
     )
 }
@@ -360,6 +386,9 @@ const fn is_consumed_attr(name: u64) -> bool {
             | DW_AT_BYTE_SIZE
             | DW_AT_BIT_OFFSET
             | DW_AT_BIT_SIZE
+            | DW_AT_LOW_PC
+            | DW_AT_HIGH_PC
+            | DW_AT_COMP_DIR
             | DW_AT_LOWER_BOUND
             | DW_AT_UPPER_BOUND
             | DW_AT_ABSTRACT_ORIGIN
@@ -369,6 +398,7 @@ const fn is_consumed_attr(name: u64) -> bool {
             | DW_AT_ENCODING
             | DW_AT_SPECIFICATION
             | DW_AT_TYPE
+            | DW_AT_RANGES
             | DW_AT_DATA_BIT_OFFSET
             | DW_AT_LINKAGE_NAME
             | DW_AT_MIPS_LINKAGE_NAME
@@ -377,6 +407,7 @@ const fn is_consumed_attr(name: u64) -> bool {
 
 #[derive(Debug, Clone, Copy)]
 enum AttrValue<'a> {
+    Address(u64),
     Unsigned(u64),
     Signed(i64),
     String(&'a [u8]),
@@ -391,6 +422,7 @@ struct RawDie<'a> {
     offset: usize,
     tag: u64,
     address_size: u8,
+    version: u16,
     attrs: Box<[(u64, AttrValue<'a>)]>,
     children: Vec<usize>,
 }
@@ -417,8 +449,26 @@ impl<'a> RawDie<'a> {
 
     fn attr_u64(&self, attr_name: u64) -> Option<u64> {
         match self.get_attr(attr_name) {
-            Some(AttrValue::Unsigned(v)) => Some(*v),
+            Some(AttrValue::Unsigned(v)) | Some(AttrValue::Address(v)) => Some(*v),
             Some(AttrValue::Signed(v)) if *v >= 0 => Some(*v as u64),
+            _ => None,
+        }
+    }
+
+    fn attr_addr(&self, attr_name: u64) -> Option<u32> {
+        match self.get_attr(attr_name) {
+            Some(AttrValue::Address(v)) | Some(AttrValue::Unsigned(v)) => u32::try_from(*v).ok(),
+            _ => None,
+        }
+    }
+
+    fn attr_high_pc(&self, low_pc: u32) -> Option<u32> {
+        match self.get_attr(DW_AT_HIGH_PC)? {
+            AttrValue::Address(abs) => u32::try_from(*abs).ok(),
+            AttrValue::Unsigned(len) => u32::try_from(u64::from(low_pc).saturating_add(*len)).ok(),
+            AttrValue::Signed(len) if *len >= 0 => {
+                u32::try_from(u64::from(low_pc).saturating_add(*len as u64)).ok()
+            }
             _ => None,
         }
     }
@@ -494,6 +544,10 @@ pub struct DwarfDebugInfo {
     by_qualified: BTreeMap<String, usize>,
     by_name: BTreeMap<String, usize>,
     tombstones: BTreeSet<String>,
+    compile_units: Vec<DwarfCompileUnit>,
+    cu_by_linkage: BTreeMap<String, usize>,
+    cu_by_name: BTreeMap<String, usize>,
+    cu_addr_ranges: Vec<(u32, u32, usize)>,
     tombstone_vars: BTreeSet<String>,
 }
 
@@ -526,13 +580,22 @@ impl DwarfDebugInfo {
             .ok_or_else(|| "ELF32 contains .debug_info but is missing .debug_abbrev".to_string())?;
         let debug_str = find_section_data(bytes, sections, ".debug_str")?.unwrap_or(&[]);
         let debug_line_str = find_section_data(bytes, sections, ".debug_line_str")?.unwrap_or(&[]);
+        let debug_ranges = find_section_data(bytes, sections, ".debug_ranges")?.unwrap_or(&[]);
+        let debug_rnglists = find_section_data(bytes, sections, ".debug_rnglists")?.unwrap_or(&[]);
 
         let mut db = Self {
             has_debug_info: true,
             e_machine: hdr.e_machine,
             ..Self::default()
         };
-        db.parse_debug_info(debug_info, debug_abbrev, debug_str, debug_line_str)?;
+        db.parse_debug_info(
+            debug_info,
+            debug_abbrev,
+            debug_str,
+            debug_line_str,
+            debug_ranges,
+            debug_rnglists,
+        )?;
         Ok(db)
     }
 
@@ -552,6 +615,60 @@ impl DwarfDebugInfo {
     #[must_use]
     pub fn units_parsed(&self) -> usize {
         self.units_parsed
+    }
+
+    /// All compile units parsed from `.debug_info` (in deterministic order).
+    #[must_use]
+    pub fn compile_units(&self) -> &[DwarfCompileUnit] {
+        &self.compile_units
+    }
+
+    /// Resolve a symbol's defining compile-unit file path using linkage name first,
+    /// then address range attribution, and finally plain DWARF name fallback.
+    #[must_use]
+    pub fn lookup_compile_unit(&self, linkage_name: &str, addr: u32) -> Option<&str> {
+        if !linkage_name.is_empty()
+            && let Some(&cu_idx) = self.cu_by_linkage.get(linkage_name)
+        {
+            return self
+                .compile_units
+                .get(cu_idx)
+                .map(|cu| cu.file_path.as_str());
+        }
+
+        if addr != DWARF_TOMBSTONE_ADDR {
+            let mut best: Option<(u32, usize)> = None;
+            let upper = self
+                .cu_addr_ranges
+                .partition_point(|(start, _, _)| *start <= addr);
+            for &(start, end, cu_idx) in &self.cu_addr_ranges[..upper] {
+                if addr >= start && addr < end {
+                    let span = end - start;
+                    if best.is_none_or(|(best_span, best_cu)| {
+                        span < best_span || (span == best_span && cu_idx < best_cu)
+                    }) {
+                        best = Some((span, cu_idx));
+                    }
+                }
+            }
+            if let Some((_, cu_idx)) = best {
+                return self
+                    .compile_units
+                    .get(cu_idx)
+                    .map(|cu| cu.file_path.as_str());
+            }
+        }
+
+        if !linkage_name.is_empty()
+            && let Some(&cu_idx) = self.cu_by_name.get(linkage_name)
+        {
+            return self
+                .compile_units
+                .get(cu_idx)
+                .map(|cu| cu.file_path.as_str());
+        }
+
+        None
     }
 
     /// All live global/static variables parsed from DWARF (in deterministic order).
@@ -1245,22 +1362,29 @@ impl DwarfDebugInfo {
         debug_abbrev: &[u8],
         debug_str: &[u8],
         debug_line_str: &[u8],
+        debug_ranges: &[u8],
+        debug_rnglists: &[u8],
     ) -> Result<(), String> {
         self.parse_debug_info_with_limits(
             debug_info,
             debug_abbrev,
             debug_str,
             debug_line_str,
+            debug_ranges,
+            debug_rnglists,
             DEFAULT_DWARF_LIMITS,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn parse_debug_info_with_limits(
         &mut self,
         debug_info: &[u8],
         debug_abbrev: &[u8],
         debug_str: &[u8],
         debug_line_str: &[u8],
+        debug_ranges: &[u8],
+        debug_rnglists: &[u8],
         limits: DwarfLimits,
     ) -> Result<(), String> {
         let mut abbrev_cache: BTreeMap<usize, BTreeMap<u64, AbbrevDecl>> = BTreeMap::new();
@@ -1456,7 +1580,12 @@ impl DwarfDebugInfo {
                         let needs_tree_link = decl.has_children
                             || matches!(
                                 decl.tag,
-                                DW_TAG_MEMBER | DW_TAG_SUBRANGE_TYPE | DW_TAG_VARIABLE
+                                DW_TAG_COMPILE_UNIT
+                                    | DW_TAG_PARTIAL_UNIT
+                                    | DW_TAG_SUBPROGRAM
+                                    | DW_TAG_MEMBER
+                                    | DW_TAG_SUBRANGE_TYPE
+                                    | DW_TAG_VARIABLE
                             );
                         if needs_tree_link {
                             if let Some(parent_off) = nearest_retained {
@@ -1474,6 +1603,7 @@ impl DwarfDebugInfo {
                                 offset: die_offset,
                                 tag: decl.tag,
                                 address_size,
+                                version,
                                 attrs: scratch_attrs.as_slice().into(),
                                 children: Vec::new(),
                             },
@@ -1505,13 +1635,173 @@ impl DwarfDebugInfo {
             self.extract_type_node(die, &raw_dies);
         }
 
-        // Second pass: walk DIE trees to collect global/static variables with enclosing scope names.
+        // Second pass: walk DIE trees to collect global/static variables with enclosing scope names
+        // and index compile units, subprograms, and address ranges.
         let mut scope_prefix: Vec<String> = Vec::new();
         for root_off in root_dies {
             self.collect_variables(root_off, &raw_dies, &mut scope_prefix);
+            self.collect_compile_unit(root_off, &raw_dies, debug_ranges, debug_rnglists);
         }
+        self.cu_addr_ranges.sort_unstable();
+        self.cu_addr_ranges.dedup();
 
         Ok(())
+    }
+
+    fn collect_compile_unit(
+        &mut self,
+        root_off: usize,
+        raw_dies: &BTreeMap<usize, RawDie<'_>>,
+        debug_ranges: &[u8],
+        debug_rnglists: &[u8],
+    ) {
+        let Some(root) = raw_dies.get(&root_off) else {
+            return;
+        };
+        if root.tag != DW_TAG_COMPILE_UNIT && root.tag != DW_TAG_PARTIAL_UNIT {
+            return;
+        }
+        let name = root
+            .attr_string(DW_AT_NAME)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            return;
+        }
+        let comp_dir = root
+            .attr_string(DW_AT_COMP_DIR)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let file_path = format_cu_file_path(&name, comp_dir.as_deref());
+
+        let base_addr = root
+            .attr_addr(DW_AT_LOW_PC)
+            .filter(|&a| a != DWARF_TOMBSTONE_ADDR)
+            .unwrap_or(0);
+        let mut ranges = Vec::new();
+        if let Some(low_pc) = root.attr_addr(DW_AT_LOW_PC)
+            && low_pc != DWARF_TOMBSTONE_ADDR
+            && let Some(high_pc) = root.attr_high_pc(low_pc)
+            && high_pc > low_pc
+        {
+            ranges.push((low_pc, high_pc));
+        }
+        if let Some(ranges_off) = root.attr_u64(DW_AT_RANGES)
+            && let Ok(off) = usize::try_from(ranges_off)
+        {
+            if root.version >= 5 {
+                parse_debug_rnglists_entry(debug_rnglists, off, base_addr, &mut ranges);
+            } else {
+                parse_debug_ranges_entry(debug_ranges, off, base_addr, &mut ranges);
+            }
+        }
+        ranges.sort_unstable();
+        ranges.dedup();
+
+        let cu_idx = self.compile_units.len();
+        for &(start, end) in &ranges {
+            self.cu_addr_ranges.push((start, end, cu_idx));
+        }
+        self.compile_units.push(DwarfCompileUnit {
+            name,
+            comp_dir,
+            file_path,
+            ranges,
+        });
+
+        for &child_off in &root.children {
+            self.index_cu_children(child_off, cu_idx, raw_dies);
+        }
+    }
+
+    fn index_cu_children(
+        &mut self,
+        die_off: usize,
+        cu_idx: usize,
+        raw_dies: &BTreeMap<usize, RawDie<'_>>,
+    ) {
+        let Some(die) = raw_dies.get(&die_off) else {
+            return;
+        };
+
+        let spec_die = die
+            .attr_ref(DW_AT_SPECIFICATION)
+            .or_else(|| die.attr_ref(DW_AT_ABSTRACT_ORIGIN))
+            .and_then(|off| raw_dies.get(&off));
+
+        match die.tag {
+            DW_TAG_SUBPROGRAM if !die.attr_flag(DW_AT_DECLARATION) => {
+                let low_pc = die.attr_addr(DW_AT_LOW_PC);
+                let is_tombstone = low_pc == Some(DWARF_TOMBSTONE_ADDR);
+                if !is_tombstone {
+                    if let Some(low) = low_pc
+                        && let Some(high) = die.attr_high_pc(low)
+                        && high > low
+                    {
+                        self.cu_addr_ranges.push((low, high, cu_idx));
+                    }
+                    let linkage = die
+                        .attr_string(DW_AT_LINKAGE_NAME)
+                        .or_else(|| die.attr_string(DW_AT_MIPS_LINKAGE_NAME))
+                        .or_else(|| {
+                            spec_die.and_then(|s| {
+                                s.attr_string(DW_AT_LINKAGE_NAME)
+                                    .or_else(|| s.attr_string(DW_AT_MIPS_LINKAGE_NAME))
+                            })
+                        });
+                    if let Some(link) = linkage
+                        && !link.is_empty()
+                    {
+                        self.cu_by_linkage.entry(link).or_insert(cu_idx);
+                    }
+                    let name = die
+                        .attr_string(DW_AT_NAME)
+                        .or_else(|| spec_die.and_then(|s| s.attr_string(DW_AT_NAME)));
+                    if let Some(n) = name
+                        && !n.is_empty()
+                    {
+                        self.cu_by_name.entry(n).or_insert(cu_idx);
+                    }
+                }
+            }
+            DW_TAG_VARIABLE if !die.attr_flag(DW_AT_DECLARATION) => {
+                if let Some(loc) = die.get_attr(DW_AT_LOCATION)
+                    && let Some(StaticLocation::Address(addr)) =
+                        parse_static_location(loc, die.address_size)
+                {
+                    if let Some(end) = addr.checked_add(1) {
+                        self.cu_addr_ranges.push((addr, end, cu_idx));
+                    }
+                    let linkage = die
+                        .attr_string(DW_AT_LINKAGE_NAME)
+                        .or_else(|| die.attr_string(DW_AT_MIPS_LINKAGE_NAME))
+                        .or_else(|| {
+                            spec_die.and_then(|s| {
+                                s.attr_string(DW_AT_LINKAGE_NAME)
+                                    .or_else(|| s.attr_string(DW_AT_MIPS_LINKAGE_NAME))
+                            })
+                        });
+                    if let Some(link) = linkage
+                        && !link.is_empty()
+                    {
+                        self.cu_by_linkage.entry(link).or_insert(cu_idx);
+                    }
+                    let name = die
+                        .attr_string(DW_AT_NAME)
+                        .or_else(|| spec_die.and_then(|s| s.attr_string(DW_AT_NAME)));
+                    if let Some(n) = name
+                        && !n.is_empty()
+                    {
+                        self.cu_by_name.entry(n).or_insert(cu_idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        for &child_off in &die.children {
+            self.index_cu_children(child_off, cu_idx, raw_dies);
+        }
     }
 
     fn extract_type_node(&mut self, die: &RawDie<'_>, raw_dies: &BTreeMap<usize, RawDie<'_>>) {
@@ -2262,7 +2552,7 @@ fn read_attr_value<'a>(
             let sz = usize::from(address_size);
             let slice = take_bytes(data, cursor, cu_end, sz)?;
             let addr = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
-            Ok(AttrValue::Unsigned(u64::from(addr)))
+            Ok(AttrValue::Address(u64::from(addr)))
         }
         DW_FORM_DATA1 => {
             let b = take_bytes(data, cursor, cu_end, 1)?[0];
@@ -2467,6 +2757,124 @@ fn read_uleb128(data: &[u8], cursor: &mut usize, limit: usize) -> Result<u64, St
             return Ok(result);
         }
         shift += 7;
+    }
+}
+
+fn format_cu_file_path(name: &str, comp_dir: Option<&str>) -> String {
+    if name.starts_with('/') || name.starts_with('\\') {
+        return name.to_string();
+    }
+    match comp_dir {
+        Some(dir) if !dir.is_empty() => format!("{}/{name}", dir.trim_end_matches('/')),
+        _ => name.to_string(),
+    }
+}
+
+const MAX_DEBUG_RANGES_PER_CU: usize = 4096;
+const MAX_DEBUG_RANGE_STEPS_PER_CU: usize = 8192;
+
+fn parse_debug_ranges_entry(
+    debug_ranges: &[u8],
+    offset: usize,
+    initial_base: u32,
+    out: &mut Vec<(u32, u32)>,
+) {
+    let mut cursor = offset;
+    let mut base = initial_base;
+    let mut steps = 0usize;
+    while steps < MAX_DEBUG_RANGE_STEPS_PER_CU && out.len() < MAX_DEBUG_RANGES_PER_CU {
+        let Ok(slice) = take_bytes(debug_ranges, &mut cursor, debug_ranges.len(), 8) else {
+            break;
+        };
+        steps += 1;
+        let begin = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+        let end = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
+        if begin == 0 && end == 0 {
+            break;
+        }
+        if begin == DWARF_TOMBSTONE_ADDR {
+            base = end;
+            continue;
+        }
+        if let (Some(abs_begin), Some(abs_end)) = (base.checked_add(begin), base.checked_add(end))
+            && abs_begin != DWARF_TOMBSTONE_ADDR
+            && abs_end > abs_begin
+        {
+            out.push((abs_begin, abs_end));
+        }
+    }
+}
+
+fn parse_debug_rnglists_entry(
+    debug_rnglists: &[u8],
+    offset: usize,
+    initial_base: u32,
+    out: &mut Vec<(u32, u32)>,
+) {
+    let mut cursor = offset;
+    let mut base = initial_base;
+    let limit = debug_rnglists.len();
+    let mut steps = 0usize;
+    while cursor < limit
+        && steps < MAX_DEBUG_RANGE_STEPS_PER_CU
+        && out.len() < MAX_DEBUG_RANGES_PER_CU
+    {
+        steps += 1;
+        let kind = debug_rnglists[cursor];
+        cursor += 1;
+        match kind {
+            DW_RLE_END_OF_LIST => break,
+            DW_RLE_BASE_ADDRESS => {
+                let Ok(slice) = take_bytes(debug_rnglists, &mut cursor, limit, 4) else {
+                    break;
+                };
+                base = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+            }
+            DW_RLE_OFFSET_PAIR => {
+                let Ok(start_off) = read_uleb128(debug_rnglists, &mut cursor, limit) else {
+                    break;
+                };
+                let Ok(end_off) = read_uleb128(debug_rnglists, &mut cursor, limit) else {
+                    break;
+                };
+                if let (Ok(start_u32), Ok(end_u32)) =
+                    (u32::try_from(start_off), u32::try_from(end_off))
+                    && let (Some(abs_begin), Some(abs_end)) =
+                        (base.checked_add(start_u32), base.checked_add(end_u32))
+                    && abs_begin != DWARF_TOMBSTONE_ADDR
+                    && abs_end > abs_begin
+                {
+                    out.push((abs_begin, abs_end));
+                }
+            }
+            DW_RLE_START_END => {
+                let Ok(slice) = take_bytes(debug_rnglists, &mut cursor, limit, 8) else {
+                    break;
+                };
+                let abs_begin = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                let abs_end = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
+                if abs_begin != DWARF_TOMBSTONE_ADDR && abs_end > abs_begin {
+                    out.push((abs_begin, abs_end));
+                }
+            }
+            DW_RLE_START_LENGTH => {
+                let Ok(slice) = take_bytes(debug_rnglists, &mut cursor, limit, 4) else {
+                    break;
+                };
+                let abs_begin = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                let Ok(len) = read_uleb128(debug_rnglists, &mut cursor, limit) else {
+                    break;
+                };
+                if let Ok(len_u32) = u32::try_from(len)
+                    && let Some(abs_end) = abs_begin.checked_add(len_u32)
+                    && abs_begin != DWARF_TOMBSTONE_ADDR
+                    && abs_end > abs_begin
+                {
+                    out.push((abs_begin, abs_end));
+                }
+            }
+            _ => break,
+        }
     }
 }
 
@@ -3603,6 +4011,48 @@ mod tests {
     }
 
     #[test]
+    fn debug_ranges_and_rnglists_handle_overflow_truncation_and_dos_caps() {
+        // 1. cursor + 8 overflow when offset is near usize::MAX must not panic or read OOB.
+        let mut ranges = Vec::new();
+        let buf = [0u8; 32];
+        parse_debug_ranges_entry(&buf, usize::MAX, 0, &mut ranges);
+        parse_debug_ranges_entry(&buf, usize::MAX - 4, 0, &mut ranges);
+        assert!(ranges.is_empty());
+
+        // 2. Unbounded unterminated .debug_ranges is capped at MAX_DEBUG_RANGES_PER_CU.
+        let mut huge_ranges = Vec::new();
+        for i in 0..(MAX_DEBUG_RANGES_PER_CU + 500) {
+            let start = 0x8000_0000u32 + (i as u32) * 8;
+            let end = start + 4;
+            huge_ranges.extend_from_slice(&start.to_le_bytes());
+            huge_ranges.extend_from_slice(&end.to_le_bytes());
+        }
+        let mut out = Vec::new();
+        parse_debug_ranges_entry(&huge_ranges, 0, 0, &mut out);
+        assert_eq!(out.len(), MAX_DEBUG_RANGES_PER_CU);
+
+        // 3. .debug_rnglists rejects u64 > u32::MAX without truncating to u32.
+        let mut rnglists = Vec::new();
+        // DW_RLE_OFFSET_PAIR with start_off = 0, end_off = (1 << 32) + 0x10 (would truncate to 0x10).
+        rnglists.push(DW_RLE_OFFSET_PAIR);
+        push_uleb(&mut rnglists, 0);
+        push_uleb(&mut rnglists, (1u64 << 32) + 0x10);
+        // DW_RLE_START_LENGTH with start = 0x8000_0000, len = (1 << 32) + 0x20 (would truncate to 0x20).
+        rnglists.push(DW_RLE_START_LENGTH);
+        rnglists.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+        push_uleb(&mut rnglists, (1u64 << 32) + 0x20);
+        // Valid DW_RLE_START_LENGTH entry after the invalid ones.
+        rnglists.push(DW_RLE_START_LENGTH);
+        rnglists.extend_from_slice(&0x8000_1000u32.to_le_bytes());
+        push_uleb(&mut rnglists, 0x40);
+        rnglists.push(DW_RLE_END_OF_LIST);
+
+        let mut rng_out = Vec::new();
+        parse_debug_rnglists_entry(&rnglists, 0, 0x8000_0000, &mut rng_out);
+        assert_eq!(rng_out, vec![(0x8000_1000, 0x8000_1040)]);
+    }
+
+    #[test]
     fn exposes_readonly_type_member_array_traversal_and_tombstone_count() {
         let mut abbrev = Vec::new();
         // 1: compile_unit
@@ -3781,13 +4231,9 @@ mod tests {
     #[test]
     fn resolves_function_local_statics_specifications_abstract_origins_and_bitfields_across_skipped_dies()
      {
-        const DW_TAG_COMPILE_UNIT: u64 = 0x11;
         const DW_TAG_FORMAL_PARAMETER: u64 = 0x05;
         const DW_TAG_LEXICAL_BLOCK: u64 = 0x0b;
-        const DW_TAG_SUBPROGRAM: u64 = 0x2e;
 
-        const DW_AT_LOW_PC: u64 = 0x11;
-        const DW_AT_HIGH_PC: u64 = 0x12;
         const DW_AT_PRODUCER: u64 = 0x25;
         const DW_AT_DECL_LINE: u64 = 0x3b;
         const DW_AT_FRAME_BASE: u64 = 0x40;
@@ -3856,7 +4302,7 @@ mod tests {
                 (DW_AT_DECL_LINE, DW_FORM_DATA4),
             ],
         );
-        // 7: subprogram (ignored parent with children and unused attrs)
+        // 7: subprogram (parent with children and unused attrs)
         push_abbrev(
             &mut abbrev,
             7,
@@ -4188,7 +4634,7 @@ mod tests {
         let abs_static = db.resolve_symbol("ctrl::s_abs_static").unwrap();
         assert_eq!(abs_static.address, 0x7000_0408);
 
-        // 7. Malformed skipped DIE (unterminated DW_FORM_string on ignored DW_TAG_subprogram) fails
+        // 7. Malformed skipped DIE (unterminated DW_FORM_string on skipped attribute) fails
         let mut bad_abbrev = Vec::new();
         push_abbrev(
             &mut bad_abbrev,
@@ -4361,6 +4807,8 @@ mod tests {
                 &abbrev,
                 &[],
                 &[],
+                &[],
+                &[],
                 DwarfLimits {
                     max_abbrev_decls_per_table: 4,
                     max_total_abbrev_decls: 10,
@@ -4374,6 +4822,8 @@ mod tests {
             .parse_debug_info_with_limits(
                 &overlapping_info,
                 &abbrev,
+                &[],
+                &[],
                 &[],
                 &[],
                 DwarfLimits {
@@ -4397,6 +4847,8 @@ mod tests {
             .parse_debug_info_with_limits(
                 &shared_info,
                 &abbrev,
+                &[],
+                &[],
                 &[],
                 &[],
                 DwarfLimits {
@@ -4450,6 +4902,8 @@ mod tests {
                     &abbrev,
                     &[],
                     &[],
+                    &[],
+                    &[],
                     DwarfLimits {
                         max_total_dies: 6,
                         max_total_die_attrs: 24,
@@ -4464,6 +4918,8 @@ mod tests {
                 .parse_debug_info_with_limits(
                     &two_cus,
                     &abbrev,
+                    &[],
+                    &[],
                     &[],
                     &[],
                     DwarfLimits {
@@ -4482,6 +4938,8 @@ mod tests {
                 .parse_debug_info_with_limits(
                     &two_cus,
                     &abbrev,
+                    &[],
+                    &[],
                     &[],
                     &[],
                     DwarfLimits {

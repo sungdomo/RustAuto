@@ -1976,6 +1976,261 @@ class TestCiCacheStamps(unittest.TestCase):
             self.assertFalse((ws / "build/toolchain").exists())
             self.assertTrue((ws / "build/stamps/sysroot.stamp").is_file())
 
+    def test_build_rustc_sccache_wiring_and_deduplicated_x_py(self) -> None:
+        embedded_targets = (
+            "tricore-tc162-unknown-rustauto-eabi,"
+            "tricore-tc18-unknown-rustauto-eabi,"
+            "rh850-g3m-unknown-rustauto-eabi,"
+            "rh850-g4mh-unknown-rustauto-eabi"
+        )
+        fake_x_py = (
+            "import json, os, pathlib, sys\n"
+            "log_path = pathlib.Path(os.environ['FAKE_XPY_LOG'])\n"
+            "records = json.loads(log_path.read_text(encoding='utf-8')) if log_path.exists() else []\n"
+            "records.append({\n"
+            "    'argv': sys.argv[1:],\n"
+            "    'RUSTC_WRAPPER': os.environ.get('RUSTC_WRAPPER'),\n"
+            "    'CARGO_INCREMENTAL': os.environ.get('CARGO_INCREMENTAL'),\n"
+            "    'BOOTSTRAP_SKIP_TARGET_SANITY': os.environ.get('BOOTSTRAP_SKIP_TARGET_SANITY'),\n"
+            "})\n"
+            "log_path.write_text(json.dumps(records), encoding='utf-8')\n"
+            "stage1 = pathlib.Path('build/x86_64-unknown-linux-gnu/stage1')\n"
+            "for tool in ('clippy-driver', 'cargo-clippy', 'rustfmt', 'cargo-fmt'):\n"
+            "    p = stage1 / 'bin' / tool\n"
+            "    p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    p.write_text('#!/bin/sh\\n', encoding='utf-8')\n"
+            "    p.chmod(0o755)\n"
+            "srv = stage1 / 'libexec/rust-analyzer-proc-macro-srv'\n"
+            "srv.parent.mkdir(parents=True, exist_ok=True)\n"
+            "srv.write_text('#!/bin/sh\\n', encoding='utf-8')\n"
+            "srv.chmod(0o755)\n"
+            "targets = []\n"
+            "if '--target' in sys.argv:\n"
+            "    targets = sys.argv[sys.argv.index('--target') + 1].split(',')\n"
+            "for tgt in targets:\n"
+            "    lib = stage1 / 'lib/rustlib' / tgt / 'lib'\n"
+            "    lib.mkdir(parents=True, exist_ok=True)\n"
+            "    (lib / 'libstd-stub.rlib').write_bytes(b'std')\n"
+            "    if 'library/proc_macro' in sys.argv and tgt == 'x86_64-unknown-linux-gnu':\n"
+            "        (lib / 'libproc_macro-stub.rlib').write_bytes(b'pm')\n"
+        ).encode("utf-8")
+
+        def _make_clean_bin(dest: Path) -> None:
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "python3").symlink_to(sys.executable)
+            for cmd in ("bash", "env", "mkdir", "cp", "dirname", "basename", "cat", "rm"):
+                src = shutil.which(cmd)
+                self.assertIsNotNone(src, msg=f"host utility '{cmd}' must exist")
+                assert src is not None
+                (dest / cmd).symlink_to(src)
+
+        def _setup_build_rustc_ws(
+            ws: Path,
+            with_sccache: bool,
+            with_ccache: bool = False,
+            stats_exit_code: int = 0,
+        ) -> tuple[Path, Path, Path, Path]:
+            (ws / "scripts").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT_DIR / "scripts/build-rustc.sh", ws / "scripts/build-rustc.sh")
+            _write_file(ws / "build/llvm-rustc/bin/llvm-config", b"#!/bin/sh\necho 22.1.8\n", executable=True)
+            _write_file(ws / "build/llvm-rustc/bin/lld", b"lld-stub\n", executable=True)
+            _write_file(ws / "upstream/rust/x.py", fake_x_py)
+            fake_cc = ws / "tools/clang"
+            fake_cxx = ws / "tools/clang++"
+            _write_file(fake_cc, b"#!/bin/sh\nexit 0\n", executable=True)
+            _write_file(fake_cxx, b"#!/bin/sh\nexit 0\n", executable=True)
+            clean_bin = ws / "clean-bin"
+            _make_clean_bin(clean_bin)
+            stats_marker = ws / "sccache-stats.called"
+            if with_sccache:
+                _write_file(
+                    clean_bin / "sccache",
+                    (
+                        "#!/bin/sh\n"
+                        "if [ \"$1\" = \"--show-stats\" ]; then\n"
+                        "  echo \"Compile requests 42\"\n"
+                        "  echo \"Cache hits 37\"\n"
+                        f"  : > \"{stats_marker}\"\n"
+                        f"  exit {stats_exit_code}\n"
+                        "fi\n"
+                    ).encode("utf-8"),
+                    executable=True,
+                )
+            if with_ccache:
+                _write_file(clean_bin / "ccache", b"#!/bin/sh\nexit 1\n", executable=True)
+            (ws / "home").mkdir(parents=True, exist_ok=True)
+            return clean_bin, fake_cc, fake_cxx, stats_marker
+
+        # 1. sccache on PATH (default CI behavior): wires bootstrap.toml ccache = "sccache"
+        # without also setting outer RUSTC_WRAPPER (avoiding double-wrapping), plus stats.
+        with tempfile.TemporaryDirectory(prefix="rustauto-build-rustc-sccache-") as td:
+            ws = Path(td)
+            clean_bin, fake_cc, fake_cxx, stats_marker = _setup_build_rustc_ws(ws, with_sccache=True)
+            log_path = ws / "xpy-log.json"
+            env = {
+                "PATH": str(clean_bin),
+                "HOME": str(ws / "home"),
+                "CC": str(fake_cc),
+                "CXX": str(fake_cxx),
+                "FAKE_XPY_LOG": str(log_path),
+            }
+            proc = subprocess.run(
+                ["bash", str(ws / "scripts/build-rustc.sh")],
+                cwd=ws,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            cfg = tomllib.loads((ws / "upstream/rust/bootstrap.toml").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["build"].get("ccache"), "sccache")
+            self.assertNotIn(
+                "rustc-wrapper",
+                cfg["build"],
+                msg="Rust 1.101.0 bootstrap denies unknown [build] keys; rustc-wrapper must not be emitted",
+            )
+            self.assertIs(
+                cfg["rust"].get("incremental"),
+                False,
+                msg="profile = 'compiler' defaults to incremental = true, which disables sccache in Rust 1.101.0 bootstrap",
+            )
+            records = json.loads(log_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(records), 2)
+            for rec in records:
+                self.assertIsNone(
+                    rec["RUSTC_WRAPPER"],
+                    msg="outer RUSTC_WRAPPER must be unset when bootstrap.toml sets ccache = 'sccache'",
+                )
+                self.assertEqual(rec["CARGO_INCREMENTAL"], "0")
+                self.assertEqual(rec["BOOTSTRAP_SKIP_TARGET_SANITY"], "1")
+            phase1_argv = records[0]["argv"]
+            phase2_argv = records[1]["argv"]
+            self.assertIn("compiler/rustc", phase1_argv)
+            self.assertIn("library/proc_macro", phase1_argv)
+            self.assertEqual(phase1_argv[phase1_argv.index("--target") + 1], "x86_64-unknown-linux-gnu")
+            self.assertIn("library/std", phase2_argv)
+            self.assertNotIn("library/proc_macro", phase2_argv)
+            self.assertEqual(phase2_argv[phase2_argv.index("--target") + 1], embedded_targets)
+            self.assertNotIn("x86_64-unknown-linux-gnu", phase2_argv)
+            self.assertTrue(stats_marker.is_file(), msg="sccache --show-stats must run when sccache is active")
+            self.assertIn("Compile requests 42", proc.stdout)
+            self.assertTrue(
+                (
+                    ws
+                    / "upstream/rust/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+                ).is_file()
+            )
+
+        # 2. Explicitly disabled via RUSTC_WRAPPER="" even when sccache is on PATH.
+        with tempfile.TemporaryDirectory(prefix="rustauto-build-rustc-disabled-") as td:
+            ws = Path(td)
+            clean_bin, fake_cc, fake_cxx, stats_marker = _setup_build_rustc_ws(ws, with_sccache=True)
+            log_path = ws / "xpy-log.json"
+            env = {
+                "PATH": str(clean_bin),
+                "HOME": str(ws / "home"),
+                "CC": str(fake_cc),
+                "CXX": str(fake_cxx),
+                "RUSTC_WRAPPER": "",
+                "FAKE_XPY_LOG": str(log_path),
+            }
+            proc = subprocess.run(
+                ["bash", str(ws / "scripts/build-rustc.sh")],
+                cwd=ws,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            cfg = tomllib.loads((ws / "upstream/rust/bootstrap.toml").read_text(encoding="utf-8"))
+            self.assertNotIn("ccache", cfg["build"])
+            records = json.loads(log_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(records), 2)
+            for rec in records:
+                self.assertIsNone(rec["RUSTC_WRAPPER"])
+                self.assertEqual(rec["CARGO_INCREMENTAL"], "0")
+            self.assertFalse(stats_marker.exists())
+
+        # 3. sccache absent from PATH even when ccache is installed (local contributor workstation):
+        # must NOT fall back to ccache = "ccache" (bootstrap passes it to Cargo as RUSTC_WRAPPER=ccache).
+        with tempfile.TemporaryDirectory(prefix="rustauto-build-rustc-ccache-only-") as td:
+            ws = Path(td)
+            clean_bin, fake_cc, fake_cxx, stats_marker = _setup_build_rustc_ws(
+                ws, with_sccache=False, with_ccache=True
+            )
+            log_path = ws / "xpy-log.json"
+            env = {
+                "PATH": str(clean_bin),
+                "HOME": str(ws / "home"),
+                "CC": str(fake_cc),
+                "CXX": str(fake_cxx),
+                "FAKE_XPY_LOG": str(log_path),
+            }
+            proc = subprocess.run(
+                ["bash", str(ws / "scripts/build-rustc.sh")],
+                cwd=ws,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            cfg = tomllib.loads((ws / "upstream/rust/bootstrap.toml").read_text(encoding="utf-8"))
+            self.assertNotIn("ccache", cfg["build"])
+            records = json.loads(log_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(records), 2)
+            for rec in records:
+                self.assertIsNone(rec["RUSTC_WRAPPER"])
+            self.assertFalse(stats_marker.exists())
+
+        # 4. Explicit RUSTC_WRAPPER=sccache: passes outer RUSTC_WRAPPER without setting
+        # bootstrap.toml ccache (no double-wrapping), and --show-stats failure does not fail the build.
+        with tempfile.TemporaryDirectory(prefix="rustauto-build-rustc-explicit-wrapper-") as td:
+            ws = Path(td)
+            clean_bin, fake_cc, fake_cxx, stats_marker = _setup_build_rustc_ws(
+                ws, with_sccache=True, stats_exit_code=2
+            )
+            log_path = ws / "xpy-log.json"
+            env = {
+                "PATH": str(clean_bin),
+                "HOME": str(ws / "home"),
+                "CC": str(fake_cc),
+                "CXX": str(fake_cxx),
+                "RUSTC_WRAPPER": "sccache",
+                "FAKE_XPY_LOG": str(log_path),
+            }
+            proc = subprocess.run(
+                ["bash", str(ws / "scripts/build-rustc.sh")],
+                cwd=ws,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            cfg = tomllib.loads((ws / "upstream/rust/bootstrap.toml").read_text(encoding="utf-8"))
+            self.assertNotIn("ccache", cfg["build"])
+            self.assertIs(cfg["rust"].get("incremental"), False)
+            records = json.loads(log_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(records), 2)
+            for rec in records:
+                self.assertEqual(rec["RUSTC_WRAPPER"], "sccache")
+            self.assertTrue(stats_marker.is_file())
+
+        # 5. mk/build.mk build-std-sysroot stays aligned with deduplicated targets and CARGO_INCREMENTAL=0.
+        with tempfile.TemporaryDirectory(prefix="rustauto-std-sysroot-mk-") as td:
+            ws = Path(td)
+            _prepare_mock_workspace(ws)
+            std_out = _run_make_dry_run(ws, ["build-std-sysroot"])
+            self.assertIn('CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"', std_out)
+            self.assertIn("python3 x.py build --stage 1 library/std", std_out)
+            self.assertIn(f"--target {embedded_targets}", std_out)
+            self.assertNotIn("library/proc_macro", std_out)
+            self.assertNotIn("x86_64-unknown-linux-gnu,", std_out)
+            self.assertNotIn("RUSTC_WRAPPER", std_out)
+
     def test_build_c_runtime_atomic_writes_clean_up_temp_files_on_failure(self) -> None:
         mod = _load_module("build-c-runtime.py", "test_bcr_atomic_cleanup_mod")
         with tempfile.TemporaryDirectory(prefix="rustauto-bcr-atomic-") as td:

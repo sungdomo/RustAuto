@@ -50,6 +50,9 @@ version = "0.1.0"
 [[package]]
 name = "rustauto-elf"
 version = "0.1.0"
+dependencies = [
+ "rustauto-elf",
+]
 
 [[package]]
 name = "rustauto-image"

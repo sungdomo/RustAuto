@@ -594,7 +594,7 @@ def scan_rust_suppressions_text(source_text: str, file_label: str) -> list[dict[
                             directive, checks, reason = parsed
                             if not reason:
                                 reason = _extract_trailing_comment(source_text, i)
-                            has_rationale = bool(re.search(r"[A-Za-z0-9]", reason))
+                            rat_info = _compliance.validate_rationale(reason)
                             entries.append(
                                 {
                                     "file": file_label,
@@ -602,8 +602,10 @@ def scan_rust_suppressions_text(source_text: str, file_label: str) -> list[dict[
                                     "end_line": end_line if end_line != start_line else None,
                                     "directive": directive,
                                     "checks": checks,
-                                    "rationale": reason,
-                                    "has_rationale": has_rationale,
+                                    "rationale": str(rat_info["rationale"]),
+                                    "has_rationale": bool(rat_info["valid"]),
+                                    "rationale_error": str(rat_info["reason"]),
+                                    "permit_ids": list(rat_info["permit_ids"]),
                                 }
                             )
                         break
@@ -1156,11 +1158,27 @@ def discover_enabled_lints(
     )
 
 
+def load_deviation_permits(
+    path: str | Path,
+    *,
+    taxonomy_catalog: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Load and validate a version-controlled JSON deviation permit catalog."""
+    return _compliance.load_deviation_permits(
+        path,
+        taxonomy_catalog=taxonomy_catalog,
+        checks_field="clippy_lints",
+    )
+
+
 def build_sarif(
     records: list[dict[str, object]],
     tool_version: str = "1.101.0",
     taxonomy_catalog: dict[str, object] | None = None,
     suppression_entries: list[dict[str, object]] | None = None,
+    permit_catalog: dict[str, object] | None = None,
+    as_of_date: str | None = None,
+    enabled_checks: set[str] | frozenset[str] | None = None,
 ) -> dict[str, object]:
     """Build a SARIF 2.1.0 document enriched with Rust taxonomies, relationships, and suppressions."""
     catalog = taxonomy_catalog if taxonomy_catalog is not None else load_taxonomy_catalog()
@@ -1175,6 +1193,10 @@ def build_sarif(
         wildcard_rule_id="allow-all",
         default_directive="#[allow]",
         missing_justification="Missing reason attribute or rationale comment",
+        permit_catalog=permit_catalog,
+        as_of_date=as_of_date,
+        enabled_checks=enabled_checks,
+        checks_field="clippy_lints",
     )
 
 
@@ -1229,6 +1251,10 @@ def build_deviation_register(
     taxonomy_catalog: dict[str, object],
     manifest_path: str | None = None,
     strict_mode: bool = False,
+    permit_catalog: dict[str, object] | None = None,
+    as_of_date: str | None = None,
+    enabled_checks: set[str] | frozenset[str] | None = None,
+    records: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     """Build a combined ISO 26262-6 deviation register covering preset and inline Rust suppressions."""
     return _compliance.build_deviation_register(
@@ -1238,6 +1264,11 @@ def build_deviation_register(
         config_file=manifest_path,
         strict_mode=strict_mode,
         inline_count_key="inline_suppressions",
+        permit_catalog=permit_catalog,
+        as_of_date=as_of_date,
+        enabled_checks=enabled_checks,
+        checks_field="clippy_lints",
+        records=records,
     )
 
 
@@ -1425,19 +1456,21 @@ def run_self_test() -> int:
             "// #[allow(clippy::expect_used)]",
             "/* #[allow(clippy::indexing_slicing)] */",
             "fn lifetime_check<'a>(x: &'a u32) -> &'a u32 { x }",
-            '#[allow(clippy::unwrap_used, reason = "bounded by invariant")]',
+            '#[allow(dead_code, reason = "DEV-2027-001 reserved for HAL callback")]',
             "fn ok_reason() {}",
-            "#[expect(clippy::cast_possible_truncation)] // hardware register is 16-bit",
+            "#[expect(non_snake_case)] // DEV-2027-002 AUTOSAR C ABI symbol",
             "fn ok_comment() {}",
-            "#[allow(clippy::expect_used)]",
+            "#[allow(clippy::too_many_arguments)]",
             "fn missing_rationale() {}",
+            '#[allow(clippy::panic, reason = "DEV-2027-001 forbidden mandatory suppression")]',
+            "fn forbidden_mandatory() {}",
         ]
     )
     supps = scan_rust_suppressions_text(rust_sample, "src/sample.rs")
-    if len(supps) != 3:
-        print(f"ERROR: expected 3 inline Rust suppressions, got {len(supps)}: {supps}", file=sys.stderr)
+    if len(supps) != 4:
+        print(f"ERROR: expected 4 inline Rust suppressions, got {len(supps)}: {supps}", file=sys.stderr)
         return 1
-    if not supps[0]["has_rationale"] or supps[0]["rationale"] != "bounded by invariant":
+    if not supps[0]["has_rationale"] or "reserved for HAL callback" not in str(supps[0]["rationale"]):
         print(f"ERROR: unexpected suppression[0]: {supps[0]}", file=sys.stderr)
         return 1
     if supps[1]["directive"] != "#[expect]" or not supps[1]["has_rationale"]:
@@ -1447,13 +1480,19 @@ def run_self_test() -> int:
         print(f"ERROR: expected missing rationale on suppression[2]: {supps[2]}", file=sys.stderr)
         return 1
 
+    # Single-character rationale must be rejected by the shared rationale validator.
+    trivial = scan_rust_suppressions_text('#[allow(dead_code, reason = "x")]\nfn t() {}\n', "src/trivial.rs")
+    if trivial[0]["has_rationale"]:
+        print(f"ERROR: single-character rationale 'x' must be rejected: {trivial[0]}", file=sys.stderr)
+        return 1
+
     sarif_supp = build_sarif(records, taxonomy_catalog=catalog, suppression_entries=supps)
     in_source = [r for r in sarif_supp["runs"][0]["results"] if "suppressions" in r]
-    if [r["suppressions"][0]["status"] for r in in_source] != ["accepted", "accepted", "underReview"]:
+    if [r["suppressions"][0]["status"] for r in in_source] != ["accepted", "accepted", "underReview", "rejected"]:
         print(f"ERROR: unexpected SARIF suppression statuses: {in_source}", file=sys.stderr)
         return 1
 
-    # Verify fail-closed compliance matrix (unenabled lints -> not_checked, uncovered -> manual/external).
+    # Verify fail-closed compliance matrix (Mandatory blocking, unenabled lints -> not_checked, uncovered -> manual/external).
     matrix = build_compliance_matrix(
         records,
         catalog,
@@ -1461,11 +1500,17 @@ def run_self_test() -> int:
         suppression_entries=supps,
         manifest_path="Cargo.toml",
         sources=["src/sample.rs"],
-        enabled_checks={"clippy::unwrap_used", "clippy::cast_possible_truncation", "unused_must_use"},
+        enabled_checks={"clippy::unwrap_used", "clippy::panic", "clippy::cast_possible_truncation", "unused_must_use"},
     )
     rows_by_key = {(r["standard"], r["rule_id"]): r for r in matrix["rules"]}
     if rows_by_key[("SAFETY-CRITICAL-RUST", "SCR-PANIC-01")]["status"] != "fail":
-        print("ERROR: SCR-PANIC-01 should be fail when clippy::unwrap_used fires", file=sys.stderr)
+        print("ERROR: SCR-PANIC-01 should be fail when clippy::unwrap_used fires or clippy::panic is suppressed", file=sys.stderr)
+        return 1
+    if rows_by_key[("SAFETY-CRITICAL-RUST", "SCR-PANIC-01")]["mandatory_violation"] < 1:
+        print("ERROR: SCR-PANIC-01 should record mandatory_violation >= 1", file=sys.stderr)
+        return 1
+    if matrix["summary"]["mandatory_violation"] < 1:
+        print("ERROR: matrix summary should record mandatory_violation >= 1", file=sys.stderr)
         return 1
     if rows_by_key[("SAFETY-CRITICAL-RUST", "SCR-BOUNDS-01")]["status"] != "not_checked":
         print("ERROR: SCR-BOUNDS-01 should be not_checked when clippy::indexing_slicing is not enabled", file=sys.stderr)
@@ -1487,8 +1532,8 @@ def run_self_test() -> int:
         return 1
 
     dev_reg = build_deviation_register(manifest, supps, catalog, manifest_path="Cargo.toml", strict_mode=True)
-    if dev_reg["summary"]["missing_rationale_count"] != 1:
-        print(f"ERROR: expected 1 missing rationale in deviation register: {dev_reg['summary']}", file=sys.stderr)
+    if dev_reg["summary"]["missing_rationale_count"] != 1 or dev_reg["summary"]["mandatory_violations"] != 1:
+        print(f"ERROR: unexpected deviation register summary: {dev_reg['summary']}", file=sys.stderr)
         return 1
 
     # End-to-end mock cargo CLI verification.
@@ -1506,13 +1551,35 @@ def run_self_test() -> int:
             encoding="utf-8",
         )
         src_rs = crate_dir / "src" / "main.rs"
-        src_rs.write_text("#[allow(clippy::unwrap_used)]\nfn f() {}\n", encoding="utf-8")
+        src_rs.write_text("#[allow(dead_code)]\nfn f() {}\n", encoding="utf-8")
 
         out_sarif = tmp_path / "out.sarif"
         out_mat = tmp_path / "matrix.json"
         out_md = tmp_path / "matrix.md"
         out_csv = tmp_path / "matrix.csv"
         out_dev = tmp_path / "deviations.json"
+        permits_json = tmp_path / "permits.json"
+        permits_json.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0.0",
+                    "permits": [
+                        {
+                            "permit_id": "DEV-2027-001",
+                            "status": "approved",
+                            "checks": ["dead_code"],
+                            "scope": ["src/*.rs"],
+                            "approver": "Safety Manager",
+                            "approved_date": "2027-01-01",
+                            "expires_on": "2027-12-31",
+                            "justification": "Reserved HAL callback entry point",
+                        }
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
         old_mode = os.environ.get("FAKE_CARGO_MODE")
         try:
@@ -1547,8 +1614,9 @@ def run_self_test() -> int:
                 print("ERROR: expected compliance artifacts to be written on strict deviation failure", file=sys.stderr)
                 return 1
 
+            # Approved permit passes on active date, fails after expiry.
             src_rs.write_text(
-                '#[allow(clippy::unwrap_used, reason = "verified non-None")]\nfn f() {}\n',
+                '#[allow(dead_code, reason = "DEV-2027-001 reserved HAL callback entry")]\nfn f() {}\n',
                 encoding="utf-8",
             )
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -1559,11 +1627,55 @@ def run_self_test() -> int:
                         "--manifest-path",
                         str(crate_toml),
                         "--offline",
+                        "--deviation-permits",
+                        str(permits_json),
+                        "--as-of-date",
+                        "2027-06-01",
                         "--strict-deviations",
                     ]
                 )
             if rc_strict_ok != 0:
-                print(f"ERROR: expected exit code 0 when reason is provided, got {rc_strict_ok}", file=sys.stderr)
+                print(f"ERROR: expected exit code 0 with approved active permit, got {rc_strict_ok}", file=sys.stderr)
+                return 1
+
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_expired = main(
+                    [
+                        "--cargo",
+                        str(fake_cargo),
+                        "--manifest-path",
+                        str(crate_toml),
+                        "--offline",
+                        "--deviation-permits",
+                        str(permits_json),
+                        "--as-of-date",
+                        "2028-01-01",
+                        "--strict-deviations",
+                    ]
+                )
+            if rc_expired != 1:
+                print(f"ERROR: expected exit code 1 for expired permit, got {rc_expired}", file=sys.stderr)
+                return 1
+
+            # Mandatory rule suppression always fails with exit code 1 even with reason.
+            src_rs.write_text(
+                '#[allow(clippy::panic, reason = "DEV-2027-001 attempting mandatory bypass")]\nfn f() {}\n',
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc_mandatory = main(
+                    [
+                        "--cargo",
+                        str(fake_cargo),
+                        "--manifest-path",
+                        str(crate_toml),
+                        "--offline",
+                        "--compliance-matrix",
+                        str(out_mat),
+                    ]
+                )
+            if rc_mandatory != 1:
+                print(f"ERROR: expected exit code 1 for Mandatory rule suppression, got {rc_mandatory}", file=sys.stderr)
                 return 1
         finally:
             if old_mode is None:
@@ -1611,9 +1723,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Write combined preset + inline Rust suppression deviation register JSON to this file.",
     )
     parser.add_argument(
+        "--deviation-permits",
+        help="Path to version-controlled JSON deviation permit catalog.",
+    )
+    parser.add_argument(
+        "--as-of-date",
+        help="Reference date (YYYY-MM-DD) used to evaluate deviation permit expiry (default: today).",
+    )
+    parser.add_argument(
         "--strict-deviations",
         action="store_true",
-        help="Fail with exit code 1 if any inline #[allow]/#[expect] lacks a reason attribute or rationale comment.",
+        help="Fail with exit code 1 if any inline #[allow]/#[expect] lacks a substantive rationale, fails permit validation, or is stale.",
     )
     parser.add_argument(
         "--extra-arg",
@@ -1646,6 +1766,7 @@ def main(argv: list[str] | None = None) -> int:
             args.compliance_matrix_md,
             args.compliance_matrix_csv,
             args.deviation_register,
+            args.deviation_permits,
             args.strict_deviations,
         )
     )
@@ -1653,11 +1774,17 @@ def main(argv: list[str] | None = None) -> int:
 
     catalog: dict[str, object] | None = None
     suppression_manifest: dict[str, object] | None = None
+    permit_catalog: dict[str, object] | None = None
+    eval_date_str: str | None = None
     try:
+        if args.as_of_date is not None:
+            eval_date_str = _compliance.parse_as_of_date(args.as_of_date).isoformat()
         if args.taxonomy is not None or needs_compliance:
             catalog = load_taxonomy_catalog(args.taxonomy, args.manifest_path)
         if args.suppressions is not None or needs_compliance:
             suppression_manifest = load_suppression_manifest(args.suppressions, args.manifest_path)
+        if args.deviation_permits is not None:
+            permit_catalog = load_deviation_permits(args.deviation_permits, taxonomy_catalog=catalog)
     except (FileNotFoundError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -1705,7 +1832,14 @@ def main(argv: list[str] | None = None) -> int:
         for p in source_paths
     ]
     suppression_entries = scan_rust_sources(source_paths, base_dir=crate_dir) if needs_compliance else []
-    missing_rationale_entries = [e for e in suppression_entries if not e.get("has_rationale")]
+    enabled_checks: set[str] | None = None
+    if needs_compliance:
+        enabled_checks = discover_enabled_lints(
+            args.manifest_path,
+            source_files=source_paths,
+            clippy_args=args.clippy_arg,
+            extra_args=args.extra_arg,
+        )
 
     if needs_compliance and args.sarif:
         assert catalog is not None
@@ -1713,6 +1847,9 @@ def main(argv: list[str] | None = None) -> int:
             records,
             taxonomy_catalog=catalog,
             suppression_entries=suppression_entries,
+            permit_catalog=permit_catalog,
+            as_of_date=eval_date_str,
+            enabled_checks=enabled_checks,
         )
         sarif_path = Path(args.sarif)
         sarif_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1727,15 +1864,10 @@ def main(argv: list[str] | None = None) -> int:
             )
         return outcome.resolve_exit_code()
 
+    dev_reg: dict[str, object] | None = None
     if needs_compliance:
         assert catalog is not None and suppression_manifest is not None
         if needs_matrix:
-            enabled_checks = discover_enabled_lints(
-                args.manifest_path,
-                source_files=source_paths,
-                clippy_args=args.clippy_arg,
-                extra_args=args.extra_arg,
-            )
             matrix = build_compliance_matrix(
                 records,
                 catalog,
@@ -1759,30 +1891,116 @@ def main(argv: list[str] | None = None) -> int:
                 csv_path.parent.mkdir(parents=True, exist_ok=True)
                 csv_path.write_text(format_compliance_matrix_csv(matrix), encoding="utf-8")
 
+        dev_reg = build_deviation_register(
+            suppression_manifest,
+            suppression_entries,
+            catalog,
+            manifest_path=args.manifest_path,
+            strict_mode=bool(args.strict_deviations),
+            permit_catalog=permit_catalog,
+            as_of_date=eval_date_str,
+            enabled_checks=enabled_checks,
+            records=records,
+        )
         if args.deviation_register:
-            dev_reg = build_deviation_register(
-                suppression_manifest,
-                suppression_entries,
-                catalog,
-                manifest_path=args.manifest_path,
-                strict_mode=bool(args.strict_deviations),
-            )
             dev_path = Path(args.deviation_register)
             dev_path.parent.mkdir(parents=True, exist_ok=True)
             dev_path.write_text(json.dumps(dev_reg, indent=2) + "\n", encoding="utf-8")
 
-    if args.strict_deviations and missing_rationale_entries:
-        for entry in missing_rationale_entries:
-            checks = ", ".join(str(c) for c in entry.get("checks", ["*"]))
-            print(
-                f"ERROR: {entry['file']}:{entry['line']}: {entry['directive']}({checks}) "
-                "lacks a reason attribute or rationale comment (--strict-deviations).",
-                file=sys.stderr,
-            )
+    has_mandatory_violation = False
+    enforcement_failed = False
+    missing_rationale_entries: list[dict[str, object]] = []
+    if dev_reg is not None:
+        mandatory_violations = dev_reg.get("mandatory_violations", [])
+        if isinstance(mandatory_violations, list) and mandatory_violations:
+            has_mandatory_violation = True
+            for item in mandatory_violations:
+                if item.get("source") == "preset":
+                    print(
+                        f"ERROR: preset suppression '{item['check_id']}' violates Mandatory rule(s): "
+                        f"{'; '.join(item.get('validation_errors', []))}",
+                        file=sys.stderr,
+                    )
+                else:
+                    checks = ", ".join(str(c) for c in item.get("checks", ["*"]))
+                    print(
+                        f"ERROR: {item['file']}:{item['line']}: {item['directive']}({checks}) "
+                        f"violates Mandatory rule(s): {'; '.join(item.get('validation_errors', []))}",
+                        file=sys.stderr,
+                    )
+
+        raw_missing = dev_reg.get("missing_rationale", [])
+        if isinstance(raw_missing, list):
+            missing_rationale_entries = raw_missing
+
+        if args.strict_deviations:
+            for entry in missing_rationale_entries:
+                checks = ", ".join(str(c) for c in entry.get("checks", ["*"]))
+                reason_err = entry.get("rationale_error") or "lacks a substantive rationale"
+                print(
+                    f"ERROR: {entry['file']}:{entry['line']}: {entry['directive']}({checks}) "
+                    f"{reason_err} (--strict-deviations).",
+                    file=sys.stderr,
+                )
+                enforcement_failed = True
+            for entry in dev_reg.get("stale_suppressions", []):
+                print(
+                    f"ERROR: {entry['file']}:{entry['line']}: stale suppression ({entry['kind']}): "
+                    f"{entry['message']} (--strict-deviations).",
+                    file=sys.stderr,
+                )
+                enforcement_failed = True
+
+        if args.deviation_permits is not None or args.strict_deviations:
+            flag_label = "--strict-deviations" if args.strict_deviations else "--deviation-permits"
+            for entry in dev_reg.get("invalid_permits", []):
+                if entry.get("source") == "preset":
+                    print(
+                        f"ERROR: preset suppression '{entry['check_id']}' failed permit validation: "
+                        f"{'; '.join(entry.get('validation_errors', []))} ({flag_label}).",
+                        file=sys.stderr,
+                    )
+                else:
+                    checks = ", ".join(str(c) for c in entry.get("checks", ["*"]))
+                    print(
+                        f"ERROR: {entry['file']}:{entry['line']}: {entry['directive']}({checks}) "
+                        f"failed permit validation ({entry.get('permit_status')}): "
+                        f"{'; '.join(entry.get('validation_errors', []))} ({flag_label}).",
+                        file=sys.stderr,
+                    )
+                enforcement_failed = True
+            for entry in dev_reg.get("expired_permits", []):
+                if entry.get("source") == "catalog":
+                    print(
+                        f"ERROR: {entry.get('reason', 'expired catalog permit')} ({flag_label}).",
+                        file=sys.stderr,
+                    )
+                elif entry.get("source") == "preset":
+                    print(
+                        f"ERROR: preset suppression '{entry['check_id']}' references expired permit "
+                        f"'{entry.get('permit_id')}' (expired {entry.get('expires_on')}) ({flag_label}).",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"ERROR: {entry['file']}:{entry['line']}: permit '{entry.get('permit_id')}' "
+                        f"expired on {entry.get('expires_on')} ({flag_label}).",
+                        file=sys.stderr,
+                    )
+                enforcement_failed = True
+            for entry in dev_reg.get("stale_permits", []):
+                print(
+                    f"ERROR: stale deviation permit '{entry['permit_id']}' has zero matching source suppressions "
+                    f"({flag_label}).",
+                    file=sys.stderr,
+                )
+                enforcement_failed = True
 
     return outcome.resolve_exit_code(
         strict_deviations=bool(args.strict_deviations),
         has_missing_rationale=bool(missing_rationale_entries),
+        has_mandatory_violation=has_mandatory_violation,
+        has_deviation_error=enforcement_failed,
     )
 
 

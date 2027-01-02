@@ -1,6 +1,8 @@
+use rustauto_elf::demangle_with_suffix;
 use rustauto_stack_analyzer::{
     AnalysisReport, AnalyzerConfig, IsrSpec, analyze_elf_with_config, parse_config_json,
-    parse_indirect_bounds, render_csv, render_dot, render_json, render_sarif,
+    parse_indirect_bounds, render_csv_with_options, render_dot_with_options,
+    render_json_with_options, render_sarif_with_options,
 };
 use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error, print_help,
@@ -29,6 +31,7 @@ struct CliArgs {
     sarif_path: Option<String>,
     strict: Option<bool>,
     as_json: bool,
+    demangle: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +63,7 @@ Options:
   --sarif <path>            Write deterministic SARIF 2.1.0 audit report to <path>
   --strict                  Fail on recursion, unresolved indirect calls, unknown or dynamic frames
   --no-strict               Disable strict mode (overrides 'strict: true' from --config)
+  --demangle                Demangle Rust (v0/legacy) and common C++ Itanium symbols in output
   --json                    Emit machine-readable JSON report to stdout
   -h, --help                Print this help message and exit 0
   -V, --version             Print version information and exit 0
@@ -104,6 +108,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
     let mut sarif_path: Option<String> = None;
     let mut strict: Option<bool> = None;
     let mut as_json = false;
+    let mut demangle = false;
 
     let mut parser = ArgParser::new(args);
     while let Some(token) = parser.next_token() {
@@ -242,6 +247,13 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
                 ArgParser::reject_value("--json", inline_value)?;
                 as_json = true;
             }
+            ArgToken::Flag {
+                name: "--demangle",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--demangle", inline_value)?;
+                demangle = true;
+            }
             ArgToken::Flag { name, .. } => {
                 return Err(format!("unknown flag '{name}'"));
             }
@@ -273,14 +285,41 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
         sarif_path,
         strict,
         as_json,
+        demangle,
     })))
 }
 
-fn format_scc_chain(scc: &[String]) -> String {
+fn fmt_sym(name: &str, demangle: bool) -> std::borrow::Cow<'_, str> {
+    if demangle {
+        demangle_with_suffix(name)
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
+}
+
+fn fmt_list(items: &[String], sep: &str, demangle: bool) -> String {
+    if !demangle {
+        return items.join(sep);
+    }
+    items
+        .iter()
+        .map(|s| demangle_with_suffix(s))
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+fn format_scc_chain(scc: &[String], demangle: bool) -> String {
     match scc {
         [] => String::new(),
-        [single] => format!("{single} -> {single}"),
-        many => format!("{} -> {}", many.join(" -> "), many[0]),
+        [single] => {
+            let d = fmt_sym(single, demangle);
+            format!("{d} -> {d}")
+        }
+        many => format!(
+            "{} -> {}",
+            fmt_list(many, " -> ", demangle),
+            fmt_sym(&many[0], demangle)
+        ),
     }
 }
 
@@ -328,7 +367,7 @@ fn collect_issue_flags(
     flags
 }
 
-fn format_human_report(report: &AnalysisReport) -> String {
+fn format_human_report(report: &AnalysisReport, demangle: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -379,7 +418,7 @@ fn format_human_report(report: &AnalysisReport) -> String {
             let _ = writeln!(
                 out,
                 "  {}: {} B, {} CSA (upper {}, lower {}){status}",
-                e.entry,
+                fmt_sym(&e.entry, demangle),
                 e.worst_stack_bytes,
                 e.worst_csa_frames,
                 e.worst_upper_csa_frames,
@@ -395,7 +434,11 @@ fn format_human_report(report: &AnalysisReport) -> String {
                 let _ = writeln!(out, "    flags: {}", flags.join(", "));
             }
             if !e.critical_chain.is_empty() {
-                let _ = writeln!(out, "    chain: {}", e.critical_chain.join(" -> "));
+                let _ = writeln!(
+                    out,
+                    "    chain: {}",
+                    fmt_list(&e.critical_chain, " -> ", demangle)
+                );
             }
         }
     }
@@ -409,7 +452,7 @@ fn format_human_report(report: &AnalysisReport) -> String {
             let _ = writeln!(
                 out,
                 "  {} (prio {}): {} B, {} CSA (upper {}, lower {})",
-                isr.symbol,
+                fmt_sym(&isr.symbol, demangle),
                 isr.priority,
                 isr.worst_stack_bytes,
                 isr.worst_csa_frames,
@@ -426,7 +469,11 @@ fn format_human_report(report: &AnalysisReport) -> String {
                 let _ = writeln!(out, "    flags: {}", flags.join(", "));
             }
             if !isr.critical_chain.is_empty() {
-                let _ = writeln!(out, "    chain: {}", isr.critical_chain.join(" -> "));
+                let _ = writeln!(
+                    out,
+                    "    chain: {}",
+                    fmt_list(&isr.critical_chain, " -> ", demangle)
+                );
             }
         }
     }
@@ -438,14 +485,14 @@ fn format_human_report(report: &AnalysisReport) -> String {
             let _ = writeln!(
                 out,
                 "  trap={} table={} class={} worst_stack={} B worst_csa={} (upper={} lower={}) chain={}",
-                tr.symbol,
+                fmt_sym(&tr.symbol, demangle),
                 tr.table_kind.as_str(),
                 tr.trap_class,
                 tr.worst_stack_bytes,
                 tr.worst_csa_frames,
                 tr.worst_upper_csa_frames,
                 tr.worst_lower_csa_frames,
-                tr.critical_chain.join(" -> ")
+                fmt_list(&tr.critical_chain, " -> ", demangle)
             );
         }
     }
@@ -469,9 +516,9 @@ fn format_human_report(report: &AnalysisReport) -> String {
                     c.worst_ustack_bytes,
                     c.worst_isr_stack_bytes,
                     c.worst_trap_stack_bytes,
-                    c.entries.join(", "),
-                    c.isrs.join(", "),
-                    c.traps.join(", "),
+                    fmt_list(&c.entries, ", ", demangle),
+                    fmt_list(&c.isrs, ", ", demangle),
+                    fmt_list(&c.traps, ", ", demangle),
                 );
             } else {
                 let _ = writeln!(
@@ -487,9 +534,9 @@ fn format_human_report(report: &AnalysisReport) -> String {
                     c.worst_csa_frames,
                     fmt_b(c.effective_csa_budget_frames),
                     if c.csa_passed() { "pass" } else { "fail" },
-                    c.entries.join(", "),
-                    c.isrs.join(", "),
-                    c.traps.join(", "),
+                    fmt_list(&c.entries, ", ", demangle),
+                    fmt_list(&c.isrs, ", ", demangle),
+                    fmt_list(&c.traps, ", ", demangle),
                 );
             }
         }
@@ -515,7 +562,7 @@ fn format_human_report(report: &AnalysisReport) -> String {
                 report.recursive_sccs.len()
             );
             for scc in &report.recursive_sccs {
-                let _ = writeln!(out, "    - {}", format_scc_chain(scc));
+                let _ = writeln!(out, "    - {}", format_scc_chain(scc, demangle));
             }
         }
         if !report.unresolved_indirect_callers.is_empty() {
@@ -523,7 +570,7 @@ fn format_human_report(report: &AnalysisReport) -> String {
                 out,
                 "  Unresolved indirect callers ({}): {}",
                 report.unresolved_indirect_callers.len(),
-                report.unresolved_indirect_callers.join(", ")
+                fmt_list(&report.unresolved_indirect_callers, ", ", demangle)
             );
         }
         if !report.unknown_frame_functions.is_empty() {
@@ -531,7 +578,7 @@ fn format_human_report(report: &AnalysisReport) -> String {
                 out,
                 "  Unknown frame functions ({}): {}",
                 report.unknown_frame_functions.len(),
-                report.unknown_frame_functions.join(", ")
+                fmt_list(&report.unknown_frame_functions, ", ", demangle)
             );
         }
         if !report.dynamic_stack_functions.is_empty() {
@@ -539,7 +586,7 @@ fn format_human_report(report: &AnalysisReport) -> String {
                 out,
                 "  Dynamic stack functions ({}): {}",
                 report.dynamic_stack_functions.len(),
-                report.dynamic_stack_functions.join(", ")
+                fmt_list(&report.dynamic_stack_functions, ", ", demangle)
             );
         }
     }
@@ -617,28 +664,32 @@ fn main() {
     });
 
     if let Some(dp) = cli.dot_path {
-        fs::write(&dp, render_dot(&report)).unwrap_or_else(|e| {
+        fs::write(&dp, render_dot_with_options(&report, cli.demangle)).unwrap_or_else(|e| {
             eprintln!("error writing DOT {dp}: {e}");
             process::exit(1);
         });
     }
     if let Some(cp) = cli.csv_path {
-        fs::write(&cp, render_csv(&report)).unwrap_or_else(|e| {
+        fs::write(&cp, render_csv_with_options(&report, cli.demangle)).unwrap_or_else(|e| {
             eprintln!("error writing CSV {cp}: {e}");
             process::exit(1);
         });
     }
     if let Some(sp) = cli.sarif_path {
-        fs::write(&sp, render_sarif(&report, Some(&cli.elf_path))).unwrap_or_else(|e| {
+        fs::write(
+            &sp,
+            render_sarif_with_options(&report, Some(&cli.elf_path), cli.demangle),
+        )
+        .unwrap_or_else(|e| {
             eprintln!("error writing SARIF {sp}: {e}");
             process::exit(1);
         });
     }
 
     if cli.as_json {
-        print!("{}", render_json(&report));
+        print!("{}", render_json_with_options(&report, cli.demangle));
     } else {
-        print!("{}", format_human_report(&report));
+        print!("{}", format_human_report(&report, cli.demangle));
     }
 
     let mut failed = false;
@@ -649,7 +700,7 @@ fn main() {
                 let chains: Vec<String> = report
                     .recursive_sccs
                     .iter()
-                    .map(|scc| format_scc_chain(scc))
+                    .map(|scc| format_scc_chain(scc, cli.demangle))
                     .collect();
                 eprintln!(
                     "  recursive call cycles ({}): {}",
@@ -889,6 +940,7 @@ mod tests {
                 sarif_path: Some("out.sarif".to_string()),
                 strict: Some(true),
                 as_json: true,
+                demangle: false,
             }))
         );
     }
@@ -930,6 +982,7 @@ mod tests {
                 sarif_path: Some("out.sarif".to_string()),
                 strict: Some(false),
                 as_json: false,
+                demangle: false,
             }))
         );
     }
@@ -969,11 +1022,18 @@ mod tests {
 
     #[test]
     fn test_format_scc_chain() {
-        assert_eq!(format_scc_chain(&[]), "");
-        assert_eq!(format_scc_chain(&s(&["self_rec"])), "self_rec -> self_rec");
+        assert_eq!(format_scc_chain(&[], false), "");
         assert_eq!(
-            format_scc_chain(&s(&["alpha", "beta"])),
+            format_scc_chain(&s(&["self_rec"]), false),
+            "self_rec -> self_rec"
+        );
+        assert_eq!(
+            format_scc_chain(&s(&["alpha", "beta"]), false),
             "alpha -> beta -> alpha"
+        );
+        assert_eq!(
+            format_scc_chain(&s(&["_RNvCs1234_7ecu_app4step", "_ZN3can4sendEj"]), true),
+            "ecu_app::step -> can::send(unsigned int) -> ecu_app::step"
         );
     }
 
@@ -1028,7 +1088,7 @@ mod tests {
         };
 
         // No budgets configured: prints (budget: none) and omits PASS/FAIL.
-        let no_budget_out = format_human_report(&report);
+        let no_budget_out = format_human_report(&report, false);
         assert!(no_budget_out.contains("rustauto-stack-analyzer: tricore"));
         assert!(no_budget_out.contains("Summary:"));
         assert!(no_budget_out.contains("System worst stack: 160 B (budget: none)"));
@@ -1042,7 +1102,7 @@ mod tests {
         // Passing budgets: prints [PASS].
         report.effective_max_stack_bytes = Some(256);
         report.effective_max_csa_frames = Some(8);
-        let pass_out = format_human_report(&report);
+        let pass_out = format_human_report(&report, false);
         assert!(pass_out.contains("System worst stack: 160 B / 256 B [PASS]"));
         assert!(pass_out.contains("System worst CSA:   3 frames / 8 frames [PASS]"));
         assert!(pass_out.contains("rust_main: 128 B, 2 CSA (upper 2, lower 0) [PASS]"));
@@ -1058,7 +1118,7 @@ mod tests {
             .push("dispatch".to_string());
         report.unknown_frame_functions.push("ext_asm".to_string());
         report.dynamic_stack_functions.push("dyn_fn".to_string());
-        let fail_out = format_human_report(&report);
+        let fail_out = format_human_report(&report, false);
         assert!(fail_out.contains("System worst stack: 160 B / 64 B [FAIL]"));
         assert!(fail_out.contains("rust_main: 128 B, 2 CSA (upper 2, lower 0) [FAIL]"));
         assert!(fail_out.contains("Recursive call cycles (1):"));
@@ -1067,5 +1127,165 @@ mod tests {
         assert!(fail_out.contains("Unknown frame functions (1): ext_asm"));
         assert!(fail_out.contains("Dynamic stack functions (1): dyn_fn"));
         assert!(!fail_out.contains("recursive_scc"));
+    }
+
+    #[test]
+    fn test_demangle_flag_and_renderers() {
+        use rustauto_stack_analyzer::{EntryReport, FuncInfo, StackSizeSource};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let parsed = parse_cli_args(&s(&["fw.elf", "--demangle"])).unwrap();
+        let CliOutcome::Run(cli) = parsed else {
+            panic!("expected Run");
+        };
+        assert!(cli.demangle);
+        assert!(help_text().contains("--demangle"));
+
+        let raw_entry = "_RNvCs1234_7ecu_app4step".to_string();
+        let raw_callee = "_ZN3can4sendEj".to_string();
+        let mut functions = BTreeMap::new();
+        functions.insert(
+            raw_entry.clone(),
+            FuncInfo {
+                name: raw_entry.clone(),
+                addr: 0x8000_0000,
+                size: 32,
+                frame_bytes: 64,
+                has_stack_size: true,
+                stack_size_source: StackSizeSource::Section,
+                has_svlcx: false,
+                direct_calls: BTreeSet::new(),
+                indirect_calls: 0,
+                indirect_call_sites: Vec::new(),
+                bound_indirect_callees: BTreeSet::new(),
+            },
+        );
+        let report = AnalysisReport {
+            arch: "tricore".to_string(),
+            e_machine: 44,
+            functions,
+            recursive_sccs: Vec::new(),
+            unresolved_indirect_callers: Vec::new(),
+            unknown_frame_functions: Vec::new(),
+            dynamic_stack_functions: Vec::new(),
+            traps: Vec::new(),
+            cores: Vec::new(),
+            diagnostics: Vec::new(),
+            entries: vec![EntryReport {
+                entry: raw_entry.clone(),
+                worst_stack_bytes: 96,
+                worst_csa_frames: 2,
+                worst_upper_csa_frames: 2,
+                worst_lower_csa_frames: 0,
+                critical_chain: vec![raw_entry.clone(), raw_callee.clone()],
+                has_cycle: false,
+                unresolved_indirect: false,
+                has_unknown_frame: false,
+                has_dynamic_stack: false,
+            }],
+            isrs: Vec::new(),
+            isr_preemption_levels: Vec::new(),
+            system_worst_stack_bytes: 96,
+            system_worst_csa_frames: 2,
+            elf_stack_budget_bytes: None,
+            elf_csa_budget_frames: None,
+            effective_max_stack_bytes: Some(128),
+            effective_max_csa_frames: None,
+        };
+
+        let human = format_human_report(&report, true);
+        assert!(human.contains("ecu_app::step: 96 B"), "{human}");
+        assert!(
+            human.contains("chain: ecu_app::step -> can::send(unsigned int)"),
+            "{human}"
+        );
+
+        let dot = render_dot_with_options(&report, true);
+        assert!(
+            dot.contains("\"_RNvCs1234_7ecu_app4step\" [label=\"ecu_app::step\\n64 B\"]"),
+            "{dot}"
+        );
+
+        let csv = render_csv_with_options(&report, true);
+        assert!(csv.contains("ecu_app::step"), "{csv}");
+        assert!(csv.contains("can::send(unsigned int)"), "{csv}");
+
+        let json = render_json_with_options(&report, true);
+        assert!(json.contains("\"ecu_app::step\""), "{json}");
+        assert!(json.contains("\"can::send(unsigned int)\""), "{json}");
+        assert!(
+            json.contains("\"_RNvCs1234_7ecu_app4step\": {\"demangled_name\": \"ecu_app::step\""),
+            "{json}"
+        );
+
+        let sarif = render_sarif_with_options(&report, Some("fw.elf"), true);
+        assert!(sarif.contains("ecu_app::step"), "{sarif}");
+        assert!(sarif.contains("can::send(unsigned int)"), "{sarif}");
+    }
+
+    #[test]
+    fn json_demangle_avoids_duplicate_function_keys_on_hash_collisions() {
+        use rustauto_stack_analyzer::{FuncInfo, StackSizeSource};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut functions = BTreeMap::new();
+        for (raw, frame_bytes) in [
+            ("_ZN8my_crate3foo17h0000000000000001E", 16u64),
+            ("_ZN8my_crate3foo17h0000000000000002E", 32u64),
+        ] {
+            functions.insert(
+                raw.to_string(),
+                FuncInfo {
+                    name: raw.to_string(),
+                    addr: 0x8000_0000,
+                    size: 16,
+                    frame_bytes,
+                    has_stack_size: true,
+                    stack_size_source: StackSizeSource::Section,
+                    has_svlcx: false,
+                    direct_calls: BTreeSet::new(),
+                    indirect_calls: 0,
+                    indirect_call_sites: Vec::new(),
+                    bound_indirect_callees: BTreeSet::new(),
+                },
+            );
+        }
+
+        let report = AnalysisReport {
+            arch: "tricore".to_string(),
+            e_machine: 44,
+            functions,
+            recursive_sccs: Vec::new(),
+            unresolved_indirect_callers: Vec::new(),
+            unknown_frame_functions: Vec::new(),
+            dynamic_stack_functions: Vec::new(),
+            traps: Vec::new(),
+            cores: Vec::new(),
+            diagnostics: Vec::new(),
+            entries: Vec::new(),
+            isrs: Vec::new(),
+            isr_preemption_levels: Vec::new(),
+            system_worst_stack_bytes: 32,
+            system_worst_csa_frames: 1,
+            elf_stack_budget_bytes: None,
+            elf_csa_budget_frames: None,
+            effective_max_stack_bytes: None,
+            effective_max_csa_frames: None,
+        };
+
+        let json = render_json_with_options(&report, true);
+        assert!(
+            json.contains(
+                "\"_ZN8my_crate3foo17h0000000000000001E\": {\"demangled_name\": \"my_crate::foo\""
+            ),
+            "{json}"
+        );
+        assert!(
+            json.contains(
+                "\"_ZN8my_crate3foo17h0000000000000002E\": {\"demangled_name\": \"my_crate::foo\""
+            ),
+            "{json}"
+        );
+        assert_eq!(json.matches("\"my_crate::foo\":").count(), 0, "{json}");
     }
 }

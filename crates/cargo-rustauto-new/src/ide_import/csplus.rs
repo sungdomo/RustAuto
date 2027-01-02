@@ -1,7 +1,7 @@
 //! Renesas CS+ `.mtpj` XML project parser for RH850 CC-RH projects.
 
 use crate::ide_import::{
-    ImportWarning, ImportedProject, LinkerScriptInfo, LinkerScriptKind, VendorIde,
+    ImportWarning, ImportedProject, LinkerScriptInfo, LinkerScriptKind, ScopedOptions, VendorIde,
     is_source_file_ext, normalize_rel_path,
 };
 use crate::xml::{XmlElement, parse_xml};
@@ -237,6 +237,18 @@ pub fn parse_csplus_project(
         approved_external_roots: Vec::new(),
         macros: macros.into_iter().collect(),
         raw_flags,
+        boolean_options: Vec::new(),
+        c_options: ScopedOptions::default(),
+        cxx_options: ScopedOptions::default(),
+        asm_options: ScopedOptions::default(),
+        linker_boolean_options: Vec::new(),
+        workspace_sibling_includes: Vec::new(),
+        resource_overrides: Vec::new(),
+        raw_libraries: Vec::new(),
+        library_search_paths: Vec::new(),
+        raw_user_objs: Vec::new(),
+        vendored_binaries: Vec::new(),
+        link_libraries: Vec::new(),
         linker_script,
         linked_resources: Vec::new(),
         linked_files_to_copy: Vec::new(),

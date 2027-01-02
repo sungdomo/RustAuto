@@ -94,6 +94,19 @@ if mode == "warning":
     }))
     sys.exit(0)
 
+if mode == "unfulfilled-expect":
+    print(json.dumps({
+        "reason": "compiler-message",
+        "message": {
+            "rendered": "warning: this lint expectation is unfulfilled\\n",
+            "message": "this lint expectation is unfulfilled",
+            "code": {"code": "unfulfilled_lint_expectations"},
+            "level": "warning",
+            "spans": [{"file_name": "src/lib.rs", "line_start": 1, "column_start": 1, "is_primary": True}],
+        },
+    }))
+    sys.exit(0)
+
 if mode == "warning-crash":
     print(json.dumps({
         "reason": "compiler-message",
@@ -327,8 +340,8 @@ class TestClippyReport(unittest.TestCase):
             )
             src_rs = crate_dir / "src" / "lib.rs"
 
-            # 1. Undocumented #[allow(clippy::unwrap_used)] -> exit 1 with file:line.
-            src_rs.write_text("#[allow(clippy::unwrap_used)]\npub fn f(v: Option<u32>) -> u32 { v.unwrap() }\n", encoding="utf-8")
+            # 1. Undocumented #[allow(dead_code)] -> exit 1 with file:line.
+            src_rs.write_text("#[allow(dead_code)]\npub fn f(v: u32) -> u32 { v }\n", encoding="utf-8")
             res_fail = self._run_cli(
                 [
                     "--cargo",
@@ -341,10 +354,10 @@ class TestClippyReport(unittest.TestCase):
             self.assertEqual(res_fail.returncode, 1)
             self.assertIn("src/lib.rs:1:", res_fail.stderr)
 
-            # 2. Adding reason = "..." -> exit 0.
+            # 2. Adding substantive reason = "..." on Required lint -> exit 0.
             src_rs.write_text(
-                '#[allow(clippy::unwrap_used, reason = "precondition checked by caller")]\n'
-                "pub fn f(v: Option<u32>) -> u32 { v.unwrap() }\n",
+                '#[allow(dead_code, reason = "precondition checked by caller")]\n'
+                "pub fn f(v: u32) -> u32 { v }\n",
                 encoding="utf-8",
             )
             res_reason = self._run_cli(
@@ -358,10 +371,10 @@ class TestClippyReport(unittest.TestCase):
             )
             self.assertEqual(res_reason.returncode, 0, msg=res_reason.stderr)
 
-            # 3. Adding trailing inline rationale comment -> exit 0.
+            # 3. Adding trailing inline rationale comment on Required lint -> exit 0.
             src_rs.write_text(
-                "#[allow(clippy::unwrap_used)] // precondition checked by caller\n"
-                "pub fn f(v: Option<u32>) -> u32 { v.unwrap() }\n",
+                "#[allow(dead_code)] // precondition checked by caller\n"
+                "pub fn f(v: u32) -> u32 { v }\n",
                 encoding="utf-8",
             )
             res_comment = self._run_cli(
@@ -418,7 +431,8 @@ class TestClippyReport(unittest.TestCase):
                         ],
                         env_overrides={"MOCK_CARGO_MODE": "warning", "MOCK_CARGO_LOG": str(log_file)},
                     )
-                    self.assertEqual(res.returncode, 0, msg=res.stderr)
+                    # examples/cargo-nostd-demo/src/main.rs suppresses Mandatory cast lints, so exit code is 1.
+                    self.assertEqual(res.returncode, 1, msg=res.stderr)
 
                 # Deterministic output across repeated runs.
                 self.assertEqual(sarif_a.read_text(encoding="utf-8"), sarif_b.read_text(encoding="utf-8"))
@@ -442,7 +456,7 @@ class TestClippyReport(unittest.TestCase):
                 self.assertEqual(len(diagnostics), 1)
                 self.assertEqual(diagnostics[0]["ruleId"], "clippy::cast_possible_truncation")
                 self.assertEqual(len(suppressed), 1)
-                self.assertEqual(suppressed[0]["suppressions"][0]["status"], "accepted")
+                self.assertEqual(suppressed[0]["suppressions"][0]["status"], "rejected")
                 rules_by_id = {r["id"]: r for r in run["tool"]["driver"]["rules"]}
                 self.assertTrue(rules_by_id["clippy::cast_possible_truncation"].get("relationships"))
 
@@ -511,9 +525,9 @@ class TestClippyReport(unittest.TestCase):
             )
             lib_rs = crate_dir / "src" / "lib.rs"
             lib_rs.write_text(
-                '#[allow(clippy::unwrap_used, reason = "constant Some(1) cannot panic")]\n'
-                "pub fn safe_add(a: u32) -> u32 {\n"
-                "    a.wrapping_add(Some(1u32).unwrap())\n"
+                '#[allow(dead_code, reason = "reserved hardware callback entry point")]\n'
+                "fn safe_add(a: u32) -> u32 {\n"
+                "    a.wrapping_add(1)\n"
                 "}\n",
                 encoding="utf-8",
             )
@@ -1050,6 +1064,543 @@ class TestClippyReport(unittest.TestCase):
             self.assertEqual(sources, [])
             self.assertIn("WARNING:", stderr_buf.getvalue())
             self.assertIn("does-not-exist", stderr_buf.getvalue())
+
+    def test_mandatory_blocking_and_wildcard_rejection(self) -> None:
+        catalog = CR.load_taxonomy_catalog(TAXONOMY_PATH)
+        # 1. Preset suppression on a Mandatory lint fails compliance matrix with mandatory_violation.
+        bad_preset = {
+            "schema_version": "1.0.0",
+            "preset": "bad-preset",
+            "suppressions": [
+                {
+                    "check_id": "clippy::panic",
+                    "scope": "global_preset",
+                    "targets": [],
+                    "iso26262_reference": "Table 1",
+                    "rationale": "Attempting to disable mandatory panic lint globally",
+                    "mapped_rules": [],
+                }
+            ],
+        }
+        mat_preset = CR.build_compliance_matrix(
+            [],
+            catalog,
+            suppression_manifest=bad_preset,
+            enabled_checks={"clippy::panic"},
+        )
+        rows = {(r["standard"], r["rule_id"]): r for r in mat_preset["rules"]}
+        self.assertEqual(rows[("ISO-26262-6-2018", "Table1-1b")]["status"], "fail")
+        self.assertGreaterEqual(rows[("ISO-26262-6-2018", "Table1-1b")]["mandatory_violation"], 1)
+        self.assertGreaterEqual(mat_preset["summary"]["mandatory_violation"], 1)
+        md_text = CR.format_compliance_matrix_markdown(mat_preset)
+        self.assertIn("Mandatory Violations", md_text)
+        csv_rows = list(csv.DictReader(io.StringIO(CR.format_compliance_matrix_csv(mat_preset))))
+        self.assertEqual(
+            list(csv_rows[0].keys()),
+            [
+                "standard",
+                "rule_id",
+                "title",
+                "category",
+                "coverage",
+                "status",
+                "diagnostic_count",
+                "suppression_count",
+                "mapped_checks",
+                "enabled_checks",
+                "notes",
+            ],
+        )
+
+        # 2. Inline Mandatory suppression and wildcard suppression fail CLI with exit code 1.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_cargo = tmp / "mock-cargo"
+            _write_mock_cargo(mock_cargo)
+            crate_dir = tmp / "mand_crate"
+            (crate_dir / "src").mkdir(parents=True)
+            manifest = crate_dir / "Cargo.toml"
+            manifest.write_text(
+                '[package]\nname = "mand_crate"\nversion = "0.1.0"\nedition = "2024"\n\n'
+                '[lints.clippy]\npanic = "deny"\n',
+                encoding="utf-8",
+            )
+            lib_rs = crate_dir / "src" / "lib.rs"
+            mat_p = tmp / "matrix.json"
+            dev_p = tmp / "dev.json"
+            sarif_p = tmp / "out.sarif"
+
+            for src_code in (
+                '#[allow(clippy::panic, reason = "DEV-2027-001 trying to suppress panic")]\npub fn f() {}\n',
+                '#[allow(clippy::all, reason = "DEV-2027-001 wildcard suppression")]\npub fn f() {}\n',
+            ):
+                lib_rs.write_text(src_code, encoding="utf-8")
+                res = self._run_cli(
+                    [
+                        "--cargo",
+                        str(mock_cargo),
+                        "--manifest-path",
+                        str(manifest),
+                        "--sarif",
+                        str(sarif_p),
+                        "--compliance-matrix",
+                        str(mat_p),
+                        "--deviation-register",
+                        str(dev_p),
+                    ]
+                )
+                self.assertEqual(res.returncode, 1, msg=res.stderr)
+                mat_doc = json.loads(mat_p.read_text(encoding="utf-8"))
+                self.assertGreaterEqual(mat_doc["summary"]["mandatory_violation"], 1)
+                by_key = {(r["standard"], r["rule_id"]): r for r in mat_doc["rules"]}
+                self.assertEqual(by_key[("ISO-26262-6-2018", "Table1-1b")]["status"], "fail")
+                dev_doc = json.loads(dev_p.read_text(encoding="utf-8"))
+                self.assertGreaterEqual(dev_doc["summary"]["mandatory_violations"], 1)
+                sarif_doc = json.loads(sarif_p.read_text(encoding="utf-8"))
+                in_src = [r for r in sarif_doc["runs"][0]["results"] if "suppressions" in r]
+                self.assertEqual(in_src[0]["suppressions"][0]["status"], "rejected")
+
+    def test_rationale_validator_permits_expiry_scope_and_stale_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_cargo = tmp / "mock-cargo"
+            _write_mock_cargo(mock_cargo)
+            crate_dir = tmp / "permit_crate"
+            (crate_dir / "src").mkdir(parents=True)
+            manifest = crate_dir / "Cargo.toml"
+            manifest.write_text(
+                '[package]\nname = "permit_crate"\nversion = "0.1.0"\nedition = "2024"\n',
+                encoding="utf-8",
+            )
+            lib_rs = crate_dir / "src" / "lib.rs"
+            dev_p = tmp / "dev.json"
+            sarif_p = tmp / "out.sarif"
+
+            # 1. Single-character rationale ("x") fails --strict-deviations.
+            lib_rs.write_text('#[allow(dead_code, reason = "x")]\nfn f() {}\n', encoding="utf-8")
+            res_trivial = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--strict-deviations",
+                ]
+            )
+            self.assertEqual(res_trivial.returncode, 1)
+            self.assertIn("insufficient rationale", res_trivial.stderr)
+
+            # 2. Invalid permit catalog schema and bad --as-of-date fail closed with exit code 2.
+            bad_permits = tmp / "bad-permits.json"
+            bad_permits.write_text(json.dumps({"permits": [{"permit_id": "DEV-1", "status": "bogus"}]}), encoding="utf-8")
+            res_bad_cat = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--deviation-permits",
+                    str(bad_permits),
+                ]
+            )
+            self.assertEqual(res_bad_cat.returncode, 2)
+
+            res_bad_date = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--as-of-date",
+                    "not-a-date",
+                    "--strict-deviations",
+                ]
+            )
+            self.assertEqual(res_bad_date.returncode, 2)
+
+            def write_permits(permits_list: list[dict[str, object]]) -> Path:
+                p = tmp / "permits.json"
+                p.write_text(json.dumps({"schema_version": "1.0.0", "permits": permits_list}, indent=2), encoding="utf-8")
+                return p
+
+            base_permit: dict[str, object] = {
+                "permit_id": "DEV-2027-001",
+                "status": "approved",
+                "checks": ["dead_code"],
+                "scope": ["src/*.rs"],
+                "approver": "Jane Doe (Safety Manager)",
+                "approved_date": "2027-01-01",
+                "expires_on": "2027-12-31",
+                "justification": "Reserved HAL callback entry point for AUTOSAR integration",
+            }
+
+            # 3. Approved, unexpired, in-scope permit passes.
+            permits_p = write_permits([base_permit])
+            lib_rs.write_text(
+                '#[allow(dead_code, reason = "DEV-2027-001 reserved HAL callback entry")]\nfn f() {}\n',
+                encoding="utf-8",
+            )
+            res_ok = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--sarif",
+                    str(sarif_p),
+                    "--deviation-register",
+                    str(dev_p),
+                    "--deviation-permits",
+                    str(permits_p),
+                    "--as-of-date",
+                    "2027-06-15",
+                    "--strict-deviations",
+                ]
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+            dev_doc = json.loads(dev_p.read_text(encoding="utf-8"))
+            self.assertEqual(dev_doc["inline_suppressions"][0]["permit_id"], "DEV-2027-001")
+            self.assertEqual(dev_doc["inline_suppressions"][0]["approver"], "Jane Doe (Safety Manager)")
+            self.assertEqual(dev_doc["inline_suppressions"][0]["expires_on"], "2027-12-31")
+            self.assertEqual(dev_doc["inline_suppressions"][0]["permit_status"], "approved")
+            sarif_doc = json.loads(sarif_p.read_text(encoding="utf-8"))
+            in_src = [r for r in sarif_doc["runs"][0]["results"] if "suppressions" in r]
+            self.assertEqual(in_src[0]["suppressions"][0]["status"], "accepted")
+
+            # 4. Expired permit fails with exit code 1 and SARIF status rejected.
+            res_exp = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--sarif",
+                    str(sarif_p),
+                    "--deviation-register",
+                    str(dev_p),
+                    "--deviation-permits",
+                    str(permits_p),
+                    "--as-of-date",
+                    "2028-01-01",
+                    "--strict-deviations",
+                ]
+            )
+            self.assertEqual(res_exp.returncode, 1)
+            dev_doc = json.loads(dev_p.read_text(encoding="utf-8"))
+            self.assertEqual(dev_doc["summary"]["expired_permits"], 1)
+            sarif_doc = json.loads(sarif_p.read_text(encoding="utf-8"))
+            in_src = [r for r in sarif_doc["runs"][0]["results"] if "suppressions" in r]
+            self.assertEqual(in_src[0]["suppressions"][0]["status"], "rejected")
+
+            # 5. Revoked, draft, out-of-scope, missing, and stale permits all fail.
+            for label, mod_permit in (
+                ("revoked", {**base_permit, "status": "revoked"}),
+                ("draft", {**base_permit, "status": "draft"}),
+                ("out_of_scope", {**base_permit, "scope": ["other/*.rs"]}),
+                ("rule_mismatch", {**base_permit, "checks": ["non_snake_case"]}),
+            ):
+                p_path = write_permits([mod_permit])
+                res_bad = self._run_cli(
+                    [
+                        "--cargo",
+                        str(mock_cargo),
+                        "--manifest-path",
+                        str(manifest),
+                        "--deviation-register",
+                        str(dev_p),
+                        "--deviation-permits",
+                        str(p_path),
+                        "--as-of-date",
+                        "2027-06-15",
+                        "--strict-deviations",
+                    ]
+                )
+                self.assertEqual(res_bad.returncode, 1, msg=f"expected fail for {label}")
+                dev_doc = json.loads(dev_p.read_text(encoding="utf-8"))
+                self.assertEqual(dev_doc["summary"]["invalid_permits"], 1, msg=label)
+
+            # Stale (unused) permit in catalog fails --strict-deviations.
+            stale_p = write_permits(
+                [
+                    base_permit,
+                    {**base_permit, "permit_id": "DEV-2027-999"},
+                ]
+            )
+            res_stale = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--deviation-register",
+                    str(dev_p),
+                    "--deviation-permits",
+                    str(stale_p),
+                    "--as-of-date",
+                    "2027-06-15",
+                    "--strict-deviations",
+                ]
+            )
+            self.assertEqual(res_stale.returncode, 1)
+            dev_doc = json.loads(dev_p.read_text(encoding="utf-8"))
+            self.assertEqual(dev_doc["summary"]["stale_permits"], 1)
+            self.assertEqual(dev_doc["stale_permits"][0]["permit_id"], "DEV-2027-999")
+
+            # 6. Rust unfulfilled_lint_expectations diagnostic flagged as stale suppression.
+            res_unfulfilled = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--deviation-register",
+                    str(dev_p),
+                    "--strict-deviations",
+                ],
+                env_overrides={"MOCK_CARGO_MODE": "unfulfilled-expect"},
+            )
+            self.assertEqual(res_unfulfilled.returncode, 1)
+            dev_doc = json.loads(dev_p.read_text(encoding="utf-8"))
+            self.assertEqual(dev_doc["summary"]["stale_suppressions"], 1)
+            self.assertEqual(dev_doc["stale_suppressions"][0]["kind"], "unfulfilled_lint_expectations")
+
+    def test_review_blocking_fixes_lint_groups_scope_dates_permits_and_multicite(self) -> None:
+        catalog = CR.load_taxonomy_catalog(TAXONOMY_PATH)
+        compliance = CR._compliance
+
+        # 1. Lint groups (clippy::pedantic, unused, clippy::nursery, etc.) cannot bypass Mandatory rules.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mock_cargo = tmp / "mock-cargo"
+            _write_mock_cargo(mock_cargo)
+            crate_dir = tmp / "grp_crate"
+            (crate_dir / "src").mkdir(parents=True)
+            manifest = crate_dir / "Cargo.toml"
+            manifest.write_text(
+                '[package]\nname = "grp_crate"\nversion = "0.1.0"\nedition = "2024"\n\n'
+                '[lints.clippy]\npanic = "deny"\n',
+                encoding="utf-8",
+            )
+            lib_rs = crate_dir / "src" / "lib.rs"
+            dev_p = tmp / "dev.json"
+            for lint_group in ("clippy::pedantic", "unused", "clippy::correctness", "clippy::nursery", "future_incompatible"):
+                lib_rs.write_text(
+                    f'#[allow({lint_group}, reason = "DEV-2027-001 attempting lint group bypass")]\npub fn f() {{}}\n',
+                    encoding="utf-8",
+                )
+                res = self._run_cli(
+                    [
+                        "--cargo",
+                        str(mock_cargo),
+                        "--manifest-path",
+                        str(manifest),
+                        "--deviation-register",
+                        str(dev_p),
+                    ]
+                )
+                self.assertEqual(res.returncode, 1, msg=f"expected Mandatory block for {lint_group}")
+                dev_doc = json.loads(dev_p.read_text(encoding="utf-8"))
+                self.assertGreaterEqual(dev_doc["summary"]["mandatory_violations"], 1, msg=lint_group)
+
+            # 2. _file_matches_scope rejects '..', '*' crossing '/', and arbitrary '*/{pat}' suffix matching.
+            self.assertTrue(compliance._file_matches_scope("src/lib.rs", ["src/*.rs"]))
+            self.assertFalse(compliance._file_matches_scope("src/sub/lib.rs", ["src/*.rs"]))
+            self.assertTrue(compliance._file_matches_scope("src/sub/lib.rs", ["src/**/*.rs"]))
+            self.assertFalse(compliance._file_matches_scope("src/../other/lib.rs", ["src/*.rs"]))
+            self.assertFalse(compliance._file_matches_scope("../src/lib.rs", ["src/*.rs"]))
+            self.assertFalse(compliance._file_matches_scope("src/lib.rs", ["../src/*.rs"]))
+            self.assertFalse(
+                compliance._file_matches_scope(
+                    "/untrusted/evil/src/lib.rs",
+                    ["src/*.rs"],
+                    scope_root=crate_dir,
+                )
+            )
+            self.assertTrue(
+                compliance._file_matches_scope(
+                    str(crate_dir / "src" / "lib.rs"),
+                    ["src/*.rs"],
+                    scope_root=crate_dir,
+                )
+            )
+
+            # 3. Date window: approved_date > expires_on fails catalog load (exit 2); eval_date < approved_date fails (exit 1).
+            base_permit: dict[str, object] = {
+                "permit_id": "DEV-2027-200",
+                "status": "approved",
+                "checks": ["dead_code"],
+                "scope": ["src/*.rs"],
+                "approver": "Safety Manager",
+                "approved_date": "2027-03-01",
+                "expires_on": "2027-12-31",
+                "justification": "Reserved HAL entry point",
+            }
+            bad_range_p = tmp / "bad-range.json"
+            bad_range_p.write_text(
+                json.dumps({"permits": [{**base_permit, "approved_date": "2027-12-31", "expires_on": "2027-01-01"}]}),
+                encoding="utf-8",
+            )
+            res_bad_range = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--deviation-permits",
+                    str(bad_range_p),
+                ]
+            )
+            self.assertEqual(res_bad_range.returncode, 2)
+
+            # 4. Permits forbid wildcards, lint groups, '..' scope, and Mandatory rules/checks (exit 2).
+            for label, bad_p in (
+                ("wildcard_check", {**base_permit, "checks": ["*"]}),
+                ("glob_check", {**base_permit, "checks": ["clippy::*"]}),
+                ("lint_group_check", {**base_permit, "checks": ["clippy::pedantic"]}),
+                ("wildcard_rule", {**base_permit, "rules": ["*"], "checks": []}),
+                ("dotdot_scope", {**base_permit, "scope": ["../src/*.rs"]}),
+                ("mandatory_check", {**base_permit, "checks": ["clippy::panic"]}),
+                ("mandatory_rule", {**base_permit, "rules": ["ISO-26262-6-2018:Table1-1b"], "checks": []}),
+            ):
+                p_file = tmp / f"bad-{label}.json"
+                p_file.write_text(json.dumps({"permits": [bad_p]}), encoding="utf-8")
+                res_rej = self._run_cli(
+                    [
+                        "--cargo",
+                        str(mock_cargo),
+                        "--manifest-path",
+                        str(manifest),
+                        "--deviation-permits",
+                        str(p_file),
+                    ]
+                )
+                self.assertEqual(res_rej.returncode, 2, msg=f"expected exit 2 for {label}")
+
+            # --deviation-permits is enforced WITHOUT --strict-deviations (not_yet_effective, expired, missing).
+            valid_p = tmp / "valid-permits.json"
+            valid_p.write_text(json.dumps({"permits": [base_permit]}), encoding="utf-8")
+            lib_rs.write_text(
+                '#[allow(dead_code, reason = "DEV-2027-200 reserved HAL callback entry")]\npub fn f() {}\n',
+                encoding="utf-8",
+            )
+            # Before approved_date -> fails with exit 1 even without --strict-deviations.
+            res_early = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--deviation-register",
+                    str(dev_p),
+                    "--deviation-permits",
+                    str(valid_p),
+                    "--as-of-date",
+                    "2027-02-15",
+                ]
+            )
+            self.assertEqual(res_early.returncode, 1)
+            dev_doc = json.loads(dev_p.read_text(encoding="utf-8"))
+            self.assertEqual(dev_doc["inline_suppressions"][0]["permit_status"], "not_yet_effective")
+            self.assertEqual(dev_doc["summary"]["invalid_permits"], 1)
+
+            # After expires_on -> fails with exit 1 even without --strict-deviations.
+            res_late = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--deviation-permits",
+                    str(valid_p),
+                    "--as-of-date",
+                    "2028-01-01",
+                ]
+            )
+            self.assertEqual(res_late.returncode, 1)
+
+            # 5. Multi-permit citation cannot evade stale_permits or expired_permits.
+            expired_other = {
+                **base_permit,
+                "permit_id": "DEV-2026-999",
+                "approved_date": "2026-01-01",
+                "expires_on": "2026-12-31",
+            }
+            multi_p = tmp / "multi-permits.json"
+            multi_p.write_text(json.dumps({"permits": [expired_other, base_permit]}), encoding="utf-8")
+            lib_rs.write_text(
+                '#[allow(dead_code, reason = "DEV-2026-999 DEV-2027-200 multi-permit citation test")]\npub fn f() {}\n',
+                encoding="utf-8",
+            )
+            res_multi = self._run_cli(
+                [
+                    "--cargo",
+                    str(mock_cargo),
+                    "--manifest-path",
+                    str(manifest),
+                    "--deviation-register",
+                    str(dev_p),
+                    "--deviation-permits",
+                    str(multi_p),
+                    "--as-of-date",
+                    "2027-06-01",
+                ]
+            )
+            self.assertEqual(res_multi.returncode, 1)
+            dev_doc = json.loads(dev_p.read_text(encoding="utf-8"))
+            self.assertEqual(dev_doc["summary"]["stale_permits"], 1)
+            self.assertEqual(dev_doc["stale_permits"][0]["permit_id"], "DEV-2026-999")
+            self.assertEqual(dev_doc["summary"]["expired_permits"], 1)
+            self.assertEqual(dev_doc["expired_permits"][0]["permit_id"], "DEV-2026-999")
+
+            # Preset permit_id must check _permit_covers_checks.
+            preset_manifest = {
+                "schema_version": "1.0.0",
+                "preset": "test-preset",
+                "suppressions": [
+                    {
+                        "check_id": "non_snake_case",
+                        "permit_id": "DEV-2027-200",
+                        "rationale": "Preset citing a permit that only covers dead_code",
+                    }
+                ],
+            }
+            reg = CR.build_deviation_register(
+                preset_manifest,
+                [],
+                catalog,
+                permit_catalog={"permits": [base_permit]},
+                as_of_date="2027-06-01",
+            )
+            self.assertEqual(reg["preset_suppressions"][0]["permit_status"], "rule_mismatch")
+            self.assertEqual(reg["summary"]["invalid_permits"], 1)
+            self.assertEqual(reg["summary"]["stale_permits"], 1)
+
+            # Empty preset check_id referencing a permit must fail with rule_mismatch (not silently pass).
+            empty_check_preset = {
+                "schema_version": "1.0.0",
+                "preset": "test",
+                "suppressions": [
+                    {
+                        "check_id": "",
+                        "scope": "global_preset",
+                        "targets": [],
+                        "iso26262_reference": "Table 1",
+                        "rationale": "Empty check_id should not satisfy permit check coverage",
+                        "mapped_rules": [],
+                        "permit_id": "DEV-2027-200",
+                    }
+                ],
+            }
+            reg_empty = CR.build_deviation_register(
+                empty_check_preset,
+                [],
+                catalog,
+                permit_catalog={"permits": [base_permit]},
+                as_of_date="2027-06-01",
+            )
+            self.assertEqual(reg_empty["preset_suppressions"][0]["permit_status"], "rule_mismatch")
+            self.assertEqual(reg_empty["summary"]["invalid_permits"], 1)
+            self.assertEqual(reg_empty["summary"]["stale_permits"], 1)
 
     def test_denied_lint_writes_artifacts_and_reports_strict_deviations(self) -> None:
         with tempfile.TemporaryDirectory() as td:

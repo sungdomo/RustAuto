@@ -481,6 +481,7 @@ rustauto-stack-analyzer <elf32> [OPTIONS]
 | `--sarif <path>` | Write deterministic SARIF 2.1.0 audit report to `<path>` |
 | `--strict` | Fail on recursion, unresolved indirect calls, unknown frames, or dynamic frames |
 | `--no-strict` | Disable strict mode (overrides `strict: true` from `--config`) |
+| `--demangle` | Demangle Rust (v0/legacy) and common C++ Itanium symbols in human, JSON, CSV, SARIF, and DOT output (raw symbol names remain used in `--config`, `--entry`, `--isr`, and `--indirect-calls`) |
 | `--json` | Emit machine-readable JSON report to stdout |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
@@ -672,7 +673,9 @@ python3 scripts/clang-tidy-report.py --self-test
 | `--compliance-matrix-md <path>` | Write ISO 26262-6 compliance matrix Markdown report to `<path>` |
 | `--compliance-matrix-csv <path>` | Write ISO 26262-6 compliance matrix CSV report to `<path>` |
 | `--deviation-register <path>` | Write combined preset + inline `NOLINT` deviation register JSON to `<path>` |
-| `--strict-deviations` | Fail with exit code `1` if any inline `NOLINT` directive lacks a rationale comment |
+| `--deviation-permits <path>` | Path to version-controlled JSON deviation permit catalog (enforced on its own without requiring `--strict-deviations`) |
+| `--as-of-date <YYYY-MM-DD>` | Reference date used to evaluate deviation permit expiry (default: today) |
+| `--strict-deviations` | Fail with exit code `1` if any inline `NOLINT` directive lacks a substantive rationale, fails permit validation, or is stale |
 | `--extra-arg <arg>` | Additional argument forwarded directly to `clang-tidy` (repeatable) |
 | `--compiler-arg <arg>` | Additional compiler flag forwarded to `clang-tidy` after `--` (repeatable) |
 | `--self-test` | Run the built-in offline unit self-test and exit |
@@ -733,7 +736,9 @@ python3 scripts/clippy-report.py --self-test
 | `--compliance-matrix-md <path>` | Write ISO 26262-6 compliance matrix Markdown report to `<path>` |
 | `--compliance-matrix-csv <path>` | Write ISO 26262-6 compliance matrix CSV report to `<path>` |
 | `--deviation-register <path>` | Write combined preset + inline `#[allow]`/`#[expect]` deviation register JSON to `<path>` |
-| `--strict-deviations` | Fail with exit code `1` if any inline `#[allow(...)]`, `#![allow(...)]`, `#[expect(...)]`, or `#![expect(...)]` lacks a `reason = "..."` attribute or trailing rationale comment |
+| `--deviation-permits <path>` | Path to version-controlled JSON deviation permit catalog (enforced on its own without requiring `--strict-deviations`) |
+| `--as-of-date <YYYY-MM-DD>` | Reference date used to evaluate deviation permit expiry (default: today) |
+| `--strict-deviations` | Fail with exit code `1` if any inline `#[allow(...)]`, `#![allow(...)]`, `#[expect(...)]`, or `#![expect(...)]` lacks a substantive rationale, fails permit validation, or is stale |
 | `--extra-arg <arg>` | Additional argument forwarded directly to `cargo clippy` (repeatable) |
 | `--clippy-arg <arg>` | Additional `rustc`/`clippy-driver` flag forwarded after `--` (repeatable) |
 | `--self-test` | Run the built-in offline unit self-test and exit |
@@ -800,6 +805,7 @@ rustauto-image verify <IMAGE> [OPTIONS]
 | `[ELF_PATH]` | Optional positional ELF32 binary input |
 | `--input <SPEC>` | Add an input image (repeatable): `.elf`, `.hex`/`.ihex`, `.srec`/`.mot`/`.s19`/`.s28`/`.s37`, or addressed raw binary `<PATH>@<ADDR>` |
 | `--manifest <PATH>` | Load image settings (`format`, `srec_variant`, `fill_byte`, `remaps`, `gap_fills`, `align`, `patches`, legacy `crc`, multi-block `crcs` with CRC-32/CRC-16, `hashes`, and `signatures`) from a JSON manifest (`schema_version: 1`); explicit CLI flags override or append after manifest entries |
+| `--allow-manifest-signers` | Allow external signer commands declared in manifest `image.signatures` (disabled by default for security; explicit CLI `--sign` flags remain unaffected) |
 | `--hex <PATH>` | Write Intel HEX (I32HEX) output to `<PATH>` |
 | `--srec <PATH>` | Write Motorola S-Record output to `<PATH>` |
 | `--bin <PATH>` | Write raw flat binary output to `<PATH>` |
@@ -934,6 +940,7 @@ rustauto-image diff baseline.srec release.hex \
 # Audit all CRCs, SHA-256 digests, and external signatures against the release manifest
 rustauto-image verify release.hex \
   --manifest build/release_manifest.json \
+  --allow-manifest-verifiers \
   --elf build/my-ecu-app.elf \
   --json
 ```
@@ -962,7 +969,9 @@ rustauto-size diff <old> <new> [OPTIONS]
 | `--targets-json <path>` | Override path to `bsp/common/ld/targets.json` for profile fallback |
 | `--baseline <path>` | Compare `<elf32>` against a baseline ELF32 binary or prior `rustauto-size` JSON report |
 | `--sections` | Include per-section VMA and LMA breakdown grouped under each memory region (or section deltas in diff mode) |
-| `--symbols` | Include per-symbol (`.symtab` `STT_FUNC` / `STT_OBJECT` + `STT_FILE` unit names) attribution grouped by region, or symbol deltas (`added`, `removed`, `grown`, `shrunk`) in diff mode |
+| `--symbols` | Include per-symbol (`.symtab` `STT_FUNC` / `STT_OBJECT` + `STT_FILE` / DWARF `.debug_info` compile-unit names) attribution grouped by region, or symbol deltas (`added`, `removed`, `grown`, `shrunk`) in diff mode |
+| `--demangle` | Demangle Rust (v0/legacy) and common C++ Itanium symbols in table, CSV, and JSON reports (JSON snapshots retain the raw `name` field for deterministic diffing alongside `demangled_name` and `crate_name`) |
+| `--group-by <MODE>` | Group memory attribution by `region` (default), `crate` (Rust crate name, with `<unknown>` and `<unattributed>` buckets so grouped totals match filtered region totals), or `file` (source unit from `.symtab` `STT_FILE` / DWARF `.debug_info`) |
 | `--top <N>` | Limit displayed symbols to the top `<N>` entries (per region in single-ELF mode, or overall in diff mode) |
 | `--region <NAME>` | Filter output to one or more specific memory regions (repeatable; exits with code `1` and lists available regions if any name is unknown, and displays both filtered and overall totals in tables) |
 | `--max-usage <REGION>:<LIMIT>` | Fail if region usage exceeds `<BYTES>` (supports `K`/`M`/`G` suffixes) or `<PCT>%` (repeatable) |
@@ -1066,6 +1075,7 @@ rustauto-prof [report|check|capture] [TRACE] [OPTIONS]
 | `--allow-missing-symbols` | Allow budgeted function symbols absent from the trace without failing the budget check (default: fail closed on missing symbols) |
 | `--cpu-hz <HZ>` | Override CPU clock frequency in Hz for Chrome Trace microsecond timestamps |
 | `--sort <KEY>` | Sort functions by `max` (default), `mean`, `p99`, `total`, `calls`, or `name` |
+| `--demangle` | Demangle Rust (v0/legacy) and common C++ Itanium symbols in table, JSON, Chrome Trace, and folded flamegraph outputs (raw symbol names remain used for `--budget` matching) |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
 
