@@ -428,15 +428,29 @@ bool RH850InstrInfo::optimizeCompareInstr(
 bool RH850InstrInfo::findCommutedOpIndices(const MachineInstr &MI,
                                            unsigned &SrcOpIdx1,
                                            unsigned &SrcOpIdx2) const {
+  unsigned Idx1 = SrcOpIdx1;
+  unsigned Idx2 = SrcOpIdx2;
   switch (MI.getOpcode()) {
   case RH850::MUL32_rrr:
   case RH850::MULU32_rrr:
-    if (!fixCommutedOpIndices(SrcOpIdx1, SrcOpIdx2, 2, 3))
+    if (!fixCommutedOpIndices(Idx1, Idx2, 2, 3))
       return false;
-    return MI.getOperand(SrcOpIdx1).isReg() && MI.getOperand(SrcOpIdx2).isReg();
+    break;
   default:
-    return TargetInstrInfo::findCommutedOpIndices(MI, SrcOpIdx1, SrcOpIdx2);
+    if (!TargetInstrInfo::findCommutedOpIndices(MI, Idx1, Idx2))
+      return false;
+    break;
   }
+
+  if (!MI.getOperand(Idx1).isReg() || !MI.getOperand(Idx2).isReg())
+    return false;
+  if (!MI.getOperand(Idx1).getReg().isVirtual() ||
+      !MI.getOperand(Idx2).getReg().isVirtual())
+    return false;
+
+  SrcOpIdx1 = Idx1;
+  SrcOpIdx2 = Idx2;
+  return true;
 }
 
 MachineInstr *RH850InstrInfo::commuteInstructionImpl(MachineInstr &MI,
