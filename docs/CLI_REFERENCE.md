@@ -1129,27 +1129,36 @@ rustauto-prof check subsystem.rapr \
 
 ## `rustauto-a2l`
 
-Zero-dependency ASAP2 (`.a2l`) calibration synchronizer and CI drift checker for TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) ELF32 binaries. Uses the native DWARF v4/v5 parser in `rustauto-elf` (with `.symtab` fallback for flat symbols) to resolve `SYMBOL_LINK` expressions (including nested structs, unions, multi-dimensional array indices, bitfields, and non-zero byte offsets), recursively loads `/include` graphs with shared `RECORD_LAYOUT` definitions and cycle detection, ignores `0xffffffff` dead-relocation tombstones from `--gc-sections`, preserves original comments, whitespace, `IF_DATA` XCP/CCP transport blocks, `COMPU_METHOD`, and `RECORD_LAYOUT` definitions, and produces bit-for-bit deterministic `.a2l` and JSON outputs.
+Zero-dependency ASAP2 (`.a2l`) calibration generator, synchronizer, and CI drift checker for TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) ELF32 binaries. Supports both direct DWARF-to-A2L scaffolding (`--generate`, emitting complete ASAP2 1.7 documents with `MOD_COMMON`, `MOD_PAR`/`MEMORY_SEGMENT`, deduplicated `RECORD_LAYOUT`, `MEASUREMENT`, `CHARACTERISTIC`, and `AXIS_PTS` blocks referencing built-in `NO_COMPU_METHOD`) and span-preserving synchronization/verification of existing `.a2l` templates and `/include` graphs. Uses the native DWARF v4/v5 parser in `rustauto-elf` (with `.symtab` fallback for flat symbols in sync/check mode) to resolve `SYMBOL_LINK` expressions (including nested structs, unions, multi-dimensional array indices, bitfields, and non-zero byte offsets), ignores `0xffffffff` dead-relocation tombstones from `--gc-sections`, preserves original comments, whitespace, `IF_DATA` XCP/CCP transport blocks, `COMPU_METHOD`, and `RECORD_LAYOUT` definitions during sync, and produces bit-for-bit deterministic `.a2l` and JSON outputs.
 
 ### Usage
 
 ```bash
 rustauto-a2l --elf <ELF_PATH> [--elf <ELF_PATH> ...] --a2l <INPUT.a2l> [--output <OUT.a2l> | --in-place | --check] [OPTIONS]
+rustauto-a2l --elf <ELF_PATH> [--elf <ELF_PATH> ...] --generate --output <OUT.a2l> [GENERATE OPTIONS]
 ```
 
 ### Flags
 
 | Flag | Description |
 | :--- | :--- |
-| `--elf <PATH>` | Linked TriCore or RH850 ELF32 binary (required; may be repeated to search multiple ELF32 binaries in order for multi-core ECUs, with all paths recorded in JSON `elves`) |
-| `--a2l <PATH>` | Root input/template ASAP2 (`.a2l`) file (required; `/include` directives at top-level/`MODULE` scope are resolved recursively relative to each parent file in deterministic order, constrained to the root `.a2l` directory with symlink rejection and depth/file caps, rejecting missing files and cycles with file and line diagnostics) |
-| `-o`, `--output <PATH>` | Write synchronized `.a2l` file to `<PATH>` (mutually exclusive with `--in-place` and `--check`; rejected if an `/include` graph modifies more than one file or modifies an included file—use `--in-place` or `--check` instead) |
-| `--in-place` | Atomically overwrite `--a2l` and any modified `/include` files in place (mutually exclusive with `--output` and `--check`; refuses to overwrite symbolic links) |
+| `--elf <PATH>` | Linked TriCore or RH850 ELF32 binary (required; may be repeated to search or combine multiple ELF32 binaries in order for multi-core ECUs, with all paths recorded in JSON `elves`) |
+| `--a2l <PATH>` | Root input/template ASAP2 (`.a2l`) file (required unless `--generate` is specified; `/include` directives at top-level/`MODULE` scope are resolved recursively relative to each parent file in deterministic order, constrained to the root `.a2l` directory with symlink rejection and depth/file caps, rejecting missing files and cycles with file and line diagnostics) |
+| `--generate` | Direct DWARF-to-A2L generation mode: scaffold a valid ASAP2 1.7 `.a2l` file directly from one or more linked ELF32 binaries without a pre-existing `--a2l` file (requires `--output <PATH>`; mutually exclusive with `--a2l`, `--in-place`, `--check`, `--strict`, `--sync-types`, and `--no-type-check`). Flattens structs, unions, nested arrays, and bitfields with bounded recursion depth and cumulative block limits, skips dead-stripped `0xffffffff` tombstones and unnamed bitfield padding, classifies writable RAM as `MEASUREMENT` and read-only flash data as `CHARACTERISTIC`, attaches exact `SYMBOL_LINK` expressions, references built-in `NO_COMPU_METHOD`, and emits deduplicated `RECORD_LAYOUT`, `MOD_COMMON`, and `MOD_PAR`/`MEMORY_SEGMENT` blocks |
+| `--linker-script <PATH>` | Generate mode only: parse GNU linker script `MEMORY { ... }` regions to populate `MOD_PAR` `MEMORY_SEGMENT` blocks (default: derive segments from ELF32 `PT_LOAD` program headers) |
+| `--cal-section <NAME>` | Generate mode only (repeatable): classify variables in ELF32 section `<NAME>` as `CHARACTERISTIC` even when `SHF_WRITE` is set (e.g. RAM calibration overlay sections) |
+| `--axis-section <NAME>` | Generate mode only (repeatable): classify 1D array variables in ELF32 section `<NAME>` as `AXIS_PTS` |
+| `--section <NAME>` | Generate mode only (repeatable): include only variables residing in the specified ELF32 section(s) |
+| `--symbol-prefix <PREFIX>` | Generate mode only (repeatable): include only symbols whose `SYMBOL_LINK` expression starts with `<PREFIX>` |
+| `--project <NAME>` | Generate mode only: override the ASAP2 `PROJECT` identifier (default: `RUSTAUTO_PROJECT`) |
+| `--module <NAME>` | Generate mode only: override the ASAP2 `MODULE` identifier (default: `RUSTAUTO_ECU`) |
+| `-o`, `--output <PATH>` | Write generated or synchronized `.a2l` file to `<PATH>` (mutually exclusive with `--in-place` and `--check`; in sync mode, rejected if an `/include` graph modifies more than one file or modifies an included file—use `--in-place` or `--check` instead) |
+| `--in-place` | Atomically overwrite `--a2l` and any modified `/include` files in place (mutually exclusive with `--output`, `--check`, and `--generate`; refuses to overwrite symbolic links) |
 | `--check` | CI verification mode: do not write files; exit `1` on any address drift, missing symbol, `0xffffffff` dead-relocation tombstone, missing/cyclic/disallowed `/include`, or DWARF type/dimension/bitmask mismatch (including missing or extra `MATRIX_DIM` and invalid `BIT_MASK` directives across all included files) |
 | `--strict` | Fail with exit code `1` if any referenced symbol is missing or invalid (always enabled in `--check` mode) |
-| `--sync-types` | Update mode only: update mismatched `DATATYPE`, `MATRIX_DIM`, and `BIT_MASK` fields; insert missing `MATRIX_DIM`/`BIT_MASK` directives before `/end`, remove extra `MATRIX_DIM` on non-arrays (preserving `MATRIX_DIM` on flexible/incomplete DWARF arrays) and invalid `BIT_MASK` on non-integers (preserving intentional `BIT_MASK` on plain integers within their bit width); rebind mismatched `CHARACTERISTIC` and `AXIS_PTS` deposit tokens only to a structurally identical existing `RECORD_LAYOUT` in the include graph without mutating shared layout definitions. When no compatible `RECORD_LAYOUT` exists, `rustauto-a2l` does not synthesize new layout blocks—it intentionally emits a warning (even with `--strict`) so all valid address and type updates are still written, while `--check` enforces an error and exits `1` |
+| `--sync-types` | Update mode only: update mismatched `DATATYPE`, `MATRIX_DIM`, and `BIT_MASK` fields; insert missing `MATRIX_DIM`/`BIT_MASK` directives before `/end`, remove extra `MATRIX_DIM` on non-arrays (preserving `MATRIX_DIM` on flexible/incomplete DWARF arrays) and invalid `BIT_MASK` on non-integers (preserving intentional `BIT_MASK` on plain integers within their bit width); rebind mismatched `CHARACTERISTIC` and `AXIS_PTS` deposit tokens only to a structurally identical existing `RECORD_LAYOUT` in the include graph without mutating shared layout definitions. When no compatible `RECORD_LAYOUT` exists in sync mode, `rustauto-a2l` does not synthesize new layout blocks—it intentionally emits a warning (even with `--strict`) so all valid address and type updates are still written, while `--check` enforces an error and exits `1` |
 | `--no-type-check` | Skip DWARF `DATATYPE`, `MATRIX_DIM`, and `BIT_MASK` validation |
-| `--json` | Emit deterministic JSON summary report to stdout (includes `elves` array and per-diagnostic `file` and `line` fields) |
+| `--json` | Emit deterministic JSON summary report to stdout (`mode` is `"generate"`, `"update"`, or `"check"`; includes `elves` array, `dead_stripped_symbols`, and block counts / per-diagnostic `file` and `line` fields) |
 | `--json-out <PATH>` | Write deterministic JSON summary report to `<PATH>` |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
@@ -1160,13 +1169,29 @@ rustauto-a2l --elf <ELF_PATH> [--elf <ELF_PATH> ...] --a2l <INPUT.a2l> [--output
 
 | Code | Meaning |
 | :---: | :--- |
-| `0` | Synchronization succeeded or `--check` confirmed zero address/symbol/type drift (or `--help` / `--version` displayed) |
-| `1` | Missing symbol (in `--strict` / `--check` mode), `0xffffffff` dead-relocation tombstone, address drift (`--check`), type/dimension/bitmask mismatch, missing/cyclic `/include`, multi-file `--output` rejection, ELF/DWARF/A2L parse error, or I/O error |
+| `0` | Generation or synchronization succeeded, or `--check` confirmed zero address/symbol/type drift (or `--help` / `--version` displayed) |
+| `1` | Missing DWARF `.debug_info` (in `--generate` mode), missing symbol (in `--strict` / `--check` mode), `0xffffffff` dead-relocation tombstone, address drift (`--check`), type/dimension/bitmask mismatch, missing/cyclic `/include`, multi-file `--output` rejection, ELF/DWARF/linker-script/A2L parse error, or I/O error |
 | `2` | Invalid or conflicting command-line arguments |
 
 ### Offline Examples
 
 ```bash
+# Bootstrap a new ASAP2 1.7 .a2l file directly from a linked TriCore ELF32 binary and linker script
+rustauto-a2l \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app.elf \
+  --generate \
+  --output build/ecu_generated.a2l \
+  --linker-script bsp/tricore-tc4xx/memory.x \
+  --cal-section .cal_ram \
+  --json-out build/a2l_generate_report.json
+
+# Verify the generated .a2l file passes zero-drift CI checking against the same ELF32 binary
+rustauto-a2l \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app.elf \
+  --a2l build/ecu_generated.a2l \
+  --check \
+  --json
+
 # Synchronize ECU_ADDRESS fields for Vector CANape / ETAS INCA after linking a TriCore ELF32
 rustauto-a2l \
   --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app.elf \
