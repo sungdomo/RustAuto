@@ -620,6 +620,15 @@ void RH850TargetLowering::ReplaceNodeResults(
   }
 }
 
+static LoadSDNode *getFoldableF32Load(SDValue Val) {
+  auto *LD = dyn_cast<LoadSDNode>(Val);
+  if (!LD || !ISD::isNormalLoad(LD) || LD->isVolatile() || LD->isAtomic())
+    return nullptr;
+  if (LD->getMemoryVT() != MVT::f32 || LD->getAlign() < Align(4))
+    return nullptr;
+  return LD;
+}
+
 SDValue RH850TargetLowering::LowerBUILD_VECTOR(SDValue Op,
                                                SelectionDAG &DAG) const {
   if (Op.getValueType() != MVT::v4f32)
@@ -634,6 +643,16 @@ SDValue RH850TargetLowering::LowerBUILD_VECTOR(SDValue Op,
     return SDValue();
 
   SDLoc dl(Op);
+  SDVTList VTs = DAG.getVTList(MVT::v4f32, MVT::Other);
+  if (LoadSDNode *LD = getFoldableF32Load(Splat)) {
+    SDValue Ops[] = {LD->getChain(), DAG.getTargetConstant(15, dl, MVT::i32),
+                     LD->getBasePtr()};
+    SDValue Res = DAG.getMemIntrinsicNode(RH850ISD::LDV_W, dl, VTs, Ops,
+                                          MVT::f32, LD->getMemOperand());
+    DAG.makeEquivalentMemoryOrdering(LD, Res);
+    return Res;
+  }
+
   MachineFunction &MF = DAG.getMachineFunction();
   SDValue StackPtr = DAG.CreateStackTemporary(MVT::f32, 4);
   int FI = cast<FrameIndexSDNode>(StackPtr)->getIndex();
@@ -642,7 +661,6 @@ SDValue RH850TargetLowering::LowerBUILD_VECTOR(SDValue Op,
       DAG.getStore(DAG.getEntryNode(), dl, Splat, StackPtr, MPI, Align(4));
   MachineMemOperand *MMO =
       MF.getMachineMemOperand(MPI, MachineMemOperand::MOLoad, 4, Align(4));
-  SDVTList VTs = DAG.getVTList(MVT::v4f32, MVT::Other);
   SDValue Ops[] = {StoreCh, DAG.getTargetConstant(15, dl, MVT::i32), StackPtr};
   return DAG.getMemIntrinsicNode(RH850ISD::LDV_W, dl, VTs, Ops, MVT::f32, MMO);
 }
@@ -658,6 +676,16 @@ SDValue RH850TargetLowering::LowerSCALAR_TO_VECTOR(SDValue Op,
     return SDValue();
 
   SDLoc dl(Op);
+  SDVTList VTs = DAG.getVTList(MVT::v4f32, MVT::Other);
+  if (LoadSDNode *LD = getFoldableF32Load(Val)) {
+    SDValue Ops[] = {LD->getChain(), DAG.getTargetConstant(1, dl, MVT::i32),
+                     LD->getBasePtr()};
+    SDValue Res = DAG.getMemIntrinsicNode(RH850ISD::LDV_W, dl, VTs, Ops,
+                                          MVT::f32, LD->getMemOperand());
+    DAG.makeEquivalentMemoryOrdering(LD, Res);
+    return Res;
+  }
+
   MachineFunction &MF = DAG.getMachineFunction();
   SDValue StackPtr = DAG.CreateStackTemporary(MVT::f32, 4);
   int FI = cast<FrameIndexSDNode>(StackPtr)->getIndex();
@@ -666,7 +694,6 @@ SDValue RH850TargetLowering::LowerSCALAR_TO_VECTOR(SDValue Op,
       DAG.getStore(DAG.getEntryNode(), dl, Val, StackPtr, MPI, Align(4));
   MachineMemOperand *MMO =
       MF.getMachineMemOperand(MPI, MachineMemOperand::MOLoad, 4, Align(4));
-  SDVTList VTs = DAG.getVTList(MVT::v4f32, MVT::Other);
   SDValue Ops[] = {StoreCh, DAG.getTargetConstant(1, dl, MVT::i32), StackPtr};
   return DAG.getMemIntrinsicNode(RH850ISD::LDV_W, dl, VTs, Ops, MVT::f32, MMO);
 }
@@ -687,6 +714,28 @@ SDValue RH850TargetLowering::LowerINSERT_VECTOR_ELT(SDValue Op,
   unsigned Lane = static_cast<unsigned>(CN->getZExtValue());
   unsigned Mask = 1u << Lane;
   SDLoc dl(Op);
+  SDVTList VTs = DAG.getVTList(MVT::v4f32, MVT::Other);
+  if (LoadSDNode *LD = getFoldableF32Load(Val)) {
+    if (Vec.isUndef()) {
+      SDValue Ops[] = {LD->getChain(),
+                       DAG.getTargetConstant(Mask, dl, MVT::i32),
+                       LD->getBasePtr()};
+      SDValue Res = DAG.getMemIntrinsicNode(RH850ISD::LDV_W, dl, VTs, Ops,
+                                            MVT::f32, LD->getMemOperand());
+      DAG.makeEquivalentMemoryOrdering(LD, Res);
+      return Res;
+    }
+    if (SDValue(LD, 1).use_empty() || !LD->isPredecessorOf(Vec.getNode())) {
+      SDValue Ops[] = {LD->getChain(), Vec,
+                       DAG.getTargetConstant(Mask, dl, MVT::i32),
+                       LD->getBasePtr()};
+      SDValue Res = DAG.getMemIntrinsicNode(RH850ISD::LDV_W_LANE, dl, VTs, Ops,
+                                            MVT::f32, LD->getMemOperand());
+      DAG.makeEquivalentMemoryOrdering(LD, Res);
+      return Res;
+    }
+  }
+
   MachineFunction &MF = DAG.getMachineFunction();
   SDValue StackPtr = DAG.CreateStackTemporary(MVT::f32, 4);
   int FI = cast<FrameIndexSDNode>(StackPtr)->getIndex();
@@ -695,7 +744,6 @@ SDValue RH850TargetLowering::LowerINSERT_VECTOR_ELT(SDValue Op,
       DAG.getStore(DAG.getEntryNode(), dl, Val, StackPtr, MPI, Align(4));
   MachineMemOperand *MMO =
       MF.getMachineMemOperand(MPI, MachineMemOperand::MOLoad, 4, Align(4));
-  SDVTList VTs = DAG.getVTList(MVT::v4f32, MVT::Other);
   if (Vec.isUndef()) {
     SDValue Ops[] = {StoreCh, DAG.getTargetConstant(Mask, dl, MVT::i32),
                      StackPtr};

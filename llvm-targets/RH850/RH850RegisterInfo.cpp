@@ -90,14 +90,20 @@ bool RH850RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   const bool IsFrameCSR = MI.getFlag(MachineInstr::FrameSetup) ||
                           MI.getFlag(MachineInstr::FrameDestroy);
   unsigned Opc = MI.getOpcode();
-  const bool IsFXUCSR = IsFrameCSR && (Opc == RH850::STV_W ||
-                                       Opc == RH850::LDV_W ||
-                                       Opc == RH850::LDV_W_LANE);
+  const bool IsFXUCSR =
+      IsFrameCSR &&
+      (Opc == RH850::STV_QW || Opc == RH850::STV_DW || Opc == RH850::STV_W ||
+       Opc == RH850::LDV_QW || Opc == RH850::LDV_DW ||
+       Opc == RH850::LDV_DW_LANE || Opc == RH850::LDV_W ||
+       Opc == RH850::LDV_W_LANE);
   Register BaseReg;
   int64_t EffectiveSPAdj = 0;
   if (NeedsRealign) {
-    if (IsFixed || IsFXUCSR) {
+    if (IsFixed) {
       BaseReg = RH850::R29;
+      EffectiveSPAdj = 0;
+    } else if (IsFXUCSR) {
+      BaseReg = hasBasePointer(MF) ? RH850::R28 : RH850::R3;
       EffectiveSPAdj = 0;
     } else if (IsFrameCSR) {
       BaseReg = RH850::R3;
@@ -109,6 +115,9 @@ bool RH850RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
       BaseReg = RH850::R3;
       EffectiveSPAdj = SPAdj;
     }
+  } else if (IsFrameCSR && !IsFXUCSR) {
+    BaseReg = RH850::R3;
+    EffectiveSPAdj = 0;
   } else {
     BaseReg = getFrameRegister(MF);
     EffectiveSPAdj = UseFP ? 0 : SPAdj;
@@ -133,6 +142,7 @@ bool RH850RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     FitsDisp = isInt<16>(Offset) && ((Offset & 15) == 0);
     break;
   case RH850::LDV_DW:
+  case RH850::LDV_DW_LANE:
   case RH850::STV_DW:
     FitsDisp = isInt<16>(Offset) && ((Offset & 7) == 0);
     break;
