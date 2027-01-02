@@ -1092,24 +1092,6 @@ struct PendingA2lBundle {
     json_field: String,
 }
 
-fn lexically_normalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    normalized.push(comp);
-                }
-            }
-            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
-                normalized.push(comp);
-            }
-        }
-    }
-    normalized
-}
-
 fn resolve_planned_output_path(path: &Path) -> Result<PathBuf, String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -1118,27 +1100,53 @@ fn resolve_planned_output_path(path: &Path) -> Result<PathBuf, String> {
             .map_err(|e| format!("failed to determine current directory: {e}"))?
             .join(path)
     };
-    let normalized = lexically_normalize_path(&abs);
-    let mut existing = normalized.as_path();
-    let mut suffix: Vec<OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        suffix.push(name.to_os_string());
-        match existing.parent() {
-            Some(parent) => existing = parent,
-            None => break,
+
+    let mut resolved = PathBuf::new();
+    let mut unresolved_tail: Vec<OsString> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                resolved.push(comp);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if unresolved_tail.pop().is_none() {
+                    resolved.pop();
+                }
+            }
+            Component::Normal(seg) => {
+                if unresolved_tail.is_empty() {
+                    let candidate = resolved.join(seg);
+                    match fs::canonicalize(&candidate) {
+                        Ok(canon) => resolved = canon,
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            if let Ok(meta) = fs::symlink_metadata(&candidate)
+                                && meta.file_type().is_symlink()
+                            {
+                                return Err(format!(
+                                    "failed to resolve A2L output path {}: dangling symbolic link at {}",
+                                    path.display(),
+                                    candidate.display()
+                                ));
+                            }
+                            unresolved_tail.push(seg.to_os_string());
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "failed to resolve A2L output path {}: {e}",
+                                path.display()
+                            ));
+                        }
+                    }
+                } else {
+                    unresolved_tail.push(seg.to_os_string());
+                }
+            }
         }
     }
-    let mut resolved = if existing.exists() {
-        fs::canonicalize(existing)
-            .map_err(|e| format!("failed to resolve A2L output path {}: {e}", path.display()))?
-    } else {
-        normalized
-    };
-    for comp in suffix.into_iter().rev() {
-        resolved.push(comp);
+
+    for seg in unresolved_tail {
+        resolved.push(seg);
     }
     Ok(resolved)
 }
@@ -2792,5 +2800,81 @@ mod tests {
             "{straddle_err}"
         );
         assert!(!straddle_hex.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_planned_output_path_canonicalizes_symlinks_before_parent_dir() {
+        use rustauto_targets::temp_fs::PrivateTempDir;
+        use std::os::unix::fs::symlink;
+
+        let tmp = PrivateTempDir::new("rustauto-image-resolve-path").unwrap();
+        let real_parent = tmp.path().join("real").join("nested");
+        let real_src = real_parent.join("src");
+        fs::create_dir_all(&real_src).unwrap();
+
+        let root_a2l = real_src.join("root.a2l");
+        let child_a2l = real_src.join("child.a2l");
+        fs::write(&root_a2l, "root").unwrap();
+        fs::write(&child_a2l, "child").unwrap();
+
+        let work_dir = tmp.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        let link_to_src = work_dir.join("link_to_src");
+        symlink(&real_src, &link_to_src).unwrap();
+
+        // Resolving `work/link_to_src/../src/root.a2l` must resolve `link_to_src`
+        // to `real/nested/src` before applying `..`, yielding `real/nested/src/root.a2l`
+        // rather than lexically collapsing to `work/src/root.a2l`.
+        let via_symlink_existing = link_to_src.join("..").join("src").join("root.a2l");
+        let resolved_existing = resolve_planned_output_path(&via_symlink_existing).unwrap();
+        assert_eq!(resolved_existing, fs::canonicalize(&root_a2l).unwrap());
+
+        // Non-existent leaf under the same symlink + `..` prefix must also resolve
+        // under `real/nested/out/new.a2l`.
+        let via_symlink_new = link_to_src.join("..").join("out").join("new.a2l");
+        let resolved_new = resolve_planned_output_path(&via_symlink_new).unwrap();
+        assert_eq!(
+            resolved_new,
+            fs::canonicalize(&real_parent)
+                .unwrap()
+                .join("out")
+                .join("new.a2l")
+        );
+
+        // A dangling symlink followed by `..` must be rejected rather than lexically collapsed.
+        let dangling = work_dir.join("dangling_link");
+        symlink(tmp.path().join("does_not_exist"), &dangling).unwrap();
+        let dangling_err = resolve_planned_output_path(&dangling.join("..").join("out.a2l"))
+            .expect_err("expected dangling symlink error");
+        assert!(
+            dangling_err.contains("dangling symbolic link"),
+            "unexpected error: {dangling_err}"
+        );
+
+        // `plan_a2l_writes` must reject writing through `work/link_to_src/../src/root.a2l`
+        // when mirroring a multi-file include graph because it resolves to the input file.
+        let err = plan_a2l_writes(
+            &root_a2l,
+            &via_symlink_existing,
+            vec![
+                rustauto_a2l::A2lFileSyncOutput {
+                    path: root_a2l.clone(),
+                    content: "root-out".to_string(),
+                    modified: true,
+                },
+                rustauto_a2l::A2lFileSyncOutput {
+                    path: child_a2l.clone(),
+                    content: "child-out".to_string(),
+                    modified: true,
+                },
+            ],
+        )
+        .err()
+        .expect("expected input collision error through symlink + '..'");
+        assert!(
+            err.contains("refusing to overwrite A2L input file"),
+            "unexpected error: {err}"
+        );
     }
 }
