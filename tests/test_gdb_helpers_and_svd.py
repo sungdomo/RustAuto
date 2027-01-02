@@ -585,7 +585,7 @@ class TestGdbDecoders(unittest.TestCase):
 
         self.assertEqual(
             set(registered.keys()),
-            {"rustauto-csa", "rustauto-trap", "rustauto-exc", "rustauto-watch"},
+            {"rustauto-csa", "rustauto-trap", "rustauto-exc", "rustauto-watch", "rustauto-svd"},
         )
 
         written.clear()
@@ -792,7 +792,13 @@ class TestGdbDecoders(unittest.TestCase):
                 _exec_helper({"RUSTAUTO_PREFIX": str(prefix)}, with_printing=True)
                 self.assertEqual(
                     set(registered_cmds.keys()),
-                    {"rustauto-csa", "rustauto-trap", "rustauto-exc", "rustauto-watch"},
+                    {
+                        "rustauto-csa",
+                        "rustauto-trap",
+                        "rustauto-exc",
+                        "rustauto-watch",
+                        "rustauto-svd",
+                    },
                 )
                 self.assertEqual(set(registered_printers.keys()), {"rust", "rustauto-cxx"})
                 banner = "".join(written)
@@ -811,19 +817,31 @@ class TestGdbDecoders(unittest.TestCase):
             self.assertEqual(set(registered_printers.keys()), {"rustauto-cxx"})
             self.assertEqual(
                 set(registered_cmds.keys()),
-                {"rustauto-csa", "rustauto-trap", "rustauto-exc", "rustauto-watch"},
+                {
+                    "rustauto-csa",
+                    "rustauto-trap",
+                    "rustauto-exc",
+                    "rustauto-watch",
+                    "rustauto-svd",
+                },
             )
             missing_out = "".join(written)
             self.assertEqual(missing_out.count("WARNING:"), 1)
             self.assertIn("pretty-printers: rustauto-cxx", missing_out)
 
-            # 4. Missing gdb.printing emits a single warning and keeps all 4 commands.
+            # 4. Missing gdb.printing emits a single warning and keeps all 5 commands.
             registered_printers.clear()
             _exec_helper({}, with_printing=False)
             self.assertEqual(registered_printers, {})
             self.assertEqual(
                 set(registered_cmds.keys()),
-                {"rustauto-csa", "rustauto-trap", "rustauto-exc", "rustauto-watch"},
+                {
+                    "rustauto-csa",
+                    "rustauto-trap",
+                    "rustauto-exc",
+                    "rustauto-watch",
+                    "rustauto-svd",
+                },
             )
             no_pp_out = "".join(written)
             self.assertEqual(no_pp_out.count("WARNING:"), 1)
@@ -1017,6 +1035,412 @@ class TestGdbDecoders(unittest.TestCase):
         )
 
 
+class TestSvdParserAndViewer(unittest.TestCase):
+    """Unit and mock-GDB tests for CMSIS-SVD parsing, bitfield decoding, and rustauto-svd."""
+
+    def test_parse_all_bundled_svd_files(self) -> None:
+        expectations = (
+            ("bsp/tricore-tc3xx/tricore-tc3xx.svd", "TRICORE_TC3XX", 5, 24, 73),
+            ("bsp/tricore-tc4xx/tricore-tc4xx.svd", "TRICORE_TC4XX", 5, 15, 47),
+            ("bsp/rh850-u2x/rh850-u2x.svd", "RH850_U2X", 5, 24, 48),
+        )
+        for rel_path, expected_name, exp_periphs, exp_regs, exp_fields in expectations:
+            device = rustauto_gdb.parse_svd_file(REPO_ROOT / rel_path)
+            self.assertEqual(device.name, expected_name)
+            self.assertEqual(device.endian, "little")
+            self.assertEqual(device.width, 32)
+            self.assertEqual(len(device.peripherals), exp_periphs)
+            total_regs = sum(len(p.registers) for p in device.peripherals)
+            total_fields = sum(len(r.fields) for p in device.peripherals for r in p.registers)
+            self.assertEqual(total_regs, exp_regs)
+            self.assertEqual(total_fields, exp_fields)
+
+        # Verify RH850 non-32-bit register sizes (8-bit and 16-bit) are preserved.
+        rh_device = rustauto_gdb.parse_svd_file(REPO_ROOT / "bsp/rh850-u2x/rh850-u2x.svd")
+        sizes = {r.size for p in rh_device.peripherals for r in p.registers}
+        self.assertEqual(sizes, {8, 16, 32})
+        wdta0 = rh_device.find_peripheral("wdta0")
+        self.assertIsNotNone(wdta0)
+        assert wdta0 is not None
+        wdte = wdta0.find_register("WDTE")
+        self.assertIsNotNone(wdte)
+        assert wdte is not None
+        self.assertEqual(wdte.size, 8)
+        self.assertEqual(wdte.byte_size, 1)
+
+    def test_bitfield_extraction_unpacking_and_formatting(self) -> None:
+        device = rustauto_gdb.parse_svd_file(REPO_ROOT / "bsp/tricore-tc3xx/tricore-tc3xx.svd")
+        scu = device.find_peripheral("SCU")
+        assert scu is not None
+        osccon = scu.find_register("OSCCON")
+        assert osccon is not None
+
+        # PLLLV (bit 1) = 1, MODE (bits [6:5]) = 0b10 (2), PLLHV (bit 8) = 1
+        raw_val = (1 << 1) | (2 << 5) | (1 << 8)
+        unpacked = rustauto_gdb.unpack_svd_register_value(
+            struct.pack("<I", raw_val), osccon.size, endian=device.endian
+        )
+        self.assertEqual(unpacked, raw_val)
+        fields_by_name = {f.name: f for f in osccon.fields}
+        self.assertEqual(rustauto_gdb.extract_svd_field_value(unpacked, fields_by_name["PLLLV"]), 1)
+        self.assertEqual(rustauto_gdb.extract_svd_field_value(unpacked, fields_by_name["MODE"]), 2)
+        self.assertEqual(rustauto_gdb.extract_svd_field_value(unpacked, fields_by_name["PLLHV"]), 1)
+
+        formatted = rustauto_gdb.format_svd_register_value(scu, osccon, unpacked)
+        self.assertIn("SCU.OSCCON @ 0xf0036010", formatted)
+        self.assertIn("0x00000142", formatted)
+        self.assertIn("[6:5]", formatted)
+        self.assertIn("MODE", formatted)
+        self.assertIn("0x2 (2)", formatted)
+
+        # 8-bit and 16-bit unpacking (little and big endian)
+        self.assertEqual(rustauto_gdb.unpack_svd_register_value(b"\xac", 8), 0xAC)
+        self.assertEqual(
+            rustauto_gdb.unpack_svd_register_value(b"\x34\x12", 16, endian="little"), 0x1234
+        )
+        self.assertEqual(
+            rustauto_gdb.unpack_svd_register_value(b"\x12\x34", 16, endian="big"), 0x1234
+        )
+        with self.assertRaises(ValueError):
+            rustauto_gdb.unpack_svd_register_value(b"\x01\x02", 32)
+
+        # Peripheral list and error diagnostic formatting
+        plist = rustauto_gdb.format_svd_peripheral_list(device)
+        self.assertIn("TRICORE_TC3XX", plist)
+        self.assertIn("SCU", plist)
+        err_line = rustauto_gdb.format_svd_register_value(
+            scu, osccon, None, error="Cannot access memory at address 0xf0036010"
+        )
+        self.assertIn("<unreadable: Cannot access memory at address 0xf0036010>", err_line)
+
+    def test_svd_path_resolution_and_arch_detection(self) -> None:
+        self.assertEqual(
+            rustauto_gdb.detect_svd_target_from_arch("tricore:tc162", tc18=False),
+            "tricore-tc3xx",
+        )
+        self.assertEqual(
+            rustauto_gdb.detect_svd_target_from_arch("tricore", tc18=True),
+            "tricore-tc4xx",
+        )
+        self.assertEqual(
+            rustauto_gdb.detect_svd_target_from_arch("rh850:g4mh", tc18=None),
+            "rh850-u2x",
+        )
+        self.assertEqual(
+            rustauto_gdb.detect_svd_target_from_arch("v850e3v5", tc18=None),
+            "rh850-u2x",
+        )
+        self.assertIsNone(rustauto_gdb.detect_svd_target_from_arch("i386:x86-64", tc18=None))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            custom_svd = root / "custom.svd"
+            custom_svd.write_text("<device><name>CUSTOM</name></device>\n", encoding="utf-8")
+
+            prefix_a = root / "prefix_a"
+            prefix_b = root / "prefix_b"
+            installed_prefix = root / "installed"
+            for p in (prefix_a, prefix_b, installed_prefix):
+                svd_file = p / "share" / "rustauto" / "bsp" / "tricore-tc4xx" / "tricore-tc4xx.svd"
+                svd_file.parent.mkdir(parents=True, exist_ok=True)
+                svd_file.write_text("<device><name>TC4</name></device>\n", encoding="utf-8")
+
+            installed_script = (
+                installed_prefix / "share" / "rustauto" / "bsp" / "common" / "rustauto_gdb.py"
+            )
+            installed_script.parent.mkdir(parents=True, exist_ok=True)
+            installed_script.write_text("# helper\n", encoding="utf-8")
+
+            # Explicit RUSTAUTO_SVD_FILE when target is None
+            self.assertEqual(
+                rustauto_gdb.resolve_svd_path(
+                    None, env={"RUSTAUTO_SVD_FILE": str(custom_svd)}
+                ),
+                str(custom_svd),
+            )
+            # Priority 1: RUSTAUTO_PREFIX
+            self.assertEqual(
+                rustauto_gdb.resolve_svd_path(
+                    "tc4xx",
+                    script_path=installed_script,
+                    env={
+                        "RUSTAUTO_PREFIX": str(prefix_a),
+                        "RUSTAUTO_TOOLCHAIN_DIR": str(prefix_b),
+                    },
+                ),
+                str(prefix_a / "share" / "rustauto" / "bsp" / "tricore-tc4xx" / "tricore-tc4xx.svd"),
+            )
+            # Priority 2: RUSTAUTO_TOOLCHAIN_DIR
+            self.assertEqual(
+                rustauto_gdb.resolve_svd_path(
+                    "tc18",
+                    script_path=installed_script,
+                    env={"RUSTAUTO_TOOLCHAIN_DIR": str(prefix_b)},
+                ),
+                str(prefix_b / "share" / "rustauto" / "bsp" / "tricore-tc4xx" / "tricore-tc4xx.svd"),
+            )
+            # Priority 3: installed script layout
+            self.assertEqual(
+                rustauto_gdb.resolve_svd_path(
+                    "tricore-tc4xx", script_path=installed_script, env={}
+                ),
+                str(
+                    installed_prefix
+                    / "share"
+                    / "rustauto"
+                    / "bsp"
+                    / "tricore-tc4xx"
+                    / "tricore-tc4xx.svd"
+                ),
+            )
+            # Unknown target returns None
+            self.assertIsNone(
+                rustauto_gdb.resolve_svd_path("unknown-mcu", script_path=installed_script, env={})
+            )
+
+    def test_parse_svd_error_handling_and_extensions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            with self.assertRaises(FileNotFoundError):
+                rustauto_gdb.parse_svd_file(tmp / "does-not-exist.svd")
+
+            bad_xml = tmp / "bad.svd"
+            bad_xml.write_text("<device><name>BROKEN", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                rustauto_gdb.parse_svd_file(bad_xml)
+
+            wrong_root = tmp / "wrong_root.svd"
+            wrong_root.write_text("<notdevice><name>X</name></notdevice>", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                rustauto_gdb.parse_svd_file(wrong_root)
+
+            # Custom SVD with bitRange, lsb/msb, enumeratedValues, and derivedFrom
+            custom_svd = tmp / "custom.svd"
+            custom_svd.write_text(
+                """<?xml version="1.0" encoding="utf-8"?>
+<device schemaVersion="1.3">
+  <name>CUSTOM_ECU</name>
+  <width>32</width>
+  <peripherals>
+    <peripheral>
+      <name>TIM0</name>
+      <baseAddress>0x40000000</baseAddress>
+      <registers>
+        <register>
+          <name>CTRL</name>
+          <addressOffset>0x0</addressOffset>
+          <size>16</size>
+          <fields>
+            <field>
+              <name>EN</name>
+              <bitRange>[0:0]</bitRange>
+              <enumeratedValues>
+                <enumeratedValue><name>DISABLED</name><value>0</value></enumeratedValue>
+                <enumeratedValue><name>ENABLED</name><value>1</value></enumeratedValue>
+              </enumeratedValues>
+            </field>
+            <field>
+              <name>PRESC</name>
+              <lsb>4</lsb>
+              <msb>7</msb>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral derivedFrom="TIM0">
+      <name>TIM1</name>
+      <baseAddress>0x40001000</baseAddress>
+    </peripheral>
+  </peripherals>
+</device>
+""",
+                encoding="utf-8",
+            )
+            dev = rustauto_gdb.parse_svd_file(custom_svd)
+            tim1 = dev.find_peripheral("TIM1")
+            self.assertIsNotNone(tim1)
+            assert tim1 is not None
+            self.assertEqual(tim1.base_address, 0x40001000)
+            ctrl = tim1.find_register("CTRL")
+            self.assertIsNotNone(ctrl)
+            assert ctrl is not None
+            self.assertEqual(ctrl.size, 16)
+            out = rustauto_gdb.format_svd_register_value(tim1, ctrl, 0x00A1)
+            self.assertIn("TIM1.CTRL @ 0x40001000 = 0x00a1", out)
+            self.assertIn("ENABLED", out)
+            self.assertIn("PRESC", out)
+            self.assertIn("0xa (10)", out)
+
+    def test_mock_gdb_rustauto_svd_command_execution(self) -> None:
+        def _load_with_mock_gdb(
+            *,
+            regs: dict[str, int],
+            mem: dict[int, bytes],
+            arch_name: str,
+            env_overrides: dict[str, str],
+        ) -> tuple[dict[str, object], list[str], list[tuple[int, int]]]:
+            registered: dict[str, object] = {}
+            written: list[str] = []
+            read_log: list[tuple[int, int]] = []
+
+            class FakeCommand:
+                def __init__(self, name: str, _cmd_class: int) -> None:
+                    registered[name] = self
+
+            class FakeArch:
+                def name(self) -> str:
+                    return arch_name
+
+            class FakeInferior:
+                def architecture(self) -> FakeArch:
+                    return FakeArch()
+
+                def read_memory(self, addr: int, size: int) -> memoryview:
+                    read_log.append((addr, size))
+                    if addr not in mem:
+                        raise RuntimeError(f"Cannot access memory at 0x{addr:08x}")
+                    return memoryview(mem[addr][:size])
+
+            fake_gdb = types.ModuleType("gdb")
+            fake_gdb.Command = FakeCommand
+            fake_gdb.COMMAND_STACK = 1
+            fake_gdb.COMMAND_STATUS = 2
+            fake_gdb.COMMAND_BREAKPOINTS = 3
+            fake_gdb.COMMAND_DATA = 4
+            fake_gdb.parse_and_eval = lambda expr: regs[expr]
+            fake_gdb.selected_inferior = lambda: FakeInferior()
+            fake_gdb.write = lambda msg: written.append(msg)
+            fake_gdb.execute = lambda cmd, to_string=False: ""
+
+            prev_gdb = sys.modules.get("gdb")
+            sys.modules["gdb"] = fake_gdb
+            try:
+                with mock.patch.dict(os.environ, env_overrides, clear=True):
+                    spec = importlib.util.spec_from_file_location(
+                        "rustauto_gdb_svd_mocked", BSP_COMMON_DIR / "rustauto_gdb.py"
+                    )
+                    assert spec is not None and spec.loader is not None
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[spec.name] = mod
+                    try:
+                        spec.loader.exec_module(mod)
+                    finally:
+                        sys.modules.pop(spec.name, None)
+            finally:
+                if prev_gdb is None:
+                    sys.modules.pop("gdb", None)
+                else:
+                    sys.modules["gdb"] = prev_gdb
+            return registered, written, read_log
+
+        # 1. Auto-select TC4xx via $rustauto_tc18 = 1, read peripheral with partial unreadable MMIO
+        tc4_mem = {
+            0xF0032000: struct.pack("<I", 0x00000001),  # WDT.WTU_PROTSE
+            0xF0032020: struct.pack("<I", 0x00000008),  # WDT.WTU_WDTCPU0_CON0
+        }
+        registered, written, read_log = _load_with_mock_gdb(
+            regs={"$rustauto_tc18": 1},
+            mem=tc4_mem,
+            arch_name="tricore",
+            env_overrides={},
+        )
+        svd_cmd = registered["rustauto-svd"]
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            written.clear()
+            svd_cmd.invoke("", False)
+            list_out = "".join(written)
+            self.assertIn("TRICORE_TC4XX", list_out)
+            self.assertIn("CPU0_PROT", list_out)
+
+            written.clear()
+            svd_cmd.invoke("info", False)
+            self.assertIn("Device      : TRICORE_TC4XX", "".join(written))
+
+            # Full peripheral dump: WTU_PROTSE and WTU_WDTCPU0_CON0 succeed, others fail gracefully
+            written.clear()
+            svd_cmd.invoke("WDT", False)
+            wdt_out = "".join(written)
+            self.assertIn("WDT.WTU_PROTSE @ 0xf0032000 = 0x00000001", wdt_out)
+            self.assertIn("WDT.WTU_WDTCPU0_CON0 @ 0xf0032020 = 0x00000008", wdt_out)
+            self.assertIn("<unreadable: Cannot access memory", wdt_out)
+
+            # Single register via PERIPH.REG (case-insensitive)
+            written.clear()
+            svd_cmd.invoke("wdt.wtu_wdtcpu0_con0", False)
+            reg_out = "".join(written)
+            self.assertIn("WDT.WTU_WDTCPU0_CON0 @ 0xf0032020 = 0x00000008", reg_out)
+
+            # Unknown peripheral and unknown register diagnostics
+            written.clear()
+            svd_cmd.invoke("NO_SUCH_PERIPH", False)
+            self.assertIn("ERROR: unknown peripheral 'NO_SUCH_PERIPH'", "".join(written))
+
+            written.clear()
+            svd_cmd.invoke("WDT.NO_SUCH_REG", False)
+            self.assertIn("ERROR: unknown register 'NO_SUCH_REG'", "".join(written))
+
+            # Invalid custom SVD load reports error without dropping active device
+            written.clear()
+            svd_cmd.invoke("load /nonexistent/path/bad.svd", False)
+            self.assertIn("ERROR: failed to load SVD", "".join(written))
+
+            # Load RH850 SVD explicitly and verify 8-bit and 16-bit MMIO read sizes
+            rh_svd_path = REPO_ROOT / "bsp" / "rh850-u2x" / "rh850-u2x.svd"
+            written.clear()
+            svd_cmd.invoke(f"load {rh_svd_path}", False)
+            self.assertIn("Loaded RH850_U2X", "".join(written))
+
+        # 2. Auto-select RH850 via architecture metadata and verify 8-bit / 16-bit read_memory sizes
+        rh_dev = rustauto_gdb.parse_svd_file(REPO_ROOT / "bsp/rh850-u2x/rh850-u2x.svd")
+        wdta0 = rh_dev.find_peripheral("WDTA0")
+        assert wdta0 is not None
+        wdte = wdta0.find_register("WDTE")
+        assert wdte is not None
+        wdte_addr = wdta0.base_address + wdte.address_offset
+
+        port0 = rh_dev.find_peripheral("PORT0")
+        assert port0 is not None
+        reg16 = next(r for r in port0.registers if r.size == 16)
+        reg16_addr = port0.base_address + reg16.address_offset
+
+        rh_registered, rh_written, rh_read_log = _load_with_mock_gdb(
+            regs={},
+            mem={wdte_addr: b"\xac", reg16_addr: struct.pack("<H", 0xA55A)},
+            arch_name="rh850:g4mh",
+            env_overrides={},
+        )
+        rh_svd_cmd = rh_registered["rustauto-svd"]
+        with mock.patch.dict(os.environ, {}, clear=True):
+            rh_written.clear()
+            rh_read_log.clear()
+            rh_svd_cmd.invoke("WDTA0 WDTE", False)
+            out8 = "".join(rh_written)
+            self.assertIn("0xac (8-bit", out8)
+            self.assertEqual(rh_read_log, [(wdte_addr, 1)])
+
+            rh_written.clear()
+            rh_read_log.clear()
+            rh_svd_cmd.invoke(f"PORT0.{reg16.name}", False)
+            out16 = "".join(rh_written)
+            self.assertIn("0xa55a (16-bit", out16)
+            self.assertEqual(rh_read_log, [(reg16_addr, 2)])
+
+        # 3. Auto-select via RUSTAUTO_SVD_FILE env var
+        tc3_svd_path = str(REPO_ROOT / "bsp" / "tricore-tc3xx" / "tricore-tc3xx.svd")
+        env_registered, env_written, _ = _load_with_mock_gdb(
+            regs={},
+            mem={},
+            arch_name="unknown",
+            env_overrides={"RUSTAUTO_SVD_FILE": tc3_svd_path},
+        )
+        with mock.patch.dict(os.environ, {"RUSTAUTO_SVD_FILE": tc3_svd_path}, clear=True):
+            env_written.clear()
+            env_registered["rustauto-svd"].invoke("list", False)
+            self.assertIn("TRICORE_TC3XX", "".join(env_written))
+
+
 def _find_gdb_binary() -> str | None:
     for candidate in ("gdb-multiarch", "gdb"):
         found = shutil.which(candidate)
@@ -1149,6 +1573,8 @@ class TestOfflineGdbInitExecution(unittest.TestCase):
                     "-ex",
                     "help rustauto-watch",
                     "-ex",
+                    "help rustauto-svd",
+                    "-ex",
                     "info pretty-printer",
                 ],
                 cwd="/tmp",
@@ -1161,7 +1587,7 @@ class TestOfflineGdbInitExecution(unittest.TestCase):
             self.assertIn(f"localhost:{expected_port}", combined)
             self.assertIn("rustauto-connect", combined)
             self.assertIn(
-                "Loaded decoders: rustauto-csa, rustauto-trap, rustauto-exc, rustauto-watch",
+                "Loaded decoders: rustauto-csa, rustauto-trap, rustauto-exc, rustauto-watch, rustauto-svd",
                 combined,
             )
             self.assertIn("rustauto-cxx", combined)
