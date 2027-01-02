@@ -1,4 +1,4 @@
-use rustauto_a2l::{A2lSyncOptions, sync_a2l_multi_elf};
+use rustauto_a2l::{A2lFileSyncOutput, A2lSyncOptions, sync_a2l_file_multi_elf};
 use rustauto_image::{
     AddressRange, AlignResult, BinOptions, CrcBlockConfig, CrcBlockResult, CrcEndianness,
     CrcProfile, CrcTarget, DEFAULT_IHEX_WIDTH, ElfSource, FlashImage, HashAlgo, HashBlockConfig,
@@ -10,9 +10,12 @@ use rustauto_image::{
 use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error,
 };
+use std::collections::BTreeSet;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::process;
 
 const TOOL_NAME: &str = "rustauto-image";
@@ -192,7 +195,11 @@ Options:
   --crc-endian <ORDER>      CRC byte order: little (default) or big.
   --no-start-address        Omit Intel HEX type-05 Start Linear Address record.
   --a2l-in <PATH>           Input/template ASAP2 (.a2l) file to synchronize from ELF32 input(s).
-  --a2l-out <PATH>          Write synchronized ASAP2 (.a2l) file to <PATH>.
+                            Resolves recursive /include graphs and shares RECORD_LAYOUT definitions.
+  --a2l-out <PATH>          Write synchronized ASAP2 (.a2l) output to <PATH>. For /include graphs,
+                            mirrors included files at their relative paths under the parent
+                            directory of <PATH> (use a separate output directory to avoid
+                            overwriting source includes).
   --a2l-sync-types          Also update mismatched DATATYPE, MATRIX_DIM, and BIT_MASK from DWARF.
   --a2l-strict              Fail if any A2L symbol is missing, dead-stripped, or type-mismatched.
   --json                    Emit machine-readable JSON summary to stdout.
@@ -1075,6 +1082,245 @@ fn write_output(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::write(path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
+struct PendingA2lWrite {
+    dest: PathBuf,
+    content: String,
+}
+
+struct PendingA2lBundle {
+    files: Vec<PendingA2lWrite>,
+    json_field: String,
+}
+
+fn resolve_planned_output_path(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| format!("failed to determine current directory: {e}"))?
+            .join(path)
+    };
+
+    let mut resolved = PathBuf::new();
+    let mut unresolved_tail: Vec<OsString> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                resolved.push(comp);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if unresolved_tail.pop().is_none() {
+                    resolved.pop();
+                }
+            }
+            Component::Normal(seg) => {
+                if unresolved_tail.is_empty() {
+                    let candidate = resolved.join(seg);
+                    match fs::canonicalize(&candidate) {
+                        Ok(canon) => resolved = canon,
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            if let Ok(meta) = fs::symlink_metadata(&candidate)
+                                && meta.file_type().is_symlink()
+                            {
+                                return Err(format!(
+                                    "failed to resolve A2L output path {}: dangling symbolic link at {}",
+                                    path.display(),
+                                    candidate.display()
+                                ));
+                            }
+                            unresolved_tail.push(seg.to_os_string());
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "failed to resolve A2L output path {}: {e}",
+                                path.display()
+                            ));
+                        }
+                    }
+                } else {
+                    unresolved_tail.push(seg.to_os_string());
+                }
+            }
+        }
+    }
+
+    for seg in unresolved_tail {
+        resolved.push(seg);
+    }
+    Ok(resolved)
+}
+
+fn reject_symlink_or_dir_target(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to overwrite symbolic link while writing A2L output: {}",
+                    path.display()
+                ));
+            }
+            if meta.file_type().is_dir() {
+                return Err(format!(
+                    "A2L output path is an existing directory: {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "failed to inspect A2L output path {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+fn check_no_symlink_components(base: &Path, rel: &Path) -> Result<(), String> {
+    let mut cur = base.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing to write mirrored A2L output through or over symbolic link: {}",
+                        cur.display()
+                    ));
+                }
+                let is_last = idx + 1 == comps.len();
+                if is_last && meta.file_type().is_dir() {
+                    return Err(format!(
+                        "mirrored A2L output path is an existing directory: {}",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect mirrored A2L output path {}: {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn plan_a2l_writes(
+    a2l_in_path: &Path,
+    a2l_out_path: &Path,
+    files: Vec<A2lFileSyncOutput>,
+) -> Result<Vec<PendingA2lWrite>, String> {
+    if files.is_empty() {
+        return Err(format!(
+            "A2L synchronization produced no output files for {}",
+            a2l_in_path.display()
+        ));
+    }
+
+    let root_canonical = fs::canonicalize(a2l_in_path).map_err(|e| {
+        format!(
+            "failed to canonicalize A2L input {}: {e}",
+            a2l_in_path.display()
+        )
+    })?;
+    let root_dir_canonical = root_canonical
+        .parent()
+        .ok_or_else(|| {
+            format!(
+                "failed to determine parent directory for A2L input {}",
+                a2l_in_path.display()
+            )
+        })?
+        .to_path_buf();
+
+    let is_multi_file = files.len() > 1;
+    let mut input_canonical_paths = BTreeSet::new();
+    input_canonical_paths.insert(root_canonical);
+    for file in files.iter().skip(1) {
+        let canon = fs::canonicalize(&file.path).map_err(|e| {
+            format!(
+                "failed to canonicalize included A2L {}: {e}",
+                file.path.display()
+            )
+        })?;
+        input_canonical_paths.insert(canon);
+    }
+
+    let out_parent_dir = a2l_out_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let out_parent_for_checks = out_parent_dir.unwrap_or_else(|| Path::new("."));
+
+    reject_symlink_or_dir_target(a2l_out_path)?;
+    let root_dest_canonical = resolve_planned_output_path(a2l_out_path)?;
+    if is_multi_file && input_canonical_paths.contains(&root_dest_canonical) {
+        return Err(format!(
+            "refusing to overwrite A2L input file '{}' while mirroring /include graph under '{}'; choose a separate output directory for --a2l-out",
+            a2l_out_path.display(),
+            out_parent_for_checks.display()
+        ));
+    }
+
+    let mut planned_canonical_dests = BTreeSet::new();
+    planned_canonical_dests.insert(root_dest_canonical);
+
+    let mut iter = files.into_iter();
+    let root_file = iter
+        .next()
+        .ok_or_else(|| "internal error: missing root A2L output".to_string())?;
+    let mut planned = Vec::with_capacity(1 + iter.len());
+    planned.push(PendingA2lWrite {
+        dest: a2l_out_path.to_path_buf(),
+        content: root_file.content,
+    });
+
+    for inc_file in iter {
+        let inc_canonical = fs::canonicalize(&inc_file.path).map_err(|e| {
+            format!(
+                "failed to canonicalize included A2L {}: {e}",
+                inc_file.path.display()
+            )
+        })?;
+        let rel_path = inc_canonical
+            .strip_prefix(&root_dir_canonical)
+            .map_err(|_| {
+                format!(
+                    "included A2L '{}' is outside root A2L directory '{}'",
+                    inc_file.path.display(),
+                    root_dir_canonical.display()
+                )
+            })?;
+
+        check_no_symlink_components(out_parent_for_checks, rel_path)?;
+        let dest = match out_parent_dir {
+            Some(parent) => parent.join(rel_path),
+            None => rel_path.to_path_buf(),
+        };
+        let dest_canonical = resolve_planned_output_path(&dest)?;
+        if input_canonical_paths.contains(&dest_canonical) {
+            return Err(format!(
+                "refusing to overwrite A2L input file '{}' while mirroring /include graph under '{}'; choose a separate output directory for --a2l-out",
+                dest.display(),
+                out_parent_for_checks.display()
+            ));
+        }
+        if !planned_canonical_dests.insert(dest_canonical) {
+            return Err(format!(
+                "A2L output path collision at '{}' while mirroring /include graph; choose a distinct --a2l-out filename or directory",
+                dest.display()
+            ));
+        }
+        planned.push(PendingA2lWrite {
+            dest,
+            content: inc_file.content,
+        });
+    }
+
+    Ok(planned)
+}
+
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1592,16 +1838,12 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
 
     // Stage 9: Validate A2L sync (before writing any files), then emit outputs and --json metadata
 
-    let a2l_pending: Option<(PathBuf, PathBuf, String, String)> = if let (
-        Some(a2l_in_path),
-        Some(a2l_out_path),
-    ) = (&cfg.a2l_in, &cfg.a2l_out)
+    let a2l_pending: Option<PendingA2lBundle> = if let (Some(a2l_in_path), Some(a2l_out_path)) =
+        (&cfg.a2l_in, &cfg.a2l_out)
     {
         if elf_buffers.is_empty() {
             return Err("A2L synchronization requires at least one ELF32 input binary".to_string());
         }
-        let a2l_source = fs::read_to_string(a2l_in_path)
-            .map_err(|e| format!("failed to read A2L {}: {e}", a2l_in_path.display()))?;
         let elf_slices: Vec<&[u8]> = elf_buffers.iter().map(|(_, b)| b.as_slice()).collect();
         let a2l_opts = A2lSyncOptions {
             check_only: false,
@@ -1609,31 +1851,37 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
             validate_types: true,
             sync_types: cfg.a2l_sync_types,
         };
-        let a2l_res = sync_a2l_multi_elf(&elf_slices, &a2l_source, &a2l_opts)?;
+        let a2l_res = sync_a2l_file_multi_elf(&elf_slices, a2l_in_path, &a2l_opts)?;
         if a2l_res.report.has_errors() {
             let msgs: Vec<String> = a2l_res
                 .report
                 .diagnostics
                 .iter()
-                .map(|d| format!("line {}: {}", d.line, d.message))
+                .map(|d| {
+                    let diag_file = d.file.as_deref().unwrap_or(a2l_in_path.as_path());
+                    format!("{}:{}: {}", diag_file.display(), d.line, d.message)
+                })
                 .collect();
             return Err(format!("A2L synchronization failed: {}", msgs.join("; ")));
         }
-        let field = format!(
-            ",\"a2l\":{{\"input\":\"{}\",\"output\":\"{}\",\"total_blocks\":{},\"resolved_blocks\":{},\"updated_addresses\":{},\"updated_types\":{}}}",
+        let files_processed = a2l_res.files.len();
+        let planned_files = plan_a2l_writes(a2l_in_path, a2l_out_path, a2l_res.files)?;
+        let files_written = planned_files.len();
+        let json_field = format!(
+            ",\"a2l\":{{\"input\":\"{}\",\"output\":\"{}\",\"files_processed\":{},\"files_written\":{},\"total_blocks\":{},\"resolved_blocks\":{},\"updated_addresses\":{},\"updated_types\":{}}}",
             json_escape(&a2l_in_path.display().to_string()),
             json_escape(&a2l_out_path.display().to_string()),
+            files_processed,
+            files_written,
             a2l_res.report.total_blocks,
             a2l_res.report.resolved_blocks,
             a2l_res.report.updated_addresses,
             a2l_res.report.updated_types,
         );
-        Some((
-            a2l_in_path.clone(),
-            a2l_out_path.clone(),
-            a2l_res.content,
-            field,
-        ))
+        Some(PendingA2lBundle {
+            files: planned_files,
+            json_field,
+        })
     } else {
         None
     };
@@ -1675,10 +1923,12 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
     }
 
     let mut a2l_json_field = String::new();
-    if let Some((_a2l_in_path, ref a2l_out_path, ref content, ref field)) = a2l_pending {
-        write_output(a2l_out_path, content.as_bytes())?;
-        written.push(("a2l", a2l_out_path.as_path(), content.len()));
-        a2l_json_field.push_str(field);
+    if let Some(ref bundle) = a2l_pending {
+        for out_file in &bundle.files {
+            write_output(&out_file.dest, out_file.content.as_bytes())?;
+            written.push(("a2l", out_file.dest.as_path(), out_file.content.len()));
+        }
+        a2l_json_field.push_str(&bundle.json_field);
     }
 
     if cfg.json {
@@ -2550,5 +2800,81 @@ mod tests {
             "{straddle_err}"
         );
         assert!(!straddle_hex.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_planned_output_path_canonicalizes_symlinks_before_parent_dir() {
+        use rustauto_targets::temp_fs::PrivateTempDir;
+        use std::os::unix::fs::symlink;
+
+        let tmp = PrivateTempDir::new("rustauto-image-resolve-path").unwrap();
+        let real_parent = tmp.path().join("real").join("nested");
+        let real_src = real_parent.join("src");
+        fs::create_dir_all(&real_src).unwrap();
+
+        let root_a2l = real_src.join("root.a2l");
+        let child_a2l = real_src.join("child.a2l");
+        fs::write(&root_a2l, "root").unwrap();
+        fs::write(&child_a2l, "child").unwrap();
+
+        let work_dir = tmp.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        let link_to_src = work_dir.join("link_to_src");
+        symlink(&real_src, &link_to_src).unwrap();
+
+        // Resolving `work/link_to_src/../src/root.a2l` must resolve `link_to_src`
+        // to `real/nested/src` before applying `..`, yielding `real/nested/src/root.a2l`
+        // rather than lexically collapsing to `work/src/root.a2l`.
+        let via_symlink_existing = link_to_src.join("..").join("src").join("root.a2l");
+        let resolved_existing = resolve_planned_output_path(&via_symlink_existing).unwrap();
+        assert_eq!(resolved_existing, fs::canonicalize(&root_a2l).unwrap());
+
+        // Non-existent leaf under the same symlink + `..` prefix must also resolve
+        // under `real/nested/out/new.a2l`.
+        let via_symlink_new = link_to_src.join("..").join("out").join("new.a2l");
+        let resolved_new = resolve_planned_output_path(&via_symlink_new).unwrap();
+        assert_eq!(
+            resolved_new,
+            fs::canonicalize(&real_parent)
+                .unwrap()
+                .join("out")
+                .join("new.a2l")
+        );
+
+        // A dangling symlink followed by `..` must be rejected rather than lexically collapsed.
+        let dangling = work_dir.join("dangling_link");
+        symlink(tmp.path().join("does_not_exist"), &dangling).unwrap();
+        let dangling_err = resolve_planned_output_path(&dangling.join("..").join("out.a2l"))
+            .expect_err("expected dangling symlink error");
+        assert!(
+            dangling_err.contains("dangling symbolic link"),
+            "unexpected error: {dangling_err}"
+        );
+
+        // `plan_a2l_writes` must reject writing through `work/link_to_src/../src/root.a2l`
+        // when mirroring a multi-file include graph because it resolves to the input file.
+        let err = plan_a2l_writes(
+            &root_a2l,
+            &via_symlink_existing,
+            vec![
+                rustauto_a2l::A2lFileSyncOutput {
+                    path: root_a2l.clone(),
+                    content: "root-out".to_string(),
+                    modified: true,
+                },
+                rustauto_a2l::A2lFileSyncOutput {
+                    path: child_a2l.clone(),
+                    content: "child-out".to_string(),
+                    modified: true,
+                },
+            ],
+        )
+        .err()
+        .expect("expected input collision error through symlink + '..'");
+        assert!(
+            err.contains("refusing to overwrite A2L input file"),
+            "unexpected error: {err}"
+        );
     }
 }
