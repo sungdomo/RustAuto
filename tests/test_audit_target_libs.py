@@ -54,6 +54,38 @@ class TestAuditTargetLibs(unittest.TestCase):
         )
         self.assertIn("[clause12-selftest] PASS", proc.stdout)
 
+    def test_repo_mode_reuses_cli_util_find_rustc(self) -> None:
+        import importlib.util
+        import tempfile
+        from unittest import mock
+
+        self.assertNotIn("rustc-tricore", SCRIPT.read_text(encoding="utf-8"))
+        spec = importlib.util.spec_from_file_location("audit_target_libs_mod", str(SCRIPT))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.modules.pop(spec.name, None)
+
+        class _StopAfterRustc(RuntimeError):
+            pass
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            with (
+                mock.patch.object(mod.cli_util, "require_tools", return_value=None),
+                mock.patch.object(
+                    mod.cli_util,
+                    "find_rustc",
+                    side_effect=_StopAfterRustc("stop"),
+                ) as mock_find_rustc,
+            ):
+                with self.assertRaises(_StopAfterRustc):
+                    mod.run_audit(out_dir / "out.json", out_dir / "out.md", prefix=None)
+            mock_find_rustc.assert_called_once_with(mod.ROOT_DIR, None, strict_prefix=False)
+
 
 if __name__ == "__main__":
     unittest.main()

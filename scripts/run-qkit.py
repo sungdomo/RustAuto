@@ -2222,6 +2222,8 @@ def _gate_fls_validation(
     gate_id = "QKIT-FLS-VALIDATION"
     gate_name = "FLS-mapped #![no_std] conformance validation suite"
     report_name = "fls_validation_report.json"
+    report_path = out_dir / report_name
+    report_path.unlink(missing_ok=True)
     script = _find_staged_script(prefix, "test-fls-validation.py")
     if script is None:
         return {
@@ -2231,7 +2233,6 @@ def _gate_fls_validation(
             "detail": f"missing staged script {prefix / 'scripts' / 'test-fls-validation.py'}",
             "report": report_name,
         }
-    report_path = out_dir / report_name
     proc = _run(
         [
             sys.executable,
@@ -2305,6 +2306,10 @@ def _gate_clause12_audit(
     gate_name = "ISO 26262-8 Clause 12 target-library audit"
     json_name = "clause12_audit.json"
     md_name = "clause12_audit.md"
+    json_path = out_dir / json_name
+    md_path = out_dir / md_name
+    json_path.unlink(missing_ok=True)
+    md_path.unlink(missing_ok=True)
     script = _find_staged_script(prefix, "audit-target-libs.py")
     if script is None:
         return {
@@ -2314,8 +2319,6 @@ def _gate_clause12_audit(
             "detail": f"missing staged script {prefix / 'scripts' / 'audit-target-libs.py'}",
             "report": json_name,
         }
-    json_path = out_dir / json_name
-    md_path = out_dir / md_name
     proc = _run(
         [
             sys.executable,
@@ -2386,6 +2389,8 @@ def _gate_core_alloc(
     gate_id = "QKIT-CORE-ALLOC"
     gate_name = "#![no_std] core/alloc custom test harness validation"
     report_name = "core_alloc_report.json"
+    report_path = out_dir / report_name
+    report_path.unlink(missing_ok=True)
     script = _find_staged_script(prefix, "test-core-alloc.py")
     if script is None:
         return {
@@ -2395,7 +2400,6 @@ def _gate_core_alloc(
             "detail": f"missing staged script {prefix / 'scripts' / 'test-core-alloc.py'}",
             "report": report_name,
         }
-    report_path = out_dir / report_name
     proc = _run(
         [
             sys.executable,
@@ -2509,12 +2513,36 @@ def _gate_traceability(
     }
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically write ``data`` to ``path`` via a same-directory temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(data)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def _export_assessor_bundle(
     prefix: Path,
     out_dir: Path,
     bundle_path: Path,
     *,
     source_date_epoch: int | None,
+    sub_reports: tuple[str, ...] | list[str] = (),
 ) -> Path:
     """Export a deterministic assessor evidence archive (.tar.gz) with SHA256SUMS."""
     members: dict[str, bytes] = {}
@@ -2524,47 +2552,64 @@ def _export_assessor_bundle(
             raise RuntimeError(f"Cannot build assessor bundle: missing {p}")
         members[name] = p.read_bytes()
 
-    for sub_report in (
-        "fls_validation_report.json",
-        "clause12_audit.json",
-        "clause12_audit.md",
-        "core_alloc_report.json",
-    ):
+    for sub_report in sub_reports:
         p = out_dir / sub_report
         if p.is_file():
             members[sub_report] = p.read_bytes()
+        elif sub_report.endswith(".json"):
+            raise RuntimeError(f"Cannot build assessor bundle: missing {p}")
 
     qual_dir = prefix / "share" / "rustauto" / "qualification"
-    for qual_file in ("traceability.json", "TRACEABILITY_MATRIX.md"):
-        p = qual_dir / qual_file
-        if p.is_file():
-            members[qual_file] = p.read_bytes()
+    traceability_json = qual_dir / "traceability.json"
+    if not traceability_json.is_file():
+        raise RuntimeError(f"Cannot build assessor bundle: missing {traceability_json}")
+    members["traceability.json"] = traceability_json.read_bytes()
+
+    traceability_md = qual_dir / "TRACEABILITY_MATRIX.md"
+    if traceability_md.is_file():
+        members["TRACEABILITY_MATRIX.md"] = traceability_md.read_bytes()
 
     sha_lines = [
         f"{hashlib.sha256(members[name]).hexdigest()}  {name}\n"
         for name in sorted(members)
     ]
     sha_bytes = "".join(sha_lines).encode("utf-8")
-    (out_dir / "SHA256SUMS").write_bytes(sha_bytes)
+    _atomic_write_bytes(out_dir / "SHA256SUMS", sha_bytes)
     members["SHA256SUMS"] = sha_bytes
 
     mtime = 0 if source_date_epoch is None else int(source_date_epoch)
     bundle_path.parent.mkdir(parents=True, exist_ok=True)
-    with bundle_path.open("wb") as raw_out:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=mtime) as gz_out:
-            with tarfile.open(fileobj=gz_out, mode="w", format=tarfile.GNU_FORMAT) as tf:
-                for name in sorted(members):
-                    payload = members[name]
-                    ti = tarfile.TarInfo(name=name)
-                    ti.size = len(payload)
-                    ti.mtime = mtime
-                    ti.mode = 0o644
-                    ti.uid = 0
-                    ti.gid = 0
-                    ti.uname = ""
-                    ti.gname = ""
-                    ti.type = tarfile.REGTYPE
-                    tf.addfile(ti, io.BytesIO(payload))
+    tmp_bundle: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=bundle_path.parent,
+            prefix=f".{bundle_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as raw_out:
+            tmp_bundle = Path(raw_out.name)
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=mtime) as gz_out:
+                with tarfile.open(fileobj=gz_out, mode="w", format=tarfile.GNU_FORMAT) as tf:
+                    for name in sorted(members):
+                        payload = members[name]
+                        ti = tarfile.TarInfo(name=name)
+                        ti.size = len(payload)
+                        ti.mtime = mtime
+                        ti.mode = 0o644
+                        ti.uid = 0
+                        ti.gid = 0
+                        ti.uname = ""
+                        ti.gname = ""
+                        ti.type = tarfile.REGTYPE
+                        tf.addfile(ti, io.BytesIO(payload))
+            raw_out.flush()
+            os.fsync(raw_out.fileno())
+        os.replace(tmp_bundle, bundle_path)
+        tmp_bundle = None
+    finally:
+        if tmp_bundle is not None:
+            tmp_bundle.unlink(missing_ok=True)
     return bundle_path
 
 
@@ -2593,7 +2638,6 @@ def run_qkit(
         raise ValueError(f"jobs must be >= 1, got {workers}")
     opt_levels = _validate_qkit_inputs(target, opt_levels, with_clang=with_clang)
 
-    out_dir.mkdir(parents=True, exist_ok=True)
     manifest_files = list(audit_manifests or [])
     manifest_dirs = list(audit_manifest_dirs or [])
     has_manifests = bool(manifest_files or manifest_dirs)
@@ -2605,6 +2649,8 @@ def run_qkit(
     effective_with_clang = with_clang or manifest_has_clang
     if effective_with_clang and not with_clang:
         _validate_qkit_inputs(target, opt_levels, with_clang=True)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     repro_skipped = {
         "id": "QKIT-REPRO-COMPILE",
@@ -2755,13 +2801,15 @@ def run_qkit(
                 if qemu_rh850
                 else None
             )
+            ext_parallel_gates = int(with_fls) + int(with_clause12) + int(with_core_alloc)
+            ext_child_jobs = max(1, workers // ext_parallel_gates) if ext_parallel_gates else 1
             fls_fut = (
                 pool.submit(
                     _gate_fls_validation,
                     prefix,
                     out_dir,
                     opt_levels,
-                    jobs=workers,
+                    jobs=ext_child_jobs,
                     sem=sem,
                 )
                 if with_fls
@@ -2772,7 +2820,7 @@ def run_qkit(
                     _gate_clause12_audit,
                     prefix,
                     out_dir,
-                    jobs=workers,
+                    jobs=ext_child_jobs,
                     sem=sem,
                 )
                 if with_clause12
@@ -2784,7 +2832,7 @@ def run_qkit(
                     prefix,
                     out_dir,
                     opt_levels,
-                    jobs=workers,
+                    jobs=ext_child_jobs,
                     sem=sem,
                 )
                 if with_core_alloc
@@ -2899,11 +2947,19 @@ def run_qkit(
 
     (out_dir / "TQR.md").write_text(_render_markdown(tqr), encoding="utf-8")
     if bundle_out is not None:
+        bundle_sub_reports: list[str] = []
+        if gate_fls is not None and gate_fls["status"] == "PASS":
+            bundle_sub_reports.append("fls_validation_report.json")
+        if gate_clause12 is not None and gate_clause12["status"] == "PASS":
+            bundle_sub_reports.extend(["clause12_audit.json", "clause12_audit.md"])
+        if gate_core_alloc is not None and gate_core_alloc["status"] == "PASS":
+            bundle_sub_reports.append("core_alloc_report.json")
         _export_assessor_bundle(
             prefix,
             out_dir,
             bundle_out,
             source_date_epoch=source_date_epoch,
+            sub_reports=bundle_sub_reports,
         )
     return (0 if verdict == "PASS" else 1), tqr
 
@@ -3247,7 +3303,12 @@ def run_self_test() -> int:
                 )
                 return 1
             sums_member = tf.extractfile("SHA256SUMS")
-            assert sums_member is not None
+            if sums_member is None:
+                print(
+                    "[qkit-selftest] FAIL: could not extract SHA256SUMS from bundle",
+                    file=sys.stderr,
+                )
+                return 1
             for line in sums_member.read().decode("utf-8").splitlines():
                 expected_hex, rel = line.split("  ", 1)
                 m = tf.extractfile(rel)
@@ -3605,25 +3666,29 @@ def main(argv: list[str] | None = None) -> int:
     with_core_alloc = args.with_core_alloc or args.full_qualification
     with_traceability = args.with_traceability or args.full_qualification
 
-    rc, tqr = run_qkit(
-        prefix=args.prefix.resolve(),
-        out_dir=args.out_dir.resolve(),
-        target=args.target,
-        opt_levels=opt_levels,
-        skip_compile=args.skip_compile,
-        qemu_tricore=args.qemu_tricore,
-        qemu_rh850=args.qemu_rh850,
-        with_clang=args.with_clang,
-        with_fls=with_fls,
-        with_clause12=with_clause12,
-        with_core_alloc=with_core_alloc,
-        with_traceability=with_traceability,
-        bundle_out=args.bundle_out.resolve() if args.bundle_out else None,
-        audit_manifests=args.audit_manifest,
-        audit_manifest_dirs=args.audit_manifest_dir,
-        source_date_epoch=args.source_date_epoch,
-        jobs=args.jobs,
-    )
+    try:
+        rc, tqr = run_qkit(
+            prefix=args.prefix.resolve(),
+            out_dir=args.out_dir.resolve(),
+            target=args.target,
+            opt_levels=opt_levels,
+            skip_compile=args.skip_compile,
+            qemu_tricore=args.qemu_tricore,
+            qemu_rh850=args.qemu_rh850,
+            with_clang=args.with_clang,
+            with_fls=with_fls,
+            with_clause12=with_clause12,
+            with_core_alloc=with_core_alloc,
+            with_traceability=with_traceability,
+            bundle_out=args.bundle_out.resolve() if args.bundle_out else None,
+            audit_manifests=args.audit_manifest,
+            audit_manifest_dirs=args.audit_manifest_dir,
+            source_date_epoch=args.source_date_epoch,
+            jobs=args.jobs,
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     for g in tqr["gates"]:
         print(f"[qkit] {g['status']} {g['id']}: {g['name']} ({g['detail']})")
     if tqr["verdict"] == "INCOMPLETE":

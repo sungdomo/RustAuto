@@ -194,16 +194,7 @@ def run_audit(
     )
     effective_prefix = cli_util.detect_installed_prefix(SCRIPT_DIR, prefix)
     strict = effective_prefix is not None
-    if strict:
-        rustc = cli_util.find_rustc(ROOT_DIR, effective_prefix, strict_prefix=True)
-    else:
-        rustc = cli_util.find_binary(
-            "rustc",
-            candidates=[
-                ROOT_DIR / "build" / "toolchain" / "bin" / "rustc",
-                ROOT_DIR / "build" / "rustc-tricore" / "x86_64-unknown-linux-gnu" / "stage1" / "bin" / "rustc",
-            ],
-        )
+    rustc = cli_util.find_rustc(ROOT_DIR, effective_prefix, strict_prefix=strict)
     host_rustc = os.environ.get("RUSTC") or cli_util.find_host_rustc(
         purpose="for Clause 12 differential oracle"
     )

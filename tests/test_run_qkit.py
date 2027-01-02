@@ -2002,6 +2002,184 @@ class TestRunQkit(unittest.TestCase):
             fls_gate = next(g for g in tqr_fail["gates"] if g["id"] == "QKIT-FLS-VALIDATION")
             self.assertEqual(fls_gate["status"], "FAIL")
 
+    def test_assessor_bundle_excludes_stale_reports_fails_closed_and_writes_atomically(self) -> None:
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = root / "prefix"
+            self._create_mock_clang_prefix(prefix)
+            (prefix / "scripts").mkdir(parents=True, exist_ok=True)
+            qual_dir = prefix / "share" / "rustauto" / "qualification"
+            qual_dir.mkdir(parents=True, exist_ok=True)
+            (qual_dir / "traceability.json").write_text(
+                json.dumps({"schema_version": "1.0", "requirements": [], "fls_mapping": []}) + "\n",
+                encoding="utf-8",
+            )
+
+            # 1. Pre-populate out_dir with stale sub-reports from an earlier run.
+            #    When extended gates are disabled, none of them may enter the bundle.
+            out_disabled = root / "out_disabled"
+            out_disabled.mkdir()
+            for stale_name in (
+                "fls_validation_report.json",
+                "clause12_audit.json",
+                "clause12_audit.md",
+                "core_alloc_report.json",
+            ):
+                (out_disabled / stale_name).write_text("stale\n", encoding="utf-8")
+
+            bundle_disabled = root / "bundle_disabled.tar.gz"
+            rc_dis, tqr_dis = run_qkit_mod.run_qkit(
+                prefix=prefix,
+                out_dir=out_disabled,
+                target="tricore-tc18-unknown-none-eabi",
+                opt_levels=["0", "2"],
+                skip_compile=False,
+                bundle_out=bundle_disabled,
+                source_date_epoch=1735689600,
+                jobs=1,
+            )
+            self.assertEqual(rc_dis, 0, msg=tqr_dis)
+            with tarfile.open(bundle_disabled, "r:gz") as tf:
+                names = set(tf.getnames())
+            self.assertEqual(
+                names,
+                {"TQR.json", "TQR.md", "traceability.json", "SHA256SUMS"},
+            )
+            self.assertFalse(any(p.name.endswith(".tmp") for p in out_disabled.iterdir()))
+            self.assertFalse(any(p.name.endswith(".tmp") for p in bundle_disabled.parent.iterdir()))
+
+            # 2. When an enabled gate fails, any stale sub-report in out_dir is removed
+            #    and excluded from the bundle.
+            _write_exec(
+                prefix / "scripts" / "test-fls-validation.py",
+                f"#!{sys.executable}\nimport sys\nsys.stderr.write('boom\\n')\nsys.exit(1)\n",
+            )
+            out_failed = root / "out_failed"
+            out_failed.mkdir()
+            (out_failed / "fls_validation_report.json").write_text(
+                '{"verdict": "PASS", "stale": true}\n', encoding="utf-8"
+            )
+            bundle_failed = root / "bundle_failed.tar.gz"
+            rc_fail, tqr_fail = run_qkit_mod.run_qkit(
+                prefix=prefix,
+                out_dir=out_failed,
+                target="tricore-tc18-unknown-none-eabi",
+                opt_levels=["0", "2"],
+                skip_compile=False,
+                with_fls=True,
+                bundle_out=bundle_failed,
+                source_date_epoch=1735689600,
+                jobs=1,
+            )
+            self.assertNotEqual(rc_fail, 0)
+            self.assertEqual(tqr_fail["verdict"], "FAIL")
+            self.assertFalse((out_failed / "fls_validation_report.json").exists())
+            with tarfile.open(bundle_failed, "r:gz") as tf:
+                failed_names = set(tf.getnames())
+            self.assertNotIn("fls_validation_report.json", failed_names)
+
+            # 3. Missing traceability.json must fail closed (no silent omission, no partial bundle).
+            (qual_dir / "traceability.json").unlink()
+            existing_bundle = root / "existing_bundle.tar.gz"
+            existing_bundle.write_bytes(b"original-bundle-bytes")
+            with self.assertRaisesRegex(RuntimeError, "traceability\\.json"):
+                run_qkit_mod.run_qkit(
+                    prefix=prefix,
+                    out_dir=root / "out_missing_trace",
+                    target="tricore-tc18-unknown-none-eabi",
+                    opt_levels=["0", "2"],
+                    skip_compile=False,
+                    bundle_out=existing_bundle,
+                    source_date_epoch=1735689600,
+                    jobs=1,
+                )
+            self.assertEqual(existing_bundle.read_bytes(), b"original-bundle-bytes")
+            self.assertFalse(any(p.name.endswith(".tmp") for p in existing_bundle.parent.iterdir()))
+
+            # CLI must also exit non-zero cleanly without traceback.
+            cli_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--prefix",
+                    str(prefix),
+                    "--out-dir",
+                    str(root / "out_missing_trace_cli"),
+                    "--opt-levels",
+                    "0,2",
+                    "--bundle-out",
+                    str(root / "missing_trace_cli.tar.gz"),
+                    "--source-date-epoch",
+                    "1735689600",
+                    "-j",
+                    "1",
+                ],
+                cwd=ROOT_DIR,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(cli_proc.returncode, 0)
+            self.assertIn("traceability.json", cli_proc.stderr)
+            self.assertNotIn("Traceback", cli_proc.stderr)
+
+    def test_extended_gates_divide_parallel_worker_budget(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = root / "prefix"
+            _create_mock_prefix(prefix)
+
+            recorded_jobs: dict[str, int] = {}
+
+            def _fake_fls(_prefix, _out_dir, _opts, *, jobs=1, sem=None):
+                recorded_jobs["fls"] = jobs
+                return {"id": "QKIT-FLS-VALIDATION", "name": "fls", "status": "PASS", "detail": "ok"}
+
+            def _fake_c12(_prefix, _out_dir, *, jobs=1, sem=None):
+                recorded_jobs["c12"] = jobs
+                return {"id": "QKIT-CLAUSE12-AUDIT", "name": "c12", "status": "PASS", "detail": "ok"}
+
+            def _fake_ca(_prefix, _out_dir, _opts, *, jobs=1, sem=None):
+                recorded_jobs["ca"] = jobs
+                return {"id": "QKIT-CORE-ALLOC", "name": "ca", "status": "PASS", "detail": "ok"}
+
+            with (
+                mock.patch.object(run_qkit_mod, "_gate_fls_validation", side_effect=_fake_fls),
+                mock.patch.object(run_qkit_mod, "_gate_clause12_audit", side_effect=_fake_c12),
+                mock.patch.object(run_qkit_mod, "_gate_core_alloc", side_effect=_fake_ca),
+            ):
+                rc3, _ = run_qkit_mod.run_qkit(
+                    prefix=prefix,
+                    out_dir=root / "out_all3",
+                    target="tricore-tc18-unknown-none-eabi",
+                    opt_levels=["0", "2"],
+                    skip_compile=True,
+                    with_fls=True,
+                    with_clause12=True,
+                    with_core_alloc=True,
+                    source_date_epoch=1735689600,
+                    jobs=6,
+                )
+                self.assertNotEqual(rc3, 0)  # INCOMPLETE due to skip_compile
+                self.assertEqual(recorded_jobs, {"fls": 2, "c12": 2, "ca": 2})
+
+                recorded_jobs.clear()
+                run_qkit_mod.run_qkit(
+                    prefix=prefix,
+                    out_dir=root / "out_one",
+                    target="tricore-tc18-unknown-none-eabi",
+                    opt_levels=["0", "2"],
+                    skip_compile=True,
+                    with_fls=True,
+                    source_date_epoch=1735689600,
+                    jobs=6,
+                )
+                self.assertEqual(recorded_jobs, {"fls": 6})
+
 
 if __name__ == "__main__":
     unittest.main()
