@@ -4,6 +4,27 @@
 use crate::ide_import::VendorIde;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EclipseBooleanOption {
+    pub id: String,
+    pub super_class: String,
+    pub name: String,
+    pub value: bool,
+}
+
+impl EclipseBooleanOption {
+    pub fn display_label(&self) -> String {
+        let key = if !self.super_class.is_empty() {
+            &self.super_class
+        } else if !self.id.is_empty() {
+            &self.id
+        } else {
+            &self.name
+        };
+        format!("{key}={}", self.value)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlagTranslation {
     pub vendor_flag: String,
     pub rustauto_flags: Vec<String>,
@@ -24,9 +45,44 @@ pub struct FlagTranslationResult {
     pub unmapped: Vec<UnmappedFlag>,
 }
 
+impl FlagTranslationResult {
+    pub fn extend_from(&mut self, other: &FlagTranslationResult) {
+        for f in &other.compile_flags {
+            if !self.compile_flags.contains(f) {
+                self.compile_flags.push(f.clone());
+            }
+        }
+        for f in &other.link_flags {
+            if !self.link_flags.contains(f) {
+                self.link_flags.push(f.clone());
+            }
+        }
+        for tr in &other.translations {
+            if !self.translations.contains(tr) {
+                self.translations.push(tr.clone());
+            }
+        }
+        for u in &other.unmapped {
+            if !self.unmapped.iter().any(|x| x.vendor_flag == u.vendor_flag) {
+                self.unmapped.push(u.clone());
+            }
+        }
+    }
+}
+
 /// Translates a list of raw vendor compiler/linker flags into RustAuto Clang/LLD
 /// flags while recording unmapped options with actionable remediation guidance.
 pub fn translate_vendor_flags(ide: VendorIde, raw_flags: &[String]) -> FlagTranslationResult {
+    translate_vendor_flags_and_booleans(ide, raw_flags, &[])
+}
+
+/// Translates both raw vendor flags and Eclipse CDT `valueType="boolean"` options
+/// into RustAuto Clang/LLD flags while recording unrecognized options for reporting.
+pub fn translate_vendor_flags_and_booleans(
+    ide: VendorIde,
+    raw_flags: &[String],
+    boolean_options: &[EclipseBooleanOption],
+) -> FlagTranslationResult {
     let mut result = FlagTranslationResult::default();
     let mut seen_compile = Vec::<String>::new();
     let mut seen_link = Vec::<String>::new();
@@ -41,53 +97,289 @@ pub fn translate_vendor_flags(ide: VendorIde, raw_flags: &[String]) -> FlagTrans
             if token.is_empty() {
                 continue;
             }
-            match translate_single_flag(ide, &token) {
-                SingleFlagOutcome::Compile { flags, note } => {
-                    for f in &flags {
-                        if !seen_compile.contains(f) {
-                            seen_compile.push(f.clone());
-                        }
-                    }
-                    result.translations.push(FlagTranslation {
-                        vendor_flag: token,
-                        rustauto_flags: flags,
-                        note,
-                    });
-                }
-                SingleFlagOutcome::Link { flags, note } => {
-                    for f in &flags {
-                        if !seen_link.contains(f) {
-                            seen_link.push(f.clone());
-                        }
-                    }
-                    result.translations.push(FlagTranslation {
-                        vendor_flag: token,
-                        rustauto_flags: flags,
-                        note,
-                    });
-                }
-                SingleFlagOutcome::HandledByToolchain(note) => {
-                    result.translations.push(FlagTranslation {
-                        vendor_flag: token,
-                        rustauto_flags: Vec::new(),
-                        note: Some(note),
-                    });
-                }
-                SingleFlagOutcome::Unmapped(remediation) => {
-                    if !result.unmapped.iter().any(|u| u.vendor_flag == token) {
-                        result.unmapped.push(UnmappedFlag {
-                            vendor_flag: token,
-                            remediation,
-                        });
-                    }
-                }
-            }
+            let outcome = translate_single_flag(ide, &token);
+            apply_outcome(
+                token,
+                outcome,
+                &mut seen_compile,
+                &mut seen_link,
+                &mut result,
+            );
         }
+    }
+
+    for opt in boolean_options {
+        let label = opt.display_label();
+        apply_outcome(
+            label,
+            translate_eclipse_boolean_option(ide, opt),
+            &mut seen_compile,
+            &mut seen_link,
+            &mut result,
+        );
     }
 
     result.compile_flags = seen_compile;
     result.link_flags = seen_link;
     result
+}
+
+fn apply_outcome(
+    vendor_flag: String,
+    outcome: SingleFlagOutcome,
+    seen_compile: &mut Vec<String>,
+    seen_link: &mut Vec<String>,
+    result: &mut FlagTranslationResult,
+) {
+    match outcome {
+        SingleFlagOutcome::Compile { flags, note } => {
+            for f in &flags {
+                if !seen_compile.contains(f) {
+                    seen_compile.push(f.clone());
+                }
+            }
+            result.translations.push(FlagTranslation {
+                vendor_flag,
+                rustauto_flags: flags,
+                note,
+            });
+        }
+        SingleFlagOutcome::Link { flags, note } => {
+            for f in &flags {
+                if !seen_link.contains(f) {
+                    seen_link.push(f.clone());
+                }
+            }
+            result.translations.push(FlagTranslation {
+                vendor_flag,
+                rustauto_flags: flags,
+                note,
+            });
+        }
+        SingleFlagOutcome::HandledByToolchain(note) => {
+            result.translations.push(FlagTranslation {
+                vendor_flag,
+                rustauto_flags: Vec::new(),
+                note: Some(note),
+            });
+        }
+        SingleFlagOutcome::Unmapped(remediation) => {
+            if !result.unmapped.iter().any(|u| u.vendor_flag == vendor_flag) {
+                result.unmapped.push(UnmappedFlag {
+                    vendor_flag,
+                    remediation,
+                });
+            }
+        }
+    }
+}
+
+fn translate_eclipse_boolean_option(
+    ide: VendorIde,
+    opt: &EclipseBooleanOption,
+) -> SingleFlagOutcome {
+    let combined = format!("{} {} {}", opt.super_class, opt.id, opt.name).to_ascii_lowercase();
+    let label = opt.display_label();
+
+    let bool_compile = |flag: &str, desc: &str| {
+        if opt.value {
+            SingleFlagOutcome::Compile {
+                flags: vec![flag.to_string()],
+                note: Some(format!(
+                    "Mapped Eclipse boolean option ({desc}) to '{flag}'"
+                )),
+            }
+        } else {
+            SingleFlagOutcome::HandledByToolchain(format!(
+                "Eclipse boolean option ({desc}) is disabled (false)"
+            ))
+        }
+    };
+    let bool_link = |flag: &str, desc: &str| {
+        if opt.value {
+            SingleFlagOutcome::Link {
+                flags: vec![flag.to_string()],
+                note: Some(format!(
+                    "Mapped Eclipse boolean option ({desc}) to '{flag}'"
+                )),
+            }
+        } else {
+            SingleFlagOutcome::HandledByToolchain(format!(
+                "Eclipse boolean option ({desc}) is disabled (false)"
+            ))
+        }
+    };
+
+    if combined.contains("no.strict.aliasing")
+        || combined.contains("nostrictaliasing")
+        || combined.contains("no_strict_aliasing")
+        || combined.contains("fno-strict-aliasing")
+    {
+        return bool_compile("-fno-strict-aliasing", "disable strict aliasing");
+    }
+    if combined.contains("strict.aliasing")
+        || combined.contains("strictaliasing")
+        || combined.contains("strict_aliasing")
+    {
+        return if opt.value {
+            SingleFlagOutcome::Compile {
+                flags: vec!["-fstrict-aliasing".to_string()],
+                note: Some(
+                    "Mapped Eclipse strict-aliasing=true to '-fstrict-aliasing'".to_string(),
+                ),
+            }
+        } else {
+            SingleFlagOutcome::Compile {
+                flags: vec!["-fno-strict-aliasing".to_string()],
+                note: Some(
+                    "Mapped Eclipse strict-aliasing=false to '-fno-strict-aliasing'".to_string(),
+                ),
+            }
+        };
+    }
+    if combined.contains("no.double")
+        || combined.contains("nodouble")
+        || combined.contains("no_double")
+        || combined.contains("single.precision")
+        || combined.contains("singleprecision")
+        || combined.contains("single_precision")
+        || combined.contains("fsingle-precision-constant")
+        || combined.contains("double.as.float")
+        || combined.contains("dbl_size")
+    {
+        return bool_compile("-fsingle-precision-constant", "single-precision constants");
+    }
+    if combined.contains("unsigned.char")
+        || combined.contains("unsignedchar")
+        || combined.contains("unsigned_char")
+        || combined.contains("uchar")
+        || combined.contains("char.unsigned")
+    {
+        return bool_compile("-funsigned-char", "unsigned char");
+    }
+    if combined.contains("signed.char")
+        || combined.contains("signedchar")
+        || combined.contains("signed_char")
+        || combined.contains("char.signed")
+    {
+        return bool_compile("-fsigned-char", "signed char");
+    }
+    if combined.contains("warnings.as.errors")
+        || combined.contains("warnings_as_errors")
+        || combined.contains("warnings.toerrors")
+        || combined.contains("warning.error")
+        || combined.contains("warning_error")
+        || combined.contains("werror")
+    {
+        return bool_compile("-Werror", "warnings as errors");
+    }
+    if combined.contains("warnings.allwarn")
+        || combined.contains("all.warnings")
+        || combined.contains("allwarn")
+        || combined.contains("all_warnings")
+    {
+        return bool_compile("-Wall", "all warnings");
+    }
+    if combined.contains("warnings.extrawarn")
+        || combined.contains("extra.warnings")
+        || combined.contains("extrawarn")
+        || combined.contains("wextra")
+    {
+        return bool_compile("-Wextra", "extra warnings");
+    }
+    if combined.contains("warnings.pedantic") || combined.contains("pedantic") {
+        return bool_compile("-Wpedantic", "pedantic warnings");
+    }
+    if combined.contains("function.sections")
+        || combined.contains("functionsections")
+        || combined.contains("function_sections")
+        || combined.contains("ffunction-sections")
+    {
+        return bool_compile("-ffunction-sections", "function sections");
+    }
+    if combined.contains("data.sections")
+        || combined.contains("datasections")
+        || combined.contains("data_sections")
+        || combined.contains("fdata-sections")
+    {
+        return bool_compile("-fdata-sections", "data sections");
+    }
+    if combined.contains("gc.sections")
+        || combined.contains("gcsections")
+        || combined.contains("gc_sections")
+        || combined.contains("dead.strip")
+        || combined.contains("remove.unused")
+    {
+        return bool_link("-Wl,--gc-sections", "garbage-collect unused sections");
+    }
+    if combined.contains("no.exceptions")
+        || combined.contains("noexceptions")
+        || combined.contains("no_exceptions")
+        || combined.contains("fno-exceptions")
+    {
+        return bool_compile("-fno-exceptions", "disable C++ exceptions");
+    }
+    if combined.contains("no.rtti")
+        || combined.contains("nortti")
+        || combined.contains("no_rtti")
+        || combined.contains("fno-rtti")
+    {
+        return bool_compile("-fno-rtti", "disable C++ RTTI");
+    }
+    if combined.contains("short.enums")
+        || combined.contains("shortenums")
+        || combined.contains("short_enums")
+    {
+        return bool_compile("-fshort-enums", "short enums");
+    }
+    if combined.contains("no.common")
+        || combined.contains("nocommon")
+        || combined.contains("no_common")
+    {
+        return bool_compile("-fno-common", "no common symbols");
+    }
+    if combined.contains("freestanding") {
+        return bool_compile("-ffreestanding", "freestanding environment");
+    }
+    if combined.contains("no.builtin")
+        || combined.contains("nobuiltin")
+        || combined.contains("no_builtin")
+    {
+        return bool_compile("-fno-builtin", "disable compiler builtins");
+    }
+    if combined.contains("omit.frame.pointer")
+        || combined.contains("omitframepointer")
+        || combined.contains("omit_frame_pointer")
+    {
+        return bool_compile("-fomit-frame-pointer", "omit frame pointer");
+    }
+    if combined.contains("debug.info")
+        || combined.contains("debuginfo")
+        || combined.contains("debug_info")
+        || combined.contains("generate.debug")
+        || combined.contains("debugging")
+    {
+        return bool_compile("-g", "debug information");
+    }
+    if combined.contains("nostartfiles")
+        || combined.contains("no.startfiles")
+        || combined.contains("nostart")
+    {
+        return bool_link("-nostartfiles", "do not link standard startfiles");
+    }
+    if combined.contains("nostdlib")
+        || combined.contains("no.stdlib")
+        || combined.contains("nostdlibs")
+        || combined.contains("nodeflibs")
+        || combined.contains("no.defaultlibs")
+    {
+        return bool_link("-nostdlib", "do not link standard libraries");
+    }
+
+    SingleFlagOutcome::Unmapped(format!(
+        "Unrecognized {} Eclipse boolean option '{label}': review the vendor toolchain setting and add an equivalent Clang/LLD flag to CMakeLists.txt if required.",
+        ide.display_name()
+    ))
 }
 
 enum SingleFlagOutcome {
@@ -143,7 +435,8 @@ fn translate_single_flag(ide: VendorIde, flag: &str) -> SingleFlagOutcome {
         | "-fno-builtin"
         | "-fno-strict-aliasing"
         | "-fstrict-aliasing"
-        | "-fsingle-precision-constant" => {
+        | "-fsingle-precision-constant"
+        | "-fomit-frame-pointer" => {
             return SingleFlagOutcome::Compile {
                 flags: vec![flag.to_string()],
                 note: None,
@@ -196,6 +489,17 @@ fn translate_single_flag(ide: VendorIde, flag: &str) -> SingleFlagOutcome {
                 "Rejected unsafe linker map flag '{flag}': map path must be a safe relative path within the build directory using only [A-Za-z0-9._/-] without commas, '..' traversal, absolute prefixes, drive letters, backslashes, whitespace, control characters, or leading '-'/'@'. Configure a safe '-Wl,-Map=<name>.map' option manually in CMakeLists.txt if needed."
             )),
         };
+    }
+    if let Some(wa_args) = flag.strip_prefix("-Wa,") {
+        if is_safe_assembler_passthrough(wa_args) {
+            return SingleFlagOutcome::Compile {
+                flags: vec![flag.to_string()],
+                note: None,
+            };
+        }
+        return SingleFlagOutcome::Unmapped(format!(
+            "Rejected assembler passthrough option '{flag}': only safe, file-I/O-free -Wa, flags (such as -Wa,-g, -Wa,--noexecstack, -Wa,--fatal-warnings, -Wa,--no-warn) are forwarded automatically; review and add manually to CMakeLists.txt if required."
+        ));
     }
     if let Some(map_file) = flag.strip_prefix("-Wl,--Map=") {
         return match validate_safe_map_path(map_file) {
@@ -251,6 +555,26 @@ fn translate_single_flag(ide: VendorIde, flag: &str) -> SingleFlagOutcome {
             translate_hightec_flag(flag)
         }
     }
+}
+
+fn is_safe_assembler_passthrough(args: &str) -> bool {
+    if args.is_empty() {
+        return false;
+    }
+    args.split(',').all(|part| {
+        matches!(
+            part,
+            "-g" | "-gdwarf-2"
+                | "-gdwarf-3"
+                | "-gdwarf-4"
+                | "-gdwarf-5"
+                | "--noexecstack"
+                | "--fatal-warnings"
+                | "--no-warn"
+                | "-W"
+                | "--warn"
+        )
+    })
 }
 
 fn translate_tasking_flag(flag: &str) -> SingleFlagOutcome {

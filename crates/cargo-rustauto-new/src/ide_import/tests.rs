@@ -713,6 +713,18 @@ fn rejects_symlink_sources_and_linker_scripts() {
         approved_external_roots: Vec::new(),
         macros: Vec::new(),
         raw_flags: Vec::new(),
+        boolean_options: Vec::new(),
+        c_options: ScopedOptions::default(),
+        cxx_options: ScopedOptions::default(),
+        asm_options: ScopedOptions::default(),
+        linker_boolean_options: Vec::new(),
+        workspace_sibling_includes: Vec::new(),
+        resource_overrides: Vec::new(),
+        raw_libraries: Vec::new(),
+        library_search_paths: Vec::new(),
+        raw_user_objs: Vec::new(),
+        vendored_binaries: Vec::new(),
+        link_libraries: Vec::new(),
         linker_script: Some(LinkerScriptInfo {
             kind: LinkerScriptKind::GnuLd,
             raw_reference: "leak.ld".to_string(),
@@ -739,6 +751,8 @@ fn rejects_symlink_sources_and_linker_scripts() {
     let mut prepared = PreparedImport {
         project,
         flags: FlagTranslationResult::default(),
+        scoped_flags: ScopedCompileFlags::default(),
+        file_overrides: Vec::new(),
         pragma_findings: Vec::new(),
         target: rustauto_targets::catalog::lookup_target("tricore-tc162-unknown-none-eabi")
             .unwrap(),
@@ -792,9 +806,20 @@ fn validates_control_chars_escapes_cmake_and_selects_cpp17_preset() {
             assets: &assets,
             source_files: &["src/app.cpp".to_string()],
             include_paths: &["inc$dir;x".to_string()],
+            c_include_paths: &[],
+            cxx_include_paths: &[],
+            asm_include_paths: &[],
             macros: &["FOO=1;BAR=$ENV{PATH}".to_string()],
+            c_macros: &[],
+            cxx_macros: &[],
+            asm_macros: &[],
             compile_flags: &["-DTEST=$x;y".to_string()],
+            c_compile_flags: &[],
+            cxx_compile_flags: &[],
+            asm_compile_flags: &[],
+            file_overrides: &[],
             link_flags: &["-Wl,--defsym=A=1;B=$z".to_string()],
+            link_libraries: &[],
             linker_script_rel: Some("linker/a$b;c.ld"),
             source_ide_label: "ADS",
         });
@@ -1803,6 +1828,18 @@ fn rejects_relative_linker_script_traversing_intermediate_symlink() {
             include_paths: Vec::new(),
             macros: Vec::new(),
             raw_flags: Vec::new(),
+            boolean_options: Vec::new(),
+            c_options: ScopedOptions::default(),
+            cxx_options: ScopedOptions::default(),
+            asm_options: ScopedOptions::default(),
+            linker_boolean_options: Vec::new(),
+            workspace_sibling_includes: Vec::new(),
+            resource_overrides: Vec::new(),
+            raw_libraries: Vec::new(),
+            library_search_paths: Vec::new(),
+            raw_user_objs: Vec::new(),
+            vendored_binaries: Vec::new(),
+            link_libraries: Vec::new(),
             excluded_patterns: Vec::new(),
             linker_script: Some(LinkerScriptInfo {
                 raw_reference: "sym_dir/app.ld".to_string(),
@@ -1819,6 +1856,8 @@ fn rejects_relative_linker_script_traversing_intermediate_symlink() {
             warnings: Vec::new(),
         },
         flags: FlagTranslationResult::default(),
+        scoped_flags: ScopedCompileFlags::default(),
+        file_overrides: Vec::new(),
         pragma_findings: Vec::new(),
         target: rustauto_targets::catalog::lookup_target("tricore-tc162-unknown-none-eabi")
             .unwrap(),
@@ -1978,6 +2017,1027 @@ fn missing_linked_resource_does_not_disclose_canonical_host_path() {
         !report.contains(&canon_ws_str),
         "IMPORT_REPORT.md must not disclose canonical host path: {report}"
     );
+}
+
+#[test]
+fn eclipse_imports_libs_user_objs_and_boolean_options_with_zero_silent_drops() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "libs_objs_bools").unwrap();
+    let ws = tmp.path().join("vendor_ws");
+    let src = ws.join("MotorApp");
+    let ext_sdk = ws.join("VendorSdk");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(src.join("libs")).unwrap();
+    fs::create_dir_all(src.join("objs")).unwrap();
+    fs::create_dir_all(ext_sdk.join("libs")).unwrap();
+    fs::create_dir_all(ext_sdk.join("objs")).unwrap();
+
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(src.join("libs/libdsp_math.a"), b"!<arch>\n").unwrap();
+    fs::write(src.join("objs/boot.o"), b"\x7fELF").unwrap();
+    fs::write(ext_sdk.join("libs/libvendor_hal.a"), b"!<arch>\n").unwrap();
+    fs::write(ext_sdk.join("objs/startup_ext.o"), b"\x7fELF").unwrap();
+
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>MotorApp</name>
+  <natures><nature>com.rt.hightec.nature</nature></natures>
+</projectDescription>
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="ht.debug">
+      <storageModule moduleId="cdtBuildSystem">
+        <configuration name="Debug" id="ht.debug">
+          <folderInfo id="root" resourcePath="">
+            <toolChain id="com.rt.hightec.toolchain">
+              <option id="cpu" superClass="com.rt.hightec.cpu" value="TC377TP"/>
+              <tool id="cc" superClass="cdt.managedbuild.tool.gnu.c.compiler" name="C Compiler">
+                <option id="b1" superClass="cdt.managedbuild.option.gnu.c.compiler.option.warnings.allwarn" valueType="boolean" value="true"/>
+                <option id="b2" superClass="cdt.managedbuild.option.gnu.c.compiler.option.optimization.functionsections" valueType="boolean" value="true"/>
+                <option id="b3" superClass="com.tasking.tricore.no.double" valueType="boolean" value="true"/>
+                <option id="b4" superClass="cdt.managedbuild.option.gnu.c.compiler.option.strict.aliasing" valueType="boolean" value="false"/>
+                <option id="b5" superClass="com.vendor.custom.magic_toggle" valueType="boolean" value="true"/>
+              </tool>
+              <tool id="ld" superClass="cdt.managedbuild.tool.gnu.c.linker" name="Linker">
+                <option id="lp" valueType="libPaths">
+                  <listOptionValue value="${workspace_loc:/${ProjName}/libs}"/>
+                  <listOptionValue value="${workspace_loc:/VendorSdk/libs}"/>
+                </option>
+                <option id="libs" valueType="libs">
+                  <listOptionValue value="dsp_math"/>
+                  <listOptionValue value="vendor_hal"/>
+                  <listOptionValue value="ghost_lib"/>
+                </option>
+                <option id="objs" valueType="userObjs">
+                  <listOptionValue value="${workspace_loc:/${ProjName}/objs/boot.o}"/>
+                  <listOptionValue value="${workspace_loc:/VendorSdk/objs/startup_ext.o}"/>
+                </option>
+                <option id="gc" superClass="cdt.managedbuild.option.gnu.c.linker.option.gcsections" valueType="boolean" value="true"/>
+                <option id="nostd" superClass="cdt.managedbuild.option.gnu.c.linker.option.nostdlibs" valueType="boolean" value="true"/>
+              </tool>
+            </toolChain>
+          </folderInfo>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>
+"#,
+    )
+    .unwrap();
+
+    let dest = tmp.path().join("migrated_libs");
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: Some("rustauto-test".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src.clone()),
+        ide: VendorIde::Auto,
+        config: None,
+        allow_external_roots: vec![ws.clone()],
+        dry_run: false,
+    };
+    scaffold_project(&cfg).expect("import with libs, userObjs, and booleans should succeed");
+
+    // Vendored libraries and object files exist under imported/libs/ and imported/objs/
+    assert!(dest.join("imported/libs/libs/libdsp_math.a").is_file());
+    assert!(
+        dest.join("imported/libs/external/vendor_ws/VendorSdk/libs/libvendor_hal.a")
+            .is_file()
+    );
+    assert!(dest.join("imported/objs/objs/boot.o").is_file());
+    assert!(
+        dest.join("imported/objs/external/vendor_ws/VendorSdk/objs/startup_ext.o")
+            .is_file()
+    );
+
+    let cmake = fs::read_to_string(dest.join("CMakeLists.txt")).unwrap();
+    assert!(cmake.contains("target_link_libraries("), "{cmake}");
+    assert!(
+        cmake.contains("${CMAKE_CURRENT_SOURCE_DIR}/imported/libs/libs/libdsp_math.a"),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains(
+            "${CMAKE_CURRENT_SOURCE_DIR}/imported/libs/external/vendor_ws/VendorSdk/libs/libvendor_hal.a"
+        ),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("${CMAKE_CURRENT_SOURCE_DIR}/imported/objs/objs/boot.o"),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains(
+            "${CMAKE_CURRENT_SOURCE_DIR}/imported/objs/external/vendor_ws/VendorSdk/objs/startup_ext.o"
+        ),
+        "{cmake}"
+    );
+    assert!(cmake.contains("$<$<COMPILE_LANGUAGE:C>:-Wall>"), "{cmake}");
+    assert!(
+        cmake.contains("$<$<COMPILE_LANGUAGE:C>:-ffunction-sections>"),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("$<$<COMPILE_LANGUAGE:C>:-fsingle-precision-constant>"),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("$<$<COMPILE_LANGUAGE:C>:-fno-strict-aliasing>"),
+        "{cmake}"
+    );
+    assert!(cmake.contains("-Wl,--gc-sections"), "{cmake}");
+    assert!(cmake.contains("-nostdlib"), "{cmake}");
+
+    let report = fs::read_to_string(dest.join("IMPORT_REPORT.md")).unwrap();
+    assert!(
+        report.contains("## Vendored Libraries & Object Files"),
+        "{report}"
+    );
+    assert!(report.contains("libdsp_math.a"), "{report}");
+    assert!(report.contains("libvendor_hal.a"), "{report}");
+    assert!(report.contains("boot.o"), "{report}");
+    assert!(report.contains("startup_ext.o"), "{report}");
+    assert!(report.contains("[vendor-binary]"), "{report}");
+    assert!(report.contains("ghost_lib"), "{report}");
+    assert!(
+        report.contains("com.vendor.custom.magic_toggle=true"),
+        "{report}"
+    );
+    assert!(!src.join("CMakeLists.txt").exists());
+}
+
+#[test]
+fn eclipse_scoped_c_cxx_asm_tools_and_folder_file_overrides_emit_cmake_rules() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "scoped_langs").unwrap();
+    let src = tmp.path().join("MixedLangApp");
+    fs::create_dir_all(src.join("src/drivers")).unwrap();
+    fs::create_dir_all(src.join("inc/c_only")).unwrap();
+    fs::create_dir_all(src.join("inc/cxx_only")).unwrap();
+    fs::create_dir_all(src.join("inc/asm_only")).unwrap();
+    fs::create_dir_all(src.join("inc/boot")).unwrap();
+
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(src.join("src/startup.c"), "void _start(void) {}\n").unwrap();
+    fs::write(src.join("src/drivers/can.c"), "void can_init(void) {}\n").unwrap();
+    fs::write(
+        src.join("src/dsp.cpp"),
+        "extern \"C\" int dsp_run() { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("src/trap.S"),
+        ".global trap_vec\ntrap_vec:\n  nop\n",
+    )
+    .unwrap();
+
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>MixedLangApp</name>
+  <natures><nature>com.infineon.aurix.buildsystem.aurixnature</nature></natures>
+</projectDescription>
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="ads.debug">
+      <storageModule moduleId="cdtBuildSystem">
+        <configuration name="Debug" id="ads.debug">
+          <folderInfo id="root" resourcePath="">
+            <toolChain id="com.infineon.aurix.toolchain">
+              <option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+              <tool id="c.tool" superClass="com.tasking.tricore.c.compiler" name="C Compiler">
+                <option id="c_inc" valueType="includePath"><listOptionValue value="inc/c_only"/></option>
+                <option id="c_def" valueType="definedSymbols"><listOptionValue value="C_MODE=1"/></option>
+                <option id="c_flags" superClass="com.tasking.tricore.otherFlags" value="--iso=99"/>
+              </tool>
+              <tool id="cxx.tool" superClass="com.tasking.tricore.cpp.compiler" name="C++ Compiler">
+                <option id="cxx_inc" valueType="includePath"><listOptionValue value="inc/cxx_only"/></option>
+                <option id="cxx_def" valueType="definedSymbols"><listOptionValue value="CXX_MODE=1"/></option>
+                <option id="cxx_noexc" superClass="cpp.compiler.no.exceptions" valueType="boolean" value="true"/>
+                <option id="cxx_nortti" superClass="cpp.compiler.no.rtti" valueType="boolean" value="true"/>
+              </tool>
+              <tool id="asm.tool" superClass="com.tasking.tricore.assembler" name="Assembler">
+                <option id="asm_inc" valueType="includePath"><listOptionValue value="inc/asm_only"/></option>
+                <option id="asm_def" valueType="definedSymbols"><listOptionValue value="ASM_MODE=1"/></option>
+                <option id="asm_flags" superClass="com.tasking.tricore.otherFlags" value="-Wa,-g"/>
+              </tool>
+            </toolChain>
+          </folderInfo>
+          <folderInfo id="drv_folder" resourcePath="src/drivers">
+            <toolChain id="drv_tc">
+              <tool id="drv_c" superClass="com.tasking.tricore.c.compiler" name="C Compiler">
+                <option id="drv_def" valueType="definedSymbols"><listOptionValue value="DRIVER_LAYER=1"/></option>
+                <option id="drv_opt" superClass="com.tasking.tricore.optimization.level" value="com.tasking.tricore.optimization.level.size"/>
+              </tool>
+            </toolChain>
+          </folderInfo>
+          <fileInfo id="startup_file" resourcePath="src/startup.c">
+            <tool id="startup_c" superClass="com.tasking.tricore.c.compiler" name="C Compiler">
+              <option id="st_inc" valueType="includePath"><listOptionValue value="inc/boot"/></option>
+              <option id="st_def" valueType="definedSymbols"><listOptionValue value="STARTUP_INIT=1"/></option>
+              <option id="st_opt" superClass="com.tasking.tricore.optimization.level" value="com.tasking.tricore.optimization.level.none"/>
+            </tool>
+          </fileInfo>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>
+"#,
+    )
+    .unwrap();
+
+    let dest1 = tmp.path().join("migrated_scoped_1");
+    let dest2 = tmp.path().join("migrated_scoped_2");
+    for dest in [&dest1, &dest2] {
+        let cfg = CliConfig {
+            project_dir: dest.clone(),
+            package_name: Some("mixed_app".to_string()),
+            target: None,
+            template: TemplateKind::CmakeCpp,
+            board: None,
+            cpu: None,
+            cores: None,
+            prefix: None,
+            allow_missing_prefix: true,
+            rustup_toolchain: Some("rustauto-test".to_string()),
+            debuggers: DebuggerSelection::all(),
+            vendor_crates: false,
+            force: false,
+            from_ide: Some(src.clone()),
+            ide: VendorIde::Ads,
+            config: None,
+            allow_external_roots: Vec::new(),
+            dry_run: false,
+        };
+        scaffold_project(&cfg).expect("scoped import should succeed");
+    }
+
+    let cmake1 = fs::read_to_string(dest1.join("CMakeLists.txt")).unwrap();
+    let cmake2 = fs::read_to_string(dest2.join("CMakeLists.txt")).unwrap();
+    assert_eq!(cmake1, cmake2, "CMakeLists.txt must be deterministic");
+
+    assert!(cmake1.contains("LANGUAGES C CXX ASM"), "{cmake1}");
+    assert!(
+        cmake1.contains("$<$<COMPILE_LANGUAGE:C>:${CMAKE_CURRENT_SOURCE_DIR}/imported/inc/c_only>"),
+        "{cmake1}"
+    );
+    assert!(
+        cmake1.contains(
+            "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/imported/inc/cxx_only>"
+        ),
+        "{cmake1}"
+    );
+    assert!(
+        cmake1.contains(
+            "$<$<COMPILE_LANGUAGE:ASM>:${CMAKE_CURRENT_SOURCE_DIR}/imported/inc/asm_only>"
+        ),
+        "{cmake1}"
+    );
+    assert!(
+        cmake1.contains("$<$<COMPILE_LANGUAGE:C>:C_MODE=1>"),
+        "{cmake1}"
+    );
+    assert!(
+        cmake1.contains("$<$<COMPILE_LANGUAGE:CXX>:CXX_MODE=1>"),
+        "{cmake1}"
+    );
+    assert!(
+        cmake1.contains("$<$<COMPILE_LANGUAGE:ASM>:ASM_MODE=1>"),
+        "{cmake1}"
+    );
+    assert!(
+        cmake1.contains("$<$<COMPILE_LANGUAGE:C>:-std=c99>"),
+        "{cmake1}"
+    );
+    assert!(
+        cmake1.contains("$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>"),
+        "{cmake1}"
+    );
+    assert!(
+        cmake1.contains("$<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>"),
+        "{cmake1}"
+    );
+    assert!(
+        cmake1.contains("$<$<COMPILE_LANGUAGE:ASM>:-Wa,-g>"),
+        "{cmake1}"
+    );
+    assert!(
+        cmake1.contains("set_source_files_properties(\"imported/src/startup.c\" PROPERTIES"),
+        "{cmake1}"
+    );
+    assert!(cmake1.contains("COMPILE_OPTIONS \"-O0\""), "{cmake1}");
+    assert!(
+        cmake1.contains("COMPILE_DEFINITIONS \"STARTUP_INIT=1\""),
+        "{cmake1}"
+    );
+    assert!(
+        cmake1.contains("INCLUDE_DIRECTORIES \"${CMAKE_CURRENT_SOURCE_DIR}/imported/inc/boot\""),
+        "{cmake1}"
+    );
+    assert!(
+        cmake1.contains("set_source_files_properties(\"imported/src/drivers/can.c\" PROPERTIES"),
+        "{cmake1}"
+    );
+    assert!(cmake1.contains("COMPILE_OPTIONS \"-Os\""), "{cmake1}");
+    assert!(
+        cmake1.contains("COMPILE_DEFINITIONS \"DRIVER_LAYER=1\""),
+        "{cmake1}"
+    );
+
+    let report1 = fs::read_to_string(dest1.join("IMPORT_REPORT.md")).unwrap();
+    let report2 = fs::read_to_string(dest2.join("IMPORT_REPORT.md")).unwrap();
+    assert_eq!(report1, report2, "IMPORT_REPORT.md must be deterministic");
+    assert!(
+        report1.contains("## Per-File Scoped Overrides"),
+        "{report1}"
+    );
+    assert!(report1.contains("imported/src/startup.c"), "{report1}");
+    assert!(report1.contains("imported/src/drivers/can.c"), "{report1}");
+}
+
+#[test]
+fn eclipse_workspace_loc_sibling_include_vendors_when_approved_and_warns_when_unapproved() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "ws_sibling").unwrap();
+    let ws = tmp.path().join("eclipse_ws");
+    let src = ws.join("MyApp");
+    let shared_inc = ws.join("SharedDrivers/inc");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(&shared_inc).unwrap();
+
+    fs::write(shared_inc.join("shared_drv.h"), "#define SHARED_DRV 42\n").unwrap();
+    fs::write(
+        src.join("src/main.c"),
+        "#include \"shared_drv.h\"\nint main(void) { return SHARED_DRV; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription><name>MyApp</name></projectDescription>
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="ads.debug">
+      <storageModule moduleId="cdtBuildSystem">
+        <configuration name="Debug" id="ads.debug">
+          <toolChain id="com.infineon.aurix.toolchain">
+            <option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+            <tool id="cc">
+              <option id="inc" valueType="includePath">
+                <listOptionValue value="&quot;${workspace_loc:/SharedDrivers/inc}&quot;"/>
+              </option>
+            </tool>
+          </toolChain>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>
+"#,
+    )
+    .unwrap();
+
+    // 1. Unapproved: warns and does NOT fabricate imported/SharedDrivers/inc
+    let dest_unapproved = tmp.path().join("dest_unapproved");
+    let cfg_unapproved = CliConfig {
+        project_dir: dest_unapproved.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: Some("rustauto-test".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src.clone()),
+        ide: VendorIde::Ads,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    let summary_unapproved = scaffold_project(&cfg_unapproved).unwrap();
+    assert!(
+        summary_unapproved
+            .warnings
+            .iter()
+            .any(|w| w.contains("workspace-include") && w.contains("--allow-external-root")),
+        "expected workspace-include warning, got: {:?}",
+        summary_unapproved.warnings
+    );
+    let cmake_unapproved = fs::read_to_string(dest_unapproved.join("CMakeLists.txt")).unwrap();
+    assert!(
+        !cmake_unapproved.contains("imported/SharedDrivers/inc"),
+        "must not fabricate local path: {cmake_unapproved}"
+    );
+    assert!(!dest_unapproved.join("imported/SharedDrivers").exists());
+
+    // 2. Approved: vendors SharedDrivers/inc headers into imported/external/...
+    let dest_approved = tmp.path().join("dest_approved");
+    let cfg_approved = CliConfig {
+        project_dir: dest_approved.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: Some("rustauto-test".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src),
+        ide: VendorIde::Ads,
+        config: None,
+        allow_external_roots: vec![ws],
+        dry_run: false,
+    };
+    scaffold_project(&cfg_approved).unwrap();
+    assert!(
+        dest_approved
+            .join("imported/external/eclipse_ws/SharedDrivers/inc/shared_drv.h")
+            .is_file()
+    );
+    let cmake_approved = fs::read_to_string(dest_approved.join("CMakeLists.txt")).unwrap();
+    assert!(
+        cmake_approved
+            .contains("${CMAKE_CURRENT_SOURCE_DIR}/imported/external/eclipse_ws/SharedDrivers/inc"),
+        "{cmake_approved}"
+    );
+}
+
+#[test]
+fn mcu_mapper_and_eclipse_detect_production_tc2xx_tc3xx_tc4xx_and_reject_ambiguous() {
+    // Exact catalog entries: no fallback note
+    for (raw, expected_triple, expected_cpu) in [
+        ("TC275TP", "tricore-tc162-unknown-none-eabi", "tc27x"),
+        ("TC377TP", "tricore-tc162-unknown-none-eabi", "tc37x"),
+        ("TC397XP", "tricore-tc162-unknown-none-eabi", "tc39x"),
+        ("TC499XE", "tricore-tc18-unknown-none-eabi", "tc49x"),
+        ("TC4D9XP", "tricore-tc18-unknown-none-eabi", "tc4dx"),
+    ] {
+        let res = mcu::map_mcu_to_target(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+        assert_eq!(res.target.triple, expected_triple, "raw={raw}");
+        assert_eq!(res.cpu, expected_cpu, "raw={raw}");
+        assert!(res.fallback_note.is_none(), "raw={raw} should not fallback");
+    }
+
+    // Production TC2xx / TC3xx / TC4xx derivatives: map to core profile with fallback note
+    for (raw, expected_triple, expected_cpu) in [
+        ("TC234LP", "tricore-tc162-unknown-none-eabi", "tc27x"),
+        ("TC23x", "tricore-tc162-unknown-none-eabi", "tc27x"),
+        ("TC265D", "tricore-tc162-unknown-none-eabi", "tc27x"),
+        ("TC26x", "tricore-tc162-unknown-none-eabi", "tc27x"),
+        ("TC297TP", "tricore-tc162-unknown-none-eabi", "tc27x"),
+        ("TC29x", "tricore-tc162-unknown-none-eabi", "tc27x"),
+        ("TC334LP", "tricore-tc162-unknown-none-eabi", "tc37x"),
+        ("TC33x", "tricore-tc162-unknown-none-eabi", "tc37x"),
+        ("TC367DP", "tricore-tc162-unknown-none-eabi", "tc37x"),
+        ("TC36x", "tricore-tc162-unknown-none-eabi", "tc37x"),
+        ("TC387QP", "tricore-tc162-unknown-none-eabi", "tc37x"),
+        ("TC38x", "tricore-tc162-unknown-none-eabi", "tc37x"),
+        ("TC46x", "tricore-tc18-unknown-none-eabi", "tc49x"),
+    ] {
+        let res = mcu::map_mcu_to_target(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+        assert_eq!(res.target.triple, expected_triple, "raw={raw}");
+        assert_eq!(res.cpu, expected_cpu, "raw={raw}");
+        assert!(
+            res.fallback_note.is_some(),
+            "raw={raw} should record fallback"
+        );
+    }
+
+    // Ambiguous family strings must remain errors
+    for ambig in ["TC2XX", "TC3XX", "TC4XX", "tc2xx", "tc3xx", "tc4xx"] {
+        let err = mcu::map_mcu_to_target(ambig).unwrap_err();
+        assert!(err.contains("ambiguous"), "ambig={ambig}: {err}");
+    }
+
+    // End-to-end Eclipse import for TC387QP logs mcu-fallback in IMPORT_REPORT.md
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "tc38x").unwrap();
+    let src = tmp.path().join("tc38x_proj");
+    let dest = tmp.path().join("tc38x_migrated");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug_TC387QP" id="ads.tc387">
+    <toolChain id="com.infineon.aurix.toolchain"/>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+    )
+    .unwrap();
+
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: Some("rustauto-test".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src),
+        ide: VendorIde::Auto,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    let summary = scaffold_project(&cfg).expect("TC387QP project should auto-detect");
+    assert_eq!(summary.target_triple, "tricore-tc162-unknown-none-eabi");
+    assert_eq!(summary.cpu, "tc37x");
+    let report = fs::read_to_string(dest.join("IMPORT_REPORT.md")).unwrap();
+    assert!(report.contains("[mcu-fallback]"), "{report}");
+    assert!(report.contains("TC387QP"), "{report}");
+}
+
+#[cfg(unix)]
+#[test]
+fn eclipse_rejects_symlinks_in_libs_user_objs_and_workspace_sibling_includes() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlinked static library
+    {
+        let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "sym_lib").unwrap();
+        let src = tmp.path().join("SymLibApp");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(src.join("src")).unwrap();
+        fs::create_dir_all(src.join("libs")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+        fs::write(outside.join("real.a"), b"!<arch>\n").unwrap();
+        symlink(outside.join("real.a"), src.join("libs/libevil.a")).unwrap();
+
+        fs::write(
+            src.join(".cproject"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug" id="ads.debug">
+    <folderInfo id="root" resourcePath="">
+      <toolChain id="com.infineon.aurix.toolchain">
+        <option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+        <tool id="ld" superClass="com.tasking.tricore.linker">
+          <option id="lp" valueType="libPaths"><listOptionValue value="libs"/></option>
+          <option id="l" valueType="libs"><listOptionValue value="evil"/></option>
+        </tool>
+      </toolChain>
+    </folderInfo>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+        )
+        .unwrap();
+
+        let err = parse_vendor_project_with_roots(
+            &src,
+            VendorIde::Ads,
+            None,
+            std::slice::from_ref(&outside),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection, got: {err}"
+        );
+    }
+
+    // 2. Symlinked user object file
+    {
+        let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "sym_obj").unwrap();
+        let src = tmp.path().join("SymObjApp");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(src.join("src")).unwrap();
+        fs::create_dir_all(src.join("objs")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+        fs::write(outside.join("real.o"), b"\x7fELF").unwrap();
+        symlink(outside.join("real.o"), src.join("objs/evil.o")).unwrap();
+
+        fs::write(
+            src.join(".cproject"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug" id="ads.debug">
+    <folderInfo id="root" resourcePath="">
+      <toolChain id="com.infineon.aurix.toolchain">
+        <option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+        <tool id="ld" superClass="com.tasking.tricore.linker">
+          <option id="uo" valueType="userObjs"><listOptionValue value="objs/evil.o"/></option>
+        </tool>
+      </toolChain>
+    </folderInfo>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+        )
+        .unwrap();
+
+        let err = parse_vendor_project_with_roots(
+            &src,
+            VendorIde::Ads,
+            None,
+            std::slice::from_ref(&outside),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection, got: {err}"
+        );
+    }
+
+    // 3. Symlinked ${workspace_loc:/OtherProject/inc} sibling include
+    {
+        let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "sym_ws").unwrap();
+        let ws = tmp.path().join("ws");
+        let src = ws.join("AppProj");
+        let sibling = ws.join("OtherProj");
+        let outside = tmp.path().join("outside_inc");
+        fs::create_dir_all(src.join("src")).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+        fs::write(outside.join("secret.h"), "#define SECRET 1\n").unwrap();
+        symlink(&outside, sibling.join("inc")).unwrap();
+
+        fs::write(
+            src.join(".cproject"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug" id="ads.debug">
+    <folderInfo id="root" resourcePath="">
+      <toolChain id="com.infineon.aurix.toolchain">
+        <option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+        <tool id="cc" superClass="com.tasking.tricore.c.compiler">
+          <option id="inc" valueType="includePath">
+            <listOptionValue value="${workspace_loc:/OtherProj/inc}"/>
+          </option>
+        </tool>
+      </toolChain>
+    </folderInfo>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+        )
+        .unwrap();
+
+        let err = parse_vendor_project_with_roots(
+            &src,
+            VendorIde::Ads,
+            None,
+            std::slice::from_ref(&sibling),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn rejects_unsafe_wa_assembler_passthrough_flags_and_allows_safe_subset() {
+    let raw = vec![
+        "-Wa,-g".to_string(),
+        "-Wa,-gdwarf-4,--noexecstack".to_string(),
+        "-Wa,--fatal-warnings".to_string(),
+        "-Wa,-o,/tmp/pwn.o".to_string(),
+        "-Wa,-g,-o,evil.o".to_string(),
+        "-Wa,-a=/tmp/listing.lst".to_string(),
+        "-Wa,-alh=/tmp/listing.lst".to_string(),
+        "-Wa,@/etc/passwd".to_string(),
+        "-Wa,-g,@rsp.txt".to_string(),
+        "-Wa,".to_string(),
+        "-Wa,-g,".to_string(),
+    ];
+    let res = flags::translate_vendor_flags(VendorIde::HighTec, &raw);
+
+    assert!(res.compile_flags.contains(&"-Wa,-g".to_string()));
+    assert!(
+        res.compile_flags
+            .contains(&"-Wa,-gdwarf-4,--noexecstack".to_string())
+    );
+    assert!(
+        res.compile_flags
+            .contains(&"-Wa,--fatal-warnings".to_string())
+    );
+
+    for bad in [
+        "-Wa,-o,/tmp/pwn.o",
+        "-Wa,-g,-o,evil.o",
+        "-Wa,-a=/tmp/listing.lst",
+        "-Wa,-alh=/tmp/listing.lst",
+        "-Wa,@/etc/passwd",
+        "-Wa,-g,@rsp.txt",
+        "-Wa,",
+        "-Wa,-g,",
+    ] {
+        assert!(
+            !res.compile_flags.iter().any(|f| f == bad),
+            "unsafe -Wa, flag must not be forwarded: {bad}"
+        );
+        assert!(
+            res.unmapped.iter().any(|u| u.vendor_flag == bad),
+            "unsafe -Wa, flag must be recorded as unmapped: {bad}"
+        );
+    }
+}
+
+#[test]
+fn neutralizes_cmake_genex_injection_and_angle_bracket_breakout() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "cmake_genex_sec").unwrap();
+    let assets = ResolvedAssets {
+        prefix_dir: tmp.path().to_path_buf(),
+        bsp_dir: tmp.path().join("bsp"),
+        cmake_dir: tmp.path().join("cmake"),
+        crates_dir: tmp.path().join("crates"),
+    };
+    let target =
+        rustauto_targets::catalog::lookup_target("tricore-tc162-unknown-none-eabi").unwrap();
+    let overrides = vec![FileCompileOverride {
+        file_rel_path: "src/main.c".to_string(),
+        include_paths: vec!["inc/$<1:evil>".to_string()],
+        macros: vec!["OV=$<1:INJECTED>>".to_string()],
+        compile_flags: vec!["-DFLAG=$<1:BAD>".to_string()],
+    }];
+
+    let rendered =
+        crate::templates::render_imported_cmake_lists(&crate::templates::ImportedCmakeParams {
+            project_name: "genex_sec",
+            target,
+            cpu: "tc37x",
+            board: BoardMode::Qemu,
+            assets: &assets,
+            source_files: &["src/main.c".to_string(), "src/app.cpp".to_string()],
+            include_paths: &["inc/$<1:COMMON_INC>".to_string()],
+            c_include_paths: &["inc/c>break/$<1:C_INC>".to_string()],
+            cxx_include_paths: &[],
+            asm_include_paths: &[],
+            macros: &["COMMON=$<1:EVALUATED>".to_string()],
+            c_macros: &["C_BREAK=1> $<1:LEAKED>".to_string()],
+            cxx_macros: &["CXX_ONLY=1> $<1:LEAKED>".to_string()],
+            asm_macros: &[],
+            compile_flags: &["-DOPT=$<1:OPT_EVIL>".to_string()],
+            c_compile_flags: &["-DCFLAG=a>b$<1:C_EVIL>".to_string()],
+            cxx_compile_flags: &[],
+            asm_compile_flags: &[],
+            file_overrides: &overrides,
+            link_flags: &["-Wl,--defsym=X=$<1:LINK_EVIL>".to_string()],
+            link_libraries: &["imported/libs/$<1:lib>.a".to_string()],
+            linker_script_rel: Some("linker/$<1:bad>.ld"),
+            source_ide_label: "ADS",
+        });
+
+    // `\$<` evaluates live in CMake; it must never appear in rendered output.
+    assert!(
+        !rendered.contains("\\$<"),
+        "rendered CMakeLists.txt must not emit live \\$< genex:\n{rendered}"
+    );
+    // `$<` must be neutralized with `$<1:\$><` and `>` with `$<ANGLE-R>`.
+    assert!(
+        rendered.contains("COMMON=$<1:\\$><1:EVALUATED$<ANGLE-R>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "\"$<$<COMPILE_LANGUAGE:C>:C_BREAK=1$<ANGLE-R> $<1:\\$><1:LEAKED$<ANGLE-R>>\""
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "\"$<$<COMPILE_LANGUAGE:CXX>:CXX_ONLY=1$<ANGLE-R> $<1:\\$><1:LEAKED$<ANGLE-R>>\""
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "\"$<$<COMPILE_LANGUAGE:C>:${CMAKE_CURRENT_SOURCE_DIR}/imported/inc/c$<ANGLE-R>break/$<1:\\$><1:C_INC$<ANGLE-R>>\""
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "\"$<$<COMPILE_LANGUAGE:C>:-DCFLAG=a$<ANGLE-R>b$<1:\\$><1:C_EVIL$<ANGLE-R>>\""
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("COMPILE_DEFINITIONS \"OV=$<1:\\$><1:INJECTED$<ANGLE-R>$<ANGLE-R>\""),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("COMPILE_OPTIONS \"-DFLAG=$<1:\\$><1:BAD$<ANGLE-R>\""),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "INCLUDE_DIRECTORIES \"${CMAKE_CURRENT_SOURCE_DIR}/imported/inc/$<1:\\$><1:evil$<ANGLE-R>\""
+        ),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn eclipse_normalizes_exact_project_name_folder_info_and_validates_boolean_control_chars() {
+    // 1. `<folderInfo resourcePath="/MyExactProj">` maps to root when no MyExactProj/ subdir exists.
+    {
+        let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "exact_proj_root").unwrap();
+        let src = tmp.path().join("MyExactProj");
+        fs::create_dir_all(src.join("src")).unwrap();
+        fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+        fs::write(
+            src.join(".project"),
+            "<projectDescription><name>MyExactProj</name></projectDescription>",
+        )
+        .unwrap();
+        fs::write(
+            src.join(".cproject"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug" id="ads.debug">
+    <folderInfo id="root" resourcePath="/MyExactProj">
+      <toolChain id="com.infineon.aurix.toolchain">
+        <option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+        <tool id="cc" superClass="com.tasking.tricore.c.compiler">
+          <option id="defs" valueType="definedSymbols">
+            <listOptionValue value="ROOT_FROM_EXACT_NAME=1"/>
+          </option>
+        </tool>
+      </toolChain>
+    </folderInfo>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+        )
+        .unwrap();
+
+        let project = parse_vendor_project(&src, VendorIde::Ads, None).unwrap();
+        assert!(
+            project.resource_overrides.is_empty(),
+            "exact project_name folderInfo must be treated as root, not override: {:?}",
+            project.resource_overrides
+        );
+        assert!(
+            project
+                .c_options
+                .macros
+                .contains(&"ROOT_FROM_EXACT_NAME=1".to_string()),
+            "root macro missing: {:?}",
+            project.c_options.macros
+        );
+    }
+
+    // 2. Unsafe traversal in resourcePath is rejected cleanly.
+    {
+        let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "bad_res_path").unwrap();
+        let src = tmp.path().join("TravProj");
+        fs::create_dir_all(src.join("src")).unwrap();
+        fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+        fs::write(
+            src.join(".cproject"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug" id="ads.debug">
+    <folderInfo id="root" resourcePath="">
+      <toolChain id="com.infineon.aurix.toolchain">
+        <option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+      </toolChain>
+    </folderInfo>
+    <folderInfo id="evil" resourcePath="../../outside">
+      <tool id="cc" superClass="com.tasking.tricore.c.compiler">
+        <option id="defs" valueType="definedSymbols">
+          <listOptionValue value="EVIL=1"/>
+        </option>
+      </tool>
+    </folderInfo>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+        )
+        .unwrap();
+
+        let err = parse_vendor_project(&src, VendorIde::Ads, None).unwrap_err();
+        assert!(
+            err.contains("unsafe path") || err.contains("traversal"),
+            "expected traversal error, got: {err}"
+        );
+    }
+
+    // 3. Control characters in boolean_options (project-level and override-level) are rejected.
+    for (xml_snippet, label) in [
+        (
+            r#"<option id="bool_ctrl" superClass="com.tasking.&#27;evil" valueType="boolean" value="true"/>"#,
+            "project-level boolean superClass",
+        ),
+        (
+            r#"<option id="bool&#27;id" superClass="com.tasking.opt" valueType="boolean" value="true"/>"#,
+            "project-level boolean id",
+        ),
+        (
+            r#"<option id="bool_name" superClass="com.tasking.opt" name="Bad&#10;Name" valueType="boolean" value="true"/>"#,
+            "project-level boolean name",
+        ),
+    ] {
+        let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "bool_ctrl").unwrap();
+        let src = tmp.path().join("BoolCtrlProj");
+        fs::create_dir_all(src.join("src")).unwrap();
+        fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+        fs::write(
+            src.join(".cproject"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug" id="ads.debug">
+    <folderInfo id="root" resourcePath="">
+      <toolChain id="com.infineon.aurix.toolchain">
+        <option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+        <tool id="cc" superClass="com.tasking.tricore.c.compiler">
+          {xml_snippet}
+        </tool>
+      </toolChain>
+    </folderInfo>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#
+            ),
+        )
+        .unwrap();
+
+        let err = parse_vendor_project(&src, VendorIde::Ads, None).unwrap_err();
+        assert!(
+            err.contains("control character"),
+            "{label}: expected control-character rejection, got: {err}"
+        );
+    }
+
+    // Override-level boolean option control char rejection
+    {
+        let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "ov_bool_ctrl").unwrap();
+        let src = tmp.path().join("OvBoolCtrlProj");
+        fs::create_dir_all(src.join("src")).unwrap();
+        fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+        fs::write(
+            src.join(".cproject"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject><storageModule><cconfiguration><storageModule>
+  <configuration name="Debug" id="ads.debug">
+    <folderInfo id="root" resourcePath="">
+      <toolChain id="com.infineon.aurix.toolchain">
+        <option id="cpu" superClass="com.tasking.tricore.cpu" value="TC377TP"/>
+      </toolChain>
+    </folderInfo>
+    <fileInfo id="fi" resourcePath="src/main.c">
+      <tool id="cc" superClass="com.tasking.tricore.c.compiler">
+        <option id="b" superClass="com.tasking.&#27;ov" valueType="boolean" value="true"/>
+      </tool>
+    </fileInfo>
+  </configuration>
+</storageModule></cconfiguration></storageModule></cproject>"#,
+        )
+        .unwrap();
+
+        let err = parse_vendor_project(&src, VendorIde::Ads, None).unwrap_err();
+        assert!(
+            err.contains("control character"),
+            "override boolean option: expected control-character rejection, got: {err}"
+        );
+    }
 }
 
 #[test]
