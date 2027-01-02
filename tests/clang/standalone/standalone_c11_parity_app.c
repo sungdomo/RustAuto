@@ -154,6 +154,8 @@ int main(void) {
   /* 6. <stdatomic.h> 32-bit and 64-bit C11 atomics */
   _Static_assert(sizeof(_Atomic uint64_t) == sizeof(uint64_t),
                  "_Atomic uint64_t size must match uint64_t");
+  _Static_assert(_Alignof(_Atomic uint64_t) == 8u,
+                 "_Atomic uint64_t must be 8-byte aligned for C++17 ABI parity");
   _Atomic uint32_t a32 = 10u;
   atomic_store(&a32, 20u);
   if (atomic_load(&a32) != 20u)

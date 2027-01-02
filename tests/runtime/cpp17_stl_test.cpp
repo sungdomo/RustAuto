@@ -1,4 +1,5 @@
 #include <atomic>
+#include <stdatomic.h>
 #include <charconv>
 #include <chrono>
 #include <climits>
@@ -45,6 +46,9 @@ static int check_atomic() {
   static_assert(alignof(std::atomic<uint64_t>) >= alignof(uint64_t) &&
                     alignof(std::atomic<uint64_t>) == 8u,
                 "std::atomic<uint64_t> must be 8-byte aligned for _Atomic uint64_t ABI parity");
+  static_assert(sizeof(_Atomic(uint64_t)) == sizeof(std::atomic<uint64_t>) &&
+                    alignof(_Atomic(uint64_t)) == alignof(std::atomic<uint64_t>),
+                "<stdatomic.h> _Atomic(uint64_t) in C++ must match std::atomic<uint64_t>");
 
   std::atomic<uint32_t> a32(10u);
   if (!a32.is_lock_free())

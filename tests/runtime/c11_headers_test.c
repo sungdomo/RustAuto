@@ -424,6 +424,8 @@ int main(void) {
                    "atomic_uint size mismatch");
     _Static_assert(sizeof(_Atomic uint64_t) == sizeof(uint64_t),
                    "_Atomic uint64_t size mismatch");
+    _Static_assert(_Alignof(_Atomic uint64_t) == 8u,
+                   "_Atomic uint64_t must be 8-byte aligned for C++17 ABI parity");
 
     atomic_uint a32 = ATOMIC_VAR_INIT(0u);
     atomic_init(&a32, 10u);
