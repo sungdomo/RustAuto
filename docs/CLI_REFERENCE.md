@@ -799,6 +799,7 @@ rustauto-image [ELF_PATH] [--input <SPEC> ...] [OPTIONS]
 | `[ELF_PATH]` | Optional positional ELF32 binary input |
 | `--input <SPEC>` | Add an input image (repeatable): `.elf`, `.hex`/`.ihex`, `.srec`/`.mot`/`.s19`/`.s28`/`.s37`, or addressed raw binary `<PATH>@<ADDR>` |
 | `--manifest <PATH>` | Load image settings (`format`, `srec_variant`, `fill_byte`, `remaps`, `gap_fills`, `align`, `patches`, legacy `crc`, multi-block `crcs` with CRC-32/CRC-16, `hashes`, and `signatures`) from a JSON manifest (`schema_version: 1`); explicit CLI flags override or append after manifest entries |
+| `--allow-manifest-signers` | Allow external signer commands declared in manifest `image.signatures` (disabled by default for security; explicit CLI `--sign` flags remain unaffected) |
 | `--hex <PATH>` | Write Intel HEX (I32HEX) output to `<PATH>` |
 | `--srec <PATH>` | Write Motorola S-Record output to `<PATH>` |
 | `--bin <PATH>` | Write raw flat binary output to `<PATH>` |

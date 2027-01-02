@@ -11,7 +11,7 @@ use crate::{
 use rustauto_targets::json::{JsonValue, parse_json};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Target flash image output format declared in a manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,6 +416,63 @@ fn parse_image_section(image: &BTreeMap<String, JsonValue>) -> Result<ImageManif
     })
 }
 
+fn parse_manifest_relative_path(raw: &str, field_path: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err(format!("manifest '{field_path}' must not be empty"));
+    }
+    if raw.contains('\0') {
+        return Err(format!(
+            "manifest '{field_path}' must not contain NUL bytes"
+        ));
+    }
+    let bytes = raw.as_bytes();
+    let has_windows_drive_prefix =
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let path = Path::new(raw);
+    if path.is_absolute()
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || has_windows_drive_prefix
+    {
+        return Err(format!(
+            "manifest '{field_path}' must be a relative path within the manifest directory"
+        ));
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(format!(
+            "manifest '{field_path}' must not contain parent directory traversal ('..')"
+        ));
+    }
+
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "manifest '{field_path}' must be a relative path within the manifest directory"
+                ));
+            }
+            Component::ParentDir => {
+                return Err(format!(
+                    "manifest '{field_path}' must not contain parent directory traversal ('..')"
+                ));
+            }
+            Component::CurDir => {}
+            Component::Normal(_) => {
+                has_normal = true;
+            }
+        }
+    }
+
+    if !has_normal {
+        return Err(format!(
+            "manifest '{field_path}' must name a file within the manifest directory"
+        ));
+    }
+
+    Ok(PathBuf::from(raw))
+}
+
 fn parse_a2l_section(a2l: &BTreeMap<String, JsonValue>) -> Result<ManifestA2l, String> {
     let input_val = a2l
         .get("input")
@@ -426,9 +483,7 @@ fn parse_a2l_section(a2l: &BTreeMap<String, JsonValue>) -> Result<ManifestA2l, S
             input_val.type_name()
         )
     })?;
-    if input_str.trim().is_empty() {
-        return Err("manifest 'image.a2l.input' must not be empty".to_string());
-    }
+    let input = parse_manifest_relative_path(input_str, "image.a2l.input")?;
 
     let output_val = a2l
         .get("output")
@@ -439,9 +494,7 @@ fn parse_a2l_section(a2l: &BTreeMap<String, JsonValue>) -> Result<ManifestA2l, S
             output_val.type_name()
         )
     })?;
-    if output_str.trim().is_empty() {
-        return Err("manifest 'image.a2l.output' must not be empty".to_string());
-    }
+    let output = parse_manifest_relative_path(output_str, "image.a2l.output")?;
 
     let sync_types = match a2l.get("sync_types") {
         None | Some(JsonValue::Null) => false,
@@ -464,8 +517,8 @@ fn parse_a2l_section(a2l: &BTreeMap<String, JsonValue>) -> Result<ManifestA2l, S
     };
 
     Ok(ManifestA2l {
-        input: PathBuf::from(input_str),
-        output: PathBuf::from(output_str),
+        input,
+        output,
         sync_types,
         strict,
     })
@@ -805,10 +858,8 @@ fn parse_patch_entry(
                     f.type_name()
                 )
             })?;
-            if s.trim().is_empty() {
-                return Err(format!("manifest '{prefix}.file' must not be empty"));
-            }
-            ManifestPatchData::File(PathBuf::from(s))
+            let path = parse_manifest_relative_path(s, &format!("{prefix}.file"))?;
+            ManifestPatchData::File(path)
         }
         _ => unreachable!(),
     };
@@ -859,10 +910,7 @@ fn parse_hash_entry(obj: &BTreeMap<String, JsonValue>, idx: usize) -> Result<Man
                     val.type_name()
                 )
             })?;
-            if s.trim().is_empty() {
-                return Err(format!("manifest '{prefix}.out' must not be empty"));
-            }
-            Some(PathBuf::from(s))
+            Some(parse_manifest_relative_path(s, &format!("{prefix}.out"))?)
         }
     };
 
@@ -925,6 +973,11 @@ fn parse_signature_entry(
     if cmd_str.trim().is_empty() {
         return Err(format!("manifest '{prefix}.cmd' must not be empty"));
     }
+    if cmd_str.contains('\0') {
+        return Err(format!(
+            "manifest '{prefix}.cmd' must not contain NUL bytes"
+        ));
+    }
 
     let mut args = Vec::new();
     match obj.get("args") {
@@ -943,6 +996,11 @@ fn parse_signature_entry(
                         item.type_name()
                     )
                 })?;
+                if s.contains('\0') {
+                    return Err(format!(
+                        "manifest '{prefix}.args[{arg_idx}]' must not contain NUL bytes"
+                    ));
+                }
                 args.push(s.to_string());
             }
         }
@@ -1207,5 +1265,100 @@ mod tests {
         assert_eq!(a2l.output, PathBuf::from("build/ecu_synced.a2l"));
         assert!(a2l.sync_types);
         assert!(a2l.strict);
+    }
+
+    #[test]
+    fn rejects_unsafe_manifest_paths() {
+        // Patch file paths
+        for (bad_path, expected) in [
+            ("", "must not be empty"),
+            ("   ", "must not be empty"),
+            ("/etc/passwd", "relative path"),
+            ("C:\\\\secret.bin", "relative path"),
+            ("\\\\\\\\server\\\\share\\\\hdr.bin", "relative path"),
+            ("../outside/canary_secret.txt", "parent directory traversal"),
+            ("sub/../../outside.bin", "parent directory traversal"),
+            (
+                "..\\\\outside\\\\canary_secret.txt",
+                "parent directory traversal",
+            ),
+            (".", "must name a file"),
+            ("./.", "must name a file"),
+        ] {
+            let json = format!(
+                r#"{{"image": {{"patches": [{{"addr": "0x80000020", "file": "{bad_path}"}}]}}}}"#
+            );
+            let err = ImageManifest::parse_json_str(&json).unwrap_err();
+            assert!(
+                err.contains("image.patches[0].file") && err.contains(expected),
+                "bad_path={bad_path:?}, err={err}"
+            );
+        }
+
+        // Hash output paths (both `out` and `file` alias)
+        for key in ["out", "file"] {
+            for (bad_path, expected) in [
+                ("", "must not be empty"),
+                ("/tmp/outside.sha256", "relative path"),
+                ("D:/outside.sha256", "relative path"),
+                ("../outside.sha256", "parent directory traversal"),
+                ("out/../../escape.sha256", "parent directory traversal"),
+                (".", "must name a file"),
+            ] {
+                let json = format!(
+                    r#"{{"image": {{"hashes": [{{"algo": "sha256", "range": "0x0..0x10", "{key}": "{bad_path}"}}]}}}}"#
+                );
+                let err = ImageManifest::parse_json_str(&json).unwrap_err();
+                assert!(
+                    err.contains("image.hashes[0].out") && err.contains(expected),
+                    "key={key}, bad_path={bad_path:?}, err={err}"
+                );
+            }
+        }
+
+        // A2L input and output paths
+        for (bad_input, bad_output, expected_field, expected_msg) in [
+            (
+                "/etc/ecu.a2l",
+                "build/out.a2l",
+                "image.a2l.input",
+                "relative path",
+            ),
+            (
+                "../outside.a2l",
+                "build/out.a2l",
+                "image.a2l.input",
+                "parent directory traversal",
+            ),
+            (
+                "cal/ecu.a2l",
+                "/tmp/out.a2l",
+                "image.a2l.output",
+                "relative path",
+            ),
+            (
+                "cal/ecu.a2l",
+                "../out.a2l",
+                "image.a2l.output",
+                "parent directory traversal",
+            ),
+            (
+                "cal/ecu.a2l",
+                "C:\\\\out.a2l",
+                "image.a2l.output",
+                "relative path",
+            ),
+            (".", "build/out.a2l", "image.a2l.input", "must name a file"),
+            ("cal/ecu.a2l", "./", "image.a2l.output", "must name a file"),
+        ] {
+            let json = format!(
+                r#"{{"image": {{"a2l": {{"input": "{bad_input}", "output": "{bad_output}"}}}}}}"#
+            );
+            let err = ImageManifest::parse_json_str(&json).unwrap_err();
+            assert!(
+                err.contains(expected_field) && err.contains(expected_msg),
+                "in={bad_input:?}, out={bad_output:?}, err={err}"
+            );
+        }
     }
 }
