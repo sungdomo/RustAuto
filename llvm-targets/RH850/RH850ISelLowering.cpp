@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "RH850ISelLowering.h"
+#include "RustAutoISelDAGToDAG.h"
 #include "RustAutoISelLowering.h"
 #include "MCTargetDesc/RH850MCTargetDesc.h"
 #include "RH850InstrInfo.h"
@@ -967,12 +968,10 @@ SDValue RH850TargetLowering::LowerFormalArguments(
       MRI.addLiveIn(HiVA.getLocReg(), HiVReg);
       SDValue Lo = DAG.getCopyFromReg(Chain, dl, LoVReg, MVT::i32);
       SDValue Hi = DAG.getCopyFromReg(Chain, dl, HiVReg, MVT::i32);
-      SDValue Ops[] = {
-          DAG.getTargetConstant(RH850::GPR64RegClassID, dl, MVT::i32), Lo,
-          DAG.getTargetConstant(RH850::sub_even, dl, MVT::i32), Hi,
-          DAG.getTargetConstant(RH850::sub_odd, dl, MVT::i32)};
-      SDValue Pair(
-          DAG.getMachineNode(TargetOpcode::REG_SEQUENCE, dl, MVT::f64, Ops), 0);
+      constexpr rustauto::RegPairDesc PairDesc = {
+          RH850::GPR64RegClassID, RH850::sub_even, RH850::sub_odd};
+      SDValue Pair(rustauto::buildRegPair(DAG, dl, MVT::f64, PairDesc, Lo, Hi),
+                   0);
       InVals.push_back(Pair);
     } else if (VA.isRegLoc()) {
       EVT RegVT = VA.getLocVT();
