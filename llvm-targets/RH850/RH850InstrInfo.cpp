@@ -425,6 +425,43 @@ bool RH850InstrInfo::optimizeCompareInstr(
   return true;
 }
 
+bool RH850InstrInfo::findCommutedOpIndices(const MachineInstr &MI,
+                                           unsigned &SrcOpIdx1,
+                                           unsigned &SrcOpIdx2) const {
+  switch (MI.getOpcode()) {
+  case RH850::MUL32_rrr:
+  case RH850::MULU32_rrr:
+    if (!fixCommutedOpIndices(SrcOpIdx1, SrcOpIdx2, 2, 3))
+      return false;
+    return MI.getOperand(SrcOpIdx1).isReg() && MI.getOperand(SrcOpIdx2).isReg();
+  default:
+    return TargetInstrInfo::findCommutedOpIndices(MI, SrcOpIdx1, SrcOpIdx2);
+  }
+}
+
+MachineInstr *RH850InstrInfo::commuteInstructionImpl(MachineInstr &MI,
+                                                     bool NewMI,
+                                                     unsigned OpIdx1,
+                                                     unsigned OpIdx2) const {
+  unsigned NewOpc = 0;
+  switch (MI.getOpcode()) {
+  case RH850::SUB16_rr:
+    NewOpc = RH850::SUBR16_rr;
+    break;
+  case RH850::SUBR16_rr:
+    NewOpc = RH850::SUB16_rr;
+    break;
+  default:
+    return TargetInstrInfo::commuteInstructionImpl(MI, NewMI, OpIdx1, OpIdx2);
+  }
+
+  MachineInstr *CommutedMI =
+      TargetInstrInfo::commuteInstructionImpl(MI, NewMI, OpIdx1, OpIdx2);
+  if (CommutedMI)
+    CommutedMI->setDesc(get(NewOpc));
+  return CommutedMI;
+}
+
 bool RH850InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   if (MI.getOpcode() != RH850::CMOV64_PSEUDO)
     return false;
