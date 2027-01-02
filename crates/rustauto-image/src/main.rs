@@ -1720,10 +1720,14 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
         let patches_json: Vec<String> = patch_results.iter().map(format_patch_json).collect();
         let hashes_json: Vec<String> = hash_results.iter().map(format_hash_json).collect();
         let signatures_json: Vec<String> = sign_results.iter().map(format_sign_json).collect();
+        let entry_json = match image.entry() {
+            Some(addr) => format!("\"0x{addr:08x}\""),
+            None => "null".to_string(),
+        };
         println!(
-            "{{\"tool\":\"{TOOL_NAME}\",\"arch\":\"{}\",\"entry\":\"0x{:08x}\",\"inputs\":[{}],\"regions\":{},\"total_bytes\":{},\"remaps\":[{}],\"align\":{},\"patches\":[{}],\"crc\":{},\"crcs\":[{}],\"hashes\":[{}],\"signatures\":[{}],\"outputs\":[{}]{a2l_json_field}}}",
+            "{{\"tool\":\"{TOOL_NAME}\",\"arch\":\"{}\",\"entry\":{},\"inputs\":[{}],\"regions\":{},\"total_bytes\":{},\"remaps\":[{}],\"align\":{},\"patches\":[{}],\"crc\":{},\"crcs\":[{}],\"hashes\":[{}],\"signatures\":[{}],\"outputs\":[{}]{a2l_json_field}}}",
             image.arch_label(),
-            image.entry(),
+            entry_json,
             inputs_json.join(","),
             image.regions().len(),
             image.total_bytes(),

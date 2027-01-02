@@ -312,7 +312,7 @@ fn cli_merges_hex_elf_srec_and_bin_deterministically_with_crc32_and_crc16() {
     let boot_payload = [0xB0, 0x07, 0x10, 0xAD, 0x01, 0x02, 0x03, 0x04];
     let boot_hex = FlashImage::from_regions(
         0,
-        0x8000_0000,
+        Some(0x8000_0000),
         vec![Region {
             start: 0x8000_0000,
             data: boot_payload.to_vec(),
@@ -356,7 +356,7 @@ fn cli_merges_hex_elf_srec_and_bin_deterministically_with_crc32_and_crc16() {
     let patch_payload = [0xDE, 0xAD, 0xC0, 0xDE];
     let patch_srec = FlashImage::from_regions(
         0,
-        0,
+        Some(0x8000_0300),
         vec![Region {
             start: 0x8000_0300,
             data: patch_payload.to_vec(),
@@ -454,7 +454,7 @@ fn cli_merges_hex_elf_srec_and_bin_deterministically_with_crc32_and_crc16() {
         decode_ihex(&hex_text).unwrap().regions,
         decode_srec(&srec_text).unwrap().regions,
     ] {
-        let img = FlashImage::from_regions(0, 0x8000_0000, decoded_regions).unwrap();
+        let img = FlashImage::from_regions(0, Some(0x8000_0000), decoded_regions).unwrap();
         assert_eq!(
             img.read_range(
                 rustauto_image::AddressRange::parse("0x80000000..0x80000008").unwrap(),
@@ -1356,4 +1356,86 @@ fn cli_remapped_symbol_targets_validate_window_overlaps_and_chained_boundaries()
         straddle_err.contains("__straddle") && straddle_err.contains("straddles remap range"),
         "{straddle_err}"
     );
+}
+
+#[test]
+fn cli_json_reports_zero_entry_for_rh850_elf_and_null_for_raw_bin() {
+    let td = PrivateTempDir::new("rustauto-image-optional-entry").unwrap();
+
+    // 1. RH850 ELF32 with entry 0x0000_0000 reports "entry":"0x00000000" and emits type 05 record.
+    let rh850_code = [0x00, 0x00, 0x60, 0x00, 0x7F, 0x00, 0x01, 0x02];
+    let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+    b.entry(0x0000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &rh850_code));
+    b.add_text_section(".text", 0x0000_0000, SHF_ALLOC | SHF_EXECINSTR, &rh850_code);
+    let elf_path = td.path().join("rh850.elf");
+    fs::write(&elf_path, b.build()).unwrap();
+
+    let rh850_hex = td.path().join("rh850.hex");
+    let rh850_out = Command::new(BIN)
+        .args([
+            &elf_path.display().to_string(),
+            "--hex",
+            &rh850_hex.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rh850_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rh850_out.stderr)
+    );
+    let rh850_stdout = String::from_utf8_lossy(&rh850_out.stdout);
+    assert!(
+        rh850_stdout.contains("\"entry\":\"0x00000000\""),
+        "{rh850_stdout}"
+    );
+    let decoded_rh850 = decode_ihex(&fs::read_to_string(&rh850_hex).unwrap()).unwrap();
+    assert_eq!(decoded_rh850.start_address, Some(0x0000_0000));
+
+    // --no-start-address still suppresses the type 05 record for RH850.
+    let rh850_no_start_hex = td.path().join("rh850_no_start.hex");
+    let no_start_out = Command::new(BIN)
+        .args([
+            &elf_path.display().to_string(),
+            "--no-start-address",
+            "--hex",
+            &rh850_no_start_hex.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        no_start_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&no_start_out.stderr)
+    );
+    let decoded_no_start = decode_ihex(&fs::read_to_string(&rh850_no_start_hex).unwrap()).unwrap();
+    assert_eq!(decoded_no_start.start_address, None);
+
+    // 2. Raw binary input reports "entry":null and omits the Intel HEX type 05 record.
+    let bin_path = td.path().join("cal.bin");
+    fs::write(&bin_path, [0xCA, 0xFE, 0xBA, 0xBE]).unwrap();
+    let bin_spec = format!("{}@0x00010000", bin_path.display());
+    let bin_hex = td.path().join("cal.hex");
+    let bin_out = Command::new(BIN)
+        .args([
+            "--input",
+            &bin_spec,
+            "--hex",
+            &bin_hex.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bin_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bin_out.stderr)
+    );
+    let bin_stdout = String::from_utf8_lossy(&bin_out.stdout);
+    assert!(bin_stdout.contains("\"entry\":null"), "{bin_stdout}");
+    let decoded_bin = decode_ihex(&fs::read_to_string(&bin_hex).unwrap()).unwrap();
+    assert_eq!(decoded_bin.start_address, None);
 }
