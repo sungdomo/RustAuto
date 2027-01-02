@@ -23,6 +23,9 @@ try:
     import gdb  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - exercised in host unit tests
     gdb = None
+else:
+    if not hasattr(gdb, "Command"):  # pragma: no cover - ignore bsp/common/gdb/ namespace dir
+        gdb = None
 
 
 TRICORE_TRAP_CLASSES: dict[int, tuple[str, dict[int, str]]] = {
