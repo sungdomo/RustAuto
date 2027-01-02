@@ -481,6 +481,7 @@ rustauto-stack-analyzer <elf32> [OPTIONS]
 | `--sarif <path>` | Write deterministic SARIF 2.1.0 audit report to `<path>` |
 | `--strict` | Fail on recursion, unresolved indirect calls, unknown frames, or dynamic frames |
 | `--no-strict` | Disable strict mode (overrides `strict: true` from `--config`) |
+| `--demangle` | Demangle Rust (v0/legacy) and common C++ Itanium symbols in human, JSON, CSV, SARIF, and DOT output (raw symbol names remain used in `--config`, `--entry`, `--isr`, and `--indirect-calls`) |
 | `--json` | Emit machine-readable JSON report to stdout |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
@@ -910,7 +911,9 @@ rustauto-size diff <old> <new> [OPTIONS]
 | `--targets-json <path>` | Override path to `bsp/common/ld/targets.json` for profile fallback |
 | `--baseline <path>` | Compare `<elf32>` against a baseline ELF32 binary or prior `rustauto-size` JSON report |
 | `--sections` | Include per-section VMA and LMA breakdown grouped under each memory region (or section deltas in diff mode) |
-| `--symbols` | Include per-symbol (`.symtab` `STT_FUNC` / `STT_OBJECT` + `STT_FILE` unit names) attribution grouped by region, or symbol deltas (`added`, `removed`, `grown`, `shrunk`) in diff mode |
+| `--symbols` | Include per-symbol (`.symtab` `STT_FUNC` / `STT_OBJECT` + `STT_FILE` / DWARF `.debug_info` compile-unit names) attribution grouped by region, or symbol deltas (`added`, `removed`, `grown`, `shrunk`) in diff mode |
+| `--demangle` | Demangle Rust (v0/legacy) and common C++ Itanium symbols in table, CSV, and JSON reports (JSON snapshots retain the raw `name` field for deterministic diffing alongside `demangled_name` and `crate_name`) |
+| `--group-by <MODE>` | Group memory attribution by `region` (default), `crate` (Rust crate name, with `<unknown>` and `<unattributed>` buckets so grouped totals match filtered region totals), or `file` (source unit from `.symtab` `STT_FILE` / DWARF `.debug_info`) |
 | `--top <N>` | Limit displayed symbols to the top `<N>` entries (per region in single-ELF mode, or overall in diff mode) |
 | `--region <NAME>` | Filter output to one or more specific memory regions (repeatable; exits with code `1` and lists available regions if any name is unknown, and displays both filtered and overall totals in tables) |
 | `--max-usage <REGION>:<LIMIT>` | Fail if region usage exceeds `<BYTES>` (supports `K`/`M`/`G` suffixes) or `<PCT>%` (repeatable) |
@@ -1014,6 +1017,7 @@ rustauto-prof [report|check|capture] [TRACE] [OPTIONS]
 | `--allow-missing-symbols` | Allow budgeted function symbols absent from the trace without failing the budget check (default: fail closed on missing symbols) |
 | `--cpu-hz <HZ>` | Override CPU clock frequency in Hz for Chrome Trace microsecond timestamps |
 | `--sort <KEY>` | Sort functions by `max` (default), `mean`, `p99`, `total`, `calls`, or `name` |
+| `--demangle` | Demangle Rust (v0/legacy) and common C++ Itanium symbols in table, JSON, Chrome Trace, and folded flamegraph outputs (raw symbol names remain used for `--budget` matching) |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
 

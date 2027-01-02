@@ -8,3 +8,6 @@ license.workspace = true
 test-support = []
 
 [dependencies]
+
+[dev-dependencies]
+rustauto-elf = { path = ".", features = ["test-support"] }

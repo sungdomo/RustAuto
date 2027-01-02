@@ -7,9 +7,10 @@ use rustauto_capture::{
     resolve_target_profile_from_elf, validate_capture_bounds,
 };
 use rustauto_prof::{
-    SortKey, SymbolResolver, analyze_trace, evaluate_budget, format_budget_summary,
-    format_chrome_trace, format_folded_stacks, format_json, format_table, missing_elf_hint,
-    parse_budget_json, parse_trace,
+    FormatOptions, SortKey, SymbolResolver, analyze_trace, evaluate_budget,
+    format_budget_summary_with_options, format_chrome_trace_with_options,
+    format_folded_stacks_with_options, format_json_with_options, format_table_with_options,
+    missing_elf_hint, parse_budget_json, parse_trace,
 };
 use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error, print_version,
@@ -129,6 +130,7 @@ struct CliConfig {
     allow_missing_symbols: bool,
     cpu_hz_override: Option<u32>,
     sort: SortKey,
+    demangle: bool,
     capture: CaptureConfig,
 }
 
@@ -164,6 +166,7 @@ Input & Analysis Options:
   --allow-missing-symbols   Allow budgeted symbols absent from the trace without failing (default: strict).
   --cpu-hz <HZ>             Override CPU frequency in Hz for Chrome Trace microsecond timestamps.
   --sort <KEY>              Sort functions by: max (default), mean, p99, total, calls, or name.
+  --demangle                Demangle Rust (v0/legacy) and common C++ Itanium symbols in output.
 
 Live Capture Options ('capture' subcommand):
   --runner <BACKEND>        Target execution backend: qemu (default), gdb, or winidea.
@@ -208,6 +211,7 @@ where
     let mut allow_missing_symbols = false;
     let mut cpu_hz_override: Option<u32> = None;
     let mut sort = SortKey::Max;
+    let mut demangle = false;
     let mut capture = CaptureConfig::default();
 
     let mut parser = ArgParser::new(args);
@@ -305,6 +309,13 @@ where
             } => {
                 ArgParser::reject_value("--allow-missing-symbols", inline_value)?;
                 allow_missing_symbols = true;
+            }
+            ArgToken::Flag {
+                name: "--demangle",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--demangle", inline_value)?;
+                demangle = true;
             }
             ArgToken::Flag {
                 name: "--cpu-hz",
@@ -599,6 +610,7 @@ where
         allow_missing_symbols,
         cpu_hz_override,
         sort,
+        demangle,
         capture,
     })))
 }
@@ -767,9 +779,18 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
         report_mut.budget = Some(budget_res);
     }
 
+    let fmt_opts = FormatOptions {
+        demangle: cfg.demangle,
+    };
+
     let mut cached_chrome = None;
     if let Some(out_path) = &cfg.chrome_trace_out {
-        let chrome = format_chrome_trace(&parsed, resolver.as_ref(), cfg.cpu_hz_override);
+        let chrome = format_chrome_trace_with_options(
+            &parsed,
+            resolver.as_ref(),
+            cfg.cpu_hz_override,
+            &fmt_opts,
+        );
         fs::write(out_path, &chrome).map_err(|e| {
             format!(
                 "failed to write Chrome Trace JSON '{}': {e}",
@@ -783,7 +804,7 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
 
     let mut cached_folded = None;
     if let Some(out_path) = &cfg.folded_out {
-        let folded = format_folded_stacks(&parsed, resolver.as_ref());
+        let folded = format_folded_stacks_with_options(&parsed, resolver.as_ref(), &fmt_opts);
         fs::write(out_path, &folded).map_err(|e| {
             format!(
                 "failed to write folded stacks '{}': {e}",
@@ -796,14 +817,25 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
     }
 
     let stdout_payload = match cfg.format {
-        OutputFormat::Table => format_table(report.as_ref().expect("report computed for Table")),
-        OutputFormat::Json => format_json(report.as_ref().expect("report computed for Json")),
+        OutputFormat::Table => format_table_with_options(
+            report.as_ref().expect("report computed for Table"),
+            &fmt_opts,
+        ),
+        OutputFormat::Json => format_json_with_options(
+            report.as_ref().expect("report computed for Json"),
+            &fmt_opts,
+        ),
         OutputFormat::ChromeTrace => cached_chrome.unwrap_or_else(|| {
-            format_chrome_trace(&parsed, resolver.as_ref(), cfg.cpu_hz_override)
+            format_chrome_trace_with_options(
+                &parsed,
+                resolver.as_ref(),
+                cfg.cpu_hz_override,
+                &fmt_opts,
+            )
         }),
-        OutputFormat::Folded => {
-            cached_folded.unwrap_or_else(|| format_folded_stacks(&parsed, resolver.as_ref()))
-        }
+        OutputFormat::Folded => cached_folded.unwrap_or_else(|| {
+            format_folded_stacks_with_options(&parsed, resolver.as_ref(), &fmt_opts)
+        }),
     };
     print!("{stdout_payload}");
 
@@ -811,7 +843,7 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
         if let Some(budget) = report.as_ref().and_then(|r| r.budget.as_ref()) {
             match cfg.format {
                 OutputFormat::ChromeTrace | OutputFormat::Folded => {
-                    eprint!("{}", format_budget_summary(budget));
+                    eprint!("{}", format_budget_summary_with_options(budget, &fmt_opts));
                 }
                 OutputFormat::Json => {
                     if let Some(hint) = &budget.hint {
@@ -914,6 +946,20 @@ mod tests {
         assert!(
             err_inline.contains("--allow-missing-symbols"),
             "{err_inline}"
+        );
+
+        assert!(!cfg.demangle);
+        let r_demangle = parse_args(&svec(&["report", "trace.bin", "--demangle"])).unwrap();
+        let ParseOutcome::Run(cfg_demangle) = r_demangle else {
+            panic!("expected Run");
+        };
+        assert!(cfg_demangle.demangle);
+
+        let err_demangle_inline =
+            parse_args(&svec(&["report", "trace.bin", "--demangle=true"])).unwrap_err();
+        assert!(
+            err_demangle_inline.contains("--demangle"),
+            "{err_demangle_inline}"
         );
     }
 

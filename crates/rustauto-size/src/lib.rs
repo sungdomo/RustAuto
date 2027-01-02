@@ -1,11 +1,11 @@
 use rustauto_elf::memory::{SectionPlacement, SymbolKind, SymbolPlacement, parse_ld_size_literal};
 use rustauto_elf::{
     Architecture, MemoryRegion, MemoryUsageReport, PlacementKind, RegionUsage, UnmappedSection,
-    parse_linker_script_memory,
+    demangle_or_raw, demangle_symbol, extract_crate_name, parse_linker_script_memory,
 };
 use rustauto_targets::json::{JsonValue, parse_json};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 const EMBEDDED_TARGETS_JSON: &str = include_str!("../../../bsp/common/ld/targets.json");
@@ -604,11 +604,76 @@ fn format_signed_pct(delta: f64) -> String {
     }
 }
 
+/// Label for symbols without a resolved crate or source file.
+pub const UNKNOWN_GROUP_LABEL: &str = "<unknown>";
+/// Label for region bytes not covered by any `.symtab` symbol (e.g. padding, unattributed sections, or stripped binaries).
+pub const UNATTRIBUTED_GROUP_LABEL: &str = "<unattributed>";
+
+/// Grouping mode for `rustauto-size` reports (`--group-by`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GroupBy {
+    #[default]
+    Region,
+    Crate,
+    File,
+}
+
+impl GroupBy {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "region" => Ok(Self::Region),
+            "crate" => Ok(Self::Crate),
+            "file" => Ok(Self::File),
+            other => Err(format!(
+                "invalid --group-by value '{other}': expected 'region', 'crate', or 'file'"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Region => "region",
+            Self::Crate => "crate",
+            Self::File => "file",
+        }
+    }
+
+    fn column_header(self) -> &'static str {
+        match self {
+            Self::Region => "Region",
+            Self::Crate => "Crate",
+            Self::File => "File",
+        }
+    }
+}
+
+/// Aggregated byte usage for a single crate or compile-unit file group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupedUsage {
+    pub name: String,
+    pub used_bytes: u64,
+    pub symbol_count: usize,
+    pub share_percent: f64,
+}
+
+/// Aggregated byte delta for a single crate or compile-unit file group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupDiff {
+    pub name: String,
+    pub old_bytes: u64,
+    pub new_bytes: u64,
+    pub delta_bytes: i64,
+    pub growth_percent: Option<f64>,
+    pub status: DiffStatus,
+}
+
 /// Rendering options shared by single-ELF and diff reporters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RenderOptions {
     pub show_sections: bool,
     pub show_symbols: bool,
+    pub demangle: bool,
+    pub group_by: GroupBy,
     pub top: Option<usize>,
     pub regions: Vec<String>,
     pub warnings: Vec<String>,
@@ -868,6 +933,16 @@ pub fn parse_size_report_json(raw: &str) -> Result<MemoryUsageReport, String> {
                     .ok_or_else(|| {
                         format!("baseline JSON symbol '{sym_name}' missing 'size_bytes'")
                     })?;
+                let demangled_name = so
+                    .get("demangled_name")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string)
+                    .or_else(|| demangle_symbol(&sym_name));
+                let crate_name = so
+                    .get("crate_name")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string)
+                    .or_else(|| extract_crate_name(&sym_name));
                 let file = so
                     .get("file")
                     .and_then(JsonValue::as_str)
@@ -883,6 +958,8 @@ pub fn parse_size_report_json(raw: &str) -> Result<MemoryUsageReport, String> {
                     .unwrap_or_default();
                 symbols.push(SymbolPlacement {
                     name: sym_name,
+                    demangled_name,
+                    crate_name,
                     kind,
                     section,
                     placement,
@@ -970,11 +1047,16 @@ pub fn parse_size_report_json(raw: &str) -> Result<MemoryUsageReport, String> {
         .get("has_symtab")
         .and_then(JsonValue::as_bool)
         .unwrap_or(saw_symbols_field);
+    let has_debug_info = obj
+        .get("has_debug_info")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
 
     Ok(MemoryUsageReport {
         arch,
         entry,
         has_symtab,
+        has_debug_info,
         regions,
         unmapped_sections,
         unmapped_symbols: Vec::new(),
@@ -1060,6 +1142,8 @@ pub struct SymbolDiff {
     pub placement: PlacementKind,
     pub kind: SymbolKind,
     pub name: String,
+    pub demangled_name: Option<String>,
+    pub crate_name: Option<String>,
     pub file: Option<String>,
     pub old_size: u64,
     pub new_size: u64,
@@ -1075,12 +1159,211 @@ pub struct DiffReport {
     pub regions: Vec<RegionDiff>,
     pub sections: Vec<SectionDiff>,
     pub symbols: Vec<SymbolDiff>,
+    pub crate_diffs: Vec<GroupDiff>,
+    pub file_diffs: Vec<GroupDiff>,
     pub total_flash_old: u64,
     pub total_flash_new: u64,
     pub total_flash_delta: i64,
     pub total_ram_old: u64,
     pub total_ram_new: u64,
     pub total_ram_delta: i64,
+    // Per-region group byte breakdowns for exact filtered diff grouping.
+    baseline_region_crates: BTreeMap<String, BTreeMap<String, u64>>,
+    current_region_crates: BTreeMap<String, BTreeMap<String, u64>>,
+    baseline_region_files: BTreeMap<String, BTreeMap<String, u64>>,
+    current_region_files: BTreeMap<String, BTreeMap<String, u64>>,
+}
+
+fn collect_region_group_bytes(
+    report: &MemoryUsageReport,
+    group_by: GroupBy,
+) -> BTreeMap<String, BTreeMap<String, u64>> {
+    let mut per_region = BTreeMap::new();
+    for r in &report.regions {
+        let mut groups: BTreeMap<String, u64> = BTreeMap::new();
+        let mut attributed: u64 = 0;
+        for sym in &r.symbols {
+            let key = match group_by {
+                GroupBy::Crate => sym
+                    .crate_name
+                    .as_deref()
+                    .unwrap_or(UNKNOWN_GROUP_LABEL)
+                    .to_string(),
+                GroupBy::File => sym
+                    .file
+                    .as_deref()
+                    .unwrap_or(UNKNOWN_GROUP_LABEL)
+                    .to_string(),
+                GroupBy::Region => r.region.name.clone(),
+            };
+            let entry = groups.entry(key).or_insert(0);
+            *entry = entry.saturating_add(sym.size);
+            attributed = attributed.saturating_add(sym.size);
+        }
+        let unattributed = r.used_bytes.saturating_sub(attributed);
+        if unattributed > 0 {
+            let entry = groups
+                .entry(UNATTRIBUTED_GROUP_LABEL.to_string())
+                .or_insert(0);
+            *entry = entry.saturating_add(unattributed);
+        }
+        per_region.insert(r.region.name.clone(), groups);
+    }
+    per_region
+}
+
+/// Aggregate region usage by `opts.group_by` (`Crate` or `File`), accounting for
+/// `<unknown>` symbols and `<unattributed>` region bytes so the sum of grouped bytes
+/// equals the total used bytes across filtered regions.
+pub fn aggregate_grouped_usage(
+    report: &MemoryUsageReport,
+    opts: &RenderOptions,
+) -> Vec<GroupedUsage> {
+    let filtered_regions: Vec<&RegionUsage> = report
+        .regions
+        .iter()
+        .filter(|r| opts.matches_region(&r.region.name))
+        .collect();
+    let total_bytes: u64 = filtered_regions
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.used_bytes));
+
+    let mut groups: BTreeMap<String, (u64, usize)> = BTreeMap::new();
+    for r in &filtered_regions {
+        let mut attributed: u64 = 0;
+        for sym in &r.symbols {
+            let key = match opts.group_by {
+                GroupBy::Crate => sym
+                    .crate_name
+                    .as_deref()
+                    .unwrap_or(UNKNOWN_GROUP_LABEL)
+                    .to_string(),
+                GroupBy::File => sym
+                    .file
+                    .as_deref()
+                    .unwrap_or(UNKNOWN_GROUP_LABEL)
+                    .to_string(),
+                GroupBy::Region => r.region.name.clone(),
+            };
+            let entry = groups.entry(key).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(sym.size);
+            entry.1 = entry.1.saturating_add(1);
+            attributed = attributed.saturating_add(sym.size);
+        }
+        let unattributed = r.used_bytes.saturating_sub(attributed);
+        if unattributed > 0 {
+            let entry = groups
+                .entry(UNATTRIBUTED_GROUP_LABEL.to_string())
+                .or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(unattributed);
+        }
+    }
+
+    let mut result: Vec<GroupedUsage> = groups
+        .into_iter()
+        .map(|(name, (used_bytes, symbol_count))| {
+            let share_percent = if total_bytes > 0 {
+                (used_bytes as f64 / total_bytes as f64) * 100.0
+            } else {
+                0.0
+            };
+            GroupedUsage {
+                name,
+                used_bytes,
+                symbol_count,
+                share_percent,
+            }
+        })
+        .collect();
+
+    result.sort_by(|a, b| {
+        b.used_bytes
+            .cmp(&a.used_bytes)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    result
+}
+
+fn build_group_diffs(
+    old_per_region: &BTreeMap<String, BTreeMap<String, u64>>,
+    new_per_region: &BTreeMap<String, BTreeMap<String, u64>>,
+    opts: Option<&RenderOptions>,
+) -> Vec<GroupDiff> {
+    let mut old_totals: BTreeMap<String, u64> = BTreeMap::new();
+    for (region, map) in old_per_region {
+        if opts.is_some_and(|o| !o.matches_region(region)) {
+            continue;
+        }
+        for (group, bytes) in map {
+            let entry = old_totals.entry(group.clone()).or_insert(0);
+            *entry = entry.saturating_add(*bytes);
+        }
+    }
+    let mut new_totals: BTreeMap<String, u64> = BTreeMap::new();
+    for (region, map) in new_per_region {
+        if opts.is_some_and(|o| !o.matches_region(region)) {
+            continue;
+        }
+        for (group, bytes) in map {
+            let entry = new_totals.entry(group.clone()).or_insert(0);
+            *entry = entry.saturating_add(*bytes);
+        }
+    }
+
+    let keys: BTreeSet<String> = old_totals
+        .keys()
+        .chain(new_totals.keys())
+        .cloned()
+        .collect();
+    let mut diffs = Vec::with_capacity(keys.len());
+    for name in keys {
+        let old_bytes = old_totals.get(&name).copied().unwrap_or(0);
+        let new_bytes = new_totals.get(&name).copied().unwrap_or(0);
+        let delta_bytes = new_bytes as i64 - old_bytes as i64;
+        let growth_percent = if old_bytes > 0 {
+            Some((delta_bytes as f64 / old_bytes as f64) * 100.0)
+        } else if delta_bytes == 0 {
+            Some(0.0)
+        } else {
+            None
+        };
+        let status = classify_delta(old_bytes, new_bytes);
+        diffs.push(GroupDiff {
+            name,
+            old_bytes,
+            new_bytes,
+            delta_bytes,
+            growth_percent,
+            status,
+        });
+    }
+    diffs.sort_by(|a, b| {
+        b.delta_bytes
+            .unsigned_abs()
+            .cmp(&a.delta_bytes.unsigned_abs())
+            .then_with(|| b.new_bytes.cmp(&a.new_bytes))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    diffs
+}
+
+impl DiffReport {
+    /// Return grouped deltas for `opts.group_by` filtered by `opts.regions`.
+    pub fn grouped_diffs(&self, opts: &RenderOptions) -> Vec<GroupDiff> {
+        match opts.group_by {
+            GroupBy::Crate => build_group_diffs(
+                &self.baseline_region_crates,
+                &self.current_region_crates,
+                Some(opts),
+            ),
+            GroupBy::File => build_group_diffs(
+                &self.baseline_region_files,
+                &self.current_region_files,
+                Some(opts),
+            ),
+            GroupBy::Region => Vec::new(),
+        }
+    }
 }
 
 fn classify_delta(old_size: u64, new_size: u64) -> DiffStatus {
@@ -1253,6 +1536,8 @@ pub fn compute_diff_with_options(
         struct SymAgg<'a> {
             size: u64,
             kind: SymbolKind,
+            demangled_name: Option<&'a str>,
+            crate_name: Option<&'a str>,
             file: Option<&'a str>,
         }
         let mut old_syms: BTreeMap<(&str, &str, PlacementKind, &str), SymAgg<'_>> = BTreeMap::new();
@@ -1268,9 +1553,17 @@ pub fn compute_diff_with_options(
                     .or_insert_with(|| SymAgg {
                         size: 0,
                         kind: sym.kind,
+                        demangled_name: sym.demangled_name.as_deref(),
+                        crate_name: sym.crate_name.as_deref(),
                         file: sym.file.as_deref(),
                     });
                 entry.size = entry.size.saturating_add(sym.size);
+                if entry.demangled_name.is_none() && sym.demangled_name.is_some() {
+                    entry.demangled_name = sym.demangled_name.as_deref();
+                }
+                if entry.crate_name.is_none() && sym.crate_name.is_some() {
+                    entry.crate_name = sym.crate_name.as_deref();
+                }
                 if entry.file.is_none() && sym.file.is_some() {
                     entry.file = sym.file.as_deref();
                 }
@@ -1290,9 +1583,17 @@ pub fn compute_diff_with_options(
                     .or_insert_with(|| SymAgg {
                         size: 0,
                         kind: sym.kind,
+                        demangled_name: sym.demangled_name.as_deref(),
+                        crate_name: sym.crate_name.as_deref(),
                         file: sym.file.as_deref(),
                     });
                 entry.size = entry.size.saturating_add(sym.size);
+                if entry.demangled_name.is_none() && sym.demangled_name.is_some() {
+                    entry.demangled_name = sym.demangled_name.as_deref();
+                }
+                if entry.crate_name.is_none() && sym.crate_name.is_some() {
+                    entry.crate_name = sym.crate_name.as_deref();
+                }
                 if entry.file.is_none() && sym.file.is_some() {
                     entry.file = sym.file.as_deref();
                 }
@@ -1345,6 +1646,18 @@ pub fn compute_diff_with_options(
                 .map(|e| e.kind)
                 .or_else(|| old_entry.as_ref().map(|e| e.kind))
                 .unwrap_or(SymbolKind::Func);
+            let demangled_name = new_entry
+                .as_ref()
+                .and_then(|e| e.demangled_name)
+                .or_else(|| old_entry.as_ref().and_then(|e| e.demangled_name))
+                .map(str::to_string)
+                .or_else(|| demangle_symbol(key.3));
+            let crate_name = new_entry
+                .as_ref()
+                .and_then(|e| e.crate_name)
+                .or_else(|| old_entry.as_ref().and_then(|e| e.crate_name))
+                .map(str::to_string)
+                .or_else(|| extract_crate_name(key.3));
             let file = new_entry
                 .and_then(|e| e.file)
                 .or_else(|| old_entry.and_then(|e| e.file))
@@ -1356,6 +1669,8 @@ pub fn compute_diff_with_options(
                 placement: key.2,
                 kind,
                 name: key.3.to_string(),
+                demangled_name,
+                crate_name,
                 file,
                 old_size,
                 new_size,
@@ -1375,18 +1690,31 @@ pub fn compute_diff_with_options(
         });
     }
 
+    let baseline_region_crates = collect_region_group_bytes(baseline, GroupBy::Crate);
+    let current_region_crates = collect_region_group_bytes(current, GroupBy::Crate);
+    let baseline_region_files = collect_region_group_bytes(baseline, GroupBy::File);
+    let current_region_files = collect_region_group_bytes(current, GroupBy::File);
+    let crate_diffs = build_group_diffs(&baseline_region_crates, &current_region_crates, None);
+    let file_diffs = build_group_diffs(&baseline_region_files, &current_region_files, None);
+
     DiffReport {
         arch: current.arch,
         has_symbol_diff,
         regions: region_diffs,
         sections: section_diffs,
         symbols: symbol_diffs,
+        crate_diffs,
+        file_diffs,
         total_flash_old: baseline.total_flash_used,
         total_flash_new: current.total_flash_used,
         total_flash_delta: current.total_flash_used as i64 - baseline.total_flash_used as i64,
         total_ram_old: baseline.total_ram_used,
         total_ram_new: current.total_ram_used,
         total_ram_delta: current.total_ram_used as i64 - baseline.total_ram_used as i64,
+        baseline_region_crates,
+        current_region_crates,
+        baseline_region_files,
+        current_region_files,
     }
 }
 
@@ -1446,6 +1774,22 @@ pub fn evaluate_diff_budgets(
 
     eval.passed = eval.violations.is_empty();
     eval
+}
+
+fn display_symbol_name(sym: &SymbolPlacement, demangle: bool) -> &str {
+    if demangle {
+        sym.demangled_name.as_deref().unwrap_or(&sym.name)
+    } else {
+        &sym.name
+    }
+}
+
+fn display_symbol_diff_name(sym: &SymbolDiff, demangle: bool) -> &str {
+    if demangle {
+        sym.demangled_name.as_deref().unwrap_or(&sym.name)
+    } else {
+        &sym.name
+    }
 }
 
 /// Render a human-readable per-region memory utilization table.
@@ -1549,6 +1893,34 @@ pub fn render_table_with_options(
         );
     }
 
+    if opts.group_by != GroupBy::Region {
+        let grouped = aggregate_grouped_usage(report, opts);
+        let group_col = opts.group_by.column_header();
+        let gw = grouped
+            .iter()
+            .map(|g| g.name.len())
+            .max()
+            .unwrap_or(6)
+            .max(group_col.len());
+        let _ = writeln!(out, "Usage grouped by {}:", opts.group_by.as_str());
+        let _ = writeln!(
+            out,
+            "{:<gw$}  {:>10}  {:>7}  {:>7}",
+            group_col, "Used (B)", "Symbols", "Share %"
+        );
+        let _ = writeln!(out, "{:-<gw$}  {:-<10}  {:-<7}  {:-<7}", "", "", "", "");
+        let mut grouped_total: u64 = 0;
+        for g in &grouped {
+            grouped_total = grouped_total.saturating_add(g.used_bytes);
+            let _ = writeln!(
+                out,
+                "{:<gw$}  {:>10}  {:>7}  {:>6.2}%",
+                g.name, g.used_bytes, g.symbol_count, g.share_percent
+            );
+        }
+        let _ = writeln!(out, "Grouped total: {} B", grouped_total);
+    }
+
     if opts.show_symbols {
         let any_syms = filtered_regions.iter().any(|r| !r.symbols.is_empty());
         if any_syms {
@@ -1576,6 +1948,13 @@ pub fn render_table_with_options(
                         .unwrap_or_default();
                     let alias_suffix = if sym.aliases.is_empty() {
                         String::new()
+                    } else if opts.demangle {
+                        let rendered: Vec<String> = sym
+                            .aliases
+                            .iter()
+                            .map(|a| demangle_or_raw(a).into_owned())
+                            .collect();
+                        format!("  [aliases: {}]", rendered.join(", "))
                     } else {
                         format!("  [aliases: {}]", sym.aliases.join(", "))
                     };
@@ -1585,7 +1964,7 @@ pub fn render_table_with_options(
                         sym.kind.as_str(),
                         sym.placement.as_str(),
                         sym.section,
-                        sym.name,
+                        display_symbol_name(sym, opts.demangle),
                         sym.size,
                         sym.addr,
                         file_suffix,
@@ -1687,8 +2066,12 @@ pub fn render_json_with_options(
         JsonValue::Number(report.total_ram_used as i64),
     );
     root.insert("budget_passed".to_string(), JsonValue::Bool(eval.passed));
-    if opts.show_symbols {
+    if opts.show_symbols || opts.group_by != GroupBy::Region {
         root.insert("has_symtab".to_string(), JsonValue::Bool(report.has_symtab));
+        root.insert(
+            "has_debug_info".to_string(),
+            JsonValue::Bool(report.has_debug_info),
+        );
     }
     if !opts.warnings.is_empty() {
         root.insert(
@@ -1820,6 +2203,12 @@ pub fn render_json_with_options(
                     .map(|sym| {
                         let mut sm = BTreeMap::new();
                         sm.insert("name".to_string(), JsonValue::String(sym.name.clone()));
+                        if let Some(d) = &sym.demangled_name {
+                            sm.insert("demangled_name".to_string(), JsonValue::String(d.clone()));
+                        }
+                        if let Some(c) = &sym.crate_name {
+                            sm.insert("crate_name".to_string(), JsonValue::String(c.clone()));
+                        }
                         sm.insert(
                             "kind".to_string(),
                             JsonValue::String(sym.kind.as_str().to_string()),
@@ -1860,6 +2249,42 @@ pub fn render_json_with_options(
         })
         .collect();
     root.insert("regions".to_string(), JsonValue::Array(regions_json));
+
+    if opts.group_by != GroupBy::Region {
+        let grouped = aggregate_grouped_usage(report, opts);
+        let grouped_total: u64 = grouped
+            .iter()
+            .fold(0u64, |acc, g| acc.saturating_add(g.used_bytes));
+        root.insert(
+            "group_by".to_string(),
+            JsonValue::String(opts.group_by.as_str().to_string()),
+        );
+        root.insert(
+            "grouped_total_bytes".to_string(),
+            JsonValue::Number(grouped_total as i64),
+        );
+        let groups_json: Vec<JsonValue> = grouped
+            .into_iter()
+            .map(|g| {
+                let mut gm = BTreeMap::new();
+                gm.insert("name".to_string(), JsonValue::String(g.name));
+                gm.insert(
+                    "used_bytes".to_string(),
+                    JsonValue::Number(g.used_bytes as i64),
+                );
+                gm.insert(
+                    "symbol_count".to_string(),
+                    JsonValue::Number(g.symbol_count as i64),
+                );
+                gm.insert(
+                    "share_percent".to_string(),
+                    JsonValue::Float(round_pct_2(g.share_percent)),
+                );
+                JsonValue::Object(gm)
+            })
+            .collect();
+        root.insert("groups".to_string(), JsonValue::Array(groups_json));
+    }
 
     let unmapped_json: Vec<JsonValue> = report
         .unmapped_sections
@@ -1929,7 +2354,23 @@ pub fn render_csv_with_options(report: &MemoryUsageReport, opts: &RenderOptions)
         .filter(|r| opts.matches_region(&r.region.name))
         .collect();
 
-    if opts.show_symbols {
+    if opts.group_by != GroupBy::Region {
+        let _ = writeln!(
+            out,
+            "{},used_bytes,symbol_count,share_percent",
+            opts.group_by.as_str()
+        );
+        for g in aggregate_grouped_usage(report, opts) {
+            let _ = writeln!(
+                out,
+                "{},{},{},{:.2}",
+                csv_escape(&g.name),
+                g.used_bytes,
+                g.symbol_count,
+                g.share_percent
+            );
+        }
+    } else if opts.show_symbols {
         out.push_str("region,section,placement,kind,symbol,file,addr,size_bytes\n");
         for r in &filtered_regions {
             let limit = opts.top.unwrap_or(r.symbols.len()).min(r.symbols.len());
@@ -1941,7 +2382,7 @@ pub fn render_csv_with_options(report: &MemoryUsageReport, opts: &RenderOptions)
                     csv_escape(&sym.section),
                     sym.placement.as_str(),
                     sym.kind.as_str(),
-                    csv_escape(&sym.name),
+                    csv_escape(display_symbol_name(sym, opts.demangle)),
                     csv_escape(sym.file.as_deref().unwrap_or("")),
                     sym.addr,
                     sym.size
@@ -2103,6 +2544,44 @@ pub fn render_diff_table(
         );
     }
 
+    if opts.group_by != GroupBy::Region {
+        let grouped = diff.grouped_diffs(opts);
+        let group_col = opts.group_by.column_header();
+        let gw = grouped
+            .iter()
+            .map(|g| g.name.len())
+            .max()
+            .unwrap_or(6)
+            .max(group_col.len());
+        let _ = writeln!(out, "Usage deltas grouped by {}:", opts.group_by.as_str());
+        let _ = writeln!(
+            out,
+            "{:<gw$}  {:>10}  {:>10}  {:>10}  {:>9}  {:<9}",
+            group_col, "Old (B)", "New (B)", "Delta (B)", "Growth %", "Status"
+        );
+        let _ = writeln!(
+            out,
+            "{:-<gw$}  {:-<10}  {:-<10}  {:-<10}  {:-<9}  {:-<9}",
+            "", "", "", "", "", ""
+        );
+        for g in &grouped {
+            let growth_str = match g.growth_percent {
+                Some(pct) => format_signed_pct(pct),
+                None => "n/a".to_string(),
+            };
+            let _ = writeln!(
+                out,
+                "{:<gw$}  {:>10}  {:>10}  {:>10}  {:>9}  {:<9}",
+                g.name,
+                g.old_bytes,
+                g.new_bytes,
+                format_signed_bytes(g.delta_bytes),
+                growth_str,
+                g.status.as_str()
+            );
+        }
+    }
+
     if opts.show_sections {
         let filtered_secs: Vec<&SectionDiff> = diff
             .sections
@@ -2157,7 +2636,7 @@ pub fn render_diff_table(
                         sym.placement.as_str(),
                         sym.kind.as_str(),
                         sym.section,
-                        sym.name,
+                        display_symbol_diff_name(sym, opts.demangle),
                         sym.status.as_str(),
                         sym.old_size,
                         sym.new_size,
@@ -2383,6 +2862,12 @@ pub fn render_diff_json(
                     JsonValue::String(sym.kind.as_str().to_string()),
                 );
                 m.insert("name".to_string(), JsonValue::String(sym.name.clone()));
+                if let Some(d) = &sym.demangled_name {
+                    m.insert("demangled_name".to_string(), JsonValue::String(d.clone()));
+                }
+                if let Some(c) = &sym.crate_name {
+                    m.insert("crate_name".to_string(), JsonValue::String(c.clone()));
+                }
                 m.insert(
                     "status".to_string(),
                     JsonValue::String(sym.status.as_str().to_string()),
@@ -2408,13 +2893,72 @@ pub fn render_diff_json(
         root.insert("symbols".to_string(), JsonValue::Array(symbols_json));
     }
 
+    if opts.group_by != GroupBy::Region {
+        let grouped = diff.grouped_diffs(opts);
+        root.insert(
+            "group_by".to_string(),
+            JsonValue::String(opts.group_by.as_str().to_string()),
+        );
+        let groups_json: Vec<JsonValue> = grouped
+            .into_iter()
+            .map(|g| {
+                let mut gm = BTreeMap::new();
+                gm.insert("name".to_string(), JsonValue::String(g.name));
+                gm.insert(
+                    "old_bytes".to_string(),
+                    JsonValue::Number(g.old_bytes as i64),
+                );
+                gm.insert(
+                    "new_bytes".to_string(),
+                    JsonValue::Number(g.new_bytes as i64),
+                );
+                gm.insert("delta_bytes".to_string(), JsonValue::Number(g.delta_bytes));
+                gm.insert(
+                    "growth_percent".to_string(),
+                    match g.growth_percent {
+                        Some(pct) => JsonValue::Float(round_pct_2(pct)),
+                        None => JsonValue::Null,
+                    },
+                );
+                gm.insert(
+                    "status".to_string(),
+                    JsonValue::String(g.status.as_str().to_string()),
+                );
+                JsonValue::Object(gm)
+            })
+            .collect();
+        root.insert("groups".to_string(), JsonValue::Array(groups_json));
+    }
+
     JsonValue::Object(root).to_json_pretty()
 }
 
 /// Render a deterministic, byte-identical CSV diff report.
 pub fn render_diff_csv(diff: &DiffReport, opts: &RenderOptions) -> String {
     let mut out = String::new();
-    if opts.show_symbols && diff.has_symbol_diff {
+    if opts.group_by != GroupBy::Region {
+        let _ = writeln!(
+            out,
+            "{},status,old_bytes,new_bytes,delta_bytes,growth_percent",
+            opts.group_by.as_str()
+        );
+        for g in diff.grouped_diffs(opts) {
+            let growth_str = match g.growth_percent {
+                Some(pct) => format!("{pct:.2}"),
+                None => String::new(),
+            };
+            let _ = writeln!(
+                out,
+                "{},{},{},{},{},{}",
+                csv_escape(&g.name),
+                g.status.as_str(),
+                g.old_bytes,
+                g.new_bytes,
+                g.delta_bytes,
+                growth_str
+            );
+        }
+    } else if opts.show_symbols && diff.has_symbol_diff {
         out.push_str(
             "region,section,placement,kind,symbol,file,status,old_bytes,new_bytes,delta_bytes\n",
         );
@@ -2432,7 +2976,7 @@ pub fn render_diff_csv(diff: &DiffReport, opts: &RenderOptions) -> String {
                 csv_escape(&sym.section),
                 sym.placement.as_str(),
                 sym.kind.as_str(),
-                csv_escape(&sym.name),
+                csv_escape(display_symbol_diff_name(sym, opts.demangle)),
                 csv_escape(sym.file.as_deref().unwrap_or("")),
                 sym.status.as_str(),
                 sym.old_size,
@@ -2673,6 +3217,7 @@ mod tests {
             }],
             unmapped_symbols: Vec::new(),
             has_symtab: false,
+            has_debug_info: false,
             total_flash_used: 16,
             total_ram_used: 0,
         };
@@ -2701,6 +3246,8 @@ mod tests {
         let symbols: Vec<SymbolPlacement> = (0..sym_count)
             .map(|i| SymbolPlacement {
                 name: format!("fn_{i}"),
+                demangled_name: None,
+                crate_name: None,
                 kind: SymbolKind::Func,
                 section: ".text".to_string(),
                 placement: PlacementKind::Vma,
@@ -2715,6 +3262,7 @@ mod tests {
             arch: Architecture::TriCore,
             entry: 0x8000_0000,
             has_symtab: sym_count > 0,
+            has_debug_info: false,
             regions: vec![
                 RegionUsage {
                     region: MemoryRegion {
@@ -3032,6 +3580,8 @@ mod tests {
         old.regions[0].symbols = vec![
             SymbolPlacement {
                 name: "unchanged_fn".to_string(),
+                demangled_name: None,
+                crate_name: None,
                 kind: SymbolKind::Func,
                 section: ".text".to_string(),
                 placement: PlacementKind::Vma,
@@ -3042,6 +3592,8 @@ mod tests {
             },
             SymbolPlacement {
                 name: "grown_fn".to_string(),
+                demangled_name: None,
+                crate_name: None,
                 kind: SymbolKind::Func,
                 section: ".text".to_string(),
                 placement: PlacementKind::Vma,
@@ -3052,6 +3604,8 @@ mod tests {
             },
             SymbolPlacement {
                 name: "removed_fn".to_string(),
+                demangled_name: None,
+                crate_name: None,
                 kind: SymbolKind::Func,
                 section: ".text".to_string(),
                 placement: PlacementKind::Vma,
@@ -3062,6 +3616,8 @@ mod tests {
             },
             SymbolPlacement {
                 name: "dup_obj".to_string(),
+                demangled_name: None,
+                crate_name: None,
                 kind: SymbolKind::Object,
                 section: ".rodata".to_string(),
                 placement: PlacementKind::Vma,
@@ -3072,6 +3628,8 @@ mod tests {
             },
             SymbolPlacement {
                 name: "dup_obj".to_string(),
+                demangled_name: None,
+                crate_name: None,
                 kind: SymbolKind::Object,
                 section: ".rodata".to_string(),
                 placement: PlacementKind::Vma,
@@ -3105,6 +3663,8 @@ mod tests {
         new.regions[0].symbols = vec![
             SymbolPlacement {
                 name: "unchanged_fn".to_string(),
+                demangled_name: None,
+                crate_name: None,
                 kind: SymbolKind::Func,
                 section: ".text".to_string(),
                 placement: PlacementKind::Vma,
@@ -3115,6 +3675,8 @@ mod tests {
             },
             SymbolPlacement {
                 name: "grown_fn".to_string(),
+                demangled_name: None,
+                crate_name: None,
                 kind: SymbolKind::Func,
                 section: ".text".to_string(),
                 placement: PlacementKind::Vma,
@@ -3125,6 +3687,8 @@ mod tests {
             },
             SymbolPlacement {
                 name: "added_fn".to_string(),
+                demangled_name: None,
+                crate_name: None,
                 kind: SymbolKind::Func,
                 section: ".text".to_string(),
                 placement: PlacementKind::Vma,
@@ -3135,6 +3699,8 @@ mod tests {
             },
             SymbolPlacement {
                 name: "dup_obj".to_string(),
+                demangled_name: None,
+                crate_name: None,
                 kind: SymbolKind::Object,
                 section: ".rodata".to_string(),
                 placement: PlacementKind::Vma,
