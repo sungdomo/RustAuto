@@ -1,18 +1,60 @@
 name: Free Runner Disk Space
-description: Remove unused preinstalled runner directories and report remaining disk space.
+description: Remove unused preinstalled runner directories when available disk space is below a threshold and report remaining disk space.
+
+inputs:
+  min-free-gb:
+    description: Minimum available disk space in GiB required on the workspace filesystem before skipping cleanup.
+    required: false
+    default: "25"
 
 runs:
   using: composite
   steps:
     - name: Free Runner Disk Space
       shell: bash
+      env:
+        MIN_FREE_GB: ${{ inputs.min-free-gb }}
       run: |
-        sudo rm -rf \
-          /usr/share/dotnet \
-          /usr/local/lib/android \
-          /opt/ghc \
-          /opt/hostedtoolcache/CodeQL \
-          /usr/local/share/boost \
-          /usr/share/swift \
+        set -euo pipefail
+        if [[ ! "${MIN_FREE_GB:-}" =~ ^[1-9][0-9]*$ ]]; then
+          echo "ERROR: min-free-gb must be a positive integer (got '${MIN_FREE_GB:-}')" >&2
+          exit 1
+        fi
+
+        avail_gib() {
+          df -Pk . | awk 'NR==2 { print int($4 / 1048576) }'
+        }
+
+        free_gb="$(avail_gib)"
+        if (( free_gb >= MIN_FREE_GB )); then
+          echo "Skipping runner disk cleanup: ${free_gb} GiB free >= ${MIN_FREE_GB} GiB threshold."
+          df -h .
+          exit 0
+        fi
+
+        echo "Free disk space (${free_gb} GiB) is below ${MIN_FREE_GB} GiB threshold; reclaiming unused runner directories..."
+        cleanup_dirs=(
+          /usr/share/dotnet
+          /usr/local/lib/android
+          /opt/ghc
+          /opt/hostedtoolcache/CodeQL
+          /usr/local/share/boost
+          /usr/share/swift
           /usr/local/share/chromium
+        )
+        for dir in "${cleanup_dirs[@]}"; do
+          if [[ -e "${dir}" ]]; then
+            echo "Removing ${dir}..."
+            sudo rm -rf "${dir}"
+            free_gb="$(avail_gib)"
+            if (( free_gb >= MIN_FREE_GB )); then
+              echo "Reached ${free_gb} GiB free (>= ${MIN_FREE_GB} GiB threshold); stopping cleanup early."
+              break
+            fi
+          fi
+        done
+
+        if (( free_gb < MIN_FREE_GB )); then
+          echo "WARNING: ${free_gb} GiB free remains below ${MIN_FREE_GB} GiB threshold after cleanup."
+        fi
         df -h .

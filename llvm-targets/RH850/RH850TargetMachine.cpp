@@ -77,6 +77,10 @@ public:
     addPass(&BranchRelaxationPassID);
     addPass(createRH850CompressInstPass());
   }
+
+  void addPreEmitPass2() override {
+    addPass(createCFIInstrInserter());
+  }
 };
 } // end anonymous namespace
 

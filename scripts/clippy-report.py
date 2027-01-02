@@ -264,13 +264,11 @@ def parse_cargo_json_diagnostics(output: str) -> tuple[list[dict[str, object]], 
 
 def _is_compiler_or_parse_error(records: list[dict[str, object]]) -> bool:
     """Return True if diagnostics contain a hard rustc compile/parse error (not a denied lint)."""
-    for rec in records:
-        if str(rec.get("level", "")) != "error":
-            continue
-        rid = str(rec.get("rule_id", ""))
-        if rid.startswith("rustc-error") or ERROR_CODE_RE.match(rid):
-            return True
-    return False
+    return _compliance.has_parse_or_tool_error(
+        records,
+        error_rule_prefixes=("rustc-error",),
+        error_rule_patterns=(ERROR_CODE_RE,),
+    )
 
 
 def _skip_rust_raw_string(text: str, start: int) -> tuple[int, int] | None:
@@ -1191,7 +1189,6 @@ def build_compliance_matrix(
     analysis_error: bool = False,
 ) -> dict[str, object]:
     """Build a per-rule ISO 26262-6 compliance matrix for Rust / Clippy."""
-    effective_err = bool(analysis_error or _is_compiler_or_parse_error(records))
     return _compliance.build_compliance_matrix(
         records,
         taxonomy_catalog,
@@ -1204,8 +1201,9 @@ def build_compliance_matrix(
         config_file=manifest_path,
         sources=sources,
         enabled_checks=enabled_checks,
-        analysis_error=effective_err,
+        analysis_error=analysis_error,
         error_rule_prefixes=("rustc-error",),
+        error_rule_patterns=(ERROR_CODE_RE,),
         include_manual_review=True,
     )
 
@@ -1690,7 +1688,11 @@ def main(argv: list[str] | None = None) -> int:
         text_path.write_text(combined_text, encoding="utf-8")
 
     # Distinguish hard compile/tool failures from lint violations (e.g. denied Clippy lints).
-    hard_analysis_error = _is_compiler_or_parse_error(records) or (proc.returncode != 0 and not records)
+    outcome = _compliance.classify_analysis_outcome(
+        [(proc.returncode, records)],
+        error_rule_prefixes=("rustc-error",),
+        error_rule_patterns=(ERROR_CODE_RE,),
+    )
 
     crate_dir = Path(args.manifest_path).resolve().parent if args.manifest_path else Path.cwd().resolve()
     source_paths = (
@@ -1716,14 +1718,14 @@ def main(argv: list[str] | None = None) -> int:
         sarif_path.parent.mkdir(parents=True, exist_ok=True)
         sarif_path.write_text(json.dumps(sarif_doc, indent=2) + "\n", encoding="utf-8")
 
-    if hard_analysis_error:
+    if not outcome.allow_compliance_artifacts:
         if needs_matrix or args.deviation_register:
             print(
-                f"ERROR: cargo clippy failed with compiler/tool error (exit {proc.returncode}); "
+                f"ERROR: cargo clippy failed with compiler/tool error (exit {outcome.first_nonzero_rc}); "
                 "refusing to write compliance matrix or deviation register artifacts.",
                 file=sys.stderr,
             )
-        return proc.returncode if proc.returncode != 0 else 1
+        return outcome.resolve_exit_code()
 
     if needs_compliance:
         assert catalog is not None and suppression_manifest is not None
@@ -1769,9 +1771,6 @@ def main(argv: list[str] | None = None) -> int:
             dev_path.parent.mkdir(parents=True, exist_ok=True)
             dev_path.write_text(json.dumps(dev_reg, indent=2) + "\n", encoding="utf-8")
 
-    if proc.returncode != 0:
-        return proc.returncode
-
     if args.strict_deviations and missing_rationale_entries:
         for entry in missing_rationale_entries:
             checks = ", ".join(str(c) for c in entry.get("checks", ["*"]))
@@ -1780,9 +1779,11 @@ def main(argv: list[str] | None = None) -> int:
                 "lacks a reason attribute or rationale comment (--strict-deviations).",
                 file=sys.stderr,
             )
-        return 1
 
-    return 0
+    return outcome.resolve_exit_code(
+        strict_deviations=bool(args.strict_deviations),
+        has_missing_rationale=bool(missing_rationale_entries),
+    )
 
 
 if __name__ == "__main__":

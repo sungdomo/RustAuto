@@ -16,6 +16,7 @@ rustauto_init_toolchain(
   ALLOWED_CPUS tc27x tc37x tc39x tc49x tc4dx
   DEFAULT_ABI "eabi"
   ALLOWED_ABIS eabi
+  ALLOWED_BOARDS qemu silicon ram-hil
 )
 include("${CMAKE_CURRENT_LIST_DIR}/rustauto-stack-check.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/rustauto-memory-report.cmake")

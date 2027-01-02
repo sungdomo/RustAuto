@@ -1750,93 +1750,116 @@ def main(argv: list[str] | None = None) -> int:
             first_nonzero_rc = proc.returncode
             break
 
-    missing_rationale_entries: list[dict[str, object]] = []
-    if needs_compliance and (first_nonzero_rc == 0 or args.sarif):
-        assert catalog is not None and suppression_manifest is not None
-        records = parse_diagnostics(combined)
-        include_system_headers = _config_requests_system_headers(args.config_file, args.extra_arg)
-        scan_files: list[str] = list(args.sources)
-        for rec in records:
-            rec_file = str(rec["file"])
-            if rec_file not in scan_files:
-                scan_files.append(rec_file)
-        try:
-            nolint_entries = scan_nolint_sources(
-                scan_files,
-                build_dir=args.build_dir,
-                compiler_args=args.compiler_arg,
-                header_filter=args.header_filter,
-                include_system_headers=include_system_headers,
-                compiler=args.compiler,
-                clang_tidy=args.clang_tidy,
-            )
-        except ValueError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            if first_nonzero_rc == 0:
-                return 2
-            nolint_entries = []
-        missing_rationale_entries = [e for e in nolint_entries if not e.get("has_rationale")]
-
-        if args.sarif:
-            sarif_doc = build_sarif(
-                records,
-                taxonomy_catalog=catalog,
-                nolint_entries=nolint_entries,
-            )
-            sarif_path = Path(args.sarif)
-            sarif_path.parent.mkdir(parents=True, exist_ok=True)
-            sarif_path.write_text(json.dumps(sarif_doc, indent=2) + "\n", encoding="utf-8")
-
-    if first_nonzero_rc != 0:
-        if needs_matrix or args.deviation_register:
-            print(
-                f"ERROR: clang-tidy exited with status {first_nonzero_rc}; "
-                "refusing to write compliance matrix or deviation register artifacts.",
-                file=sys.stderr,
-            )
+    if not needs_compliance:
         return first_nonzero_rc
 
-    if needs_compliance:
-        assert catalog is not None and suppression_manifest is not None
-        if needs_matrix:
-            try:
-                enabled_checks = query_enabled_checks(args, args.sources)
-            except (OSError, RuntimeError) as exc:
-                print(f"ERROR: {exc}", file=sys.stderr)
-                return 1
-            matrix = build_compliance_matrix(
-                records,
-                catalog,
-                suppression_manifest=suppression_manifest,
-                nolint_entries=nolint_entries,
-                config_file=args.config_file,
-                sources=args.sources,
-                enabled_checks=enabled_checks,
-            )
-            if args.compliance_matrix:
-                mat_path = Path(args.compliance_matrix)
-                mat_path.parent.mkdir(parents=True, exist_ok=True)
-                mat_path.write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
-            if args.compliance_matrix_md:
-                md_path = Path(args.compliance_matrix_md)
-                md_path.parent.mkdir(parents=True, exist_ok=True)
-                md_path.write_text(format_compliance_matrix_markdown(matrix), encoding="utf-8")
-            if args.compliance_matrix_csv:
-                csv_path = Path(args.compliance_matrix_csv)
-                csv_path.parent.mkdir(parents=True, exist_ok=True)
-                csv_path.write_text(format_compliance_matrix_csv(matrix), encoding="utf-8")
+    assert catalog is not None and suppression_manifest is not None
+    worker_outcomes: list[tuple[int, list[dict[str, object]]]] = []
+    for proc in results:
+        worker_output = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+        worker_outcomes.append((proc.returncode, parse_diagnostics(worker_output)))
 
-        if args.deviation_register:
-            dev_reg = build_deviation_register(
-                suppression_manifest,
-                nolint_entries,
-                catalog,
-                config_file=args.config_file,
-                strict_mode=bool(args.strict_deviations),
-            )
-            dev_path = Path(args.deviation_register)
-            dev_path.parent.mkdir(parents=True, exist_ok=True)
-            dev_path.write_text(json.dumps(dev_reg, indent=2) + "\n", encoding="utf-8")
+    records = (
+        worker_outcomes[0][1]
+        if len(worker_outcomes) == 1
+        else parse_diagnostics(combined)
+    )
+
+    include_system_headers = _config_requests_system_headers(args.config_file, args.extra_arg)
+    scan_files: list[str] = list(args.sources)
+    for rec in records:
+        rec_file = str(rec["file"])
+        if rec_file not in scan_files:
+            scan_files.append(rec_file)
+
+    suppression_scan_error = False
+    try:
+        nolint_entries = scan_nolint_sources(
+            scan_files,
+            build_dir=args.build_dir,
+            compiler_args=args.compiler_arg,
+            header_filter=args.header_filter,
+            include_system_headers=include_system_headers,
+            compiler=args.compiler,
+            clang_tidy=args.clang_tidy,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        suppression_scan_error = True
+        nolint_entries = []
+
+    missing_rationale_entries = [e for e in nolint_entries if not e.get("has_rationale")]
+    outcome = _compliance.classify_analysis_outcome(
+        worker_outcomes,
+        error_rule_prefixes=("clang-diagnostic",),
+        suppression_scan_error=suppression_scan_error,
+    )
+
+    if args.sarif:
+        sarif_doc = build_sarif(
+            records,
+            taxonomy_catalog=catalog,
+            nolint_entries=nolint_entries,
+        )
+        sarif_path = Path(args.sarif)
+        sarif_path.parent.mkdir(parents=True, exist_ok=True)
+        sarif_path.write_text(json.dumps(sarif_doc, indent=2) + "\n", encoding="utf-8")
+
+    if not outcome.allow_compliance_artifacts:
+        if needs_matrix or args.deviation_register:
+            if outcome.suppression_scan_error and outcome.first_nonzero_rc == 0:
+                print(
+                    "ERROR: suppression scanning failed; "
+                    "refusing to write compliance matrix or deviation register artifacts.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"ERROR: clang-tidy failed with compiler/tool error (exit {outcome.first_nonzero_rc}); "
+                    "refusing to write compliance matrix or deviation register artifacts.",
+                    file=sys.stderr,
+                )
+        return outcome.resolve_exit_code()
+
+    if needs_matrix:
+        try:
+            enabled_checks = query_enabled_checks(args, args.sources)
+        except (OSError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return outcome.first_nonzero_rc if outcome.first_nonzero_rc != 0 else 1
+        matrix = build_compliance_matrix(
+            records,
+            catalog,
+            suppression_manifest=suppression_manifest,
+            nolint_entries=nolint_entries,
+            config_file=args.config_file,
+            sources=args.sources,
+            enabled_checks=enabled_checks,
+        )
+        if args.compliance_matrix:
+            mat_path = Path(args.compliance_matrix)
+            mat_path.parent.mkdir(parents=True, exist_ok=True)
+            mat_path.write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
+        if args.compliance_matrix_md:
+            md_path = Path(args.compliance_matrix_md)
+            md_path.parent.mkdir(parents=True, exist_ok=True)
+            md_path.write_text(format_compliance_matrix_markdown(matrix), encoding="utf-8")
+        if args.compliance_matrix_csv:
+            csv_path = Path(args.compliance_matrix_csv)
+            csv_path.parent.mkdir(parents=True, exist_ok=True)
+            csv_path.write_text(format_compliance_matrix_csv(matrix), encoding="utf-8")
+
+    if args.deviation_register:
+        dev_reg = build_deviation_register(
+            suppression_manifest,
+            nolint_entries,
+            catalog,
+            config_file=args.config_file,
+            strict_mode=bool(args.strict_deviations),
+        )
+        dev_path = Path(args.deviation_register)
+        dev_path.parent.mkdir(parents=True, exist_ok=True)
+        dev_path.write_text(json.dumps(dev_reg, indent=2) + "\n", encoding="utf-8")
 
     if args.strict_deviations and missing_rationale_entries:
         for entry in missing_rationale_entries:
@@ -1846,9 +1869,11 @@ def main(argv: list[str] | None = None) -> int:
                 "lacks a rationale comment (--strict-deviations).",
                 file=sys.stderr,
             )
-        return 1
 
-    return 0
+    return outcome.resolve_exit_code(
+        strict_deviations=bool(args.strict_deviations),
+        has_missing_rationale=bool(missing_rationale_entries),
+    )
 
 
 if __name__ == "__main__":

@@ -35,17 +35,20 @@ fn cli_help_version_and_usage_errors() {
 #[test]
 fn cli_generates_deterministic_hex_srec_bin_with_gap_fill_and_crc() {
     let code: Vec<u8> = (0u8..32).collect();
+    let crc_slot = [0xFFu8; 4];
     let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
     b.entry(0x8000_0000)
-        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
-    let text_idx = b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_00FC, &crc_slot));
+    b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+    let crc_idx = b.add_text_section(".crc", 0x8000_00FC, SHF_ALLOC, &crc_slot);
     b.add_symbol(SymbolSpec {
         name: "__app_crc32".to_string(),
         st_value: 0x8000_00FC,
         st_size: 4,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: text_idx,
+        st_shndx: crc_idx,
     });
     let elf = b.build();
 
@@ -328,22 +331,25 @@ fn cli_merges_hex_elf_srec_and_bin_deterministically_with_crc32_and_crc16() {
 
     // 2. Application ELF32 at 0x8000_0100 with symbol __app_crc32 at 0x8000_01FC
     let app_payload: Vec<u8> = (0x10u8..0x30u8).collect();
+    let crc_slot = [0xFFu8; 4];
     let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
     b.entry(0x8000_0100)
-        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0100, &app_payload));
-    let text_idx = b.add_text_section(
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0100, &app_payload))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_01FC, &crc_slot));
+    b.add_text_section(
         ".text",
         0x8000_0100,
         SHF_ALLOC | SHF_EXECINSTR,
         &app_payload,
     );
+    let crc_idx = b.add_text_section(".crc", 0x8000_01FC, SHF_ALLOC, &crc_slot);
     b.add_symbol(SymbolSpec {
         name: "__app_crc32".to_string(),
         st_value: 0x8000_01FC,
         st_size: 4,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: text_idx,
+        st_shndx: crc_idx,
     });
     let app_path = td.path().join("app.elf");
     fs::write(&app_path, b.build()).unwrap();
@@ -571,15 +577,17 @@ fn cli_rejects_ambiguous_crc_symbol_and_overlapping_crc_targets() {
     let make_elf = |base: u32, sym_addr: u32| -> Vec<u8> {
         let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
         b.entry(base)
-            .add_phdr(ProgramHeaderSpec::load_bytes(base, &[0xAA; 16]));
-        let idx = b.add_text_section(".text", base, SHF_ALLOC | SHF_EXECINSTR, &[0xAA; 16]);
+            .add_phdr(ProgramHeaderSpec::load_bytes(base, &[0xAA; 16]))
+            .add_phdr(ProgramHeaderSpec::load_bytes(sym_addr, &[0xFF; 4]));
+        b.add_text_section(".text", base, SHF_ALLOC | SHF_EXECINSTR, &[0xAA; 16]);
+        let crc_idx = b.add_text_section(".crc", sym_addr, SHF_ALLOC, &[0xFF; 4]);
         b.add_symbol(SymbolSpec {
             name: "__dup_crc".to_string(),
             st_value: sym_addr,
             st_size: 4,
             st_info: (STB_GLOBAL << 4) | 1,
             st_other: 0,
-            st_shndx: idx,
+            st_shndx: crc_idx,
         });
         b.build()
     };
@@ -970,19 +978,25 @@ fn cli_end_to_end_transforms_hash_and_external_signer_stdin_and_file() {
 
     let td = PrivateTempDir::new("rustauto-image-secure-boot").unwrap();
 
-    // Build an ELF with unaligned code at 0x8000_0010 and symbols for patch/hash/sign.
+    // Build an ELF with unaligned code at 0x8000_0010 and loadable slots for patch/hash/sign.
     let code: Vec<u8> = (0x10u8..0x30).collect();
+    let hdr_slot = [0xFFu8; 4];
+    let trailer_slot = [0xFFu8; 96];
     let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
     b.entry(0x8000_0010)
-        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0010, &code));
-    let idx = b.add_text_section(".text", 0x8000_0010, SHF_ALLOC | SHF_EXECINSTR, &code);
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &hdr_slot))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0010, &code))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_00A0, &trailer_slot));
+    let hdr_idx = b.add_text_section(".fw_hdr", 0x8000_0000, SHF_ALLOC, &hdr_slot);
+    b.add_text_section(".text", 0x8000_0010, SHF_ALLOC | SHF_EXECINSTR, &code);
+    let trailer_idx = b.add_text_section(".fw_trailer", 0x8000_00A0, SHF_ALLOC, &trailer_slot);
     b.add_symbol(SymbolSpec {
         name: "__fw_version".to_string(),
         st_value: 0x8000_0000,
         st_size: 4,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: idx,
+        st_shndx: hdr_idx,
     });
     b.add_symbol(SymbolSpec {
         name: "__fw_sha256".to_string(),
@@ -990,7 +1004,7 @@ fn cli_end_to_end_transforms_hash_and_external_signer_stdin_and_file() {
         st_size: 32,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: idx,
+        st_shndx: trailer_idx,
     });
     b.add_symbol(SymbolSpec {
         name: "__fw_sig".to_string(),
@@ -998,7 +1012,7 @@ fn cli_end_to_end_transforms_hash_and_external_signer_stdin_and_file() {
         st_size: 64,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: idx,
+        st_shndx: trailer_idx,
     });
     let elf_path = td.path().join("app.elf");
     fs::write(&elf_path, b.build()).unwrap();
@@ -1243,7 +1257,7 @@ fn cli_remapped_symbol_targets_validate_window_overlaps_and_chained_boundaries()
         ("__app_crc32", 0x8000_007C, 4),
         ("__app_sha256", 0x8000_0080, 32),
         ("__app_sig", 0x8000_00A0, 64),
-        ("__straddle", 0x8000_00FE, 4),
+        ("__straddle", 0x8000_007E, 4),
     ] {
         b.add_symbol(SymbolSpec {
             name: name.to_string(),

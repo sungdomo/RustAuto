@@ -199,6 +199,38 @@ def decode_mailbox(mode: str, raw: bytes) -> bool:
     raise ValueError(f"Unknown mode: {mode}")
 
 
+def _connect_winidea(workspace: str):
+    """Lazily import isystem.connect, connect to workspace, and reset-stop target."""
+    import isystem.connect as ic  # type: ignore
+
+    cm = ic.ConnectionMgr()
+    cm.connectMRU(workspace)
+    dc = ic.CDebugFacade(cm)
+    dc.resetAndStop()
+    return ic, cm, dc
+
+
+def _run_winidea_mailbox(
+    ic,
+    dc,
+    mode: str,
+    mb_addr: int,
+    halt_addr: int,
+    before_run=None,
+) -> bool:
+    """Zero mailbox, run optional pre-run hook, arm _halt BP, execute, and decode mailbox."""
+    dc.writeMemory(
+        ic.IConnectDebug.fRealTime, 0, mb_addr, MAILBOX_SIZE, [0] * MAILBOX_SIZE
+    )
+    if before_run is not None:
+        before_run()
+    dc.setBP(halt_addr)
+    dc.runUntilFunction("_halt")
+    dc.deleteBP(halt_addr)
+    raw = bytes(dc.readMemory(ic.IConnectDebug.fRealTime, 0, mb_addr, MAILBOX_SIZE))
+    return decode_mailbox(mode, raw)
+
+
 def run_winidea(workspace: str, mode: str, e_entry: int, segs, syms):
     mb_addr, halt_addr = validate_u2b24e_ram_addresses(
         e_entry, syms, require_all_symbols=False
@@ -206,42 +238,32 @@ def run_winidea(workspace: str, mode: str, e_entry: int, segs, syms):
     for paddr, payload, memsz in segs:
         validate_ram_addr("PT_LOAD segment", paddr, max(len(payload), memsz, 1))
 
-    import isystem.connect as ic  # type: ignore
+    ic, _cm, dc = _connect_winidea(workspace)
 
-    cm = ic.ConnectionMgr()
-    cm.connectMRU(workspace)
-    dc = ic.CDebugFacade(cm)
-    dc.resetAndStop()
+    def _prepare_ram_image() -> None:
+        for paddr, payload, memsz in segs:
+            dc.writeMemory(ic.IConnectDebug.fRealTime, 0, paddr, len(payload), list(payload))
+            if memsz > len(payload):
+                pad = memsz - len(payload)
+                dc.writeMemory(
+                    ic.IConnectDebug.fRealTime, 0, paddr + len(payload), pad, [0] * pad
+                )
+        dc.writeRegister(ic.IConnectDebug.fRealTime, "PC", e_entry)
 
-    dc.writeMemory(ic.IConnectDebug.fRealTime, 0, mb_addr, MAILBOX_SIZE, [0] * MAILBOX_SIZE)
-
-    for paddr, payload, memsz in segs:
-        dc.writeMemory(ic.IConnectDebug.fRealTime, 0, paddr, len(payload), list(payload))
-        if memsz > len(payload):
-            pad = memsz - len(payload)
-            dc.writeMemory(ic.IConnectDebug.fRealTime, 0, paddr + len(payload), pad, [0] * pad)
-
-    dc.setBP(halt_addr)
-    dc.writeRegister(ic.IConnectDebug.fRealTime, "PC", e_entry)
-    dc.runUntilFunction("_halt")
-    dc.deleteBP(halt_addr)
-
-    raw = bytes(dc.readMemory(ic.IConnectDebug.fRealTime, 0, mb_addr, MAILBOX_SIZE))
-    return decode_mailbox(mode, raw)
+    return _run_winidea_mailbox(
+        ic, dc, mode, mb_addr, halt_addr, before_run=_prepare_ram_image
+    )
 
 
 def run_winidea_flash(workspace: str, elf_path: str, mode: str, syms) -> bool:
     """Opt-in: program RH850 Code Flash via winIDEA and verify mailbox if _halt exists."""
-    import isystem.connect as ic  # type: ignore
+    import hil_common
 
-    cm = ic.ConnectionMgr()
-    cm.connectMRU(workspace)
-    dc = ic.CDebugFacade(cm)
-    dc.resetAndStop()
+    ic, cm, dc = _connect_winidea(workspace)
     if hasattr(ic, "CLoaderController"):
         loader = ic.CLoaderController(cm)
         if hasattr(loader, "downloadFile"):
-            loader.downloadFile("Z:" + os.path.abspath(elf_path).replace("/", "\\"))
+            loader.downloadFile(hil_common.to_wine_path(elf_path))
         else:
             loader.download()
     else:
@@ -254,12 +276,7 @@ def run_winidea_flash(workspace: str, elf_path: str, mode: str, syms) -> bool:
         return True
 
     mb_addr = syms.get("HIL_MAILBOX", MAILBOX_ADDR)
-    dc.writeMemory(ic.IConnectDebug.fRealTime, 0, mb_addr, 64, [0] * 64)
-    dc.setBP(halt_addr)
-    dc.runUntilFunction("_halt")
-    dc.deleteBP(halt_addr)
-    raw = bytes(dc.readMemory(ic.IConnectDebug.fRealTime, 0, mb_addr, 64))
-    return decode_mailbox(mode, raw)
+    return _run_winidea_mailbox(ic, dc, mode, mb_addr, halt_addr)
 
 
 def resolve_gdb_bin(cli_gdb_bin: str = "") -> str:
@@ -351,6 +368,39 @@ def validate_gdb_target(target: str) -> None:
     )
 
 
+def _validate_gdb_target_or_exit(target: str) -> None:
+    try:
+        validate_gdb_target(target)
+    except ValueError as exc:
+        raise SystemExit(f"[hil-u2b24e] Invalid --gdb-target: {exc}") from exc
+
+
+def _assemble_gdb_batch_script(target: str, body_lines: list[str]) -> str:
+    """Validate GDB target and wrap mode-specific commands in the shared batch framing."""
+    validate_gdb_target(target)
+    lines = [
+        "set pagination off",
+        "set confirm off",
+        f"target remote {target}",
+        *body_lines,
+        "detach",
+        "quit",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _gdb_mailbox_capture_lines(
+    mb_addr: int,
+    halt_addr: int,
+    out_bin_path: str,
+) -> list[str]:
+    return [
+        f"break *0x{halt_addr:08x}",
+        "continue",
+        f"dump binary memory {out_bin_path} 0x{mb_addr:08x} 0x{mb_addr + MAILBOX_SIZE:08x}",
+    ]
+
+
 def build_gdb_batch_script(
     target: str,
     e_entry: int,
@@ -366,25 +416,12 @@ def build_gdb_batch_script(
     validate_ram_addr("_halt", halt_addr, 1)
     for paddr, _seg_path in seg_files:
         validate_ram_addr("PT_LOAD segment", paddr, 1)
-    lines = [
-        "set pagination off",
-        "set confirm off",
-        f"target remote {target}",
-        f"restore {zero_bin_path} binary 0x{mb_addr:08x}",
-    ]
+    body = [f"restore {zero_bin_path} binary 0x{mb_addr:08x}"]
     for paddr, seg_path in seg_files:
-        lines.append(f"restore {seg_path} binary 0x{paddr:08x}")
-    lines.extend(
-        [
-            f"set $pc = 0x{e_entry:08x}",
-            f"break *0x{halt_addr:08x}",
-            "continue",
-            f"dump binary memory {out_bin_path} 0x{mb_addr:08x} 0x{mb_addr + MAILBOX_SIZE:08x}",
-            "detach",
-            "quit",
-        ]
-    )
-    return "\n".join(lines) + "\n"
+        body.append(f"restore {seg_path} binary 0x{paddr:08x}")
+    body.append(f"set $pc = 0x{e_entry:08x}")
+    body.extend(_gdb_mailbox_capture_lines(mb_addr, halt_addr, out_bin_path))
+    return _assemble_gdb_batch_script(target, body)
 
 
 def build_gdb_flash_batch_script(
@@ -394,29 +431,80 @@ def build_gdb_flash_batch_script(
     out_bin_path: str | None = None,
 ) -> str:
     """Build an opt-in GDB batch script that programs Flash via load + compare-sections."""
-    validate_gdb_target(target)
-    lines = [
-        "set pagination off",
-        "set confirm off",
-        f"target remote {target}",
+    body = [
         "monitor reset halt",
         "load",
         "compare-sections",
     ]
     if halt_addr is not None and out_bin_path is not None:
-        lines.extend(
+        body.extend(
             [
                 "monitor reset halt",
                 f"set {{char[{MAILBOX_SIZE}]}}0x{mb_addr:08x} = {{0}}",
-                f"break *0x{halt_addr:08x}",
-                "continue",
-                f"dump binary memory {out_bin_path} 0x{mb_addr:08x} 0x{mb_addr + MAILBOX_SIZE:08x}",
+                *_gdb_mailbox_capture_lines(mb_addr, halt_addr, out_bin_path),
             ]
         )
     else:
-        lines.append("monitor reset")
-    lines.extend(["detach", "quit"])
-    return "\n".join(lines) + "\n"
+        body.append("monitor reset")
+    return _assemble_gdb_batch_script(target, body)
+
+
+def _execute_gdb_batch(
+    *,
+    gdb: str,
+    script_path: str,
+    script: str,
+    elf_path: str,
+    target: str,
+    mode: str,
+    timeout_s: int,
+    label: str,
+    out_bin: str | None,
+    extra_args: tuple[str, ...] = (),
+) -> bool:
+    """Write and run a GDB batch script, validate optional mailbox dump, and decode it."""
+    with open(script_path, "w", encoding="utf-8") as f:
+        f.write(script)
+
+    cmd = [gdb, "-nx", "-batch", "-x", script_path, *extra_args]
+    try:
+        proc = subprocess.run(
+            cmd,
+            text=True,
+            capture_output=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(
+            f"[hil-u2b24e] {label} timed out after {timeout_s}s connecting to {target} "
+            f"for {elf_path}"
+        ) from exc
+
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"[hil-u2b24e] {label} ({gdb}) failed with exit code {proc.returncode} "
+            f"for {elf_path} on {target}:\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+
+    if out_bin is None:
+        return True
+
+    if not os.path.isfile(out_bin):
+        raise SystemExit(
+            f"[hil-u2b24e] GDB did not produce mailbox dump {out_bin} "
+            f"(STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr})"
+        )
+
+    with open(out_bin, "rb") as f:
+        raw = f.read()
+    if len(raw) < MAILBOX_SIZE:
+        raise SystemExit(
+            f"[hil-u2b24e] Expected {MAILBOX_SIZE}B mailbox dump, got {len(raw)}B"
+        )
+
+    return decode_mailbox(mode, raw[:MAILBOX_SIZE])
 
 
 def run_gdb(
@@ -430,10 +518,7 @@ def run_gdb(
     gdb_bin: str = "",
     timeout_s: int = DEFAULT_GDB_TIMEOUT_S,
 ) -> bool:
-    try:
-        validate_gdb_target(target)
-    except ValueError as exc:
-        raise SystemExit(f"[hil-u2b24e] Invalid --gdb-target: {exc}") from exc
+    _validate_gdb_target_or_exit(target)
     mb_addr, halt_addr = validate_u2b24e_ram_addresses(
         e_entry, syms, require_all_symbols=False
     )
@@ -468,45 +553,17 @@ def run_gdb(
             seg_files=seg_files,
             out_bin_path=out_bin,
         )
-        with open(script_path, "w", encoding="utf-8") as f:
-            f.write(script)
-
-        cmd = [gdb, "-nx", "-batch", "-x", script_path]
-        try:
-            proc = subprocess.run(
-                cmd,
-                text=True,
-                capture_output=True,
-                timeout=timeout_s,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise SystemExit(
-                f"[hil-u2b24e] GDB timed out after {timeout_s}s connecting to {target} "
-                f"for {elf_path}"
-            ) from exc
-
-        if proc.returncode != 0:
-            raise SystemExit(
-                f"[hil-u2b24e] GDB ({gdb}) failed with exit code {proc.returncode} "
-                f"for {elf_path} on {target}:\n"
-                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-            )
-
-        if not os.path.isfile(out_bin):
-            raise SystemExit(
-                f"[hil-u2b24e] GDB did not produce mailbox dump {out_bin} "
-                f"(STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr})"
-            )
-
-        with open(out_bin, "rb") as f:
-            raw = f.read()
-        if len(raw) < MAILBOX_SIZE:
-            raise SystemExit(
-                f"[hil-u2b24e] Expected {MAILBOX_SIZE}B mailbox dump, got {len(raw)}B"
-            )
-
-    return decode_mailbox(mode, raw[:MAILBOX_SIZE])
+        return _execute_gdb_batch(
+            gdb=gdb,
+            script_path=script_path,
+            script=script,
+            elf_path=elf_path,
+            target=target,
+            mode=mode,
+            timeout_s=timeout_s,
+            label="GDB",
+            out_bin=out_bin,
+        )
 
 
 def run_gdb_flash(
@@ -519,10 +576,7 @@ def run_gdb_flash(
     timeout_s: int = DEFAULT_GDB_TIMEOUT_S,
 ) -> bool:
     """Opt-in: program RH850 Code Flash via GDB load + compare-sections."""
-    try:
-        validate_gdb_target(target)
-    except ValueError as exc:
-        raise SystemExit(f"[hil-u2b24e] Invalid --gdb-target: {exc}") from exc
+    _validate_gdb_target_or_exit(target)
     gdb = resolve_gdb_bin(gdb_bin)
     mb_addr = syms.get("HIL_MAILBOX", MAILBOX_ADDR)
     halt_addr = syms.get("_halt")
@@ -536,47 +590,18 @@ def run_gdb_flash(
             halt_addr=halt_addr,
             out_bin_path=out_bin,
         )
-        with open(script_path, "w", encoding="utf-8") as f:
-            f.write(script)
-
-        cmd = [gdb, "-nx", "-batch", "-x", script_path, elf_path]
-        try:
-            proc = subprocess.run(
-                cmd,
-                text=True,
-                capture_output=True,
-                timeout=timeout_s,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise SystemExit(
-                f"[hil-u2b24e] GDB flash timed out after {timeout_s}s connecting to {target} "
-                f"for {elf_path}"
-            ) from exc
-
-        if proc.returncode != 0:
-            raise SystemExit(
-                f"[hil-u2b24e] GDB flash ({gdb}) failed with exit code {proc.returncode} "
-                f"for {elf_path} on {target}:\n"
-                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-            )
-
-        if out_bin is None:
-            return True
-
-        if not os.path.isfile(out_bin):
-            raise SystemExit(
-                f"[hil-u2b24e] GDB did not produce mailbox dump {out_bin} "
-                f"(STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr})"
-            )
-        with open(out_bin, "rb") as f:
-            raw = f.read()
-        if len(raw) < MAILBOX_SIZE:
-            raise SystemExit(
-                f"[hil-u2b24e] Expected {MAILBOX_SIZE}B mailbox dump, got {len(raw)}B"
-            )
-
-    return decode_mailbox(mode, raw[:MAILBOX_SIZE])
+        return _execute_gdb_batch(
+            gdb=gdb,
+            script_path=script_path,
+            script=script,
+            elf_path=elf_path,
+            target=target,
+            mode=mode,
+            timeout_s=timeout_s,
+            label="GDB flash",
+            out_bin=out_bin,
+            extra_args=(elf_path,),
+        )
 
 
 _BAUD_MAP = {
@@ -923,10 +948,7 @@ def main():
         raise SystemExit("[hil-u2b24e] --backend serial only supports RAM-only ELF upload")
 
     if args.backend == "gdb":
-        try:
-            validate_gdb_target(args.gdb_target)
-        except ValueError as exc:
-            raise SystemExit(f"[hil-u2b24e] Invalid --gdb-target: {exc}") from exc
+        _validate_gdb_target_or_exit(args.gdb_target)
 
     if not os.path.isfile(args.elf):
         raise SystemExit(f"ELF not found: {args.elf}")

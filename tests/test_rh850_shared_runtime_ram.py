@@ -50,6 +50,7 @@ extern void __cxa_guard_release(uint64_t *guard);
 extern int __cxa_atexit(void (*fn)(void *), void *arg, void *dso);
 extern void __cxa_finalize(void *dso);
 extern void (*_ZSt13set_terminatePFvvE)(void (*)(void));
+extern uint64_t __atomic_fetch_add_8(volatile uint64_t *ptr, uint64_t val, int memorder);
 
 static void dummy_atexit(void *arg) { (void)arg; }
 static void dummy_terminate(void) {}
@@ -93,6 +94,10 @@ void _start(void) {
   struct _rustauto_mutex_t m = {0u};
   _rustauto_mutex_lock(&m);
   _rustauto_mutex_unlock(&m);
+
+  volatile uint64_t a64 = 1ULL;
+  volatile uint64_t prev64 = __atomic_fetch_add_8(&a64, 2ULL, __ATOMIC_SEQ_CST);
+  (void)prev64;
 }
 
 int main(void) { return 0; }
@@ -177,6 +182,7 @@ class TestRh850SharedRuntimeRam(unittest.TestCase):
             ("stdio.o", "runtime/c/src/stdio.c", True),
             ("decimal_float.o", "runtime/c/src/decimal_float.c", False),
             ("profile_baremetal.o", "runtime/c/src/profile_baremetal.c", True),
+            ("atomic64.o", "runtime/c/src/atomic64.c", True),
             ("string.o", "runtime/c/src/string.c", False),
             ("twoway.o", "runtime/c/src/twoway.c", False),
             ("ctype.o", "runtime/c/src/ctype.c", False),
@@ -310,7 +316,7 @@ class TestRh850SharedRuntimeRam(unittest.TestCase):
                     len(matched),
                     len(elf32_util.RH850_SHARED_BSS_SYMBOLS)
                     + len(elf32_util.RH850_SHARED_DATA_SYMBOLS),
-                    msg=f"{ld_rel}: expected all 19 shared runtime symbols",
+                    msg=f"{ld_rel}: expected all {len(elf32_util.RH850_SHARED_BSS_SYMBOLS) + len(elf32_util.RH850_SHARED_DATA_SYMBOLS)} shared runtime symbols",
                 )
 
                 # Core-local arrays must remain in LOCAL_RAM (.bss).
