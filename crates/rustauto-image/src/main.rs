@@ -886,15 +886,10 @@ fn parse_diff_args(args: &[String]) -> Result<ParseOutcome, String> {
         }
     }
 
-    if positionals.len() != 2 {
-        return Err(
-            "diff requires exactly two input images: <LEFT> <RIGHT> (use 'rustauto-image diff --help')"
-                .to_string(),
-        );
-    }
-
-    let right = positionals.pop().expect("two positionals checked");
-    let left = positionals.pop().expect("two positionals checked");
+    let [left, right]: [InputSpec; 2] = positionals.try_into().map_err(|_| {
+        "diff requires exactly two input images: <LEFT> <RIGHT> (use 'rustauto-image diff --help')"
+            .to_string()
+    })?;
 
     Ok(ParseOutcome::Diff(Box::new(DiffCliConfig {
         left,
@@ -1980,9 +1975,20 @@ fn run_diff(cfg: &DiffCliConfig) -> Result<bool, String> {
     Ok(report.is_equal())
 }
 
+fn resolve_manifest_path(manifest_path: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    match manifest_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(path),
+        _ => path.to_path_buf(),
+    }
+}
+
 fn apply_verify_manifest(
     cfg: &mut VerifyCliConfig,
     manifest: &ImageManifest,
+    manifest_path: &Path,
 ) -> Result<(), String> {
     if cfg.fill_byte.is_none() {
         cfg.fill_byte = manifest.fill_byte;
@@ -2040,11 +2046,15 @@ fn apply_verify_manifest(
             } else {
                 mh.symbol.clone().map(CrcTarget::Symbol)
             };
+            let out_path = mh
+                .out_path
+                .as_ref()
+                .map(|p| resolve_manifest_path(manifest_path, p));
             combined.push(HashSpec {
                 algo: mh.algo,
                 range: mh.range,
                 target,
-                out_path: mh.out_path.clone(),
+                out_path,
                 fill_byte: mh.fill_byte,
             });
         }
@@ -2053,10 +2063,12 @@ fn apply_verify_manifest(
     }
 
     if !manifest.signatures.is_empty() {
-        let mut combined = Vec::new();
-        for ms in &manifest.signatures {
+        let mut combined = Vec::with_capacity(manifest.signatures.len() + cfg.sign_specs.len());
+        for (idx, ms) in manifest.signatures.iter().enumerate() {
             let Some(ref verify_cmd) = ms.verify_cmd else {
-                continue;
+                return Err(format!(
+                    "manifest 'image.signatures[{idx}]' is missing 'verify_cmd'; cannot verify declared signature without a verifier command"
+                ));
             };
             let target = if let Some(addr) = ms.addr {
                 CrcTarget::Address(addr)
@@ -2179,7 +2191,7 @@ fn run_verify(cfg: &VerifyCliConfig) -> Result<bool, String> {
     let mut effective = cfg.clone();
     if let Some(ref manifest_path) = cfg.manifest_path {
         let manifest = ImageManifest::from_file(manifest_path)?;
-        apply_verify_manifest(&mut effective, &manifest)?;
+        apply_verify_manifest(&mut effective, &manifest, manifest_path)?;
     }
     let cfg = &effective;
 
@@ -3630,5 +3642,85 @@ mod tests {
         // verify without manifest or checks fails
         assert!(parse_args(&to_vec(&["verify", "release.hex"])).is_err());
         assert!(parse_args(&to_vec(&["verify"])).is_err());
+    }
+
+    #[test]
+    fn apply_verify_manifest_fails_closed_without_verify_cmd_and_resolves_hash_out() {
+        let ParseOutcome::Verify(mut cfg) = parse_args(&to_vec(&[
+            "verify",
+            "release.hex",
+            "--manifest",
+            "build/manifest.json",
+        ]))
+        .unwrap() else {
+            panic!("expected Verify outcome");
+        };
+
+        // Manifest with a relative and absolute hash sidecar path.
+        let manifest_with_hashes = ImageManifest::parse_json_str(
+            r#"{
+  "schema_version": 1,
+  "image": {
+    "hashes": [
+      { "algo": "sha256", "range": "0x80000000..0x80000040", "out": "digests/fw.sha256" },
+      { "algo": "sha256", "range": "0x80000000..0x80000040", "out": "/abs/fw.sha256" }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        apply_verify_manifest(
+            &mut cfg,
+            &manifest_with_hashes,
+            Path::new("build/manifest.json"),
+        )
+        .unwrap();
+        assert_eq!(cfg.hash_specs.len(), 2);
+        assert_eq!(
+            cfg.hash_specs[0].out_path,
+            Some(PathBuf::from("build/digests/fw.sha256"))
+        );
+        assert_eq!(
+            cfg.hash_specs[1].out_path,
+            Some(PathBuf::from("/abs/fw.sha256"))
+        );
+
+        // Manifest with a signature lacking verify_cmd must fail closed even when CRCs exist.
+        let ParseOutcome::Verify(mut sig_cfg) = parse_args(&to_vec(&[
+            "verify",
+            "release.hex",
+            "--manifest",
+            "build/manifest.json",
+        ]))
+        .unwrap() else {
+            panic!("expected Verify outcome");
+        };
+        let manifest_missing_verify_cmd = ImageManifest::parse_json_str(
+            r#"{
+  "schema_version": 1,
+  "image": {
+    "crcs": [
+      { "profile": "ieee", "range": "0x80000000..0x80000040", "addr": "0x80000040" }
+    ],
+    "signatures": [
+      {
+        "range": "0x80000000..0x80000040",
+        "addr": "0x80000060",
+        "cmd": "signer",
+        "sig_len": 64
+      }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        let err = apply_verify_manifest(
+            &mut sig_cfg,
+            &manifest_missing_verify_cmd,
+            Path::new("build/manifest.json"),
+        )
+        .unwrap_err();
+        assert!(err.contains("image.signatures[0]"), "{err}");
+        assert!(err.contains("verify_cmd"), "{err}");
     }
 }

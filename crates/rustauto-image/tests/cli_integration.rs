@@ -1716,3 +1716,118 @@ sys.exit(0)
         .unwrap();
     assert_eq!(standalone_fail.status.code(), Some(1));
 }
+
+#[test]
+fn cli_verify_manifest_relative_hash_out_and_fail_closed_signature() {
+    let td = PrivateTempDir::new("rustauto-image-cli-verify-manifest-edge").unwrap();
+    let manifest_dir = td.path().join("manifest_dir");
+    let digests_dir = manifest_dir.join("digests");
+    let other_cwd = td.path().join("other_cwd");
+    fs::create_dir_all(&digests_dir).unwrap();
+    fs::create_dir_all(&other_cwd).unwrap();
+
+    let payload: Vec<u8> = (0u8..64).collect();
+    let bin_path = td.path().join("fw.bin");
+    fs::write(&bin_path, &payload).unwrap();
+    let hex_out = td.path().join("fw.hex");
+    let sidecar_path = digests_dir.join("fw.sha256");
+
+    // Build image + sidecar digest.
+    let build_out = Command::new(BIN)
+        .args([
+            "--input",
+            &format!("{}@0x80000000", bin_path.display()),
+            "--crc",
+            "profile=ieee,range=0x80000000..0x80000040,addr=0x80000040,endian=little",
+            "--hash",
+            &format!(
+                "algo=sha256,range=0x80000000..0x80000040,out={}",
+                sidecar_path.display()
+            ),
+            "--hex",
+            &hex_out.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_out.status.success(),
+        "build stderr: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    // 1. Relative hashes[*].out resolves against the manifest directory even from a different CWD.
+    let rel_manifest = manifest_dir.join("verify_rel.json");
+    fs::write(
+        &rel_manifest,
+        r#"{
+  "schema_version": 1,
+  "image": {
+    "hashes": [
+      {
+        "algo": "sha256",
+        "range": "0x80000000..0x80000040",
+        "out": "digests/fw.sha256"
+      }
+    ]
+  }
+}"#,
+    )
+    .unwrap();
+    let rel_out = Command::new(BIN)
+        .current_dir(&other_cwd)
+        .args([
+            "verify",
+            &hex_out.display().to_string(),
+            "--manifest",
+            &rel_manifest.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rel_out.status.code(),
+        Some(0),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&rel_out.stderr),
+        String::from_utf8_lossy(&rel_out.stdout)
+    );
+
+    // 2. Manifest declaring a signature without verify_cmd fails closed even if CRCs pass.
+    let missing_vcmd_manifest = manifest_dir.join("missing_verify_cmd.json");
+    fs::write(
+        &missing_vcmd_manifest,
+        r#"{
+  "schema_version": 1,
+  "image": {
+    "crcs": [
+      {
+        "profile": "ieee",
+        "range": "0x80000000..0x80000040",
+        "addr": "0x80000040",
+        "endian": "little"
+      }
+    ],
+    "signatures": [
+      {
+        "range": "0x80000000..0x80000040",
+        "addr": "0x80000060",
+        "cmd": "signer",
+        "sig_len": 32
+      }
+    ]
+  }
+}"#,
+    )
+    .unwrap();
+    let fail_closed = Command::new(BIN)
+        .args([
+            "verify",
+            &hex_out.display().to_string(),
+            "--manifest",
+            &missing_vcmd_manifest.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(fail_closed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&fail_closed.stderr);
+    assert!(stderr.contains("verify_cmd"), "{stderr}");
+}

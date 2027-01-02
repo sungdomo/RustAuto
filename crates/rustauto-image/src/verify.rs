@@ -16,9 +16,16 @@ use crate::{
 use rustauto_targets::temp_fs::PrivateTempDir;
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// Maximum number of bytes read from a sidecar SHA-256 digest file.
+///
+/// Valid sidecar files are either 32 raw binary bytes or a 64-character ASCII hex
+/// digest (optionally followed by whitespace and a filename). Capping reads prevents
+/// unbounded memory allocation on malformed or non-digest inputs.
+const MAX_SIDECAR_DIGEST_BYTES: u64 = 4096;
 
 /// Verification outcome for a single CRC-32 or CRC-16 block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,21 +114,21 @@ fn decode_checksum(profile: CrcProfile, endianness: CrcEndianness, bytes: &[u8])
     }
 }
 
-/// Format raw bytes as lowercase hex for environment variables and diagnostics.
-fn format_bytes_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
 /// Read a sidecar SHA-256 file in either raw 32-byte binary format (emitted by
 /// `rustauto-image --hash ...,out=...`) or 64-character ASCII hex text format.
 fn read_sidecar_sha256(path: &Path) -> Result<[u8; SHA256_LEN], String> {
-    let raw = fs::read(path)
+    let file = fs::File::open(path)
         .map_err(|e| format!("failed to read sidecar digest {}: {e}", path.display()))?;
+    let mut raw = Vec::new();
+    file.take(MAX_SIDECAR_DIGEST_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed to read sidecar digest {}: {e}", path.display()))?;
+    if raw.len() as u64 > MAX_SIDECAR_DIGEST_BYTES {
+        return Err(format!(
+            "sidecar digest {} exceeds maximum size ({MAX_SIDECAR_DIGEST_BYTES} bytes)",
+            path.display()
+        ));
+    }
     if raw.len() == SHA256_LEN {
         let mut out = [0u8; SHA256_LEN];
         out.copy_from_slice(&raw);
@@ -530,7 +537,6 @@ fn invoke_external_verifier(
     let target_str = format!("0x{target_addr:08x}");
     let sig_len_str = cfg.sig_len.to_string();
     let digest_hex = format_digest_hex(digest);
-    let sig_hex = format_bytes_hex(sig_bytes);
 
     let tmp_dir = PrivateTempDir::new("rustauto-image-verify")
         .map_err(|e| format!("failed to create private temp directory for verifier: {e}"))?;
@@ -562,7 +568,6 @@ fn invoke_external_verifier(
                 .env("RUSTAUTO_VERIFY_TARGET", &target_str)
                 .env("RUSTAUTO_VERIFY_SIG_LEN", &sig_len_str)
                 .env("RUSTAUTO_VERIFY_DIGEST_HEX", &digest_hex)
-                .env("RUSTAUTO_VERIFY_SIG_HEX", &sig_hex)
                 .env("RUSTAUTO_VERIFY_SIG", &sig_path)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -631,7 +636,6 @@ fn invoke_external_verifier(
                 .env("RUSTAUTO_VERIFY_TARGET", &target_str)
                 .env("RUSTAUTO_VERIFY_SIG_LEN", &sig_len_str)
                 .env("RUSTAUTO_VERIFY_DIGEST_HEX", &digest_hex)
-                .env("RUSTAUTO_VERIFY_SIG_HEX", &sig_hex)
                 .env("RUSTAUTO_VERIFY_INPUT", &in_path)
                 .env("RUSTAUTO_VERIFY_SIG", &sig_path)
                 .stdin(Stdio::null())
@@ -873,5 +877,69 @@ sys.exit(0)
             )
             .unwrap_err();
         assert!(err.contains("limit:"), "{err}");
+    }
+
+    #[test]
+    fn rejects_oversized_sidecar_sha256_file() {
+        let td = PrivateTempDir::new("rustauto-image-sidecar-cap").unwrap();
+        let big_sidecar = td.path().join("huge.sha256");
+        fs::write(
+            &big_sidecar,
+            vec![b'a'; (MAX_SIDECAR_DIGEST_BYTES + 128) as usize],
+        )
+        .unwrap();
+        let err = read_sidecar_sha256(&big_sidecar).unwrap_err();
+        assert!(err.contains("exceeds maximum size"), "{err}");
+    }
+
+    #[test]
+    fn verify_sign_handles_large_signature_without_e2big() {
+        // 200 KiB signature would exceed Linux MAX_ARG_STRLEN (128 KiB) if hex-encoded in env.
+        let sig_len = 200 * 1024;
+        let payload_len = 64u32;
+        let sig_bytes = vec![0xA5u8; sig_len];
+        let img = FlashImage::from_regions(
+            0,
+            0x8000_0000,
+            vec![
+                Region {
+                    start: 0x8000_0000,
+                    data: (0u8..64).collect(),
+                },
+                Region {
+                    start: 0x8001_0000,
+                    data: sig_bytes,
+                },
+            ],
+        )
+        .unwrap();
+
+        let td = PrivateTempDir::new("rustauto-image-large-sig").unwrap();
+        let script = td.path().join("check_large_sig.py");
+        fs::write(
+            &script,
+            r#"import os, sys
+assert 'RUSTAUTO_VERIFY_SIG_HEX' not in os.environ
+sig = open(os.environ['RUSTAUTO_VERIFY_SIG'], 'rb').read()
+if len(sig) != int(os.environ['RUSTAUTO_VERIFY_SIG_LEN']):
+    sys.exit(1)
+sys.exit(0)
+"#,
+        )
+        .unwrap();
+
+        let cfg = VerifySignBlockConfig {
+            range: AddressRange::new(0x8000_0000, 0x8000_0000 + u64::from(payload_len)).unwrap(),
+            target: CrcTarget::Address(0x8001_0000),
+            cmd: "python3".to_string(),
+            args: vec![script.display().to_string()],
+            sig_len,
+            input_mode: SignInputMode::Digest,
+            handoff: SignHandoff::Stdin,
+            fill_byte: 0xFF,
+        };
+        let results = img.verify_sign_blocks(&[], &[cfg]).unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].passed, "{:?}", results[0]);
     }
 }

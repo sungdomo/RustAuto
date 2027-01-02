@@ -850,7 +850,7 @@ Audits CRC-32 / CRC-16 checksums, FIPS 180-4 SHA-256 digests (embedded and/or si
 | `<IMAGE>` | Primary flash image to verify (`.elf`, `.hex`/`.ihex`, `.srec`/`.mot`/`.s19`/`.s28`/`.s37`, or `<PATH>@<ADDR>`) |
 | `--input <SPEC>` | Add an additional image input to merge before verification (repeatable) |
 | `--elf <PATH>` | Optional ELF32 symbol source for resolving `symbol=<NAME>` targets (repeatable) |
-| `--manifest <PATH>` | Load `fill_byte`, `remaps`, `crc`/`crcs`, `hashes`, and `signatures` (entries declaring `verify_cmd`) from a JSON build manifest |
+| `--manifest <PATH>` | Load `fill_byte`, `remaps`, `crc`/`crcs`, `hashes` (resolving relative `out` paths against the manifest directory), and `signatures` (fails closed if any declared signature omits `verify_cmd`) from a JSON build manifest |
 | `--remap <SPEC>` | Record address remap for translating ELF32 symbol targets (repeatable) |
 | `--fill-byte <BYTE>` | Default fill byte for unpopulated gaps in verified ranges (default: `0xFF`) |
 | `--crc <SPEC>` | Verify a CRC-32 or CRC-16 block (repeatable; same `key=value` syntax as forward build) |
@@ -864,7 +864,7 @@ Audits CRC-32 / CRC-16 checksums, FIPS 180-4 SHA-256 digests (embedded and/or si
 
 External signature verifiers are executed directly via `std::process::Command::new(cmd).args(args)` without invoking a shell (`sh -c`). Exit code `0` is treated as valid; any non-zero exit code fails verification cleanly with exit `1`.
 
-- **Environment variables** passed to every verifier invocation: `RUSTAUTO_VERIFY_MODE` (`digest` or `raw`), `RUSTAUTO_VERIFY_RANGE`, `RUSTAUTO_VERIFY_TARGET`, `RUSTAUTO_VERIFY_SIG_LEN`, `RUSTAUTO_VERIFY_DIGEST_HEX`, `RUSTAUTO_VERIFY_SIG_HEX`, and `RUSTAUTO_VERIFY_SIG` (path to a private temporary file holding the stored signature bytes).
+- **Environment variables** passed to every verifier invocation: `RUSTAUTO_VERIFY_MODE` (`digest` or `raw`), `RUSTAUTO_VERIFY_RANGE`, `RUSTAUTO_VERIFY_TARGET`, `RUSTAUTO_VERIFY_SIG_LEN`, `RUSTAUTO_VERIFY_DIGEST_HEX`, and `RUSTAUTO_VERIFY_SIG` (path to a private temporary file holding the stored signature bytes).
 - **`handoff=stdin` (default)**: Writes the 32-byte SHA-256 digest (`input=digest`) or raw range bytes (`input=raw`) to child `stdin` and passes the stored signature via `RUSTAUTO_VERIFY_SIG` (and `{signature}` / `{sig}` placeholders in `arg`).
 - **`handoff=file`**: Writes the payload to `RUSTAUTO_VERIFY_INPUT` (`{input}` placeholder) and the stored signature to `RUSTAUTO_VERIFY_SIG` (`{signature}` / `{sig}` placeholder) inside a private temporary directory removed on completion.
 
