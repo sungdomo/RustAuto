@@ -121,6 +121,32 @@ const DW_OP_ADDR: u8 = 0x03;
 const DW_OP_PLUS_UCONST: u8 = 0x23;
 
 const MAX_TYPE_DEPTH: usize = 64;
+const MAX_DIE_DEPTH: usize = 256;
+const MAX_ATTRS_PER_ABBREV: usize = 256;
+const MAX_ABBREV_DECLS_PER_TABLE: usize = 65_536;
+const MAX_TOTAL_ABBREV_DECLS: usize = 262_144;
+const MAX_TOTAL_DIES: usize = 1_000_000;
+// Bounds materialized DIE attributes retained in `raw_dies`.
+const MAX_TOTAL_DIE_ATTRS: usize = 4_000_000;
+
+#[derive(Debug, Clone, Copy)]
+struct DwarfLimits {
+    max_die_depth: usize,
+    max_attrs_per_abbrev: usize,
+    max_abbrev_decls_per_table: usize,
+    max_total_abbrev_decls: usize,
+    max_total_dies: usize,
+    max_total_die_attrs: usize,
+}
+
+const DEFAULT_DWARF_LIMITS: DwarfLimits = DwarfLimits {
+    max_die_depth: MAX_DIE_DEPTH,
+    max_attrs_per_abbrev: MAX_ATTRS_PER_ABBREV,
+    max_abbrev_decls_per_table: MAX_ABBREV_DECLS_PER_TABLE,
+    max_total_abbrev_decls: MAX_TOTAL_ABBREV_DECLS,
+    max_total_dies: MAX_TOTAL_DIES,
+    max_total_die_attrs: MAX_TOTAL_DIE_ATTRS,
+};
 
 /// Base scalar encoding decoded from `DW_AT_encoding`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1168,10 +1194,30 @@ impl DwarfDebugInfo {
         debug_str: &[u8],
         debug_line_str: &[u8],
     ) -> Result<(), String> {
+        self.parse_debug_info_with_limits(
+            debug_info,
+            debug_abbrev,
+            debug_str,
+            debug_line_str,
+            DEFAULT_DWARF_LIMITS,
+        )
+    }
+
+    fn parse_debug_info_with_limits(
+        &mut self,
+        debug_info: &[u8],
+        debug_abbrev: &[u8],
+        debug_str: &[u8],
+        debug_line_str: &[u8],
+        limits: DwarfLimits,
+    ) -> Result<(), String> {
         let mut abbrev_cache: BTreeMap<usize, BTreeMap<u64, AbbrevDecl>> = BTreeMap::new();
         let mut raw_dies: BTreeMap<usize, RawDie<'_>> = BTreeMap::new();
         let mut root_dies: Vec<usize> = Vec::new();
         let mut scratch_attrs: Vec<(u64, AttrValue<'_>)> = Vec::new();
+        let mut total_abbrev_decls: usize = 0;
+        let mut total_dies: usize = 0;
+        let mut total_attrs: usize = 0;
 
         let mut cursor = 0usize;
         while cursor < debug_info.len() {
@@ -1260,7 +1306,12 @@ impl DwarfDebugInfo {
 
             if let std::collections::btree_map::Entry::Vacant(e) = abbrev_cache.entry(abbrev_offset)
             {
-                let table = parse_abbrev_table(debug_abbrev, abbrev_offset)?;
+                let table = parse_abbrev_table(
+                    debug_abbrev,
+                    abbrev_offset,
+                    limits,
+                    &mut total_abbrev_decls,
+                )?;
                 e.insert(table);
             }
             let abbrev_table = &abbrev_cache[&abbrev_offset];
@@ -1286,6 +1337,20 @@ impl DwarfDebugInfo {
                         "unknown DWARF abbrev code {code} at .debug_info offset 0x{die_offset:x}"
                     )
                 })?;
+
+                let next_total_dies = total_dies.checked_add(1).ok_or_else(|| {
+                    format!(
+                        "DWARF DIE count exceeds limit ({}) at .debug_info offset 0x{die_offset:x}",
+                        limits.max_total_dies
+                    )
+                })?;
+                if next_total_dies > limits.max_total_dies {
+                    return Err(format!(
+                        "DWARF DIE count exceeds limit ({}) at .debug_info offset 0x{die_offset:x}",
+                        limits.max_total_dies
+                    ));
+                }
+                total_dies = next_total_dies;
 
                 let nearest_retained = parent_stack.last().copied().flatten();
                 let mut retained_offset = None;
@@ -1322,6 +1387,20 @@ impl DwarfDebugInfo {
                     };
 
                     if !skip_non_static_var {
+                        let next_total_attrs =
+                            total_attrs.checked_add(scratch_attrs.len()).ok_or_else(|| {
+                                format!(
+                                    "DWARF materialized attribute count exceeds limit ({}) at .debug_info offset 0x{die_offset:x}",
+                                    limits.max_total_die_attrs
+                                )
+                            })?;
+                        if next_total_attrs > limits.max_total_die_attrs {
+                            return Err(format!(
+                                "DWARF materialized attribute count exceeds limit ({}) at .debug_info offset 0x{die_offset:x}",
+                                limits.max_total_die_attrs
+                            ));
+                        }
+                        total_attrs = next_total_attrs;
                         let needs_tree_link = decl.has_children
                             || matches!(
                                 decl.tag,
@@ -1352,10 +1431,10 @@ impl DwarfDebugInfo {
                 }
 
                 if decl.has_children {
-                    const MAX_DIE_DEPTH: usize = 256;
-                    if parent_stack.len() >= MAX_DIE_DEPTH {
+                    if parent_stack.len() >= limits.max_die_depth {
                         return Err(format!(
-                            "DWARF DIE nesting depth exceeds limit ({MAX_DIE_DEPTH}) at .debug_info offset 0x{die_offset:x}"
+                            "DWARF DIE nesting depth exceeds limit ({}) at .debug_info offset 0x{die_offset:x}",
+                            limits.max_die_depth
                         ));
                     }
                     parent_stack.push(retained_offset.or(nearest_retained));
@@ -1870,6 +1949,8 @@ fn find_section_data<'a>(
 fn parse_abbrev_table(
     debug_abbrev: &[u8],
     offset: usize,
+    limits: DwarfLimits,
+    total_abbrev_decls: &mut usize,
 ) -> Result<BTreeMap<u64, AbbrevDecl>, String> {
     if offset > debug_abbrev.len() {
         return Err(format!(
@@ -1880,12 +1961,35 @@ fn parse_abbrev_table(
     let mut cursor = offset;
     let end = debug_abbrev.len();
     let mut table = BTreeMap::new();
+    let mut decl_count = 0usize;
 
     while cursor < end {
+        let decl_offset = cursor;
         let code = read_uleb128(debug_abbrev, &mut cursor, end)?;
         if code == 0 {
             break;
         }
+        if decl_count >= limits.max_abbrev_decls_per_table {
+            return Err(format!(
+                "DWARF abbreviation declaration count exceeds limit ({}) at .debug_abbrev offset 0x{decl_offset:x}",
+                limits.max_abbrev_decls_per_table
+            ));
+        }
+        let next_total_abbrev_decls = total_abbrev_decls.checked_add(1).ok_or_else(|| {
+            format!(
+                "DWARF total abbreviation declaration count exceeds limit ({}) at .debug_abbrev offset 0x{decl_offset:x}",
+                limits.max_total_abbrev_decls
+            )
+        })?;
+        if next_total_abbrev_decls > limits.max_total_abbrev_decls {
+            return Err(format!(
+                "DWARF total abbreviation declaration count exceeds limit ({}) at .debug_abbrev offset 0x{decl_offset:x}",
+                limits.max_total_abbrev_decls
+            ));
+        }
+        decl_count += 1;
+        *total_abbrev_decls = next_total_abbrev_decls;
+
         let tag = read_uleb128(debug_abbrev, &mut cursor, end)?;
         if cursor >= end {
             return Err("truncated DWARF .debug_abbrev entry".to_string());
@@ -1895,10 +1999,17 @@ fn parse_abbrev_table(
 
         let mut attrs = Vec::new();
         loop {
+            let attr_offset = cursor;
             let attr_name = read_uleb128(debug_abbrev, &mut cursor, end)?;
             let attr_form = read_uleb128(debug_abbrev, &mut cursor, end)?;
             if attr_name == 0 && attr_form == 0 {
                 break;
+            }
+            if attrs.len() >= limits.max_attrs_per_abbrev {
+                return Err(format!(
+                    "DWARF abbreviation attribute count exceeds limit ({}) at .debug_abbrev offset 0x{attr_offset:x}",
+                    limits.max_attrs_per_abbrev
+                ));
             }
             let implicit_const = if attr_form == DW_FORM_IMPLICIT_CONST {
                 read_sleb128(debug_abbrev, &mut cursor, end)?
@@ -3867,5 +3978,315 @@ mod tests {
             .add_section(SectionSpec::progbits(".debug_abbrev", &bad_abbrev));
         let err = DwarfDebugInfo::parse_elf32(&bad_b.build()).unwrap_err();
         assert!(err.contains("unterminated DW_FORM_string"), "{err}");
+    }
+
+    fn build_single_abbrev_cu(
+        form: u64,
+        attr_count: usize,
+        die_count: usize,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut abbrev = Vec::new();
+        push_uleb(&mut abbrev, 1); // abbrev code
+        push_uleb(&mut abbrev, DW_TAG_BASE_TYPE);
+        abbrev.push(0); // has_children = false
+        for _ in 0..attr_count {
+            push_uleb(&mut abbrev, DW_AT_NAME);
+            push_uleb(&mut abbrev, form);
+            if form == DW_FORM_IMPLICIT_CONST {
+                abbrev.push(0); // SLEB128(0)
+            }
+        }
+        abbrev.push(0);
+        abbrev.push(0);
+        abbrev.push(0); // end of abbrev table
+
+        let cu_body = vec![1u8; die_count];
+        let mut debug_info = Vec::new();
+        let unit_len = (2 + 4 + 1 + cu_body.len()) as u32;
+        debug_info.extend_from_slice(&unit_len.to_le_bytes());
+        debug_info.extend_from_slice(&4u16.to_le_bytes());
+        debug_info.extend_from_slice(&0u32.to_le_bytes());
+        debug_info.push(4);
+        debug_info.extend_from_slice(&cu_body);
+
+        (debug_info, abbrev)
+    }
+
+    #[test]
+    fn rejects_excessive_attrs_per_abbrev_for_zero_byte_forms() {
+        for form in [DW_FORM_FLAG_PRESENT, DW_FORM_IMPLICIT_CONST] {
+            // Exactly MAX_ATTRS_PER_ABBREV succeeds.
+            let (ok_info, ok_abbrev) = build_single_abbrev_cu(form, MAX_ATTRS_PER_ABBREV, 1);
+            let mut ok_builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+            ok_builder
+                .add_section(SectionSpec::progbits(".debug_info", &ok_info))
+                .add_section(SectionSpec::progbits(".debug_abbrev", &ok_abbrev));
+            DwarfDebugInfo::parse_elf32(&ok_builder.build())
+                .expect("exactly MAX_ATTRS_PER_ABBREV should succeed");
+
+            // 5,000 attributes (amplification payload) is rejected in .debug_abbrev before DIE allocation.
+            let (bad_info, bad_abbrev) = build_single_abbrev_cu(form, 5000, 5000);
+            let mut bad_builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+            bad_builder
+                .add_section(SectionSpec::progbits(".debug_info", &bad_info))
+                .add_section(SectionSpec::progbits(".debug_abbrev", &bad_abbrev));
+            let err = DwarfDebugInfo::parse_elf32(&bad_builder.build()).unwrap_err();
+            assert!(
+                err.contains(&format!(
+                    "abbreviation attribute count exceeds limit ({MAX_ATTRS_PER_ABBREV})"
+                )),
+                "unexpected error for form 0x{form:02x}: {err}"
+            );
+            assert!(
+                err.contains(".debug_abbrev offset 0x"),
+                "missing .debug_abbrev offset for form 0x{form:02x}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_excessive_abbrev_declarations_per_table() {
+        let limits = DwarfLimits {
+            max_abbrev_decls_per_table: 4,
+            ..DEFAULT_DWARF_LIMITS
+        };
+
+        // 4 declarations succeeds.
+        let mut ok_abbrev = Vec::new();
+        for code in 1..=4u64 {
+            push_abbrev(&mut ok_abbrev, code, DW_TAG_BASE_TYPE, false, &[]);
+        }
+        ok_abbrev.push(0);
+        let mut total_decls = 0usize;
+        let ok_table = parse_abbrev_table(&ok_abbrev, 0, limits, &mut total_decls).unwrap();
+        assert_eq!(ok_table.len(), 4);
+        assert_eq!(total_decls, 4);
+
+        // 5 declarations fails with limit and offset.
+        let mut too_many = Vec::new();
+        for code in 1..=5u64 {
+            push_abbrev(&mut too_many, code, DW_TAG_BASE_TYPE, false, &[]);
+        }
+        too_many.push(0);
+        let mut total_decls = 0usize;
+        let err = parse_abbrev_table(&too_many, 0, limits, &mut total_decls).unwrap_err();
+        assert!(
+            err.contains("abbreviation declaration count exceeds limit (4)"),
+            "{err}"
+        );
+        assert!(err.contains(".debug_abbrev offset 0x"), "{err}");
+
+        // Duplicate abbrev codes also count toward the declaration cap.
+        let mut dup_codes = Vec::new();
+        for _ in 0..5 {
+            push_abbrev(&mut dup_codes, 1, DW_TAG_BASE_TYPE, false, &[]);
+        }
+        dup_codes.push(0);
+        let mut total_decls = 0usize;
+        let err = parse_abbrev_table(&dup_codes, 0, limits, &mut total_decls).unwrap_err();
+        assert!(
+            err.contains("abbreviation declaration count exceeds limit (4)"),
+            "{err}"
+        );
+        assert!(err.contains(".debug_abbrev offset 0x"), "{err}");
+    }
+
+    #[test]
+    fn rejects_excessive_total_abbrev_decls_across_overlapping_offsets() {
+        // Build a .debug_abbrev table with 4 declarations and record each declaration's offset.
+        let mut abbrev = Vec::new();
+        let mut decl_offsets = Vec::new();
+        for code in 1..=4u64 {
+            decl_offsets.push(abbrev.len() as u32);
+            push_abbrev(&mut abbrev, code, DW_TAG_BASE_TYPE, false, &[]);
+        }
+        abbrev.push(0);
+
+        let build_cus = |offsets: &[u32]| -> Vec<u8> {
+            let mut info = Vec::new();
+            for &abbrev_off in offsets {
+                let unit_len = (2 + 4 + 1) as u32;
+                info.extend_from_slice(&unit_len.to_le_bytes());
+                info.extend_from_slice(&4u16.to_le_bytes());
+                info.extend_from_slice(&abbrev_off.to_le_bytes());
+                info.push(4);
+            }
+            info
+        };
+
+        // 4 overlapping CUs parse 4 + 3 + 2 + 1 = 10 declarations total across abbrev_cache,
+        // while each individual table has at most 4 declarations.
+        let overlapping_info = build_cus(&decl_offsets);
+
+        let mut ok_db = DwarfDebugInfo::default();
+        ok_db
+            .parse_debug_info_with_limits(
+                &overlapping_info,
+                &abbrev,
+                &[],
+                &[],
+                DwarfLimits {
+                    max_abbrev_decls_per_table: 4,
+                    max_total_abbrev_decls: 10,
+                    ..DEFAULT_DWARF_LIMITS
+                },
+            )
+            .unwrap();
+
+        let mut err_db = DwarfDebugInfo::default();
+        let err = err_db
+            .parse_debug_info_with_limits(
+                &overlapping_info,
+                &abbrev,
+                &[],
+                &[],
+                DwarfLimits {
+                    max_abbrev_decls_per_table: 4,
+                    max_total_abbrev_decls: 9,
+                    ..DEFAULT_DWARF_LIMITS
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("DWARF total abbreviation declaration count exceeds limit (9)"),
+            "{err}"
+        );
+        assert!(err.contains(".debug_abbrev offset 0x"), "{err}");
+
+        // Reusing the same abbrev_offset across multiple CUs hits abbrev_cache and does not
+        // double-count declarations.
+        let shared_info = build_cus(&[0, 0, 0, 0]);
+        let mut shared_db = DwarfDebugInfo::default();
+        shared_db
+            .parse_debug_info_with_limits(
+                &shared_info,
+                &abbrev,
+                &[],
+                &[],
+                DwarfLimits {
+                    max_abbrev_decls_per_table: 4,
+                    max_total_abbrev_decls: 4,
+                    ..DEFAULT_DWARF_LIMITS
+                },
+            )
+            .unwrap();
+
+        // Default budget rejects O(N^2) overlapping-abbrev_offset amplification:
+        // 800 declarations (<< MAX_ABBREV_DECLS_PER_TABLE) referenced from 800 overlapping
+        // CU offsets would otherwise expand to 800 * 801 / 2 = 320,400 declarations.
+        let mut big_abbrev = Vec::new();
+        let mut big_offsets = Vec::new();
+        for code in 1..=800u64 {
+            big_offsets.push(big_abbrev.len() as u32);
+            push_abbrev(&mut big_abbrev, code, DW_TAG_BASE_TYPE, false, &[]);
+        }
+        big_abbrev.push(0);
+        let big_info = build_cus(&big_offsets);
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder
+            .add_section(SectionSpec::progbits(".debug_info", &big_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &big_abbrev));
+        let err = DwarfDebugInfo::parse_elf32(&builder.build()).unwrap_err();
+        assert!(
+            err.contains(&format!(
+                "DWARF total abbreviation declaration count exceeds limit ({MAX_TOTAL_ABBREV_DECLS})"
+            )),
+            "{err}"
+        );
+        assert!(err.contains(".debug_abbrev offset 0x"), "{err}");
+    }
+
+    #[test]
+    fn rejects_excessive_total_dies_and_materialized_attrs_across_cus() {
+        for form in [DW_FORM_FLAG_PRESENT, DW_FORM_IMPLICIT_CONST] {
+            // Each CU has 3 DIEs * 4 attrs = 12 attrs; 2 CUs = 6 DIEs and 24 attrs.
+            let (cu, abbrev) = build_single_abbrev_cu(form, 4, 3);
+            let mut two_cus = Vec::with_capacity(cu.len() * 2);
+            two_cus.extend_from_slice(&cu);
+            two_cus.extend_from_slice(&cu);
+
+            // Exact budget succeeds.
+            let mut ok_db = DwarfDebugInfo::default();
+            ok_db
+                .parse_debug_info_with_limits(
+                    &two_cus,
+                    &abbrev,
+                    &[],
+                    &[],
+                    DwarfLimits {
+                        max_total_dies: 6,
+                        max_total_die_attrs: 24,
+                        ..DEFAULT_DWARF_LIMITS
+                    },
+                )
+                .unwrap();
+
+            // Exceeding total DIEs across CUs fails with limit and .debug_info offset.
+            let mut die_db = DwarfDebugInfo::default();
+            let err = die_db
+                .parse_debug_info_with_limits(
+                    &two_cus,
+                    &abbrev,
+                    &[],
+                    &[],
+                    DwarfLimits {
+                        max_total_dies: 5,
+                        max_total_die_attrs: 100,
+                        ..DEFAULT_DWARF_LIMITS
+                    },
+                )
+                .unwrap_err();
+            assert!(err.contains("DWARF DIE count exceeds limit (5)"), "{err}");
+            assert!(err.contains(".debug_info offset 0x"), "{err}");
+
+            // Exceeding total materialized attributes across CUs fails before allocating.
+            let mut attr_db = DwarfDebugInfo::default();
+            let err = attr_db
+                .parse_debug_info_with_limits(
+                    &two_cus,
+                    &abbrev,
+                    &[],
+                    &[],
+                    DwarfLimits {
+                        max_total_dies: 100,
+                        max_total_die_attrs: 20,
+                        ..DEFAULT_DWARF_LIMITS
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                err.contains("DWARF materialized attribute count exceeds limit (20)"),
+                "{err}"
+            );
+            assert!(err.contains(".debug_info offset 0x"), "{err}");
+        }
+    }
+
+    #[test]
+    fn rejects_default_budget_materialized_attr_amplification() {
+        // Stay at MAX_ATTRS_PER_ABBREV (256) per abbrev, but repeat enough DIEs to exceed
+        // MAX_TOTAL_DIE_ATTRS (4_000_000) via zero-byte DW_FORM_flag_present and
+        // DW_FORM_implicit_const forms.
+        let dies_to_exceed = MAX_TOTAL_DIE_ATTRS / MAX_ATTRS_PER_ABBREV + 1;
+        for form in [DW_FORM_FLAG_PRESENT, DW_FORM_IMPLICIT_CONST] {
+            let (debug_info, abbrev) =
+                build_single_abbrev_cu(form, MAX_ATTRS_PER_ABBREV, dies_to_exceed);
+            let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+            builder
+                .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+                .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev));
+            let err = DwarfDebugInfo::parse_elf32(&builder.build()).unwrap_err();
+            assert!(
+                err.contains(&format!(
+                    "DWARF materialized attribute count exceeds limit ({MAX_TOTAL_DIE_ATTRS})"
+                )),
+                "unexpected error for form 0x{form:02x}: {err}"
+            );
+            assert!(
+                err.contains(".debug_info offset 0x"),
+                "missing .debug_info offset for form 0x{form:02x}: {err}"
+            );
+        }
     }
 }
