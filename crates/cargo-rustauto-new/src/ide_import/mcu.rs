@@ -111,10 +111,11 @@ pub fn resolve_imported_target_and_cpu(
         _ => None,
     };
 
-    match (cli_target, cli_cpu) {
+    let resolved = match (cli_target, cli_cpu) {
         (Some(triple), Some(cpu)) => validate_pair(triple, cpu),
         (Some(triple), None) => {
             let target = lookup_or_err(triple)?;
+            ensure_nostd_target(target)?;
             if let Some(Ok(det)) = detected
                 && target.allowed_cpus.contains(&det.cpu)
             {
@@ -173,7 +174,25 @@ pub fn resolve_imported_target_and_cpu(
                     .to_string(),
             ),
         },
+    }?;
+    ensure_nostd_target(resolved.target)?;
+    Ok(resolved)
+}
+
+fn ensure_nostd_target(target: &'static CatalogTarget) -> Result<(), String> {
+    if target.os != "none" {
+        let valid: Vec<&str> = TARGET_CATALOG
+            .iter()
+            .filter(|t| t.os == "none")
+            .map(|t| t.triple)
+            .collect();
+        return Err(format!(
+            "--from-ide (CMake template 'cmake-cpp') requires a no_std target (*-unknown-none-*), got '{}' (valid targets: {})",
+            target.triple,
+            valid.join(", ")
+        ));
     }
+    Ok(())
 }
 
 fn lookup_or_err(triple: &str) -> Result<&'static CatalogTarget, String> {
@@ -188,6 +207,7 @@ fn lookup_or_err(triple: &str) -> Result<&'static CatalogTarget, String> {
 
 fn validate_pair(triple: &str, cpu: &str) -> Result<ResolvedMcu, String> {
     let target = lookup_or_err(triple)?;
+    ensure_nostd_target(target)?;
     let static_cpu = target
         .allowed_cpus
         .iter()

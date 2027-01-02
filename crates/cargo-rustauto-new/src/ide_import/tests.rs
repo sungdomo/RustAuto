@@ -1,7 +1,8 @@
 use super::*;
 use crate::xml::parse_xml;
 use crate::{
-    CliAction, CliConfig, DebuggerSelection, TemplateKind, parse_cli_args, scaffold_project,
+    BoardMode, CliAction, CliConfig, DebuggerSelection, TemplateKind, parse_cli_args,
+    scaffold_project,
 };
 use rustauto_targets::temp_fs::PrivateTempDir;
 use std::fs;
@@ -787,6 +788,7 @@ fn validates_control_chars_escapes_cmake_and_selects_cpp17_preset() {
             project_name: "cpp_imp",
             target,
             cpu: "tc37x",
+            board: BoardMode::Qemu,
             assets: &assets,
             source_files: &["src/app.cpp".to_string()],
             include_paths: &["inc$dir;x".to_string()],
@@ -2159,6 +2161,254 @@ fn hightec_import_omits_unsafe_map_and_prefix_flags_from_cmake() {
     assert!(report.contains("-Map=@resp.txt"), "{report}");
     assert!(report.contains("-std=c11,--bad"), "{report}");
     assert!(report.contains("-Wno-bad;flag"), "{report}");
+}
+
+#[test]
+fn from_ide_rejects_std_targets_before_writing_files() {
+    let tmp = PrivateTempDir::new_with_suffix("ide_import_test", "std_guard").unwrap();
+    let prefix = repo_root();
+    let src_dir = tmp.path().join("vendor_src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        src_dir.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>VendorApp</name>
+</projectDescription>
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="cfg.debug">
+      <storageModule moduleId="cdtBuildSystem" version="4.0.0">
+        <configuration name="Debug">
+          <folderInfo>
+            <toolChain name="AURIX GCC Toolchain">
+              <option id="mcu" name="Target CPU" value="TC377TP" valueType="string"/>
+            </toolChain>
+          </folderInfo>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>
+"#,
+    )
+    .unwrap();
+
+    // Direct unit check on resolve_imported_target_and_cpu (with and without explicit --cpu)
+    let err_no_cpu = mcu::resolve_imported_target_and_cpu(
+        Some("TC377TP"),
+        Some("tricore-tc162-unknown-rustauto-eabi"),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err_no_cpu.contains("requires a no_std target (*-unknown-none-*)"),
+        "{err_no_cpu}"
+    );
+    assert!(
+        err_no_cpu.contains("tricore-tc162-unknown-none-eabi"),
+        "{err_no_cpu}"
+    );
+
+    let err_with_cpu = mcu::resolve_imported_target_and_cpu(
+        Some("TC377TP"),
+        Some("tricore-tc162-unknown-rustauto-eabi"),
+        Some("tc37x"),
+    )
+    .unwrap_err();
+    assert!(
+        err_with_cpu.contains("requires a no_std target (*-unknown-none-*)"),
+        "{err_with_cpu}"
+    );
+
+    // End-to-end scaffold_project must reject before creating destination directory
+    let dest = tmp.path().join("imported-std-bad");
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: Some("imported-std-bad".to_string()),
+        target: Some("tricore-tc162-unknown-rustauto-eabi".to_string()),
+        template: TemplateKind::CmakeCpp,
+        board: Some(BoardMode::Silicon),
+        cpu: None,
+        cores: None,
+        prefix: Some(prefix),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src_dir),
+        ide: VendorIde::Ads,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    let err = scaffold_project(&cfg).unwrap_err();
+    assert!(
+        err.contains("requires a no_std target (*-unknown-none-*)"),
+        "{err}"
+    );
+    assert!(
+        !dest.exists(),
+        "must not write files when --from-ide rejects a std target"
+    );
+}
+
+#[test]
+fn from_ide_propagates_board_preserves_vendor_ld_and_aligns_cmake_3_21() {
+    let tmp = PrivateTempDir::new_with_suffix("ide_import_test", "board_and_ld").unwrap();
+    let prefix = repo_root();
+
+    // Case A: Vendor project WITHOUT a linker script -> rustauto_configure_board(<app>.elf)
+    let no_ld_src = tmp.path().join("vendor_no_ld");
+    fs::create_dir_all(&no_ld_src).unwrap();
+    fs::write(no_ld_src.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        no_ld_src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription><name>NoLdApp</name></projectDescription>
+"#,
+    )
+    .unwrap();
+    fs::write(
+        no_ld_src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="cfg.debug">
+      <storageModule moduleId="cdtBuildSystem" version="4.0.0">
+        <configuration name="Debug">
+          <folderInfo>
+            <toolChain name="HighTec TriCore GCC">
+              <option id="mcu" name="Target CPU" value="TC377TP" valueType="string"/>
+            </toolChain>
+          </folderInfo>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>
+"#,
+    )
+    .unwrap();
+
+    let no_ld_dest = tmp.path().join("out_no_ld");
+    let no_ld_cfg = CliConfig {
+        project_dir: no_ld_dest.clone(),
+        package_name: Some("no-ld-app".to_string()),
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: Some(BoardMode::Silicon),
+        cpu: None,
+        cores: None,
+        prefix: Some(prefix.clone()),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(no_ld_src),
+        ide: VendorIde::HighTec,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    scaffold_project(&no_ld_cfg).unwrap();
+
+    let no_ld_cmake = fs::read_to_string(no_ld_dest.join("CMakeLists.txt")).unwrap();
+    let no_ld_presets = fs::read_to_string(no_ld_dest.join("CMakePresets.json")).unwrap();
+    assert!(no_ld_cmake.contains("cmake_minimum_required(VERSION 3.21)"));
+    assert!(no_ld_cmake.contains("-DRUSTAUTO_BOARD=silicon"));
+    assert!(no_ld_cmake.contains("rustauto_configure_board(no-ld-app.elf)"));
+    assert!(!no_ld_cmake.contains("SKIP_LINKER_SCRIPT"));
+    assert!(!no_ld_cmake.contains("SKIP_STARTUP"));
+    assert!(!no_ld_cmake.contains("SKIP_BOOT_HEADER"));
+    assert!(no_ld_presets.contains("\"version\": 3,"));
+    assert!(no_ld_presets.contains("\"minor\": 21,"));
+    assert!(no_ld_presets.contains("\"RUSTAUTO_BOARD\": \"silicon\","));
+
+    // Case B: Vendor project WITH a GNU .ld linker script -> skip BSP linker/startup/boot header
+    let with_ld_src = tmp.path().join("vendor_with_ld");
+    fs::create_dir_all(&with_ld_src).unwrap();
+    fs::write(with_ld_src.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        with_ld_src.join("vendor.ld"),
+        "MEMORY { PFLASH (rx) : ORIGIN = 0x80000000, LENGTH = 1M }\n",
+    )
+    .unwrap();
+    fs::write(
+        with_ld_src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription><name>WithLdApp</name></projectDescription>
+"#,
+    )
+    .unwrap();
+    fs::write(
+        with_ld_src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="cfg.debug">
+      <storageModule moduleId="cdtBuildSystem" version="4.0.0">
+        <configuration name="Debug">
+          <folderInfo>
+            <toolChain name="HighTec TriCore GCC">
+              <option id="mcu" name="Target CPU" value="TC377TP" valueType="string"/>
+              <tool id="cc">
+                <option id="flags" superClass="com.rt.hightec.otherFlags" value="-T vendor.ld"/>
+              </tool>
+            </toolChain>
+          </folderInfo>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>
+"#,
+    )
+    .unwrap();
+
+    let with_ld_dest = tmp.path().join("out_with_ld");
+    let with_ld_cfg = CliConfig {
+        project_dir: with_ld_dest.clone(),
+        package_name: Some("with-ld-app".to_string()),
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: Some(BoardMode::Silicon),
+        cpu: None,
+        cores: None,
+        prefix: Some(prefix),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(with_ld_src),
+        ide: VendorIde::HighTec,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    scaffold_project(&with_ld_cfg).unwrap();
+
+    let with_ld_cmake = fs::read_to_string(with_ld_dest.join("CMakeLists.txt")).unwrap();
+    let with_ld_presets = fs::read_to_string(with_ld_dest.join("CMakePresets.json")).unwrap();
+    assert!(with_ld_cmake.contains("cmake_minimum_required(VERSION 3.21)"));
+    assert!(with_ld_cmake.contains("-DRUSTAUTO_BOARD=silicon"));
+    assert!(with_ld_cmake.contains("-T${CMAKE_CURRENT_SOURCE_DIR}/linker/vendor.ld"));
+    assert!(with_ld_cmake.contains(
+        "rustauto_configure_board(with-ld-app.elf SKIP_LINKER_SCRIPT SKIP_STARTUP SKIP_BOOT_HEADER)"
+    ));
+    assert!(with_ld_presets.contains("\"version\": 3,"));
+    assert!(with_ld_presets.contains("\"minor\": 21,"));
+    assert!(with_ld_presets.contains("\"RUSTAUTO_BOARD\": \"silicon\","));
 }
 
 #[test]
