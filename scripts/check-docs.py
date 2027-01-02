@@ -1461,12 +1461,17 @@ def check_safety_check_cli_examples(errors: list[str]) -> None:
                     )
 
 
+def load_bundled_nostd_cargo_demos(errors: list[str]) -> list[str]:
+    """Parse BUNDLED_NOSTD_CARGO_DEMOS from scripts/release-common.sh."""
+    return _parse_bash_array(RELEASE_COMMON_SH, "BUNDLED_NOSTD_CARGO_DEMOS", errors)
+
+
 def check_nostd_demo_safety_flags(
     errors: list[str],
     staged_nostd: list[str],
 ) -> None:
     """Verify bundled #![no_std] Cargo demos preconfigure mandatory release safety flags."""
-    for demo in ("cargo-nostd-demo", "cargo-c-ffi-demo"):
+    for demo in load_bundled_nostd_cargo_demos(errors):
         cargo_toml = EXAMPLES_DIR / demo / "Cargo.toml"
         config_toml = EXAMPLES_DIR / demo / ".cargo" / "config.toml"
         if not cargo_toml.is_file():

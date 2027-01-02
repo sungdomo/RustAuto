@@ -280,10 +280,10 @@ Options:
       --template <KIND>           Starter template: nostd, std, c-ffi, cmake-cpp, autosar-swc, multicore, workspace
                                   (default: nostd)
       --board <MODE>              Target board profile: qemu, iss, silicon, ram-hil
-                                  (default: qemu for TriCore, silicon for RH850; iss is RH850-only)
+                                  (default: qemu for TriCore, silicon for RH850 and --template multicore; iss is RH850-only)
       --cpu <CPU>                 Override CPU derivative (validated against target catalog)
-      --cores <N>                 Number of SMP cores to configure in debugger and VS Code files
-                                  (default: 1; validated against target CPU core limit)
+      --cores <N>                 Number of SMP cores to configure in debugger, VS Code, and multicore files
+                                  (default: 1, or target CPU max cores for --template multicore; validated against target CPU core limit)
       --name <NAME>               Override Cargo package / project name (default: <PATH> basename)
       --prefix <DIR>              RustAuto toolchain prefix containing share/rustauto/
       --toolchain-dir <DIR>       Alias for --prefix
@@ -621,30 +621,42 @@ pub fn resolve_target_and_cpu(
 
 pub fn resolve_board(
     target: &CatalogTarget,
+    template: TemplateKind,
     requested: Option<BoardMode>,
 ) -> Result<BoardMode, String> {
-    match (target.arch, requested) {
-        (Architecture::TriCore, None) => Ok(BoardMode::Qemu),
-        (Architecture::Rh850, None) => Ok(BoardMode::Silicon),
-        (Architecture::Rh850, Some(BoardMode::Qemu)) => Err(format!(
+    match (target.arch, template, requested) {
+        (Architecture::TriCore, TemplateKind::MultiCore, None) => Ok(BoardMode::Silicon),
+        (Architecture::TriCore, _, None) => Ok(BoardMode::Qemu),
+        (Architecture::Rh850, _, None) => Ok(BoardMode::Silicon),
+        (Architecture::TriCore, TemplateKind::MultiCore, Some(BoardMode::Qemu)) => Err(format!(
+            "board mode 'qemu' is not supported for template 'multicore' on TriCore target '{}' (TriCore QEMU supports single-core startup only; use '--board silicon', '--board ram-hil', or '--template nostd')",
+            target.triple
+        )),
+        (Architecture::Rh850, _, Some(BoardMode::Qemu)) => Err(format!(
             "board mode 'qemu' is not supported for RH850 target '{}' (QEMU does not support RH850; use '--board iss', '--board silicon', or '--board ram-hil')",
             target.triple
         )),
-        (Architecture::TriCore, Some(BoardMode::Iss)) => Err(format!(
+        (Architecture::TriCore, _, Some(BoardMode::Iss)) => Err(format!(
             "board mode 'iss' is only supported for RH850 targets, not TriCore target '{}' (use '--board qemu', '--board silicon', or '--board ram-hil')",
             target.triple
         )),
-        (_, Some(mode)) => Ok(mode),
+        (_, _, Some(mode)) => Ok(mode),
     }
 }
 
 pub fn resolve_cores(
     target: &CatalogTarget,
     cpu: &str,
+    template: TemplateKind,
     requested: Option<usize>,
 ) -> Result<usize, String> {
     let device = crate::templates::resolve_cpu_debugger_device(target.cpu_profile, cpu);
-    let cores = requested.unwrap_or(device.default_cores);
+    let default_cores = if template == TemplateKind::MultiCore {
+        device.max_cores()
+    } else {
+        device.default_cores
+    };
+    let cores = requested.unwrap_or(default_cores);
     let max_cores = device.max_cores();
     if cores == 0 || cores > max_cores {
         return Err(format!(

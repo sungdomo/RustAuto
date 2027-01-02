@@ -325,6 +325,24 @@ static int block_fits_aligned(HeapBlock *cand, size_t alignment, size_t need,
   return 1;
 }
 
+static HeapBlock *probe_bin_aligned(unsigned bin, size_t alignment, size_t need,
+                                    unsigned max_probes,
+                                    uintptr_t *out_aligned) {
+  if ((g_nonempty_mask & ((uint32_t)1u << bin)) == 0u)
+    return NULL;
+  FreeNode *node = g_free_bins[bin];
+  for (unsigned probes = 0u; node && probes < max_probes;
+       node = node->next, ++probes) {
+    HeapBlock *cand = payload_to_block(node);
+    uintptr_t p_aligned = 0u;
+    if (block_fits_aligned(cand, alignment, need, &p_aligned)) {
+      *out_aligned = p_aligned;
+      return cand;
+    }
+  }
+  return NULL;
+}
+
 static void *memalign_unlocked(size_t alignment, size_t size) {
   if (size == 0u)
     return NULL;
@@ -341,20 +359,60 @@ static void *memalign_unlocked(size_t alignment, size_t size) {
 
   heap_init();
   unsigned start_bin = size_to_bin(need);
-  uint32_t mask = g_nonempty_mask & (~(uint32_t)0u << start_bin);
+  size_t total_need = need + pad;
+  unsigned fit_bin = size_to_bin(total_need);
+  unsigned guaranteed_bin;
+  if (total_need <= ((size_t)8u << fit_bin))
+    guaranteed_bin = fit_bin;
+  else if (fit_bin < HEAP_NUM_BINS - 1u)
+    guaranteed_bin = fit_bin + 1u;
+  else
+    guaranteed_bin = HEAP_NUM_BINS;
+
   HeapBlock *best = NULL;
   uintptr_t best_aligned = 0u;
 
-  while (mask != 0u && !best) {
-    unsigned bin = ctz32(mask);
-    mask &= mask - 1u;
-    for (FreeNode *node = g_free_bins[bin]; node; node = node->next) {
-      HeapBlock *cand = payload_to_block(node);
+  /* 1. Bounded O(1) probe in the minimum payload bin. */
+  best = probe_bin_aligned(start_bin, alignment, need, HEAP_SAME_BIN_PROBE,
+                           &best_aligned);
+
+  /* 2. Bounded O(1) probe in the padded-size bin if it is below guaranteed_bin. */
+  if (!best && fit_bin > start_bin && fit_bin < guaranteed_bin) {
+    best = probe_bin_aligned(fit_bin, alignment, need, HEAP_SAME_BIN_PROBE,
+                             &best_aligned);
+  }
+
+  /* 3. O(1) bitmask jump to the smallest non-empty guaranteed-fit bin. */
+  uint32_t higher = 0u;
+  if (!best && guaranteed_bin < HEAP_NUM_BINS) {
+    higher = g_nonempty_mask & (~(uint32_t)0u << guaranteed_bin);
+    if (higher != 0u) {
+      unsigned hbin = ctz32(higher);
+      HeapBlock *cand = payload_to_block(g_free_bins[hbin]);
       uintptr_t p_aligned = 0u;
       if (block_fits_aligned(cand, alignment, need, &p_aligned)) {
         best = cand;
         best_aligned = p_aligned;
-        break;
+      }
+    }
+  }
+
+  /* 4. Last-resort scan of lower bins only when no guaranteed bin is non-empty. */
+  if (!best && higher == 0u) {
+    uint32_t mask = g_nonempty_mask & (~(uint32_t)0u << start_bin);
+    if (guaranteed_bin < HEAP_NUM_BINS)
+      mask &= (((uint32_t)1u << guaranteed_bin) - 1u);
+    while (mask != 0u && !best) {
+      unsigned bin = ctz32(mask);
+      mask &= mask - 1u;
+      for (FreeNode *node = g_free_bins[bin]; node; node = node->next) {
+        HeapBlock *cand = payload_to_block(node);
+        uintptr_t p_aligned = 0u;
+        if (block_fits_aligned(cand, alignment, need, &p_aligned)) {
+          best = cand;
+          best_aligned = p_aligned;
+          break;
+        }
       }
     }
   }
@@ -667,17 +725,13 @@ static int digit_val(int c) {
   return 36;
 }
 
-static unsigned long long strto_ull_core(const char *nptr, char **endptr,
-                                         int base, unsigned long long pos_limit,
-                                         unsigned long long neg_limit,
-                                         int *out_neg, int *out_overflow) {
+static int strto_parse_prefix(const char *nptr, int *base_inout,
+                              const char **out_start, int *out_neg) {
+  int base = *base_inout;
   *out_neg = 0;
-  *out_overflow = 0;
   if (base != 0 && (base < 2 || base > 36)) {
     errno = EINVAL;
-    if (endptr)
-      *endptr = (char *)nptr;
-    return 0ULL;
+    return 0;
   }
   const char *s = nptr;
   while (isspace((unsigned char)*s))
@@ -704,111 +758,67 @@ static unsigned long long strto_ull_core(const char *nptr, char **endptr,
              digit_val((unsigned char)s[2]) < 16) {
     s += 2;
   }
-  unsigned long long ub = (unsigned long long)base;
-  unsigned long long limit = neg ? neg_limit : pos_limit;
-  unsigned long long cutoff = limit / ub;
-  unsigned long long cutlim = limit % ub;
-  unsigned long long acc = 0ULL;
-  int any = 0;
-  int overflow = 0;
-  for (;;) {
-    int d = digit_val((unsigned char)*s);
-    if (d >= base)
-      break;
-    any = 1;
-    if (acc > cutoff || (acc == cutoff && (unsigned long long)d > cutlim))
-      overflow = 1;
-    else
-      acc = acc * ub + (unsigned long long)d;
-    ++s;
-  }
-  if (endptr)
-    *endptr = (char *)(any ? s : nptr);
-  if (overflow) {
-    errno = ERANGE;
-    *out_overflow = 1;
-    return limit;
-  }
-  return acc;
+  *base_inout = base;
+  *out_start = s;
+  return 1;
 }
 
-static unsigned long strto_ul_core(const char *nptr, char **endptr,
-                                   int base, unsigned long pos_limit,
-                                   unsigned long neg_limit,
-                                   int *out_neg, int *out_overflow) {
-  *out_neg = 0;
-  *out_overflow = 0;
-  if (base != 0 && (base < 2 || base > 36)) {
-    errno = EINVAL;
-    if (endptr)
-      *endptr = (char *)nptr;
-    return 0UL;
+#define DEFINE_STRTO_CORE(NAME, UINT_T)                                        \
+  static UINT_T NAME(const char *nptr, char **endptr, int base,                \
+                     UINT_T pos_limit, UINT_T neg_limit, int *out_neg,         \
+                     int *out_overflow) {                                      \
+    *out_neg = 0;                                                              \
+    *out_overflow = 0;                                                         \
+    const char *s = nptr;                                                      \
+    if (!strto_parse_prefix(nptr, &base, &s, out_neg)) {                       \
+      if (endptr)                                                              \
+        *endptr = (char *)nptr;                                                \
+      return (UINT_T)0;                                                        \
+    }                                                                          \
+    UINT_T ub = (UINT_T)base;                                                  \
+    UINT_T limit = *out_neg ? neg_limit : pos_limit;                           \
+    UINT_T cutoff;                                                             \
+    UINT_T cutlim;                                                             \
+    if (base == 10) {                                                          \
+      cutoff = limit / (UINT_T)10;                                             \
+      cutlim = limit % (UINT_T)10;                                             \
+    } else if (base == 16) {                                                   \
+      cutoff = limit >> 4;                                                     \
+      cutlim = limit & (UINT_T)15;                                             \
+    } else if (base == 8) {                                                    \
+      cutoff = limit >> 3;                                                     \
+      cutlim = limit & (UINT_T)7;                                              \
+    } else {                                                                   \
+      cutoff = limit / ub;                                                     \
+      cutlim = limit % ub;                                                     \
+    }                                                                          \
+    UINT_T acc = (UINT_T)0;                                                    \
+    int any = 0;                                                               \
+    int overflow = 0;                                                          \
+    for (;;) {                                                                 \
+      int d = digit_val((unsigned char)*s);                                    \
+      if (d >= base)                                                           \
+        break;                                                                 \
+      any = 1;                                                                 \
+      if (overflow || acc > cutoff || (acc == cutoff && (UINT_T)d > cutlim))   \
+        overflow = 1;                                                          \
+      else                                                                     \
+        acc = acc * ub + (UINT_T)d;                                            \
+      ++s;                                                                     \
+    }                                                                          \
+    if (endptr)                                                                \
+      *endptr = (char *)(any ? s : nptr);                                      \
+    if (overflow) {                                                            \
+      errno = ERANGE;                                                          \
+      *out_overflow = 1;                                                       \
+      return limit;                                                            \
+    }                                                                          \
+    return acc;                                                                \
   }
-  const char *s = nptr;
-  while (isspace((unsigned char)*s))
-    ++s;
-  int neg = 0;
-  if (*s == '-') {
-    neg = 1;
-    ++s;
-  } else if (*s == '+') {
-    ++s;
-  }
-  *out_neg = neg;
-  if (base == 0) {
-    if (*s == '0' && (s[1] == 'x' || s[1] == 'X') &&
-        digit_val((unsigned char)s[2]) < 16) {
-      base = 16;
-      s += 2;
-    } else if (*s == '0') {
-      base = 8;
-    } else {
-      base = 10;
-    }
-  } else if (base == 16 && *s == '0' && (s[1] == 'x' || s[1] == 'X') &&
-             digit_val((unsigned char)s[2]) < 16) {
-    s += 2;
-  }
-  unsigned long ub = (unsigned long)base;
-  unsigned long limit = neg ? neg_limit : pos_limit;
-  unsigned long cutoff;
-  unsigned long cutlim;
-  if (base == 10) {
-    cutoff = limit / 10UL;
-    cutlim = limit % 10UL;
-  } else if (base == 16) {
-    cutoff = limit >> 4;
-    cutlim = limit & 15UL;
-  } else if (base == 8) {
-    cutoff = limit >> 3;
-    cutlim = limit & 7UL;
-  } else {
-    cutoff = limit / ub;
-    cutlim = limit % ub;
-  }
-  unsigned long acc = 0UL;
-  int any = 0;
-  int overflow = 0;
-  for (;;) {
-    int d = digit_val((unsigned char)*s);
-    if (d >= base)
-      break;
-    any = 1;
-    if (overflow || acc > cutoff || (acc == cutoff && (unsigned long)d > cutlim))
-      overflow = 1;
-    else
-      acc = acc * ub + (unsigned long)d;
-    ++s;
-  }
-  if (endptr)
-    *endptr = (char *)(any ? s : nptr);
-  if (overflow) {
-    errno = ERANGE;
-    *out_overflow = 1;
-    return limit;
-  }
-  return acc;
-}
+
+DEFINE_STRTO_CORE(strto_ull_core, unsigned long long)
+DEFINE_STRTO_CORE(strto_ul_core, unsigned long)
+#undef DEFINE_STRTO_CORE
 
 unsigned long strtoul(const char *nptr, char **endptr, int base) {
   int neg = 0;
@@ -863,29 +873,19 @@ long long strtoll(const char *nptr, char **endptr, int base) {
   return neg ? -(long long)acc : (long long)acc;
 }
 
+_Static_assert(sizeof(intmax_t) == sizeof(long long) &&
+                   INTMAX_MIN == LLONG_MIN && INTMAX_MAX == LLONG_MAX,
+               "intmax_t must match long long bounds");
+_Static_assert(sizeof(uintmax_t) == sizeof(unsigned long long) &&
+                   UINTMAX_MAX == ULLONG_MAX,
+               "uintmax_t must match unsigned long long bounds");
+
 intmax_t strtoimax(const char *nptr, char **endptr, int base) {
-  int neg = 0;
-  int overflow = 0;
-  unsigned long long pos_limit = (unsigned long long)INTMAX_MAX;
-  unsigned long long neg_limit = pos_limit + 1ULL;
-  unsigned long long acc = strto_ull_core(
-      nptr, endptr, base, pos_limit, neg_limit, &neg, &overflow);
-  if (overflow)
-    return neg ? INTMAX_MIN : INTMAX_MAX;
-  if (neg && acc == neg_limit)
-    return INTMAX_MIN;
-  return neg ? -(intmax_t)acc : (intmax_t)acc;
+  return (intmax_t)strtoll(nptr, endptr, base);
 }
 
 uintmax_t strtoumax(const char *nptr, char **endptr, int base) {
-  int neg = 0;
-  int overflow = 0;
-  unsigned long long acc = strto_ull_core(
-      nptr, endptr, base, (unsigned long long)UINTMAX_MAX,
-      (unsigned long long)UINTMAX_MAX, &neg, &overflow);
-  if (overflow)
-    return UINTMAX_MAX;
-  return neg ? ((uintmax_t)0u - (uintmax_t)acc) : (uintmax_t)acc;
+  return (uintmax_t)strtoull(nptr, endptr, base);
 }
 
 static int ci_prefix_match(const char *s, const char *lit) {

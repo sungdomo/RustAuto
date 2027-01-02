@@ -54,6 +54,9 @@
         "has_hvtab": false,
         "has_traptab_comment": false
       },
+      "loops": {
+        "secondary_cores": ["1", "2", "3", "4", "5"]
+      },
       "blocks": {
         "middle_section_order": ["pspr", "prf_names", "zdata", "prf_data", "prf_rw", "sdata"]
       }
@@ -112,6 +115,9 @@
         "has_hvtab": true,
         "has_traptab_comment": true
       },
+      "loops": {
+        "secondary_cores": ["1", "2", "3", "4", "5"]
+      },
       "blocks": {
         "middle_section_order": ["pspr", "prf_names", "zdata", "prf_data", "prf_rw", "sdata"]
       }
@@ -169,6 +175,9 @@
         "is_standard_flash": true,
         "has_hvtab": false,
         "has_traptab_comment": false
+      },
+      "loops": {
+        "secondary_cores": ["1", "2", "3", "4", "5"]
       },
       "blocks": {
         "middle_section_order": ["pspr", "zdata", "sdata", "prf_names", "prf_data", "prf_rw"]
@@ -232,6 +241,9 @@
         "is_standard_flash": true,
         "has_hvtab": true,
         "has_traptab_comment": false
+      },
+      "loops": {
+        "secondary_cores": ["1", "2", "3", "4", "5"]
       },
       "blocks": {
         "middle_section_order": ["prf_names", "prf_data", "zdata", "prf_rw", "pspr", "sdata"]
@@ -449,6 +461,9 @@
         "has_tdata": true,
         "has_cluster_ram_comment": true,
         "has_multicore_ram": true
+      },
+      "loops": {
+        "local_ram_pes": ["0", "1", "2", "3"]
       },
       "blocks": {
         "tail_section_order": [
