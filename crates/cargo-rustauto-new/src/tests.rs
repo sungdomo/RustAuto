@@ -206,7 +206,7 @@ fn scaffolds_rh850_c_ffi_with_prefix_and_vendor_crates() {
         dry_run: false,
     };
     let summary = scaffold_project(&cfg).unwrap();
-    assert_eq!(summary.board, BoardMode::Silicon);
+    assert_eq!(summary.board, BoardMode::Qemu);
 
     let cargo_toml = fs::read_to_string(dest_prefix.join("Cargo.toml")).unwrap();
     assert!(cargo_toml.contains("share/rustauto/crates/rustauto-cc"));
@@ -988,21 +988,74 @@ fn rh850_defaults_to_silicon_omits_runner_and_rejects_qemu() {
         dry_run: false,
     };
     let summary = scaffold_project(&cfg_default).unwrap();
-    assert_eq!(summary.board, BoardMode::Silicon);
+    assert_eq!(summary.board, BoardMode::Qemu);
 
     let cargo_cfg = fs::read_to_string(dest_ok.join(".cargo/config.toml")).unwrap();
-    assert!(!cargo_cfg.contains("runner ="));
-    assert!(cargo_cfg.contains("bsp/rh850-u2x/memory.x"));
+    assert!(cargo_cfg.contains("runner = \"rustauto-runner --cpu rh850g4mh\""));
 
-    let cfg_qemu = CliConfig {
-        project_dir: root.join("rh850-qemu"),
+    let tasks = fs::read_to_string(dest_ok.join(".vscode/tasks.json")).unwrap();
+    assert!(tasks.contains("RustAuto: QEMU GDB Server (Debug)"));
+    assert!(tasks.contains("\"rustauto-runner\""));
+    assert!(tasks.contains("\"rh850g4mh\""));
+    assert!(tasks.contains("\"--gdb\""));
+    assert!(tasks.contains("\"1234\""));
+    assert!(!tasks.contains("\"--smp\""));
+
+    let launch = fs::read_to_string(dest_ok.join(".vscode/launch.json")).unwrap();
+    assert!(launch.contains("\"preLaunchTask\": \"RustAuto: QEMU GDB Server (Debug)\""));
+    assert!(launch.contains("\"miDebuggerServerAddress\": \"localhost:1234\""));
+
+    // RH850 QEMU with --cores > 1 still omits --smp in VS Code QEMU GDB tasks.
+    let dest_rh_cores = root.join("rh850-qemu-cores");
+    scaffold_project(&CliConfig {
+        project_dir: dest_rh_cores.clone(),
+        cores: Some(2),
+        ..cfg_default.clone()
+    })
+    .unwrap();
+    let tasks_cores = fs::read_to_string(dest_rh_cores.join(".vscode/tasks.json")).unwrap();
+    assert!(tasks_cores.contains("RustAuto: QEMU GDB Server (Debug)"));
+    assert!(!tasks_cores.contains("\"--smp\""));
+
+    // Explicit --board silicon still omits runner and wires custom BSP memory.x.
+    let dest_silicon = root.join("rh850-silicon");
+    let sil_summary = scaffold_project(&CliConfig {
+        project_dir: dest_silicon.clone(),
+        board: Some(BoardMode::Silicon),
+        ..cfg_default.clone()
+    })
+    .unwrap();
+    assert_eq!(sil_summary.board, BoardMode::Silicon);
+    let sil_cargo_cfg = fs::read_to_string(dest_silicon.join(".cargo/config.toml")).unwrap();
+    assert!(!sil_cargo_cfg.contains("runner ="));
+    assert!(sil_cargo_cfg.contains("bsp/rh850-u2x/memory.x"));
+
+    // MultiCore RH850 rejects --board qemu with a single-core QEMU explanation,
+    // while --board silicon and --board iss continue to succeed.
+    let err = scaffold_project(&CliConfig {
+        project_dir: root.join("rh850-mc-qemu"),
+        template: TemplateKind::MultiCore,
         board: Some(BoardMode::Qemu),
-        ..cfg_default
-    };
-    let err = scaffold_project(&cfg_qemu).unwrap_err();
+        ..cfg_default.clone()
+    })
+    .unwrap_err();
+    assert!(err.contains("multicore"), "err={err}");
     assert!(err.contains("RH850"), "err={err}");
+    assert!(err.contains("single-core"), "err={err}");
     assert!(err.contains("silicon"), "err={err}");
-    assert!(err.contains("ram-hil"), "err={err}");
+    assert!(err.contains("iss"), "err={err}");
+
+    for board in [BoardMode::Silicon, BoardMode::Iss] {
+        let mc_dir = root.join(format!("rh850-mc-{}", board.as_str()));
+        let mc_summary = scaffold_project(&CliConfig {
+            project_dir: mc_dir,
+            template: TemplateKind::MultiCore,
+            board: Some(board),
+            ..cfg_default.clone()
+        })
+        .unwrap();
+        assert_eq!(mc_summary.board, board);
+    }
 }
 
 #[test]
@@ -1051,7 +1104,7 @@ fn renders_template_appropriate_next_steps() {
         package_name: None,
         target: Some("rh850-g4mh-unknown-none-eabi".to_string()),
         template: TemplateKind::NoStd,
-        board: None,
+        board: Some(BoardMode::Silicon),
         cpu: None,
         cores: None,
         prefix: Some(prefix.clone()),
@@ -1073,6 +1126,34 @@ fn renders_template_appropriate_next_steps() {
     assert!(rh_steps.contains("debug.cmm"));
     assert!(rh_steps.contains("debug.wsx"));
     assert!(rh_steps.contains("debug.xjrf"));
+
+    // 2b. RH850 default (QEMU) Cargo project includes cargo run
+    let rh_qemu_dest = root.join("rh_ecu_qemu");
+    let rh_qemu_summary = scaffold_project(&CliConfig {
+        project_dir: rh_qemu_dest,
+        package_name: None,
+        target: Some("rh850-g4mh-unknown-none-eabi".to_string()),
+        template: TemplateKind::NoStd,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: Some(prefix.clone()),
+        allow_missing_prefix: false,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: None,
+        ide: VendorIde::Auto,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    })
+    .unwrap();
+    assert_eq!(rh_qemu_summary.board, BoardMode::Qemu);
+    let rh_qemu_steps = render_next_steps(&rh_qemu_summary);
+    assert!(rh_qemu_steps.contains("cargo build"));
+    assert!(rh_qemu_steps.contains("cargo run"));
 
     // 3. CMake C++ project
     let cm_dest = root.join("cpp_ecu");
@@ -2247,7 +2328,7 @@ fn fails_closed_on_missing_prefix_and_supports_allow_missing_prefix() {
         package_name: None,
         target: Some("rh850-g4mh-unknown-none-eabi".to_string()),
         template: TemplateKind::NoStd,
-        board: None,
+        board: Some(BoardMode::Silicon),
         cpu: None,
         cores: None,
         prefix: Some(missing_prefix.clone()),
@@ -2544,9 +2625,9 @@ fn bsp_and_c_ffi_build_rs_pass_parent_and_common_include_paths_and_share_llvm_mc
 
     let cases = [
         (
-            "rh850-default-silicon",
+            "rh850-silicon",
             "rh850-g4mh-unknown-none-eabi",
-            None,
+            Some(BoardMode::Silicon),
             "bsp/rh850-u2x/start.s",
             false,
         ),
@@ -3446,7 +3527,7 @@ fn scaffolds_tc39x_silicon_and_rh850_ccrh_end_to_end_debugger_configs() {
             package_name: None,
             target: Some(triple.to_string()),
             template: TemplateKind::NoStd,
-            board: None,
+            board: Some(BoardMode::Silicon),
             cpu: None,
             cores: None,
             prefix: Some(prefix.clone()),

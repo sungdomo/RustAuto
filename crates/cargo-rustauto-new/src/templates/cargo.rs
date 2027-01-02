@@ -183,7 +183,7 @@ fn render_cargo_config_target_section(
     let is_std = target.os == "rustauto";
     let mut out = format!("[target.{}]\n", target.triple);
 
-    if board == BoardMode::Qemu && target.arch == Architecture::TriCore {
+    if board == BoardMode::Qemu {
         out.push_str(&format!("runner = \"rustauto-runner --cpu {cpu}\"\n"));
     } else if board == BoardMode::Iss && target.arch == Architecture::Rh850 {
         out.push_str(&format!(

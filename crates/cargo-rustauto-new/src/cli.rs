@@ -280,7 +280,7 @@ Options:
       --template <KIND>           Starter template: nostd, std, c-ffi, cmake-cpp, autosar-swc, multicore, workspace
                                   (default: nostd)
       --board <MODE>              Target board profile: qemu, iss, silicon, ram-hil
-                                  (default: qemu for TriCore, silicon for RH850 and --template multicore; iss is RH850-only)
+                                  (default: qemu for single-core templates, silicon for --template multicore; iss is RH850-only)
       --cpu <CPU>                 Override CPU derivative (validated against target catalog)
       --cores <N>                 Number of SMP cores to configure in debugger, VS Code, and multicore files
                                   (default: 1, or target CPU max cores for --template multicore; validated against target CPU core limit)
@@ -648,15 +648,14 @@ pub fn resolve_board(
     requested: Option<BoardMode>,
 ) -> Result<BoardMode, String> {
     match (target.arch, template, requested) {
-        (Architecture::TriCore, TemplateKind::MultiCore, None) => Ok(BoardMode::Silicon),
-        (Architecture::TriCore, _, None) => Ok(BoardMode::Qemu),
-        (Architecture::Rh850, _, None) => Ok(BoardMode::Silicon),
+        (_, TemplateKind::MultiCore, None) => Ok(BoardMode::Silicon),
+        (_, _, None) => Ok(BoardMode::Qemu),
         (Architecture::TriCore, TemplateKind::MultiCore, Some(BoardMode::Qemu)) => Err(format!(
             "board mode 'qemu' is not supported for template 'multicore' on TriCore target '{}' (TriCore QEMU supports single-core startup only; use '--board silicon', '--board ram-hil', or '--template nostd')",
             target.triple
         )),
-        (Architecture::Rh850, _, Some(BoardMode::Qemu)) => Err(format!(
-            "board mode 'qemu' is not supported for RH850 target '{}' (QEMU does not support RH850; use '--board iss', '--board silicon', or '--board ram-hil')",
+        (Architecture::Rh850, TemplateKind::MultiCore, Some(BoardMode::Qemu)) => Err(format!(
+            "board mode 'qemu' is not supported for template 'multicore' on RH850 target '{}' (RH850 QEMU supports single-core startup only; use '--board iss', '--board silicon', '--board ram-hil', or '--template nostd')",
             target.triple
         )),
         (Architecture::TriCore, _, Some(BoardMode::Iss)) => Err(format!(

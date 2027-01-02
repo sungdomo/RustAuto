@@ -16,7 +16,7 @@ rustauto_init_toolchain(
   ALLOWED_CPUS rh850g3m rh850g3kh rh850g4mh rh850g4mh-fxu
   DEFAULT_ABI "eabi"
   ALLOWED_ABIS eabi ccrh
-  ALLOWED_BOARDS iss silicon ram-hil
+  ALLOWED_BOARDS qemu iss silicon ram-hil
 )
 include("${CMAKE_CURRENT_LIST_DIR}/rustauto-stack-check.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/rustauto-memory-report.cmake")

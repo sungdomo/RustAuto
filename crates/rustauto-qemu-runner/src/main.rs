@@ -10,8 +10,10 @@ use rustauto_qemu_runner::gdb::{
     validate_halt_symbol,
 };
 use rustauto_qemu_runner::{
-    DEFAULT_GDB_PORT, DEFAULT_RTT_POLL_INTERVAL_MS, DEFAULT_TRICORE_CPU, DEFAULT_TRICORE_MACHINE,
-    SEGGER_RTT_SYMBOL, TricoreQemuOptions, run_tricore_elf_gdb_for_machine_with_smp,
+    DEFAULT_GDB_PORT, DEFAULT_RH850_CPU, DEFAULT_RH850_MACHINE, DEFAULT_RTT_POLL_INTERVAL_MS,
+    DEFAULT_TRICORE_CPU, DEFAULT_TRICORE_MACHINE, SEGGER_RTT_SYMBOL, TricoreQemuOptions,
+    map_rh850_qemu_cpu, qemu_rh850_bin, run_rh850_elf_capture_r10_for_machine,
+    run_rh850_elf_gdb_for_machine, run_tricore_elf_gdb_for_machine_with_smp,
     run_tricore_elf_with_options,
 };
 use rustauto_targets::Architecture;
@@ -23,6 +25,7 @@ use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process;
+use std::time::Duration;
 
 const TOOL_NAME: &str = "rustauto-runner";
 const USAGE_LINE: &str = "rustauto-runner [OPTIONS] <ELF_PATH>";
@@ -97,8 +100,8 @@ struct RunnerEnv<'a> {
 struct RunnerConfig {
     elf_path: PathBuf,
     backend: Option<RunnerBackend>,
-    machine: String,
-    cpu: String,
+    machine: Option<String>,
+    cpu: Option<String>,
     smp: u32,
     timeout_ms: u64,
     halt_symbol: String,
@@ -136,12 +139,13 @@ RustAuto Cargo runner and QEMU/GDB/external simulator launcher for TriCore and R
 
 Options:
   --backend <BACKEND>    Execution backend: qemu, gdb, external, renesas-iss, or e2-gdb
-                         (env: RUSTAUTO_RUNNER_BACKEND; default: qemu for TriCore, required for RH850).
-  --machine <NAME>       QEMU TriCore machine model (default: {DEFAULT_TRICORE_MACHINE},
-                         or RUSTAUTO_QEMU_MACHINE).
-  --cpu <CPU>            Target/QEMU CPU model (default: {DEFAULT_TRICORE_CPU}, or RUSTAUTO_QEMU_CPU).
+                         (env: RUSTAUTO_RUNNER_BACKEND; default: qemu for TriCore and RH850).
+  --machine <NAME>       QEMU machine model (default: {DEFAULT_TRICORE_MACHINE} for TriCore,
+                         {DEFAULT_RH850_MACHINE} for RH850, or RUSTAUTO_QEMU_MACHINE).
+  --cpu <CPU>            Target/QEMU CPU model (default: {DEFAULT_TRICORE_CPU} for TriCore,
+                         {DEFAULT_RH850_CPU} for RH850 QEMU, or RUSTAUTO_QEMU_CPU).
   --smp <N>              QEMU SMP core count in 1..=6 (default: 1, or RUSTAUTO_QEMU_SMP;
-                         TriCore QEMU is single-core and rejects N > 1).
+                         TriCore and RH850 QEMU are single-core and reject N > 1).
   --timeout-ms <MS>      Batch run timeout in milliseconds (default: {DEFAULT_TIMEOUT_MS},
                          or {DEFAULT_FLASH_TIMEOUT_MS} when --flash is enabled, or RUSTAUTO_QEMU_TIMEOUT_MS).
                          Ignored in interactive GDB modes.
@@ -196,9 +200,10 @@ Environment:
   RUSTAUTO_FLASHER         Default flasher backend (gdb-load or external) when --flash is enabled.
   RUSTAUTO_FLASH_CMD       Default external flasher CLI template when --flash --flasher external is enabled.
   RUSTAUTO_QEMU_BIN        Override qemu-system-tricore executable path.
-  RUSTAUTO_QEMU_MACHINE    Default QEMU TriCore machine model.
-  RUSTAUTO_QEMU_CPU        Default QEMU TriCore CPU model.
-  RUSTAUTO_QEMU_SMP        Default QEMU SMP core count in 1..=6 (TriCore QEMU rejects > 1).
+  RUSTAUTO_QEMU_RH850_BIN  Override qemu-system-rh850 executable path (also checked via QEMU_RH850).
+  RUSTAUTO_QEMU_MACHINE    Default QEMU machine model (tricore_testboard / rh850-u2b).
+  RUSTAUTO_QEMU_CPU        Default QEMU CPU model (tc37x / g4mh2).
+  RUSTAUTO_QEMU_SMP        Default QEMU SMP core count in 1..=6 (TriCore and RH850 QEMU reject > 1).
   RUSTAUTO_QEMU_TIMEOUT_MS Default batch run timeout in milliseconds.
   RUSTAUTO_QEMU_QUIET      Set to 1/true/yes to suppress target RTT console streaming."
     );
@@ -260,10 +265,8 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
         Some(raw) => Some(RunnerBackend::parse(raw, "RUSTAUTO_RUNNER_BACKEND")?),
         None => None,
     };
-    let mut machine =
-        non_empty_trimmed(env_vars.machine).unwrap_or_else(|| DEFAULT_TRICORE_MACHINE.to_string());
-    let mut cpu =
-        non_empty_trimmed(env_vars.cpu).unwrap_or_else(|| DEFAULT_TRICORE_CPU.to_string());
+    let mut machine = non_empty_trimmed(env_vars.machine);
+    let mut cpu = non_empty_trimmed(env_vars.cpu);
     let mut smp = match env_vars.smp.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             let parsed = raw.parse::<u32>().map_err(|_| {
@@ -405,7 +408,7 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
                 if val.trim().is_empty() {
                     return Err("--machine must not be empty".to_string());
                 }
-                machine = val.to_string();
+                machine = Some(val.to_string());
             }
             ArgToken::Flag {
                 name: "--gdb",
@@ -547,7 +550,7 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
                 if val.trim().is_empty() {
                     return Err("--cpu must not be empty".to_string());
                 }
-                cpu = val.to_string();
+                cpu = Some(val.to_string());
             }
             ArgToken::Flag {
                 name: "--smp",
@@ -640,11 +643,46 @@ fn parse_args_with_env(args: &[String], env_vars: RunnerEnv<'_>) -> Result<Parse
     })))
 }
 
+const DEFAULT_RH850_TARGET_CPU: &str = "rh850g4mh";
+
+fn resolve_qemu_machine(arch: Architecture, explicit: Option<&str>) -> &str {
+    if let Some(machine) = explicit {
+        return machine;
+    }
+    match arch {
+        Architecture::TriCore => DEFAULT_TRICORE_MACHINE,
+        Architecture::Rh850 => DEFAULT_RH850_MACHINE,
+    }
+}
+
+fn resolve_qemu_cpu(arch: Architecture, explicit: Option<&str>) -> &str {
+    match (arch, explicit) {
+        (Architecture::TriCore, Some(cpu)) => cpu,
+        (Architecture::TriCore, None) => DEFAULT_TRICORE_CPU,
+        (Architecture::Rh850, Some(cpu)) => map_rh850_qemu_cpu(cpu),
+        (Architecture::Rh850, None) => DEFAULT_RH850_CPU,
+    }
+}
+
+fn resolve_target_cpu(arch: Architecture, explicit: Option<&str>) -> &str {
+    if let Some(cpu) = explicit {
+        return cpu;
+    }
+    match arch {
+        Architecture::TriCore => DEFAULT_TRICORE_CPU,
+        Architecture::Rh850 => DEFAULT_RH850_TARGET_CPU,
+    }
+}
+
 fn format_rh850_diagnostic(elf_path: &std::path::Path) -> String {
     let elf = elf_path.display();
     format!(
-        "RH850 ELF32 ({elf}) cannot be executed with the QEMU backend because upstream QEMU does not ship an RH850 CPU emulator.\n\
-         Select a Renesas ISS / E2 preset, GDB probe, or external simulator backend instead:\n\
+        "qemu-system-rh850 not found for RH850 ELF32 ({elf}).\n\
+         Install qemu-system-rh850 on PATH or in ~/bin/qemu-system-rh850, or point to it with:\n\
+           export QEMU_RH850=/path/to/qemu-system-rh850\n\
+           # or:\n\
+           export RUSTAUTO_QEMU_RH850_BIN=/path/to/qemu-system-rh850\n\
+         Alternatively, select a Renesas ISS / E2 preset, GDB probe, or external simulator backend:\n\
          - Renesas ISS simulator preset:\n\
              rustauto-runner --backend renesas-iss --cpu rh850g4mh {elf}\n\
              (set RUSTAUTO_RENESAS_ISS_BIN=/path/to/csplus-iss if not on PATH)\n\
@@ -667,21 +705,34 @@ fn format_rh850_diagnostic(elf_path: &std::path::Path) -> String {
     )
 }
 
-fn run_qemu_backend(cfg: &RunnerConfig, elf_bytes: &[u8], entry: u32) -> Result<i32, String> {
+fn run_qemu_backend(
+    cfg: &RunnerConfig,
+    elf_bytes: &[u8],
+    arch: Architecture,
+    entry: u32,
+) -> Result<i32, String> {
+    match arch {
+        Architecture::TriCore => run_tricore_qemu_backend(cfg, elf_bytes, entry),
+        Architecture::Rh850 => run_rh850_qemu_backend(cfg, elf_bytes, entry),
+    }
+}
+
+fn run_tricore_qemu_backend(
+    cfg: &RunnerConfig,
+    elf_bytes: &[u8],
+    entry: u32,
+) -> Result<i32, String> {
+    let machine = resolve_qemu_machine(Architecture::TriCore, cfg.machine.as_deref());
+    let cpu = resolve_qemu_cpu(Architecture::TriCore, cfg.cpu.as_deref());
     if cfg.smp > 1 {
         return Err(format!(
-            "TriCore QEMU machine '{}' is single-core and does not support --smp {}",
-            cfg.machine, cfg.smp
+            "TriCore QEMU machine '{machine}' is single-core and does not support --smp {}",
+            cfg.smp
         ));
     }
     if let Some(port) = cfg.gdb_port {
-        let status = run_tricore_elf_gdb_for_machine_with_smp(
-            &cfg.elf_path,
-            &cfg.machine,
-            &cfg.cpu,
-            port,
-            cfg.smp,
-        )?;
+        let status =
+            run_tricore_elf_gdb_for_machine_with_smp(&cfg.elf_path, machine, cpu, port, cfg.smp)?;
         if !status.success() {
             return Err(format!("qemu-system-tricore exited with {status}"));
         }
@@ -694,8 +745,8 @@ fn run_qemu_backend(cfg: &RunnerConfig, elf_bytes: &[u8], entry: u32) -> Result<
         run_tricore_elf_with_options(
             elf_bytes,
             TricoreQemuOptions {
-                machine: &cfg.machine,
-                cpu: &cfg.cpu,
+                machine,
+                cpu,
                 smp: cfg.smp,
                 stop_pc,
                 timeout_ms: cfg.timeout_ms,
@@ -708,8 +759,8 @@ fn run_qemu_backend(cfg: &RunnerConfig, elf_bytes: &[u8], entry: u32) -> Result<
         run_tricore_elf_with_options(
             elf_bytes,
             TricoreQemuOptions {
-                machine: &cfg.machine,
-                cpu: &cfg.cpu,
+                machine,
+                cpu,
                 smp: cfg.smp,
                 stop_pc,
                 timeout_ms: cfg.timeout_ms,
@@ -728,7 +779,7 @@ fn run_qemu_backend(cfg: &RunnerConfig, elf_bytes: &[u8], entry: u32) -> Result<
             println!(
                 "[rustauto-runner] {} (cpu={}, entry=0x{:08x} [{}], {}=0x{:08x}): d2 = {} (0x{:08x})",
                 cfg.elf_path.display(),
-                cfg.cpu,
+                cpu,
                 entry,
                 entry_status,
                 cfg.halt_symbol,
@@ -747,7 +798,7 @@ fn run_qemu_backend(cfg: &RunnerConfig, elf_bytes: &[u8], entry: u32) -> Result<
             println!(
                 "[rustauto-runner] {} (cpu={}, entry=0x{:08x} [{}], {} not found): d2 = {} (0x{:08x})",
                 cfg.elf_path.display(),
-                cfg.cpu,
+                cpu,
                 entry,
                 entry_status,
                 cfg.halt_symbol,
@@ -763,6 +814,55 @@ fn run_qemu_backend(cfg: &RunnerConfig, elf_bytes: &[u8], entry: u32) -> Result<
             entry_status
         )),
     }
+}
+
+fn run_rh850_qemu_backend(cfg: &RunnerConfig, elf_bytes: &[u8], entry: u32) -> Result<i32, String> {
+    let machine = resolve_qemu_machine(Architecture::Rh850, cfg.machine.as_deref());
+    let cpu = resolve_qemu_cpu(Architecture::Rh850, cfg.cpu.as_deref());
+    if cfg.smp > 1 {
+        return Err(format!(
+            "RH850 QEMU machine '{machine}' is single-core and does not support --smp {}",
+            cfg.smp
+        ));
+    }
+    if qemu_rh850_bin().is_none() {
+        return Err(format_rh850_diagnostic(&cfg.elf_path));
+    }
+    if let Some(port) = cfg.gdb_port {
+        let status = run_rh850_elf_gdb_for_machine(&cfg.elf_path, machine, cpu, port)?;
+        if !status.success() {
+            return Err(format!("qemu-system-rh850 exited with {status}"));
+        }
+        return Ok(EXIT_OK);
+    }
+
+    let halt_pc = find_symbol_value_elf32(elf_bytes, &cfg.halt_symbol)?.ok_or_else(|| {
+        format!(
+            "symbol '{}' not found in {} (pass --symbol <NAME> or --gdb to inspect execution)",
+            cfg.halt_symbol,
+            cfg.elf_path.display()
+        )
+    })?;
+
+    let r10 = run_rh850_elf_capture_r10_for_machine(
+        &cfg.elf_path,
+        machine,
+        cpu,
+        &cfg.halt_symbol,
+        Duration::from_millis(cfg.timeout_ms),
+    )?;
+    println!(
+        "[rustauto-runner] {} (machine={}, cpu={}, entry=0x{:08x}, {}=0x{:08x}): r10 = {} (0x{:08x})",
+        cfg.elf_path.display(),
+        machine,
+        cpu,
+        entry,
+        cfg.halt_symbol,
+        halt_pc,
+        r10,
+        r10,
+    );
+    Ok(EXIT_OK)
 }
 
 fn read_piped_stdin_for_rtt(elf_bytes: &[u8]) -> Vec<u8> {
@@ -879,11 +979,12 @@ fn run_renesas_iss_backend(
     entry: u32,
 ) -> Result<i32, String> {
     let explicit_bin = env::var("RUSTAUTO_RENESAS_ISS_BIN").ok();
+    let cpu = resolve_target_cpu(Architecture::Rh850, cfg.cpu.as_deref());
     let halt_addr = find_symbol_value_elf32(elf_bytes, &cfg.halt_symbol).unwrap_or_default();
     let code = run_elf_renesas_iss(
         &cfg.elf_path,
         elf_bytes,
-        &cfg.cpu,
+        cpu,
         &cfg.halt_symbol,
         cfg.timeout_ms,
         explicit_bin.as_deref(),
@@ -896,7 +997,7 @@ fn run_renesas_iss_backend(
     println!(
         "[rustauto-runner] {} (backend=renesas-iss, cpu={}, entry=0x{:08x}, {}): exit={}",
         cfg.elf_path.display(),
-        cfg.cpu,
+        cpu,
         entry,
         halt_desc,
         code,
@@ -935,7 +1036,8 @@ impl E2GdbSession {
             "Install Renesas e2 studio (with E2 GDB Server `e2-server-gdb`), set RUSTAUTO_E2_SERVER_BIN, or start e2-server-gdb and pass --gdb-target localhost:61234.",
         )?;
         let port = cfg.gdb_port.unwrap_or(DEFAULT_E2_GDB_PORT);
-        let server_argv = build_e2_server_argv(&server_bin, &cfg.cpu, port)?;
+        let cpu = resolve_target_cpu(Architecture::Rh850, cfg.cpu.as_deref());
+        let server_argv = build_e2_server_argv(&server_bin, cpu, port)?;
 
         let server_child = process::Command::new(&server_argv[0])
             .args(&server_argv[1..])
@@ -1042,7 +1144,7 @@ fn run_external_backend(
     };
     let ext_cfg = ExternalSimConfig {
         template: template.to_string(),
-        cpu: cfg.cpu.clone(),
+        cpu: resolve_target_cpu(arch, cfg.cpu.as_deref()).to_string(),
         halt_symbol: cfg.halt_symbol.clone(),
         timeout_ms: cfg.timeout_ms,
     };
@@ -1180,7 +1282,7 @@ fn run_flash_backend(
             };
             let ext_cfg = ExternalFlashConfig {
                 template: template.to_string(),
-                cpu: cfg.cpu.clone(),
+                cpu: resolve_target_cpu(arch, cfg.cpu.as_deref()).to_string(),
                 halt_symbol: cfg.halt_symbol.clone(),
                 timeout_ms: cfg.timeout_ms,
             };
@@ -1219,18 +1321,11 @@ fn run(cfg: &RunnerConfig) -> Result<i32, String> {
     }
 
     let backend = match (arch, cfg.backend) {
-        (Architecture::TriCore, None) => RunnerBackend::Qemu,
+        (Architecture::TriCore, None) | (Architecture::Rh850, None) => RunnerBackend::Qemu,
         (Architecture::TriCore, Some(RunnerBackend::RenesasIss | RunnerBackend::E2Gdb)) => {
             unreachable!("RH850-only backends rejected by validate_backend_for_arch")
         }
-        (Architecture::TriCore, Some(b)) => b,
-        (Architecture::Rh850, Some(RunnerBackend::Gdb)) => RunnerBackend::Gdb,
-        (Architecture::Rh850, Some(RunnerBackend::External)) => RunnerBackend::External,
-        (Architecture::Rh850, Some(RunnerBackend::RenesasIss)) => RunnerBackend::RenesasIss,
-        (Architecture::Rh850, Some(RunnerBackend::E2Gdb)) => RunnerBackend::E2Gdb,
-        (Architecture::Rh850, None | Some(RunnerBackend::Qemu)) => {
-            return Err(format_rh850_diagnostic(&cfg.elf_path));
-        }
+        (_, Some(b)) => b,
     };
 
     if cfg.no_load && !matches!(backend, RunnerBackend::Gdb | RunnerBackend::E2Gdb) {
@@ -1241,7 +1336,7 @@ fn run(cfg: &RunnerConfig) -> Result<i32, String> {
     }
 
     match backend {
-        RunnerBackend::Qemu => run_qemu_backend(cfg, &elf_bytes, hdr.e_entry),
+        RunnerBackend::Qemu => run_qemu_backend(cfg, &elf_bytes, arch, hdr.e_entry),
         RunnerBackend::Gdb => run_gdb_backend(cfg, &elf_bytes, arch),
         RunnerBackend::External => run_external_backend(cfg, &elf_bytes, arch),
         RunnerBackend::RenesasIss => run_renesas_iss_backend(cfg, &elf_bytes, hdr.e_entry),
@@ -1326,8 +1421,8 @@ mod tests {
             ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: None,
-                machine: DEFAULT_TRICORE_MACHINE.to_string(),
-                cpu: "tc37x".to_string(),
+                machine: None,
+                cpu: None,
                 smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
@@ -1356,8 +1451,8 @@ mod tests {
             ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: None,
-                machine: DEFAULT_TRICORE_MACHINE.to_string(),
-                cpu: "tc37x".to_string(),
+                machine: None,
+                cpu: None,
                 smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
@@ -1385,8 +1480,8 @@ mod tests {
             ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: None,
-                machine: DEFAULT_TRICORE_MACHINE.to_string(),
-                cpu: "tc37x".to_string(),
+                machine: None,
+                cpu: None,
                 smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
@@ -1415,8 +1510,8 @@ mod tests {
             ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: None,
-                machine: DEFAULT_TRICORE_MACHINE.to_string(),
-                cpu: "tc37x".to_string(),
+                machine: None,
+                cpu: None,
                 smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
@@ -1445,8 +1540,8 @@ mod tests {
                 ParseOutcome::Run(Box::new(RunnerConfig {
                     elf_path: PathBuf::from("app.elf"),
                     backend: None,
-                    machine: DEFAULT_TRICORE_MACHINE.to_string(),
-                    cpu: "tc37x".to_string(),
+                    machine: None,
+                    cpu: None,
                     smp: 1,
                     timeout_ms: DEFAULT_TIMEOUT_MS,
                     halt_symbol: "_halt".to_string(),
@@ -1490,8 +1585,8 @@ mod tests {
             ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: None,
-                machine: "tc49x_board".to_string(),
-                cpu: "tc27x".to_string(),
+                machine: Some("tc49x_board".to_string()),
+                cpu: Some("tc27x".to_string()),
                 smp: 1,
                 timeout_ms: 2500,
                 halt_symbol: "_halt".to_string(),
@@ -1527,8 +1622,8 @@ mod tests {
             ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: None,
-                machine: DEFAULT_TRICORE_MACHINE.to_string(),
-                cpu: "tc37x".to_string(),
+                machine: None,
+                cpu: None,
                 smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
@@ -1563,8 +1658,8 @@ mod tests {
             ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: None,
-                machine: DEFAULT_TRICORE_MACHINE.to_string(),
-                cpu: "tc37x".to_string(),
+                machine: None,
+                cpu: None,
                 smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
@@ -1610,8 +1705,8 @@ mod tests {
             ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("rh850.elf"),
                 backend: Some(RunnerBackend::Gdb),
-                machine: DEFAULT_TRICORE_MACHINE.to_string(),
-                cpu: "tc37x".to_string(),
+                machine: None,
+                cpu: None,
                 smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
@@ -1647,8 +1742,8 @@ mod tests {
             ParseOutcome::Run(Box::new(RunnerConfig {
                 elf_path: PathBuf::from("app.elf"),
                 backend: Some(RunnerBackend::External),
-                machine: "custom_board".to_string(),
-                cpu: "tc49x".to_string(),
+                machine: Some("custom_board".to_string()),
+                cpu: Some("tc49x".to_string()),
                 smp: 1,
                 timeout_ms: DEFAULT_TIMEOUT_MS,
                 halt_symbol: "_halt".to_string(),
@@ -1743,6 +1838,8 @@ mod tests {
     #[test]
     fn rh850_diagnostic_points_to_backends_hil_and_bsp_templates() {
         let msg = format_rh850_diagnostic(std::path::Path::new("target/app.elf"));
+        assert!(msg.contains("QEMU_RH850"));
+        assert!(msg.contains("RUSTAUTO_QEMU_RH850_BIN"));
         assert!(msg.contains("--backend gdb"));
         assert!(msg.contains("--gdb-target"));
         assert!(msg.contains("--backend external"));
@@ -1997,7 +2094,7 @@ mod tests {
             panic!("expected Run");
         };
         assert_eq!(iss_cfg.backend, Some(RunnerBackend::RenesasIss));
-        assert_eq!(iss_cfg.cpu, "rh850g4mh");
+        assert_eq!(iss_cfg.cpu.as_deref(), Some("rh850g4mh"));
 
         let ParseOutcome::Run(e2_cfg) = parse_args_with_env(
             &s(&["--backend", "e2-gdb", "rh850.elf"]),
@@ -2302,10 +2399,225 @@ mod tests {
             .is_err()
         );
 
-        let err = run_qemu_backend(&cli_cfg, &[], 0x8000_0000).unwrap_err();
+        let err = run_qemu_backend(&cli_cfg, &[], Architecture::TriCore, 0x8000_0000).unwrap_err();
         assert!(
             err.contains("single-core") && err.contains("--smp 2"),
             "unexpected error: {err}"
+        );
+
+        let rh_err = run_qemu_backend(&cli_cfg, &[], Architecture::Rh850, 0x0000_1000).unwrap_err();
+        assert!(
+            rh_err.contains("RH850 QEMU")
+                && rh_err.contains("single-core")
+                && rh_err.contains("--smp 2"),
+            "unexpected RH850 SMP error: {rh_err}"
+        );
+    }
+
+    #[test]
+    fn resolves_arch_aware_defaults_and_rh850_cpu_mapping() {
+        assert_eq!(
+            resolve_qemu_machine(Architecture::TriCore, None),
+            DEFAULT_TRICORE_MACHINE
+        );
+        assert_eq!(
+            resolve_qemu_machine(Architecture::Rh850, None),
+            DEFAULT_RH850_MACHINE
+        );
+        assert_eq!(
+            resolve_qemu_machine(Architecture::Rh850, Some("rh850-custom")),
+            "rh850-custom"
+        );
+
+        assert_eq!(
+            resolve_qemu_cpu(Architecture::TriCore, None),
+            DEFAULT_TRICORE_CPU
+        );
+        assert_eq!(
+            resolve_qemu_cpu(Architecture::TriCore, Some("tc49x")),
+            "tc49x"
+        );
+        assert_eq!(
+            resolve_qemu_cpu(Architecture::Rh850, None),
+            DEFAULT_RH850_CPU
+        );
+        for rustauto_cpu in ["rh850g4mh", "rh850g4mh-fxu", "rh850g3m", "rh850g3kh"] {
+            assert_eq!(
+                resolve_qemu_cpu(Architecture::Rh850, Some(rustauto_cpu)),
+                DEFAULT_RH850_CPU
+            );
+        }
+        assert_eq!(
+            resolve_qemu_cpu(Architecture::Rh850, Some("g4mh2")),
+            "g4mh2"
+        );
+
+        assert_eq!(
+            resolve_target_cpu(Architecture::TriCore, None),
+            DEFAULT_TRICORE_CPU
+        );
+        assert_eq!(
+            resolve_target_cpu(Architecture::Rh850, None),
+            DEFAULT_RH850_TARGET_CPU
+        );
+        assert_eq!(
+            resolve_target_cpu(Architecture::Rh850, Some("rh850g3m")),
+            "rh850g3m"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rh850_qemu_dispatch_runs_mock_batch_gdb_and_missing_binary_diagnostic() {
+        use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec, SymbolSpec};
+        use rustauto_targets::temp_fs::{PrivateTempDir, write_private_file};
+        use std::os::unix::fs::PermissionsExt;
+
+        const MODE_ENV: &str = "TEST_RH850_MAIN_MODE";
+        if let Ok(mode) = env::var(MODE_ENV) {
+            let elf_path = env::var("TEST_RH850_MAIN_ELF").unwrap();
+            match mode.as_str() {
+                "batch" => {
+                    let ParseOutcome::Run(cfg) = parse_args_with_env(
+                        &s(&["--cpu", "rh850g4mh", &elf_path]),
+                        RunnerEnv::default(),
+                    )
+                    .unwrap() else {
+                        panic!("expected Run");
+                    };
+                    let code = run(&cfg).expect("RH850 QEMU batch run should succeed");
+                    assert_eq!(code, EXIT_OK);
+                }
+                "gdb" => {
+                    let ParseOutcome::Run(cfg) = parse_args_with_env(
+                        &s(&["--backend", "qemu", "--gdb", "1234", &elf_path]),
+                        RunnerEnv::default(),
+                    )
+                    .unwrap() else {
+                        panic!("expected Run");
+                    };
+                    let code = run(&cfg).expect("RH850 QEMU gdb run should succeed");
+                    assert_eq!(code, EXIT_OK);
+                }
+                "missing" => {
+                    let ParseOutcome::Run(cfg) =
+                        parse_args_with_env(&s(&[&elf_path]), RunnerEnv::default()).unwrap()
+                    else {
+                        panic!("expected Run");
+                    };
+                    let err = run(&cfg).unwrap_err();
+                    assert!(err.contains("QEMU_RH850"), "{err}");
+                    assert!(err.contains("RUSTAUTO_QEMU_RH850_BIN"), "{err}");
+                    assert!(err.contains("renesas-iss"), "{err}");
+                    assert!(err.contains("e2-gdb"), "{err}");
+                }
+                other => panic!("unexpected mode: {other}"),
+            }
+            return;
+        }
+
+        let temp_dir = PrivateTempDir::new("rustauto-runner-rh850-main").unwrap();
+        let elf_path = temp_dir.path().join("rh850_demo.elf");
+        let code = [0x00u8, 0x00, 0x00, 0x00];
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_V800);
+        builder
+            .entry(0x0000_1000)
+            .flags(0x0030_1501)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_1000, &code))
+            .add_symbol(SymbolSpec::func("_halt", 0x0000_1004, 4, 1));
+        write_private_file(&elf_path, &builder.build()).unwrap();
+
+        let mock_bin = temp_dir.path().join("qemu-system-rh850");
+        let mock_script = r#"#!/usr/bin/env python3
+import sys
+
+args = sys.argv[1:]
+assert "-M" in args and args[args.index("-M") + 1] == "rh850-u2b", args
+assert "-cpu" in args and args[args.index("-cpu") + 1] == "g4mh2", args
+if "-gdb" in args:
+    assert args[args.index("-gdb") + 1] == "tcp::1234", args
+    assert "-S" in args, args
+    sys.exit(0)
+log_path = args[args.index("-D") + 1]
+with open(log_path, "w", encoding="utf-8") as lf:
+    lf.write("pc=0x00001004 psw=0x00000020\n")
+    lf.write("r8 =0x00000000 r9 =0x00000000 r10=0x0000006c r11=0x00000000\n")
+"#;
+        write_private_file(&mock_bin, mock_script.as_bytes()).unwrap();
+        let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&mock_bin, perms).unwrap();
+
+        let exe = env::current_exe().unwrap();
+
+        // 1. Batch execution prints r10 and halt PC summary
+        let batch_out = process::Command::new(&exe)
+            .arg("--exact")
+            .arg("tests::rh850_qemu_dispatch_runs_mock_batch_gdb_and_missing_binary_diagnostic")
+            .arg("--nocapture")
+            .env(MODE_ENV, "batch")
+            .env("TEST_RH850_MAIN_ELF", &elf_path)
+            .env("QEMU_RH850", &mock_bin)
+            .output()
+            .unwrap();
+        let batch_stdout = String::from_utf8_lossy(&batch_out.stdout);
+        assert!(
+            batch_out.status.success(),
+            "batch child failed:\nstdout:\n{batch_stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&batch_out.stderr)
+        );
+        assert!(
+            batch_stdout.contains("machine=rh850-u2b")
+                && batch_stdout.contains("cpu=g4mh2")
+                && batch_stdout.contains("_halt=0x00001004")
+                && batch_stdout.contains("r10 = 108 (0x0000006c)"),
+            "unexpected batch stdout:\n{batch_stdout}"
+        );
+
+        // 2. GDB stub mode prints Starting and Attach banners
+        let gdb_out = process::Command::new(&exe)
+            .arg("--exact")
+            .arg("tests::rh850_qemu_dispatch_runs_mock_batch_gdb_and_missing_binary_diagnostic")
+            .arg("--nocapture")
+            .env(MODE_ENV, "gdb")
+            .env("TEST_RH850_MAIN_ELF", &elf_path)
+            .env("RUSTAUTO_QEMU_RH850_BIN", &mock_bin)
+            .env_remove("QEMU_RH850")
+            .output()
+            .unwrap();
+        let gdb_stderr = String::from_utf8_lossy(&gdb_out.stderr);
+        assert!(
+            gdb_out.status.success(),
+            "gdb child failed:\nstdout:\n{}\nstderr:\n{gdb_stderr}",
+            String::from_utf8_lossy(&gdb_out.stdout)
+        );
+        assert!(
+            gdb_stderr.contains("[rustauto-runner] Starting ")
+                && gdb_stderr.contains("[rustauto-runner] Attach with:")
+                && gdb_stderr.contains("tcp::1234"),
+            "unexpected gdb stderr:\n{gdb_stderr}"
+        );
+
+        // 3. Missing qemu-system-rh850 returns actionable setup + fallback diagnostic
+        let empty_dir = temp_dir.path().join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let missing_out = process::Command::new(&exe)
+            .arg("--exact")
+            .arg("tests::rh850_qemu_dispatch_runs_mock_batch_gdb_and_missing_binary_diagnostic")
+            .arg("--nocapture")
+            .env(MODE_ENV, "missing")
+            .env("TEST_RH850_MAIN_ELF", &elf_path)
+            .env("PATH", &empty_dir)
+            .env("HOME", &empty_dir)
+            .env_remove("QEMU_RH850")
+            .env_remove("RUSTAUTO_QEMU_RH850_BIN")
+            .output()
+            .unwrap();
+        assert!(
+            missing_out.status.success(),
+            "missing child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&missing_out.stdout),
+            String::from_utf8_lossy(&missing_out.stderr)
         );
     }
 }

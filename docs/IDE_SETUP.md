@@ -255,6 +255,23 @@ cargo clippy --offline --manifest-path examples/cargo-c-ffi-demo/Cargo.toml \
 | `csplus` | Renesas CS+ for CC | `debug_csplus.mtpj`, `debug_csplus.py` | RH850 |
 | `e2studio` | Renesas e2 studio | `debug-e2studio.launch` | RH850 |
 
+### RH850 QEMU Onboarding & VS Code F5 Debugging (`--board qemu`)
+
+Single-core RH850 projects (`nostd`, `std`, `c-ffi`, `cmake-cpp`, `autosar-swc`, and `workspace`) default to `--board qemu` for zero-hardware onboarding with `qemu-system-rh850` (machine `rh850-u2b`, CPU `g4mh2`):
+
+```bash
+cargo rustauto-new my-rh850-app \
+  --target rh850-g4mh-unknown-none-eabi \
+  --template nostd
+cd my-rh850-app
+cargo run --offline
+```
+
+1. `cargo rustauto-new` writes `runner = "rustauto-runner --cpu rh850g4mh"` in `.cargo/config.toml` and maps RustAuto RH850 CPU names (`rh850g4mh`, `rh850g4mh-fxu`, `rh850g3m`, `rh850g3kh`) to `qemu-system-rh850` automatically.
+2. Open the project in VS Code and press **F5**. The generated `.vscode/tasks.json` launches `rustauto-runner --cpu rh850g4mh --gdb 1234 <elf>` in the background (waiting for `[rustauto-runner] Starting` / `[rustauto-runner] Attach with:`), and `.vscode/launch.json` attaches `gdb-multiarch` to `localhost:1234` with breakpoints at `rust_main` (or `main`) and `_halt`.
+3. If `qemu-system-rh850` is not on `PATH` or in `~/bin/qemu-system-rh850`, set `QEMU_RH850=/path/to/qemu-system-rh850` (or `RUSTAUTO_QEMU_RH850_BIN=/path/to/qemu-system-rh850`), or switch to `--board iss` (Renesas CS+ ISS) or `--backend e2-gdb` (Renesas E2).
+4. For CMake C11/C++17 RH850 builds targeting QEMU, configure with `-DCMAKE_TOOLCHAIN_FILE=cmake/rh850-rustauto.cmake -DRUSTAUTO_BOARD=qemu` and run the resulting ELF via `rustauto-runner`.
+
 ### Renesas CS+ Setup (`csplus`)
 
 Scaffold an RH850 project with Renesas CS+ files using `--board iss` (for the RH850 Instruction Set Simulator) or `--board silicon` (for an RH850 E2 Emulator):

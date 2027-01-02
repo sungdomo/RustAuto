@@ -122,6 +122,16 @@ pub fn parse_rh850_r10_at_pc(log: &str, target_pc: u32) -> Option<u32> {
     r10
 }
 
+/// Maps RustAuto RH850 CPU names (`rh850g4mh`, `rh850g4mh-fxu`, `rh850g3m`, `rh850g3kh`)
+/// to a valid `qemu-system-rh850` `-cpu` model, passing through explicit QEMU CPU models.
+pub fn map_rh850_qemu_cpu(cpu: &str) -> &str {
+    let trimmed = cpu.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "rh850g4mh" | "rh850g4mh-fxu" | "rh850g3m" | "rh850g3kh" => DEFAULT_RH850_CPU,
+        _ => trimmed,
+    }
+}
+
 /// Validates an RH850 ELF32 image and executes it on `qemu-system-rh850` until `halt_symbol`
 /// is reached, returning the value of `r10`.
 pub fn run_rh850_elf_capture_r10(
@@ -129,9 +139,29 @@ pub fn run_rh850_elf_capture_r10(
     halt_symbol: &str,
     timeout: Duration,
 ) -> Result<u32, String> {
+    run_rh850_elf_capture_r10_for_machine(
+        elf_path,
+        DEFAULT_RH850_MACHINE,
+        DEFAULT_RH850_CPU,
+        halt_symbol,
+        timeout,
+    )
+}
+
+/// Validates an RH850 ELF32 image and executes it on `qemu-system-rh850` with an explicit
+/// machine (`-M`) and CPU (`-cpu`, mapped via [`map_rh850_qemu_cpu`]) until `halt_symbol`
+/// is reached, returning the value of `r10`.
+pub fn run_rh850_elf_capture_r10_for_machine(
+    elf_path: &Path,
+    machine: &str,
+    cpu: &str,
+    halt_symbol: &str,
+    timeout: Duration,
+) -> Result<u32, String> {
     let qemu_bin = qemu_rh850_bin().ok_or_else(|| {
-        "qemu-system-rh850 not found (set QEMU_RH850 or install in ~/bin)".to_string()
+        "qemu-system-rh850 not found (set QEMU_RH850 or RUSTAUTO_QEMU_RH850_BIN, or install in ~/bin)".to_string()
     })?;
+    let qemu_cpu = map_rh850_qemu_cpu(cpu);
     let elf_bytes = fs::read(elf_path)
         .map_err(|e| format!("failed to read ELF {}: {e}", elf_path.display()))?;
     validate_for_arch(&elf_bytes, Architecture::Rh850)?;
@@ -145,9 +175,9 @@ pub fn run_rh850_elf_capture_r10(
     let mut child = Command::new(&qemu_bin)
         .args([
             "-M",
-            DEFAULT_RH850_MACHINE,
+            machine,
             "-cpu",
-            DEFAULT_RH850_CPU,
+            qemu_cpu,
             "-nographic",
             "-monitor",
             "none",
@@ -190,10 +220,93 @@ pub fn run_rh850_elf_capture_r10(
     }
     result.ok_or_else(|| {
         format!(
-            "RH850 QEMU timeout waiting for PC=0x{halt_pc:08x} on {}",
+            "RH850 QEMU timeout after {}ms waiting for {} (PC=0x{halt_pc:08x}) on {}. Try --timeout-ms or --gdb to inspect execution.",
+            timeout.as_millis(),
+            halt_symbol,
             elf_path.display()
         )
     })
+}
+
+/// Builds the `qemu-system-rh850` arguments for interactive GDB stub debugging
+/// on the default `rh850-u2b` machine.
+pub fn build_rh850_gdb_args(elf_path: &Path, cpu: &str, gdb_port: u16) -> Vec<String> {
+    build_rh850_gdb_args_for_machine(elf_path, DEFAULT_RH850_MACHINE, cpu, gdb_port)
+}
+
+/// Builds the `qemu-system-rh850` arguments for interactive GDB stub debugging
+/// with an explicit QEMU machine (`-M <machine>`).
+pub fn build_rh850_gdb_args_for_machine(
+    elf_path: &Path,
+    machine: &str,
+    cpu: &str,
+    gdb_port: u16,
+) -> Vec<String> {
+    let qemu_cpu = map_rh850_qemu_cpu(cpu);
+    vec![
+        "-M".to_string(),
+        machine.to_string(),
+        "-cpu".to_string(),
+        qemu_cpu.to_string(),
+        "-nographic".to_string(),
+        "-gdb".to_string(),
+        format!("tcp::{gdb_port}"),
+        "-S".to_string(),
+        "-kernel".to_string(),
+        elf_path.display().to_string(),
+    ]
+}
+
+/// Validates an RH850 ELF32 image and launches `qemu-system-rh850` paused on the
+/// requested GDB TCP port (`-gdb tcp::<port> -S`) on the default `rh850-u2b`
+/// machine until QEMU exits.
+pub fn run_rh850_elf_gdb(
+    elf_path: &Path,
+    cpu: &str,
+    gdb_port: u16,
+) -> Result<std::process::ExitStatus, String> {
+    run_rh850_elf_gdb_for_machine(elf_path, DEFAULT_RH850_MACHINE, cpu, gdb_port)
+}
+
+/// Validates an RH850 ELF32 image and launches `qemu-system-rh850` paused on the
+/// requested GDB TCP port (`-gdb tcp::<port> -S`) for the specified QEMU machine.
+pub fn run_rh850_elf_gdb_for_machine(
+    elf_path: &Path,
+    machine: &str,
+    cpu: &str,
+    gdb_port: u16,
+) -> Result<std::process::ExitStatus, String> {
+    let elf_bytes = fs::read(elf_path)
+        .map_err(|e| format!("failed to read ELF {}: {e}", elf_path.display()))?;
+    validate_for_arch(&elf_bytes, Architecture::Rh850)?;
+
+    let qemu_bin = qemu_rh850_bin().ok_or_else(|| {
+        "qemu-system-rh850 not found (set QEMU_RH850 or RUSTAUTO_QEMU_RH850_BIN, or install in ~/bin)".to_string()
+    })?;
+    let qemu_cpu = map_rh850_qemu_cpu(cpu);
+    let args = build_rh850_gdb_args_for_machine(elf_path, machine, qemu_cpu, gdb_port);
+
+    eprintln!(
+        "[rustauto-runner] Starting {qemu_bin} (-M {machine} -cpu {qemu_cpu}) paused for GDB on tcp::{gdb_port}"
+    );
+    eprintln!(
+        "[rustauto-runner] Attach with:\n  gdb-multiarch -ex \"target remote :{gdb_port}\" {}",
+        elf_path.display()
+    );
+
+    let mut child = Command::new(&qemu_bin)
+        .args(&args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| {
+            format!("failed to spawn {qemu_bin}: {e} (set QEMU_RH850 or RUSTAUTO_QEMU_RH850_BIN)")
+        })?;
+
+    child
+        .wait()
+        .map_err(|e| format!("failed while waiting for {qemu_bin}: {e}"))
 }
 
 /// Builds the `qemu-system-tricore` arguments for interactive GDB stub debugging
@@ -2238,6 +2351,152 @@ r8 =0x00000000 r9 =0x00000000 r10=0xdeadbeef r11=0x00000000
 ";
         assert_eq!(parse_rh850_r10_at_pc(log, 0x1646), Some(335));
         assert_eq!(parse_rh850_r10_at_pc(log, 0x9999), None);
+    }
+
+    #[test]
+    fn maps_rh850_cpus_and_builds_gdb_args() {
+        for rustauto_cpu in [
+            "rh850g4mh",
+            "rh850g4mh-fxu",
+            "rh850g3m",
+            "rh850g3kh",
+            "RH850G4MH",
+            "  rh850g3m  ",
+            "",
+        ] {
+            assert_eq!(
+                map_rh850_qemu_cpu(rustauto_cpu),
+                DEFAULT_RH850_CPU,
+                "unexpected mapping for '{rustauto_cpu}'"
+            );
+        }
+        assert_eq!(map_rh850_qemu_cpu("g4mh2"), "g4mh2");
+        assert_eq!(map_rh850_qemu_cpu("custom-rh850"), "custom-rh850");
+
+        let elf = Path::new("/tmp/rh850_demo.elf");
+        assert_eq!(
+            build_rh850_gdb_args(elf, "rh850g4mh", 1234),
+            vec![
+                "-M",
+                DEFAULT_RH850_MACHINE,
+                "-cpu",
+                DEFAULT_RH850_CPU,
+                "-nographic",
+                "-gdb",
+                "tcp::1234",
+                "-S",
+                "-kernel",
+                "/tmp/rh850_demo.elf",
+            ]
+        );
+        assert_eq!(
+            build_rh850_gdb_args_for_machine(elf, "rh850-custom", "rh850g3m", 3333),
+            vec![
+                "-M",
+                "rh850-custom",
+                "-cpu",
+                DEFAULT_RH850_CPU,
+                "-nographic",
+                "-gdb",
+                "tcp::3333",
+                "-S",
+                "-kernel",
+                "/tmp/rh850_demo.elf",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_qemu_rh850_batch_and_gdb_stub_invocation() {
+        use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec, SymbolSpec};
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD_ENV: &str = "TEST_MOCK_RH850_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let elf_path = PathBuf::from(std::env::var("TEST_RH850_ELF").unwrap());
+            let r10 = run_rh850_elf_capture_r10_for_machine(
+                &elf_path,
+                DEFAULT_RH850_MACHINE,
+                "rh850g4mh",
+                "_halt",
+                Duration::from_secs(2),
+            )
+            .expect("mock RH850 batch run failed");
+            assert_eq!(r10, 108);
+
+            let status =
+                run_rh850_elf_gdb(&elf_path, "rh850g3m", 2345).expect("mock RH850 GDB stub failed");
+            assert!(status.success());
+            return;
+        }
+
+        let temp_dir = PrivateTempDir::new("rustauto-mock-rh850").unwrap();
+        let elf_path = temp_dir.path().join("rh850.elf");
+        let code = [0x00u8, 0x00, 0x00, 0x00];
+        let mut builder = Elf32Builder::new(rustauto_elf::ET_EXEC, rustauto_elf::EM_V800);
+        builder
+            .entry(0x0000_1000)
+            .flags(0x0030_1501)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_1000, &code))
+            .add_symbol(SymbolSpec::func("_halt", 0x0000_1004, 4, 1));
+        write_private_file(&elf_path, &builder.build()).unwrap();
+
+        let mock_bin = temp_dir.path().join("qemu-system-rh850");
+        let mock_script = r#"#!/usr/bin/env python3
+import sys
+
+args = sys.argv[1:]
+assert "-M" in args and args[args.index("-M") + 1] == "rh850-u2b", args
+assert "-cpu" in args and args[args.index("-cpu") + 1] == "g4mh2", args
+assert "-smp" not in args, args
+
+if "-gdb" in args:
+    assert args[args.index("-gdb") + 1] == "tcp::2345", args
+    assert "-S" in args, args
+    sys.exit(0)
+
+log_path = args[args.index("-D") + 1]
+with open(log_path, "w", encoding="utf-8") as lf:
+    lf.write("pc=0x00001000 psw=0x00000020\n")
+    lf.write("r8 =0x00000000 r9 =0x00000000 r10=0x00000001 r11=0x00000000\n")
+    lf.write("pc=0x00001004 psw=0x00000020\n")
+    lf.write("r8 =0x00000000 r9 =0x00000000 r10=0x0000006c r11=0x00000000\n")
+"#;
+        write_private_file(&mock_bin, mock_script.as_bytes()).unwrap();
+        let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&mock_bin, perms).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let output = Command::new(exe)
+            .arg("--exact")
+            .arg("tests::mock_qemu_rh850_batch_and_gdb_stub_invocation")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env("QEMU_RH850", &mock_bin)
+            .env("TEST_RH850_ELF", &elf_path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "mock RH850 child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            stderr
+        );
+        assert!(
+            stderr.contains("[rustauto-runner] Starting ")
+                && stderr.contains("-M rh850-u2b -cpu g4mh2")
+                && stderr.contains("paused for GDB on tcp::2345"),
+            "missing Starting banner in stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("[rustauto-runner] Attach with:")
+                && stderr.contains("target remote :2345"),
+            "missing Attach banner in stderr:\n{stderr}"
+        );
     }
 
     #[cfg(unix)]

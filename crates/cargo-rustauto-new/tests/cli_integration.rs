@@ -108,7 +108,13 @@ fn cli_fails_closed_on_missing_prefix_and_allows_explicit_opt_in() {
         String::from_utf8_lossy(&out_opt_in.stderr)
     );
     assert!(dest_opt_in.join("Cargo.toml").is_file());
-    assert!(dest_opt_in.join("build.rs").is_file());
+    assert!(dest_opt_in.join("src/main.rs").is_file());
+    assert!(!dest_opt_in.join("build.rs").exists());
+    let cargo_cfg = fs::read_to_string(dest_opt_in.join(".cargo/config.toml")).unwrap();
+    assert!(
+        cargo_cfg.contains("runner = \"rustauto-runner --cpu rh850g4mh\""),
+        "cargo_cfg={cargo_cfg}"
+    );
 }
 
 #[test]
