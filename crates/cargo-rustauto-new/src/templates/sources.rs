@@ -1034,7 +1034,7 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
     let clang_tidy_preset = if has_cxx { "cpp17" } else { "c11" };
     let board_configure_block = if linker_script_rel.is_some() {
         format!(
-            "if(COMMAND rustauto_configure_board)\n  rustauto_configure_board({project_name}.elf SKIP_LINKER_SCRIPT)\nendif()\n\n"
+            "if(COMMAND rustauto_configure_board)\n  rustauto_configure_board({project_name}.elf SKIP_LINKER_SCRIPT SKIP_STARTUP SKIP_BOOT_HEADER)\nendif()\n\n"
         )
     } else {
         format!(

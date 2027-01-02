@@ -201,7 +201,7 @@ test-cmake-validation-board:
 		chmod +x "$$root/mock-tc/bin/$$b"; \
 	done; \
 	printf 'int main(void) { return 0; }\n' > "$$root/probe-board/main.c"; \
-	printf 'cmake_minimum_required(VERSION 3.21)\nproject(probe_board LANGUAGES C)\nadd_executable(probe_app.elf main.c)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_configure_board(probe_app.elf BAD_FLAG 1)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "SKIP_LD")\n  rustauto_configure_board(probe_app.elf SKIP_LINKER_SCRIPT)\nelse()\n  rustauto_configure_board(probe_app.elf)\nendif()\nget_target_property(_lopts probe_app.elf LINK_OPTIONS)\nget_target_property(_llnk probe_app.elf LINK_LIBRARIES)\nget_target_property(_ldeps probe_app.elf LINK_DEPENDS)\nfile(WRITE "$${CMAKE_CURRENT_BINARY_DIR}/board_props.txt" "BOARD=$${RUSTAUTO_BOARD}\\nTRY=$${CMAKE_TRY_COMPILE_PLATFORM_VARIABLES}\\nLOPTS=$${_lopts}\\nLLNK=$${_llnk}\\nLDEPS=$${_ldeps}\\n")\n' > "$$root/probe-board/CMakeLists.txt"; \
+	printf 'cmake_minimum_required(VERSION 3.21)\nproject(probe_board LANGUAGES C)\nadd_executable(probe_app.elf main.c)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_configure_board(probe_app.elf BAD_FLAG 1)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "SKIP_LD")\n  rustauto_configure_board(probe_app.elf SKIP_LINKER_SCRIPT)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "SKIP_ALL")\n  rustauto_configure_board(probe_app.elf SKIP_LINKER_SCRIPT SKIP_STARTUP SKIP_BOOT_HEADER)\nelse()\n  rustauto_configure_board(probe_app.elf)\nendif()\nget_target_property(_lopts probe_app.elf LINK_OPTIONS)\nget_target_property(_llnk probe_app.elf LINK_LIBRARIES)\nget_target_property(_ldeps probe_app.elf LINK_DEPENDS)\nfile(WRITE "$${CMAKE_CURRENT_BINARY_DIR}/board_props.txt" "BOARD=$${RUSTAUTO_BOARD}\\nTRY=$${CMAKE_TRY_COMPILE_PLATFORM_VARIABLES}\\nLOPTS=$${_lopts}\\nLLNK=$${_llnk}\\nLDEPS=$${_ldeps}\\n")\n' > "$$root/probe-board/CMakeLists.txt"; \
 	for tc in tricore-rustauto.cmake rh850-rustauto.cmake; do \
 		tag="$${tc%%-*}"; \
 		cmake -S "$$root/probe-board" -B "$$root/default-$$tag" \
@@ -271,6 +271,10 @@ test-cmake-validation-board:
 			test ! -f "$$bdir/rustauto_board/probe_app.elf/rustauto_boot_header.c"; \
 		else \
 			grep -q "$$exp_boot" "$$bdir/rustauto_board/probe_app.elf/rustauto_boot_header.c"; \
+			! grep -q "_Static_assert" "$$bdir/rustauto_board/probe_app.elf/rustauto_boot_header.c"; \
+			if command -v cc >/dev/null 2>&1; then \
+				cc -std=c99 -Wall -Wextra -Wpedantic -Werror -fsyntax-only "$$bdir/rustauto_board/probe_app.elf/rustauto_boot_header.c"; \
+			fi; \
 		fi; \
 	done; \
 	cmake -S "$$root/probe-board" -B "$$root/skip-ld" \
@@ -284,7 +288,19 @@ test-cmake-validation-board:
 	! grep -q -- "-T" "$$root/skip-ld/board_props.txt"; \
 	grep -q -- "-nostartfiles" "$$root/skip-ld/board_props.txt"; \
 	grep -q "rustauto_board_start.o" "$$root/skip-ld/board_props.txt"; \
-	grep -q "0x1E9D71CAu" "$$root/skip-ld/rustauto_board/probe_app.elf/rustauto_boot_header.c"
+	grep -q "0x1E9D71CAu" "$$root/skip-ld/rustauto_board/probe_app.elf/rustauto_boot_header.c"; \
+	cmake -S "$$root/probe-board" -B "$$root/skip-all" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+		-DRUSTAUTO_SAFETY_CHECK=OFF \
+		-DCMAKE_C_COMPILER_WORKS=TRUE \
+		-DRUSTAUTO_CPU=tc37x \
+		-DRUSTAUTO_BOARD=silicon \
+		-DTEST_MODE=SKIP_ALL >/dev/null; \
+	! grep -q -- "-T" "$$root/skip-all/board_props.txt"; \
+	! grep -q -- "-nostartfiles" "$$root/skip-all/board_props.txt"; \
+	! grep -q "rustauto_board_start.o" "$$root/skip-all/board_props.txt"; \
+	test ! -f "$$root/skip-all/rustauto_board/probe_app.elf/rustauto_boot_header.c"
 
 test-cmake-validation-safety-check:
 	@set -e; \

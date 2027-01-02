@@ -887,29 +887,27 @@ function(rustauto_configure_board TARGET_NAME)
     if(_use_cxx)
       set(_boot_src "${_board_dir}/rustauto_boot_header.cpp")
       set(_extern_c_prefix "extern \"C\" ")
-      set(_static_assert_kw "static_assert")
     else()
       set(_boot_src "${_board_dir}/rustauto_boot_header.c")
       set(_extern_c_prefix "")
-      set(_static_assert_kw "_Static_assert")
     endif()
 
     if("${_boot_header}" STREQUAL "tc3xx_bmhd")
       # AURIX TC3xx UCB_BMHD0_ORIG & COPY (512 bytes each, BMI=0x00FE, BMHDID=0xB359,
       # STAD=0x80000000, IEEE 802.3 CRC-32=0x1E9D71CA, ~CRC=0xE1628E35, UNLOCKED=0x43211234).
       set(_boot_content
-"#include <stdint.h>\n\ntypedef struct {\n  uint16_t bmi;\n  uint16_t bmhdid;\n  uint32_t stad;\n  uint32_t crcbmhd;\n  uint32_t crcbmhd_n;\n  uint8_t reserved0[480];\n  uint32_t confirmation;\n  uint8_t reserved1[12];\n} RustAutoTc3xxBmhd;\n\n${_static_assert_kw}(sizeof(RustAutoTc3xxBmhd) == 512u, \"TC3xx BMHD must be 512 bytes\");\n\n${_extern_c_prefix}const RustAutoTc3xxBmhd __attribute__((section(\".bmhd_0\"), used, aligned(4)))\nRUSTAUTO_BMHD0_ORIG = {\n  0x00FEu,\n  0xB359u,\n  0x80000000u,\n  0x1E9D71CAu,\n  0xE1628E35u,\n  {0},\n  0x43211234u,\n  {0}\n};\n\n${_extern_c_prefix}const RustAutoTc3xxBmhd __attribute__((section(\".bmhd_0_copy\"), used, aligned(4)))\nRUSTAUTO_BMHD0_COPY = {\n  0x00FEu,\n  0xB359u,\n  0x80000000u,\n  0x1E9D71CAu,\n  0xE1628E35u,\n  {0},\n  0x43211234u,\n  {0}\n};\n"
+"#include <stdint.h>\n\ntypedef struct {\n  uint16_t bmi;\n  uint16_t bmhdid;\n  uint32_t stad;\n  uint32_t crcbmhd;\n  uint32_t crcbmhd_n;\n  uint8_t reserved0[480];\n  uint32_t confirmation;\n  uint8_t reserved1[12];\n} RustAutoTc3xxBmhd;\n\ntypedef char rustauto_tc3xx_bmhd_size_check[(sizeof(RustAutoTc3xxBmhd) == 512u) ? 1 : -1];\n\n${_extern_c_prefix}const RustAutoTc3xxBmhd __attribute__((section(\".bmhd_0\"), used, aligned(4)))\nRUSTAUTO_BMHD0_ORIG = {\n  0x00FEu,\n  0xB359u,\n  0x80000000u,\n  0x1E9D71CAu,\n  0xE1628E35u,\n  {0},\n  0x43211234u,\n  {0}\n};\n\n${_extern_c_prefix}const RustAutoTc3xxBmhd __attribute__((section(\".bmhd_0_copy\"), used, aligned(4)))\nRUSTAUTO_BMHD0_COPY = {\n  0x00FEu,\n  0xB359u,\n  0x80000000u,\n  0x1E9D71CAu,\n  0xE1628E35u,\n  {0},\n  0x43211234u,\n  {0}\n};\n"
       )
     elseif("${_boot_header}" STREQUAL "tc4xx_bmhd")
       # AURIX TC4xx DMU UCB_RTC_BMHD0_ORIG (SAL=0xAE404800, CRC=0xEDFCDA6C, ~CRC=0x12032593)
       # and COPY (SAL=0xAE405000, CRC=0xF9C9FFE2, ~CRC=0x0636001D), 512 bytes each.
       set(_boot_content
-"#include <stdint.h>\n\ntypedef struct {\n  uint32_t sal;\n  uint16_t bmi;\n  uint16_t bmhdid;\n  uint32_t stad;\n  uint32_t crcbmhd;\n  uint32_t crcbmhd_n;\n  uint8_t reserved0[476];\n  uint32_t confirmation;\n  uint8_t reserved1[12];\n} RustAutoTc4xxBmhd;\n\n${_static_assert_kw}(sizeof(RustAutoTc4xxBmhd) == 512u, \"TC4xx BMHD must be 512 bytes\");\n\n${_extern_c_prefix}const RustAutoTc4xxBmhd __attribute__((section(\".bmhd_0\"), used, aligned(4)))\nRUSTAUTO_BMHD0_ORIG = {\n  0xAE404800u,\n  0x000Fu,\n  0xB359u,\n  0x80000000u,\n  0xEDFCDA6Cu,\n  0x12032593u,\n  {0},\n  0x43211234u,\n  {0}\n};\n\n${_extern_c_prefix}const RustAutoTc4xxBmhd __attribute__((section(\".bmhd_0_copy\"), used, aligned(4)))\nRUSTAUTO_BMHD0_COPY = {\n  0xAE405000u,\n  0x000Fu,\n  0xB359u,\n  0x80000000u,\n  0xF9C9FFE2u,\n  0x0636001Du,\n  {0},\n  0x43211234u,\n  {0}\n};\n"
+"#include <stdint.h>\n\ntypedef struct {\n  uint32_t sal;\n  uint16_t bmi;\n  uint16_t bmhdid;\n  uint32_t stad;\n  uint32_t crcbmhd;\n  uint32_t crcbmhd_n;\n  uint8_t reserved0[476];\n  uint32_t confirmation;\n  uint8_t reserved1[12];\n} RustAutoTc4xxBmhd;\n\ntypedef char rustauto_tc4xx_bmhd_size_check[(sizeof(RustAutoTc4xxBmhd) == 512u) ? 1 : -1];\n\n${_extern_c_prefix}const RustAutoTc4xxBmhd __attribute__((section(\".bmhd_0\"), used, aligned(4)))\nRUSTAUTO_BMHD0_ORIG = {\n  0xAE404800u,\n  0x000Fu,\n  0xB359u,\n  0x80000000u,\n  0xEDFCDA6Cu,\n  0x12032593u,\n  {0},\n  0x43211234u,\n  {0}\n};\n\n${_extern_c_prefix}const RustAutoTc4xxBmhd __attribute__((section(\".bmhd_0_copy\"), used, aligned(4)))\nRUSTAUTO_BMHD0_COPY = {\n  0xAE405000u,\n  0x000Fu,\n  0xB359u,\n  0x80000000u,\n  0xF9C9FFE2u,\n  0x0636001Du,\n  {0},\n  0x43211234u,\n  {0}\n};\n"
       )
     elseif("${_boot_header}" STREQUAL "rh850_opbt")
       # Renesas RH850/U2x Option Bytes (OPBT0..OPBT7, 32 bytes at 0xFF320080, OCD enabled).
       set(_boot_content
-"#include <stdint.h>\n\ntypedef struct {\n  uint32_t words[8];\n} RustAutoRh850Opbt;\n\n${_static_assert_kw}(sizeof(RustAutoRh850Opbt) == 32u, \"RH850 OPBT must be 32 bytes\");\n\n${_extern_c_prefix}const RustAutoRh850Opbt __attribute__((section(\".opbt\"), used, aligned(4)))\nRUSTAUTO_RH850_OPBT = {\n  {\n    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,\n    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu\n  }\n};\n"
+"#include <stdint.h>\n\ntypedef struct {\n  uint32_t words[8];\n} RustAutoRh850Opbt;\n\ntypedef char rustauto_rh850_opbt_size_check[(sizeof(RustAutoRh850Opbt) == 32u) ? 1 : -1];\n\n${_extern_c_prefix}const RustAutoRh850Opbt __attribute__((section(\".opbt\"), used, aligned(4)))\nRUSTAUTO_RH850_OPBT = {\n  {\n    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,\n    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu\n  }\n};\n"
       )
     endif()
 

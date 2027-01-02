@@ -2137,11 +2137,13 @@ fn from_ide_propagates_board_preserves_vendor_ld_and_aligns_cmake_3_21() {
     assert!(no_ld_cmake.contains("-DRUSTAUTO_BOARD=silicon"));
     assert!(no_ld_cmake.contains("rustauto_configure_board(no-ld-app.elf)"));
     assert!(!no_ld_cmake.contains("SKIP_LINKER_SCRIPT"));
+    assert!(!no_ld_cmake.contains("SKIP_STARTUP"));
+    assert!(!no_ld_cmake.contains("SKIP_BOOT_HEADER"));
     assert!(no_ld_presets.contains("\"version\": 3,"));
     assert!(no_ld_presets.contains("\"minor\": 21,"));
     assert!(no_ld_presets.contains("\"RUSTAUTO_BOARD\": \"silicon\","));
 
-    // Case B: Vendor project WITH a GNU .ld linker script -> SKIP_LINKER_SCRIPT preserves vendor -T
+    // Case B: Vendor project WITH a GNU .ld linker script -> skip BSP linker/startup/boot header
     let with_ld_src = tmp.path().join("vendor_with_ld");
     fs::create_dir_all(&with_ld_src).unwrap();
     fs::write(with_ld_src.join("main.c"), "int main(void) { return 0; }\n").unwrap();
@@ -2210,7 +2212,9 @@ fn from_ide_propagates_board_preserves_vendor_ld_and_aligns_cmake_3_21() {
     assert!(with_ld_cmake.contains("cmake_minimum_required(VERSION 3.21)"));
     assert!(with_ld_cmake.contains("-DRUSTAUTO_BOARD=silicon"));
     assert!(with_ld_cmake.contains("-T${CMAKE_CURRENT_SOURCE_DIR}/linker/vendor.ld"));
-    assert!(with_ld_cmake.contains("rustauto_configure_board(with-ld-app.elf SKIP_LINKER_SCRIPT)"));
+    assert!(with_ld_cmake.contains(
+        "rustauto_configure_board(with-ld-app.elf SKIP_LINKER_SCRIPT SKIP_STARTUP SKIP_BOOT_HEADER)"
+    ));
     assert!(with_ld_presets.contains("\"version\": 3,"));
     assert!(with_ld_presets.contains("\"minor\": 21,"));
     assert!(with_ld_presets.contains("\"RUSTAUTO_BOARD\": \"silicon\","));
