@@ -915,6 +915,39 @@ fn escape_cmake_quoted(s: &str) -> String {
         .replace(';', "\\;")
 }
 
+/// Escapes a string for use inside a double-quoted CMake argument in a context
+/// where CMake evaluates generator expressions (including inside
+/// `$<$<COMPILE_LANGUAGE:...>:...>`).
+///
+/// - Neutralizes `$<` as `$<1:\$><` so CMake never evaluates injected generator
+///   expressions at generate time (`\$<` is unescaped by CMake's parser to live
+///   `$<` before generator-expression evaluation).
+/// - Neutralizes `>` as `$<ANGLE-R>` so values cannot close or break out of an
+///   enclosing `$<$<COMPILE_LANGUAGE:...>:...>` generator expression.
+/// - Escapes `\`, `"`, remaining `$`, and `;` for CMake quoted arguments.
+fn escape_cmake_genex_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            ';' => out.push_str("\\;"),
+            '>' => out.push_str("$<ANGLE-R>"),
+            '$' => {
+                if chars.peek() == Some(&'<') {
+                    chars.next();
+                    out.push_str("$<1:\\$><");
+                } else {
+                    out.push_str("\\$");
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
     let project_name = params.project_name;
     let target = params.target;
@@ -980,7 +1013,7 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
     } else {
         source_files
             .iter()
-            .map(|s| format!("  \"imported/{}\"\n", escape_cmake_quoted(s)))
+            .map(|s| format!("  \"imported/{}\"\n", escape_cmake_genex_quoted(s)))
             .collect::<String>()
     };
 
@@ -989,7 +1022,7 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
         .map(|inc| {
             format!(
                 "  \"${{CMAKE_CURRENT_SOURCE_DIR}}/imported/{}\"\n",
-                escape_cmake_quoted(inc)
+                escape_cmake_genex_quoted(inc)
             )
         })
         .collect();
@@ -1002,7 +1035,7 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
             if !include_paths.contains(inc) {
                 include_items.push(format!(
                     "  \"$<$<COMPILE_LANGUAGE:{lang}>:${{CMAKE_CURRENT_SOURCE_DIR}}/imported/{}>\"\n",
-                    escape_cmake_quoted(inc)
+                    escape_cmake_genex_quoted(inc)
                 ));
             }
         }
@@ -1018,14 +1051,14 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
 
     let mut macro_items: Vec<String> = macros
         .iter()
-        .map(|m| format!("  \"{}\"\n", escape_cmake_quoted(m)))
+        .map(|m| format!("  \"{}\"\n", escape_cmake_genex_quoted(m)))
         .collect();
     for (lang, scoped_macros) in [("C", c_macros), ("CXX", cxx_macros), ("ASM", asm_macros)] {
         for m in scoped_macros {
             if !macros.contains(m) {
                 macro_items.push(format!(
                     "  \"$<$<COMPILE_LANGUAGE:{lang}>:{}>\"\n",
-                    escape_cmake_quoted(m)
+                    escape_cmake_genex_quoted(m)
                 ));
             }
         }
@@ -1041,7 +1074,7 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
 
     let mut compile_items: Vec<String> = compile_flags
         .iter()
-        .map(|f| format!("  \"{}\"\n", escape_cmake_quoted(f)))
+        .map(|f| format!("  \"{}\"\n", escape_cmake_genex_quoted(f)))
         .collect();
     for (lang, scoped_flags) in [
         ("C", c_compile_flags),
@@ -1052,7 +1085,7 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
             if !compile_flags.contains(f) {
                 compile_items.push(format!(
                     "  \"$<$<COMPILE_LANGUAGE:{lang}>:{}>\"\n",
-                    escape_cmake_quoted(f)
+                    escape_cmake_genex_quoted(f)
                 ));
             }
         }
@@ -1073,7 +1106,7 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
             let joined = ov
                 .compile_flags
                 .iter()
-                .map(|f| escape_cmake_quoted(f))
+                .map(|f| escape_cmake_genex_quoted(f))
                 .collect::<Vec<_>>()
                 .join(";");
             prop_lines.push(format!("  COMPILE_OPTIONS \"{joined}\"\n"));
@@ -1082,7 +1115,7 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
             let joined = ov
                 .macros
                 .iter()
-                .map(|m| escape_cmake_quoted(m))
+                .map(|m| escape_cmake_genex_quoted(m))
                 .collect::<Vec<_>>()
                 .join(";");
             prop_lines.push(format!("  COMPILE_DEFINITIONS \"{joined}\"\n"));
@@ -1094,7 +1127,7 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
                 .map(|inc| {
                     format!(
                         "${{CMAKE_CURRENT_SOURCE_DIR}}/imported/{}",
-                        escape_cmake_quoted(inc)
+                        escape_cmake_genex_quoted(inc)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1112,12 +1145,12 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
 
     let mut link_opts: Vec<String> = link_flags
         .iter()
-        .map(|f| format!("  \"{}\"\n", escape_cmake_quoted(f)))
+        .map(|f| format!("  \"{}\"\n", escape_cmake_genex_quoted(f)))
         .collect();
     if let Some(ld_rel) = linker_script_rel {
         link_opts.push(format!(
             "  \"-T${{CMAKE_CURRENT_SOURCE_DIR}}/{}\"\n",
-            escape_cmake_quoted(ld_rel)
+            escape_cmake_genex_quoted(ld_rel)
         ));
     }
     let link_opts_block = if link_opts.is_empty() {
@@ -1137,7 +1170,7 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
             .map(|lib| {
                 format!(
                     "  \"${{CMAKE_CURRENT_SOURCE_DIR}}/{}\"\n",
-                    escape_cmake_quoted(lib)
+                    escape_cmake_genex_quoted(lib)
                 )
             })
             .collect();

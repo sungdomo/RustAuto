@@ -324,6 +324,13 @@ pub fn normalize_rel_path(raw: &str) -> String {
     }
 }
 
+fn validate_boolean_option_no_control_chars(opt: &EclipseBooleanOption) -> Result<(), String> {
+    validate_no_control_chars_str("boolean option id", &opt.id)?;
+    validate_no_control_chars_str("boolean option superClass", &opt.super_class)?;
+    validate_no_control_chars_str("boolean option name", &opt.name)?;
+    Ok(())
+}
+
 pub fn validate_safe_relative_path(rel: &str) -> Result<(), String> {
     validate_no_control_chars_str("imported path", rel)?;
     let trimmed = rel.trim();
@@ -497,6 +504,9 @@ pub fn parse_vendor_project_with_roots(
         for f in &ov.raw_flags {
             validate_no_control_chars_str("compiler/linker flag", f)?;
         }
+        for b in &ov.boolean_options {
+            validate_boolean_option_no_control_chars(b)?;
+        }
     }
 
     for m in project
@@ -516,6 +526,16 @@ pub fn parse_vendor_project_with_roots(
         .chain(project.asm_options.raw_flags.iter())
     {
         validate_no_control_chars_str("compiler/linker flag", f)?;
+    }
+    for b in project
+        .boolean_options
+        .iter()
+        .chain(project.c_options.boolean_options.iter())
+        .chain(project.cxx_options.boolean_options.iter())
+        .chain(project.asm_options.boolean_options.iter())
+        .chain(project.linker_boolean_options.iter())
+    {
+        validate_boolean_option_no_control_chars(b)?;
     }
 
     // Resolve and stage static libraries and user object files into imported/libs/ and imported/objs/

@@ -918,8 +918,15 @@ fn normalize_resource_path(raw: &str, project_name: &str, src_dir: &Path) -> Str
     if norm.is_empty() || norm == "." {
         return String::new();
     }
+    if validate_safe_relative_path(&norm).is_err() {
+        return norm;
+    }
+    if !project_name.is_empty() && norm == project_name && !src_dir.join(&norm).exists() {
+        return String::new();
+    }
     if !src_dir.join(&norm).exists()
         && let Some(after_proj) = norm.strip_prefix(&format!("{project_name}/"))
+        && validate_safe_relative_path(after_proj).is_ok()
         && src_dir.join(after_proj).exists()
     {
         return after_proj.to_string();

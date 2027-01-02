@@ -457,11 +457,22 @@ fn translate_single_flag(ide: VendorIde, flag: &str) -> SingleFlagOutcome {
         _ => {}
     }
 
-    if flag.starts_with("-std=") || flag.starts_with("-Wno-") || flag.starts_with("-Wa,") {
+    if flag.starts_with("-std=") || flag.starts_with("-Wno-") {
         return SingleFlagOutcome::Compile {
             flags: vec![flag.to_string()],
             note: None,
         };
+    }
+    if let Some(wa_args) = flag.strip_prefix("-Wa,") {
+        if is_safe_assembler_passthrough(wa_args) {
+            return SingleFlagOutcome::Compile {
+                flags: vec![flag.to_string()],
+                note: None,
+            };
+        }
+        return SingleFlagOutcome::Unmapped(format!(
+            "Rejected assembler passthrough option '{flag}': only safe, file-I/O-free -Wa, flags (such as -Wa,-g, -Wa,--noexecstack, -Wa,--fatal-warnings, -Wa,--no-warn) are forwarded automatically; review and add manually to CMakeLists.txt if required."
+        ));
     }
     if flag.starts_with("-Wl,-Map=") || flag.starts_with("-Wl,--Map=") {
         return SingleFlagOutcome::Link {
@@ -507,6 +518,26 @@ fn translate_single_flag(ide: VendorIde, flag: &str) -> SingleFlagOutcome {
             translate_hightec_flag(flag)
         }
     }
+}
+
+fn is_safe_assembler_passthrough(args: &str) -> bool {
+    if args.is_empty() {
+        return false;
+    }
+    args.split(',').all(|part| {
+        matches!(
+            part,
+            "-g" | "-gdwarf-2"
+                | "-gdwarf-3"
+                | "-gdwarf-4"
+                | "-gdwarf-5"
+                | "--noexecstack"
+                | "--fatal-warnings"
+                | "--no-warn"
+                | "-W"
+                | "--warn"
+        )
+    })
 }
 
 fn translate_tasking_flag(flag: &str) -> SingleFlagOutcome {
