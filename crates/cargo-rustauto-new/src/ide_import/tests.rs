@@ -3685,3 +3685,608 @@ section_layout :vtc:linear {
         "expected local 64K override to take precedence over bundled 240K:\n{ld_text}"
     );
 }
+
+#[test]
+fn csplus_libs_objects_rlink_flags_and_numbered_tags_vendor_binaries_into_cmake() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "csplus_libs_objs").unwrap();
+    let src = tmp.path().join("cs_mcal");
+    let dest = tmp.path().join("cs_mcal_migrated");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(src.join("vendor")).unwrap();
+    fs::create_dir_all(src.join("libs/mcal")).unwrap();
+    fs::create_dir_all(src.join("libs/dsp")).unwrap();
+    fs::create_dir_all(src.join("libs/extra")).unwrap();
+    fs::create_dir_all(src.join("objs")).unwrap();
+
+    fs::write(src.join("src/app.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(src.join("vendor/mcal_core.lib"), b"!<arch>\n").unwrap();
+    fs::write(src.join("vendor/excluded.lib"), b"!<arch>\n").unwrap();
+    fs::write(src.join("libs/mcal/mcal_can.lib"), b"!<arch>\n").unwrap();
+    fs::write(src.join("libs/dsp/dsp_math.a"), b"!<arch>\n").unwrap();
+    fs::write(src.join("libs/extra/libcrypto.a"), b"!<arch>\n").unwrap();
+    fs::write(src.join("objs/startup.obj"), b"\x7fELF").unwrap();
+    fs::write(src.join("objs/skipped.o"), b"\x7fELF").unwrap();
+    fs::write(src.join("objs/vector.o"), b"\x7fELF").unwrap();
+    fs::write(src.join("objs/isr.obj"), b"\x7fELF").unwrap();
+    fs::write(
+        src.join("rlink.sub"),
+        "-start=.text,.rodata/00000000,.data,.bss/FEDD8000\n-entry=_start\n",
+    )
+    .unwrap();
+
+    let mtpj = src.join("McalApp.mtpj");
+    fs::write(
+        &mtpj,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<MicomToolCommonProjectFile Version="1.00">
+  <Project Name="McalApp">
+    <DeviceName-0>R7F701587</DeviceName-0>
+    <Files>
+      <File Path="src\app.c" />
+      <File Path="vendor\mcal_core.lib" />
+      <File Path="vendor\excluded.lib" Exclude="true" />
+      <File Path="objs\startup.obj" />
+      <File Path="objs\skipped.o" Build="false" />
+      <File Path="rlink.sub" />
+    </Files>
+    <BuildMode Name="DefaultBuild" Active="true">
+      <LinkOptions>
+        <LibraryPath-0>libs\mcal</LibraryPath-0>
+        <LibraryFile-0>mcal_can.lib</LibraryFile-0>
+        <ObjectFile-0>objs\vector.o</ObjectFile-0>
+        <OtherAdditionalOptions>-libpath=libs\dsp -library=dsp_math.a -input=objs\isr.obj -L libs\extra -l crypto -optimize=symbol_delete -entry=_start -list=app.map -nologo</OtherAdditionalOptions>
+      </LinkOptions>
+    </BuildMode>
+  </Project>
+</MicomToolCommonProjectFile>
+"#,
+    )
+    .unwrap();
+
+    let parsed = parse_vendor_project(&mtpj, VendorIde::CsPlus, None)
+        .expect("CS+ project with libs and objects should parse");
+    assert_eq!(parsed.detected_mcu.as_deref(), Some("R7F701587"));
+    assert!(
+        parsed
+            .raw_libraries
+            .iter()
+            .any(|l| l == "vendor/mcal_core.lib"),
+        "{:?}",
+        parsed.raw_libraries
+    );
+    assert!(
+        parsed.raw_libraries.iter().any(|l| l == "mcal_can.lib"),
+        "{:?}",
+        parsed.raw_libraries
+    );
+    assert!(
+        parsed.raw_libraries.iter().any(|l| l == "dsp_math.a"),
+        "{:?}",
+        parsed.raw_libraries
+    );
+    assert!(
+        parsed.raw_libraries.iter().any(|l| l == "crypto"),
+        "{:?}",
+        parsed.raw_libraries
+    );
+    assert!(
+        !parsed.raw_libraries.iter().any(|l| l.contains("excluded")),
+        "excluded.lib must not be collected: {:?}",
+        parsed.raw_libraries
+    );
+    assert!(
+        parsed.library_search_paths.iter().any(|p| p == "libs/mcal"),
+        "{:?}",
+        parsed.library_search_paths
+    );
+    assert!(
+        parsed.library_search_paths.iter().any(|p| p == "libs/dsp"),
+        "{:?}",
+        parsed.library_search_paths
+    );
+    assert!(
+        parsed
+            .library_search_paths
+            .iter()
+            .any(|p| p == "libs/extra"),
+        "{:?}",
+        parsed.library_search_paths
+    );
+    assert!(
+        parsed.raw_user_objs.iter().any(|o| o == "objs/startup.obj"),
+        "{:?}",
+        parsed.raw_user_objs
+    );
+    assert!(
+        parsed.raw_user_objs.iter().any(|o| o == "objs/vector.o"),
+        "{:?}",
+        parsed.raw_user_objs
+    );
+    assert!(
+        parsed.raw_user_objs.iter().any(|o| o == "objs/isr.obj"),
+        "{:?}",
+        parsed.raw_user_objs
+    );
+    assert!(
+        !parsed.raw_user_objs.iter().any(|o| o.contains("skipped")),
+        "skipped.o must not be collected: {:?}",
+        parsed.raw_user_objs
+    );
+
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: Some("rustauto-test".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(mtpj),
+        ide: VendorIde::Auto,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    scaffold_project(&cfg).expect("CS+ libs/objs scaffold should succeed");
+
+    assert!(dest.join("imported/libs/vendor/mcal_core.lib").is_file());
+    assert!(dest.join("imported/libs/libs/mcal/mcal_can.lib").is_file());
+    assert!(dest.join("imported/libs/libs/dsp/dsp_math.a").is_file());
+    assert!(dest.join("imported/libs/libs/extra/libcrypto.a").is_file());
+    assert!(dest.join("imported/objs/objs/startup.obj").is_file());
+    assert!(dest.join("imported/objs/objs/vector.o").is_file());
+    assert!(dest.join("imported/objs/objs/isr.obj").is_file());
+    assert!(!dest.join("imported/libs/vendor/excluded.lib").exists());
+    assert!(!dest.join("imported/objs/objs/skipped.o").exists());
+
+    let cmake = fs::read_to_string(dest.join("CMakeLists.txt")).unwrap();
+    assert!(
+        cmake.contains("imported/libs/vendor/mcal_core.lib"),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("imported/libs/libs/mcal/mcal_can.lib"),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("imported/libs/libs/dsp/dsp_math.a"),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("imported/libs/libs/extra/libcrypto.a"),
+        "{cmake}"
+    );
+    assert!(cmake.contains("imported/objs/objs/startup.obj"), "{cmake}");
+    assert!(cmake.contains("imported/objs/objs/vector.o"), "{cmake}");
+    assert!(cmake.contains("imported/objs/objs/isr.obj"), "{cmake}");
+    assert!(cmake.contains("-Wl,--gc-sections"), "{cmake}");
+    assert!(cmake.contains("-Wl,-e,_start"), "{cmake}");
+    assert!(cmake.contains("-Wl,-Map=app.map"), "{cmake}");
+
+    let report = fs::read_to_string(dest.join("IMPORT_REPORT.md")).unwrap();
+    assert!(report.contains("vendor-binary"), "{report}");
+    assert!(report.contains("mcal_core.lib"), "{report}");
+}
+
+#[test]
+fn csplus_scoped_c_cxx_asm_sections_isolate_language_flags_and_includes() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "csplus_scoped").unwrap();
+    let src = tmp.path().join("cs_scoped");
+    let dest = tmp.path().join("cs_scoped_migrated");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(src.join("inc/common")).unwrap();
+    fs::create_dir_all(src.join("inc/c_only")).unwrap();
+    fs::create_dir_all(src.join("inc/cxx_only")).unwrap();
+    fs::create_dir_all(src.join("inc/asm_only")).unwrap();
+
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        src.join("src/filter.cpp"),
+        "extern \"C\" int filter_run() { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(src.join("src/boot.S"), ".global _start\n_start:\n  nop\n").unwrap();
+
+    let mtpj = src.join("ScopedApp.mtpj");
+    fs::write(
+        &mtpj,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<MicomToolCommonProjectFile Version="1.00">
+  <Project Name="ScopedApp">
+    <Device>R7F702544</Device>
+    <Files>
+      <File Path="src\main.c" />
+      <File Path="src\filter.cpp" />
+      <File Path="src\boot.S" />
+    </Files>
+    <BuildMode Name="DefaultBuild" Active="true">
+      <IncludePath-0>inc\common</IncludePath-0>
+      <MacroDefinition-0>COMMON_DEF=1</MacroDefinition-0>
+      <CompileOptions>
+        <IncludePath-0>inc\c_only</IncludePath-0>
+        <MacroDefinition-0>C_ONLY=1</MacroDefinition-0>
+        <OtherAdditionalOptions>-Ospeed -Xchar=unsigned</OtherAdditionalOptions>
+      </CompileOptions>
+      <CppCompileOptions>
+        <IncludePath-0>inc\cxx_only</IncludePath-0>
+        <MacroDefinition-0>CXX_ONLY=1</MacroDefinition-0>
+        <OtherAdditionalOptions>-fno-exceptions -fno-rtti</OtherAdditionalOptions>
+      </CppCompileOptions>
+      <AssembleOptions>
+        <IncludePath-0>inc\asm_only</IncludePath-0>
+        <MacroDefinition-0>ASM_ONLY=1</MacroDefinition-0>
+        <OtherAdditionalOptions>-Xdebug_info -Xpreprocess=comment -Xasm_path=asm_inc</OtherAdditionalOptions>
+      </AssembleOptions>
+    </BuildMode>
+  </Project>
+</MicomToolCommonProjectFile>
+"#,
+    )
+    .unwrap();
+
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: Some("rustauto-test".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(mtpj),
+        ide: VendorIde::Auto,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    let summary = scaffold_project(&cfg).expect("CS+ scoped import should succeed");
+
+    let cmake = fs::read_to_string(dest.join("CMakeLists.txt")).unwrap();
+    assert!(cmake.contains("LANGUAGES C CXX ASM"), "{cmake}");
+    assert!(
+        cmake.contains("$<$<COMPILE_LANGUAGE:C>:${CMAKE_CURRENT_SOURCE_DIR}/imported/inc/c_only>"),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains(
+            "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/imported/inc/cxx_only>"
+        ),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains(
+            "$<$<COMPILE_LANGUAGE:ASM>:${CMAKE_CURRENT_SOURCE_DIR}/imported/inc/asm_only>"
+        ),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("$<$<COMPILE_LANGUAGE:C>:C_ONLY=1>"),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("$<$<COMPILE_LANGUAGE:CXX>:CXX_ONLY=1>"),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("$<$<COMPILE_LANGUAGE:ASM>:ASM_ONLY=1>"),
+        "{cmake}"
+    );
+    assert!(cmake.contains("$<$<COMPILE_LANGUAGE:C>:-O2>"), "{cmake}");
+    assert!(
+        cmake.contains("$<$<COMPILE_LANGUAGE:C>:-funsigned-char>"),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>"),
+        "{cmake}"
+    );
+    assert!(cmake.contains("$<$<COMPILE_LANGUAGE:ASM>:-g>"), "{cmake}");
+    assert!(
+        !cmake.contains("$<$<COMPILE_LANGUAGE:ASM>:-O2>"),
+        "C optimization flags must not leak onto ASM: {cmake}"
+    );
+    assert!(
+        !cmake.contains("$<$<COMPILE_LANGUAGE:ASM>:-funsigned-char>"),
+        "C char flags must not leak onto ASM: {cmake}"
+    );
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|w| w.contains("-Xasm_path=asm_inc")),
+        "expected actionable warning for -Xasm_path: {:?}",
+        summary.warnings
+    );
+}
+
+#[test]
+fn csplus_per_file_and_per_folder_overrides_emit_source_properties_and_ide_warning() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "csplus_overrides").unwrap();
+    let src = tmp.path().join("cs_ov");
+    let dest = tmp.path().join("cs_ov_migrated");
+    fs::create_dir_all(src.join("src/drivers")).unwrap();
+    fs::create_dir_all(src.join("inc/safety")).unwrap();
+
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(src.join("src/safety.c"), "void safety_check(void) {}\n").unwrap();
+    fs::write(src.join("src/cal.c"), "int cal_val(void) { return 7; }\n").unwrap();
+    fs::write(src.join("src/drivers/can.c"), "void can_init(void) {}\n").unwrap();
+    fs::write(src.join("src/drivers/isr.S"), ".global isr\nisr:\n  nop\n").unwrap();
+
+    let mtpj = src.join("OverrideApp.mtpj");
+    fs::write(
+        &mtpj,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<MicomToolCommonProjectFile Version="1.00">
+  <Project Name="OverrideApp">
+    <Device>R7F701587</Device>
+    <Files>
+      <File Path="src\main.c" />
+      <File Path="src\safety.c">
+        <IncludePath-0>inc\safety</IncludePath-0>
+        <MacroDefinition-0>ASIL_D=1</MacroDefinition-0>
+        <CompilerOptions>-Onothing</CompilerOptions>
+      </File>
+      <File Path="src\cal.c" />
+      <Folder Path="src\drivers">
+        <CompileOptions>
+          <MacroDefinition-0>DRIVER_LAYER=1</MacroDefinition-0>
+          <OtherAdditionalOptions>-Osize</OtherAdditionalOptions>
+        </CompileOptions>
+        <File Path="can.c" />
+        <File Path="isr.S" />
+      </Folder>
+    </Files>
+    <BuildMode Name="DefaultBuild" Active="true">
+      <IndividualCompileOptions Path="src\cal.c">
+        <MacroDefinition>CAL_TABLE=1</MacroDefinition>
+        <OptimizationLevel>Max</OptimizationLevel>
+      </IndividualCompileOptions>
+      <IndividualCompileOptions Path="src\missing_override.c">
+        <MacroDefinition>ORPHAN=1</MacroDefinition>
+      </IndividualCompileOptions>
+    </BuildMode>
+  </Project>
+</MicomToolCommonProjectFile>
+"#,
+    )
+    .unwrap();
+
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: Some("rustauto-test".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(mtpj),
+        ide: VendorIde::Auto,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    let summary = scaffold_project(&cfg).expect("CS+ override import should succeed");
+
+    let cmake = fs::read_to_string(dest.join("CMakeLists.txt")).unwrap();
+    assert!(
+        cmake.contains("set_source_files_properties(\"imported/src/safety.c\" PROPERTIES"),
+        "{cmake}"
+    );
+    assert!(cmake.contains("COMPILE_OPTIONS \"-O0\""), "{cmake}");
+    assert!(
+        cmake.contains("COMPILE_DEFINITIONS \"ASIL_D=1\""),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("INCLUDE_DIRECTORIES \"${CMAKE_CURRENT_SOURCE_DIR}/imported/inc/safety\""),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("set_source_files_properties(\"imported/src/drivers/can.c\" PROPERTIES"),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("COMPILE_DEFINITIONS \"DRIVER_LAYER=1\""),
+        "{cmake}"
+    );
+    assert!(cmake.contains("COMPILE_OPTIONS \"-Os\""), "{cmake}");
+    assert!(
+        cmake.contains("set_source_files_properties(\"imported/src/cal.c\" PROPERTIES"),
+        "{cmake}"
+    );
+    assert!(
+        cmake.contains("COMPILE_DEFINITIONS \"CAL_TABLE=1\""),
+        "{cmake}"
+    );
+    assert!(cmake.contains("COMPILE_OPTIONS \"-O3\""), "{cmake}");
+    assert!(
+        !cmake.contains("set_source_files_properties(\"imported/src/drivers/isr.S\""),
+        "C-scoped folder override must not apply to assembly file: {cmake}"
+    );
+    assert!(
+        !cmake.contains("set_source_files_properties(\"imported/src/main.c\""),
+        "main.c has no override: {cmake}"
+    );
+
+    assert!(
+        summary.warnings.iter().any(|w| {
+            w.contains("Renesas CS+ for CC")
+                && w.contains("src/missing_override.c")
+                && !w.contains("Eclipse")
+        }),
+        "expected CS+ IDE display name in unmatched override warning, got: {:?}",
+        summary.warnings
+    );
+}
+
+#[test]
+fn csplus_external_library_search_path_warns_by_default_and_vendors_with_approval() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "csplus_ext_lib").unwrap();
+    let ws = tmp.path().join("rh850_sdk_ws");
+    let src = ws.join("app");
+    let ext_libs = ws.join("sdk/libs");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(&ext_libs).unwrap();
+
+    fs::write(src.join("src/app.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(ext_libs.join("mcal_ext.lib"), b"!<arch>\n").unwrap();
+
+    let mtpj = src.join("ExtLibApp.mtpj");
+    fs::write(
+        &mtpj,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<MicomToolCommonProjectFile Version="1.00">
+  <Project Name="ExtLibApp">
+    <Device>R7F702544</Device>
+    <Files><File Path="src\app.c" /></Files>
+    <BuildMode Name="DefaultBuild" Active="true">
+      <LinkOptions>
+        <LibraryPath-0>..\sdk\libs</LibraryPath-0>
+        <LibraryFile-0>mcal_ext.lib</LibraryFile-0>
+      </LinkOptions>
+    </BuildMode>
+  </Project>
+</MicomToolCommonProjectFile>
+"#,
+    )
+    .unwrap();
+
+    // Without --allow-external-root: warns and does not vendor external archive
+    let dest_unapproved = tmp.path().join("cs_unapproved");
+    let cfg_unapproved = CliConfig {
+        project_dir: dest_unapproved.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: Some("rustauto-test".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(mtpj.clone()),
+        ide: VendorIde::CsPlus,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    let unapproved_summary =
+        scaffold_project(&cfg_unapproved).expect("unapproved external lib search path warns");
+    assert!(
+        unapproved_summary
+            .warnings
+            .iter()
+            .any(|w| w.contains("unapproved external library search path")
+                && w.contains("../sdk/libs")),
+        "expected unapproved library search path warning: {:?}",
+        unapproved_summary.warnings
+    );
+    assert!(
+        !dest_unapproved
+            .join("imported/libs/external/rh850_sdk_ws/sdk/libs/mcal_ext.lib")
+            .exists()
+    );
+
+    // With --allow-external-root: resolves and vendors external archive cleanly
+    let dest_approved = tmp.path().join("cs_approved");
+    let cfg_approved = CliConfig {
+        project_dir: dest_approved.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: Some("rustauto-test".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(mtpj),
+        ide: VendorIde::CsPlus,
+        config: None,
+        allow_external_roots: vec![ws],
+        dry_run: false,
+    };
+    scaffold_project(&cfg_approved).expect("approved external lib search path should succeed");
+    assert!(
+        dest_approved
+            .join("imported/libs/external/rh850_sdk_ws/sdk/libs/mcal_ext.lib")
+            .is_file()
+    );
+    let cmake = fs::read_to_string(dest_approved.join("CMakeLists.txt")).unwrap();
+    assert!(
+        cmake.contains("imported/libs/external/rh850_sdk_ws/sdk/libs/mcal_ext.lib"),
+        "{cmake}"
+    );
+}
+
+#[test]
+fn csplus_unrecognized_linker_and_override_blocks_emit_warnings() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "csplus_unknown_opt").unwrap();
+    let src = tmp.path().join("cs_unknown");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::write(src.join("src/app.c"), "int main(void) { return 0; }\n").unwrap();
+
+    let mtpj = src.join("UnknownOpt.mtpj");
+    fs::write(
+        &mtpj,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<MicomToolCommonProjectFile Version="1.00">
+  <Project Name="UnknownOpt">
+    <Device>R7F701587</Device>
+    <Files>
+      <File Path="src\app.c">
+        <CustomFileBuildStep>post.bat</CustomFileBuildStep>
+      </File>
+    </Files>
+    <BuildMode Name="DefaultBuild" Active="true">
+      <LinkOptions>
+        <CustomVendorLinkRule>0x1234</CustomVendorLinkRule>
+      </LinkOptions>
+    </BuildMode>
+  </Project>
+</MicomToolCommonProjectFile>
+"#,
+    )
+    .unwrap();
+
+    let parsed = parse_vendor_project(&mtpj, VendorIde::CsPlus, None)
+        .expect("CS+ project with unrecognized blocks should still parse");
+    assert!(
+        parsed.warnings.iter().any(|w| {
+            w.category == "csplus-unrecognized-option" && w.message.contains("CustomVendorLinkRule")
+        }),
+        "expected warning for CustomVendorLinkRule, got: {:?}",
+        parsed.warnings
+    );
+    assert!(
+        parsed.warnings.iter().any(|w| {
+            w.category == "csplus-unrecognized-option" && w.message.contains("CustomFileBuildStep")
+        }),
+        "expected warning for CustomFileBuildStep, got: {:?}",
+        parsed.warnings
+    );
+}
