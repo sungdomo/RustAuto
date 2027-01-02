@@ -900,7 +900,7 @@ fn pack_and_extract_invoke_pigz_when_selected_and_fallback_to_gzip_tar() {
     write_exec(
         &fake_pigz,
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"-dc\" ]; then\n  shift\n  exec gzip -dc \"$@\"\nfi\nexec gzip -n\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"-d\" ]; then\n  exec gzip -d\nfi\nexec gzip -n\n",
             log_file.display()
         ),
     );
@@ -953,7 +953,7 @@ fn pack_and_extract_invoke_pigz_when_selected_and_fallback_to_gzip_tar() {
         "default pack and pigz-missing fallback must match gzip -n byte-for-byte"
     );
 
-    // 3. Extract with fake pigz on PATH
+    // 3. Extract with fake pigz on PATH (via tar -I <pigz>)
     let extract_pigz = base.path().join("extract-pigz");
     fs::create_dir_all(&extract_pigz).unwrap();
     extract_archive_with(
@@ -990,5 +990,55 @@ fn pack_and_extract_invoke_pigz_when_selected_and_fallback_to_gzip_tar() {
         "expected exactly 2 pigz invocations (pack + extract), got: {lines:?}"
     );
     assert_eq!(lines[0], "-n -p 3");
-    assert_eq!(lines[1], format!("-dc {}", pigz_archive.display()));
+    assert_eq!(lines[1], "-d");
+}
+
+#[cfg(unix)]
+#[test]
+fn extract_archive_handles_multiblock_trailing_zero_padding_without_sigpipe() {
+    let base = PrivateTempDir::new("rustauto-up-multiblock-tar").unwrap();
+    let stage_root = base.path().join("stage");
+    let pkg_dir = stage_root.join("pkg");
+    create_minimal_pkg_dir(&pkg_dir, "0.4.0");
+
+    // Create a tar stream with substantial trailing zero padding after EOF blocks,
+    // which causes GNU tar to close stdin early and triggers SIGPIPE in `pigz -dc | tar -xf -`.
+    let raw_tar = base.path().join("padded.tar");
+    let status = Command::new("tar")
+        .arg("-cf")
+        .arg(&raw_tar)
+        .arg("-C")
+        .arg(&stage_root)
+        .arg("pkg")
+        .status()
+        .expect("tar -cf should run");
+    assert!(status.success(), "tar -cf failed");
+
+    let mut tar_bytes = fs::read(&raw_tar).unwrap();
+    tar_bytes.extend(vec![0u8; 512 * 1024]);
+    fs::write(&raw_tar, &tar_bytes).unwrap();
+
+    let gz_archive = base.path().join("padded.tar.gz");
+    let gz_out = Command::new("gzip")
+        .arg("-c")
+        .arg(&raw_tar)
+        .output()
+        .expect("gzip -c should run");
+    assert!(gz_out.status.success(), "gzip -c failed");
+    fs::write(&gz_archive, &gz_out.stdout).unwrap();
+
+    let bin_dir = base.path().join("bin");
+    let fake_pigz = bin_dir.join("pigz");
+    write_exec(&fake_pigz, "#!/bin/sh\nexec gzip \"$@\"\n");
+
+    let extract_dir = base.path().join("out");
+    fs::create_dir_all(&extract_dir).unwrap();
+    extract_archive_with(
+        &gz_archive,
+        &extract_dir,
+        Some(OsStr::new("1")),
+        Some(bin_dir.as_os_str()),
+    )
+    .expect("tar -I <pigz> must not fail with SIGPIPE on trailing zero blocks");
+    assert!(extract_dir.join("pkg").join("BUILD_METADATA.txt").is_file());
 }

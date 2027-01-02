@@ -1017,7 +1017,7 @@ class TestReleasePackaging(unittest.TestCase):
             self.assertTrue(all(line.startswith("--verify ") for line in dwarf_lines))
 
             # Verify exactly 2 shell --verify runs (upgrade version, --prefix);
-            # post-rollback verification is executed via native rustauto-up verify.
+            # offline archive round-trip verification is executed via native rustauto-up verify.
             verify_lines = [
                 line for line in res.stdout.splitlines() if "Verifying installed toolchain integrity" in line
             ]

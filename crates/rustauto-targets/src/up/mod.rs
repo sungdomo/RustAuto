@@ -1902,61 +1902,12 @@ fn extract_archive_with(
     use_pigz_env: Option<&OsStr>,
     path_var: Option<&OsStr>,
 ) -> Result<(), String> {
+    let mut cmd = Command::new("tar");
     if let Some(pigz_bin) = resolve_decompressor(source_abs, use_pigz_env, path_var) {
-        let mut pigz_child = Command::new(&pigz_bin)
-            .arg("-dc")
-            .arg(source_abs)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("failed to spawn 'pigz' to decompress archive: {e}"))?;
-
-        let pigz_stdout = pigz_child
-            .stdout
-            .take()
-            .ok_or_else(|| "failed to capture pigz stdout pipe".to_string())?;
-
-        let tar_res = Command::new("tar")
-            .arg("-xf")
-            .arg("-")
-            .arg("-C")
-            .arg(extract_root)
-            .stdin(Stdio::from(pigz_stdout))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output();
-
-        let tar_out = match tar_res {
-            Ok(out) => out,
-            Err(e) => {
-                let _ = pigz_child.kill();
-                let _ = pigz_child.wait();
-                return Err(format!("failed to invoke 'tar' to extract archive: {e}"));
-            }
-        };
-
-        let pigz_out = pigz_child
-            .wait_with_output()
-            .map_err(|e| format!("failed waiting for 'pigz': {e}"))?;
-
-        if !pigz_out.status.success() || !tar_out.status.success() {
-            let pigz_err = String::from_utf8_lossy(&pigz_out.stderr).trim().to_string();
-            let tar_err = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
-            let detail = match (pigz_err.is_empty(), tar_err.is_empty()) {
-                (false, false) => format!("pigz: {pigz_err}; tar: {tar_err}"),
-                (false, true) => pigz_err,
-                (true, false) => tar_err,
-                (true, true) => "non-zero exit status".to_string(),
-            };
-            return Err(format!(
-                "failed to extract archive '{}': {detail}",
-                source_abs.display()
-            ));
-        }
-        return Ok(());
+        cmd.arg("-I").arg(&pigz_bin);
     }
 
-    let tar_out = Command::new("tar")
+    let tar_out = cmd
         .arg("-xf")
         .arg(source_abs)
         .arg("-C")

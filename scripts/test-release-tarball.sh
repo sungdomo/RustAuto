@@ -117,7 +117,7 @@ trap cleanup EXIT
 
 echo "[test-release-tarball] Extracting ${TARBALL_ABS} into ${CLEAN_ROOT}..."
 if [[ "${RUSTAUTO_USE_PIGZ:-0}" == "1" ]] && command -v pigz >/dev/null 2>&1; then
-  pigz -dc "${TARBALL_ABS}" | tar -xf - -C "${CLEAN_ROOT}"
+  tar -I pigz -xf "${TARBALL_ABS}" -C "${CLEAN_ROOT}"
 else
   tar -xzf "${TARBALL_ABS}" -C "${CLEAN_ROOT}"
 fi
