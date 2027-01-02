@@ -499,7 +499,7 @@ pub struct ElfSource<'a> {
 #[derive(Debug, Clone, Eq)]
 pub struct FlashImage {
     machine: u16,
-    entry: u32,
+    entry: Option<u32>,
     regions: Vec<Region>,
     applied_remaps: Vec<RemapSpec>,
 }
@@ -580,7 +580,7 @@ impl FlashImage {
         let regions = merge_regions(raw_regions)?;
         Ok(Self {
             machine: hdr.e_machine,
-            entry: hdr.e_entry,
+            entry: Some(hdr.e_entry),
             regions,
             applied_remaps: Vec::new(),
         })
@@ -591,7 +591,7 @@ impl FlashImage {
         let decoded = decode_ihex(text)?;
         Ok(Self {
             machine: 0,
-            entry: decoded.start_address.unwrap_or(0),
+            entry: decoded.start_address,
             regions: decoded.regions,
             applied_remaps: Vec::new(),
         })
@@ -602,7 +602,7 @@ impl FlashImage {
         let decoded = decode_srec(text)?;
         Ok(Self {
             machine: 0,
-            entry: decoded.start_address.unwrap_or(0),
+            entry: decoded.start_address,
             regions: decoded.regions,
             applied_remaps: Vec::new(),
         })
@@ -619,7 +619,7 @@ impl FlashImage {
         }])?;
         Ok(Self {
             machine: 0,
-            entry: 0,
+            entry: None,
             regions,
             applied_remaps: Vec::new(),
         })
@@ -655,10 +655,10 @@ impl FlashImage {
                     ));
                 }
             }
-            if input.image.entry != 0 {
+            if let Some(input_entry) = input.image.entry {
                 entry = Some(match entry {
-                    Some(prev) => prev.min(input.image.entry),
-                    None => input.image.entry,
+                    Some(prev) => prev.min(input_entry),
+                    None => input_entry,
                 });
             }
             for region in input.image.regions {
@@ -695,14 +695,18 @@ impl FlashImage {
         let regions = merge_regions(raw_regions)?;
         Ok(Self {
             machine,
-            entry: entry.unwrap_or(0),
+            entry,
             regions,
             applied_remaps: Vec::new(),
         })
     }
 
     /// Construct a [`FlashImage`] directly from regions (used in tests and custom pipelines).
-    pub fn from_regions(machine: u16, entry: u32, regions: Vec<Region>) -> Result<Self, String> {
+    pub fn from_regions(
+        machine: u16,
+        entry: Option<u32>,
+        regions: Vec<Region>,
+    ) -> Result<Self, String> {
         let merged = merge_regions(regions)?;
         Ok(Self {
             machine,
@@ -729,9 +733,9 @@ impl FlashImage {
         }
     }
 
-    /// ELF32 entry point address (`e_entry`).
+    /// Optional entry point address (`e_entry`, Intel HEX `05`, or S-Record `S7`/`S8`/`S9`).
     #[must_use]
-    pub const fn entry(&self) -> u32 {
+    pub const fn entry(&self) -> Option<u32> {
         self.entry
     }
 
@@ -1227,168 +1231,72 @@ impl FlashImage {
             return Ok(Vec::new());
         }
 
-        let mut unique_symbols: Vec<&str> = Vec::new();
-        let mut seen_symbols: HashSet<&str> = HashSet::new();
+        let syms = resolve_target_symbols(elf_sources, blocks.iter().map(|b| &b.target), "CRC")?;
+        let mut val = TargetValidation::new("CRC", &syms, &[], output_window);
+        let mut total_crc_bytes = 0u64;
         for block in blocks {
-            if let CrcTarget::Symbol(sym) = &block.target
-                && seen_symbols.insert(sym.as_str())
-            {
-                unique_symbols.push(sym.as_str());
-            }
-        }
-        let resolved_symbols = resolve_symbols_across_elfs(elf_sources, &unique_symbols, "CRC")?;
-
-        let mut resolved_targets: Vec<(u32, AddressRange)> = Vec::with_capacity(blocks.len());
-        let mut total_crc_bytes: u64 = 0;
-        for block in blocks {
-            let range_len = block.range.len();
-            if range_len > DEFAULT_MAX_BIN_BYTES {
-                return Err(format!(
-                    "CRC range 0x{:08x}..0x{:08x} spans {range_len} bytes (limit: {DEFAULT_MAX_BIN_BYTES} bytes)",
-                    block.range.start, block.range.end
-                ));
-            }
-            total_crc_bytes = total_crc_bytes.checked_add(range_len).ok_or_else(|| {
-                format!(
-                    "cumulative CRC range size overflows u64 (limit: {DEFAULT_MAX_BIN_BYTES} bytes)"
-                )
-            })?;
-            if total_crc_bytes > DEFAULT_MAX_BIN_BYTES {
-                return Err(format!(
-                    "cumulative CRC range size ({total_crc_bytes} bytes) exceeds limit: {DEFAULT_MAX_BIN_BYTES} bytes"
-                ));
-            }
-            let width = block.profile.width_bytes() as u64;
-            let target_addr =
-                self.resolve_target_addr(&block.target, &resolved_symbols, width, "CRC")?;
-
-            let target_end = u64::from(target_addr) + width;
-            if target_end > 0x1_0000_0000 {
-                return Err(format!(
-                    "CRC target address 0x{target_addr:08x} ({width} bytes) overflows 32-bit address space"
-                ));
-            }
-            let target_label = format_target_label(&block.target, target_addr, target_end);
-            let target_range = AddressRange::new(target_addr, target_end)?;
-            if block.range.overlaps(target_range) {
-                return Err(format!(
-                    "CRC target {target_label} overlaps CRC input range 0x{:08x}..0x{:08x}",
-                    block.range.start, block.range.end
-                ));
-            }
-            if let Some(window) = output_window
-                && (u64::from(target_range.start) < u64::from(window.start)
-                    || target_range.end > window.end)
-            {
-                return Err(format!(
-                    "CRC target {target_label} falls outside output --range 0x{:08x}..0x{:08x}",
-                    window.start, window.end
-                ));
-            }
-            for &(_, prev_target) in &resolved_targets {
-                if prev_target.overlaps(target_range) {
-                    return Err(format!(
-                        "CRC target {target_label} overlaps another CRC target 0x{:08x}..0x{:08x}",
-                        prev_target.start, prev_target.end
-                    ));
-                }
-            }
-            resolved_targets.push((target_addr, target_range));
+            enforce_range_byte_budget(block.range, &mut total_crc_bytes, "CRC")?;
+            let w = block.profile.width_bytes() as u64;
+            self.validate_target(&block.target, w, Some(block.range), &mut val)?;
         }
 
         let mut results = Vec::with_capacity(blocks.len());
-        for (block, (target_addr, _)) in blocks.iter().zip(resolved_targets) {
+        for (block, r) in blocks.iter().zip(val.batch) {
             let checksum = self.compute_crc_range(block.range, block.profile, block.fill_byte);
             let encoded = block.profile.encode_checksum(checksum, block.endianness);
-            self.write_bytes(target_addr, &encoded)?;
+            self.write_bytes(r.start, &encoded)?;
             results.push(CrcBlockResult {
                 profile: block.profile,
                 endianness: block.endianness,
                 range: block.range,
-                target_addr,
+                target_addr: r.start,
                 checksum,
             });
         }
         Ok(results)
     }
 
-    fn compute_crc_range(&self, range: AddressRange, profile: CrcProfile, fill_byte: u8) -> u32 {
+    fn visit_range_bytes(&self, range: AddressRange, fill_byte: u8, mut sink: impl FnMut(&[u8])) {
+        fn emit_fill<F: FnMut(&[u8])>(fill_chunk: &[u8; 4096], mut rem: u64, sink: &mut F) {
+            while rem > 0 {
+                let n = rem.min(fill_chunk.len() as u64) as usize;
+                sink(&fill_chunk[..n]);
+                rem -= n as u64;
+            }
+        }
+
         let fill_chunk = [fill_byte; 4096];
+        let mut cursor = u64::from(range.start);
+        for region in &self.regions {
+            let (r_start, r_end) = (u64::from(region.start), region.end());
+            if r_end <= cursor {
+                continue;
+            }
+            if r_start >= range.end {
+                break;
+            }
+            let (lo, hi) = (r_start.max(cursor), r_end.min(range.end));
+            if lo > cursor {
+                emit_fill(&fill_chunk, lo - cursor, &mut sink);
+            }
+            sink(&region.data[(lo - r_start) as usize..(hi - r_start) as usize]);
+            cursor = hi;
+        }
+        if cursor < range.end {
+            emit_fill(&fill_chunk, range.end - cursor, &mut sink);
+        }
+    }
+
+    fn compute_crc_range(&self, range: AddressRange, profile: CrcProfile, fill_byte: u8) -> u32 {
         match profile {
             CrcProfile::Crc32(p32) => {
                 let mut state = p32.init();
-                let mut cursor = u64::from(range.start);
-                let win_end = range.end;
-                for region in &self.regions {
-                    let r_start = u64::from(region.start);
-                    let r_end = region.end();
-                    if r_end <= cursor {
-                        continue;
-                    }
-                    if r_start >= win_end {
-                        break;
-                    }
-                    let lo = r_start.max(cursor);
-                    let hi = r_end.min(win_end);
-                    if lo > cursor {
-                        let mut rem = lo - cursor;
-                        while rem > 0 {
-                            let n = rem.min(fill_chunk.len() as u64) as usize;
-                            state = p32.update(state, &fill_chunk[..n]);
-                            rem -= n as u64;
-                        }
-                    }
-                    let src_start = (lo - r_start) as usize;
-                    let src_end = (hi - r_start) as usize;
-                    state = p32.update(state, &region.data[src_start..src_end]);
-                    cursor = hi;
-                }
-                if cursor < win_end {
-                    let mut rem = win_end - cursor;
-                    while rem > 0 {
-                        let n = rem.min(fill_chunk.len() as u64) as usize;
-                        state = p32.update(state, &fill_chunk[..n]);
-                        rem -= n as u64;
-                    }
-                }
+                self.visit_range_bytes(range, fill_byte, |c| state = p32.update(state, c));
                 p32.finalize(state)
             }
             CrcProfile::Crc16(p16) => {
                 let mut state = p16.init();
-                let mut cursor = u64::from(range.start);
-                let win_end = range.end;
-                for region in &self.regions {
-                    let r_start = u64::from(region.start);
-                    let r_end = region.end();
-                    if r_end <= cursor {
-                        continue;
-                    }
-                    if r_start >= win_end {
-                        break;
-                    }
-                    let lo = r_start.max(cursor);
-                    let hi = r_end.min(win_end);
-                    if lo > cursor {
-                        let mut rem = lo - cursor;
-                        while rem > 0 {
-                            let n = rem.min(fill_chunk.len() as u64) as usize;
-                            state = p16.update(state, &fill_chunk[..n]);
-                            rem -= n as u64;
-                        }
-                    }
-                    let src_start = (lo - r_start) as usize;
-                    let src_end = (hi - r_start) as usize;
-                    state = p16.update(state, &region.data[src_start..src_end]);
-                    cursor = hi;
-                }
-                if cursor < win_end {
-                    let mut rem = win_end - cursor;
-                    while rem > 0 {
-                        let n = rem.min(fill_chunk.len() as u64) as usize;
-                        state = p16.update(state, &fill_chunk[..n]);
-                        rem -= n as u64;
-                    }
-                }
+                self.visit_range_bytes(range, fill_byte, |c| state = p16.update(state, c));
                 u32::from(p16.finalize(state))
             }
         }
@@ -1426,15 +1334,25 @@ impl FlashImage {
                     }
                     moved_bytes += region.data.len() as u64;
                 }
+                let next_entry = if let Some(entry_addr) = self.entry {
+                    let shifted = i64::from(entry_addr).checked_add(delta).ok_or_else(|| {
+                        format!(
+                            "remap offset {delta} overflows address calculation for entry 0x{entry_addr:08x}"
+                        )
+                    })?;
+                    if !(0..=i64::from(u32::MAX)).contains(&shifted) {
+                        return Err(format!(
+                            "remap offset {delta} moves entry 0x{entry_addr:08x} outside 32-bit address space"
+                        ));
+                    }
+                    Some(shifted as u32)
+                } else {
+                    None
+                };
                 for region in &mut self.regions {
                     region.start = (i64::from(region.start) + delta) as u32;
                 }
-                if self.entry != 0
-                    && let Some(shifted) = i64::from(self.entry).checked_add(delta)
-                    && (0..=i64::from(u32::MAX)).contains(&shifted)
-                {
-                    self.entry = shifted as u32;
-                }
+                self.entry = next_entry;
                 self.applied_remaps.push(*spec);
                 Ok(RemapResult {
                     spec: *spec,
@@ -1499,10 +1417,10 @@ impl FlashImage {
                         });
                     }
                 }
-                if next_entry != 0 {
-                    let e = u64::from(next_entry);
+                if let Some(entry_addr) = next_entry {
+                    let e = u64::from(entry_addr);
                     if e >= src_start && e < src_end {
-                        next_entry = (u64::from(target_base) + (e - src_start)) as u32;
+                        next_entry = Some((u64::from(target_base) + (e - src_start)) as u32);
                     }
                 }
 
@@ -1635,16 +1553,8 @@ impl FlashImage {
             return Ok(Vec::new());
         }
 
-        let mut unique_symbols: Vec<&str> = Vec::new();
-        let mut seen_symbols: HashSet<&str> = HashSet::new();
-        for patch in patches {
-            if let CrcTarget::Symbol(sym) = &patch.target
-                && seen_symbols.insert(sym.as_str())
-            {
-                unique_symbols.push(sym.as_str());
-            }
-        }
-        let resolved_symbols = resolve_symbols_across_elfs(elf_sources, &unique_symbols, "patch")?;
+        let resolved_symbols =
+            resolve_target_symbols(elf_sources, patches.iter().map(|p| &p.target), "patch")?;
 
         let mut resolved_targets: Vec<(u32, AddressRange, String)> =
             Vec::with_capacity(patches.len());
@@ -1658,8 +1568,7 @@ impl FlashImage {
             let target_end = u64::from(target_addr) + width;
             if target_end > 0x1_0000_0000 {
                 return Err(format!(
-                    "patch target 0x{target_addr:08x} ({} bytes) overflows 32-bit address space",
-                    patch.bytes.len()
+                    "patch target address 0x{target_addr:08x} ({width} bytes) overflows 32-bit address space"
                 ));
             }
             let target_label = format_target_label(&patch.target, target_addr, target_end);
@@ -1712,42 +1621,8 @@ impl FlashImage {
     /// for any unpopulated addresses without allocating the full range.
     #[must_use]
     pub fn compute_sha256_range(&self, range: AddressRange, fill_byte: u8) -> [u8; SHA256_LEN] {
-        let fill_chunk = [fill_byte; 4096];
         let mut hasher = Sha256::new();
-        let mut cursor = u64::from(range.start);
-        let win_end = range.end;
-        for region in &self.regions {
-            let r_start = u64::from(region.start);
-            let r_end = region.end();
-            if r_end <= cursor {
-                continue;
-            }
-            if r_start >= win_end {
-                break;
-            }
-            let lo = r_start.max(cursor);
-            let hi = r_end.min(win_end);
-            if lo > cursor {
-                let mut rem = lo - cursor;
-                while rem > 0 {
-                    let n = rem.min(fill_chunk.len() as u64) as usize;
-                    hasher.update(&fill_chunk[..n]);
-                    rem -= n as u64;
-                }
-            }
-            let src_start = (lo - r_start) as usize;
-            let src_end = (hi - r_start) as usize;
-            hasher.update(&region.data[src_start..src_end]);
-            cursor = hi;
-        }
-        if cursor < win_end {
-            let mut rem = win_end - cursor;
-            while rem > 0 {
-                let n = rem.min(fill_chunk.len() as u64) as usize;
-                hasher.update(&fill_chunk[..n]);
-                rem -= n as u64;
-            }
-        }
+        self.visit_range_bytes(range, fill_byte, |chunk| hasher.update(chunk));
         hasher.finalize()
     }
 
@@ -1767,101 +1642,40 @@ impl FlashImage {
             return Ok(Vec::new());
         }
 
-        let mut unique_symbols: Vec<&str> = Vec::new();
-        let mut seen_symbols: HashSet<&str> = HashSet::new();
+        let syms = resolve_target_symbols(
+            elf_sources,
+            blocks.iter().filter_map(|b| b.target.as_ref()),
+            "hash",
+        )?;
+        let mut val = TargetValidation::new("hash", &syms, reserved_targets, output_window);
+        let mut resolved_targets = Vec::with_capacity(blocks.len());
+        let mut total_hash_bytes = 0u64;
         for block in blocks {
-            if let Some(CrcTarget::Symbol(sym)) = &block.target
-                && seen_symbols.insert(sym.as_str())
-            {
-                unique_symbols.push(sym.as_str());
-            }
-        }
-        let resolved_symbols = resolve_symbols_across_elfs(elf_sources, &unique_symbols, "hash")?;
-
-        let mut resolved_targets: Vec<Option<(u32, AddressRange)>> =
-            Vec::with_capacity(blocks.len());
-        let mut total_hash_bytes: u64 = 0;
-        for block in blocks {
-            let range_len = block.range.len();
-            if range_len > DEFAULT_MAX_BIN_BYTES {
-                return Err(format!(
-                    "hash range size {range_len} bytes exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)"
-                ));
-            }
-            total_hash_bytes = total_hash_bytes
-                .checked_add(range_len)
-                .ok_or_else(|| "cumulative hash range size overflows u64".to_string())?;
-            if total_hash_bytes > DEFAULT_MAX_BIN_BYTES {
-                return Err(format!(
-                    "cumulative hash range size {total_hash_bytes} bytes exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)"
-                ));
-            }
+            enforce_range_byte_budget(block.range, &mut total_hash_bytes, "hash")?;
             if block.target.is_none() && block.out_path.is_none() {
                 return Err(
                     "hash block requires at least one output target (addr, symbol, or out)"
                         .to_string(),
                 );
             }
-            if let Some(target) = &block.target {
-                let width = block.algo.digest_len() as u64;
-                let target_addr =
-                    self.resolve_target_addr(target, &resolved_symbols, width, "hash")?;
-                let target_end = u64::from(target_addr) + width;
-                if target_end > 0x1_0000_0000 {
-                    return Err(format!(
-                        "hash target address 0x{target_addr:08x} ({width} bytes) overflows 32-bit address space"
-                    ));
-                }
-                let target_label = format_target_label(target, target_addr, target_end);
-                let target_range = AddressRange::new(target_addr, target_end)?;
-                if block.range.overlaps(target_range) {
-                    return Err(format!(
-                        "hash target {target_label} overlaps hash input range 0x{:08x}..0x{:08x}",
-                        block.range.start, block.range.end
-                    ));
-                }
-                if let Some(window) = output_window
-                    && (u64::from(target_range.start) < u64::from(window.start)
-                        || target_range.end > window.end)
-                {
-                    return Err(format!(
-                        "hash target {target_label} falls outside output --range 0x{:08x}..0x{:08x}",
-                        window.start, window.end
-                    ));
-                }
-                for &reserved in reserved_targets {
-                    if reserved.overlaps(target_range) {
-                        return Err(format!(
-                            "hash target {target_label} overlaps existing target 0x{:08x}..0x{:08x}",
-                            reserved.start, reserved.end
-                        ));
-                    }
-                }
-                for prev in resolved_targets.iter().flatten() {
-                    if prev.1.overlaps(target_range) {
-                        return Err(format!(
-                            "hash target {target_label} overlaps another hash target 0x{:08x}..0x{:08x}",
-                            prev.1.start, prev.1.end
-                        ));
-                    }
-                }
-                resolved_targets.push(Some((target_addr, target_range)));
-            } else {
-                resolved_targets.push(None);
-            }
+            let w = block.algo.digest_len() as u64;
+            resolved_targets.push(
+                block
+                    .target
+                    .as_ref()
+                    .map(|t| self.validate_target(t, w, Some(block.range), &mut val))
+                    .transpose()?,
+            );
         }
 
         let mut results = Vec::with_capacity(blocks.len());
-        for (block, resolved) in blocks.iter().zip(resolved_targets) {
+        for (block, target_addr) in blocks.iter().zip(resolved_targets) {
             let digest = match block.algo {
                 HashAlgo::Sha256 => self.compute_sha256_range(block.range, block.fill_byte),
             };
-            let target_addr = if let Some((addr, _)) = resolved {
+            if let Some(addr) = target_addr {
                 self.write_bytes(addr, &digest)?;
-                Some(addr)
-            } else {
-                None
-            };
+            }
             results.push(HashBlockResult {
                 algo: block.algo,
                 range: block.range,
@@ -1887,95 +1701,29 @@ impl FlashImage {
             return Ok(Vec::new());
         }
 
-        let mut unique_symbols: Vec<&str> = Vec::new();
-        let mut seen_symbols: HashSet<&str> = HashSet::new();
+        let syms =
+            resolve_target_symbols(elf_sources, blocks.iter().map(|b| &b.target), "signature")?;
+        let mut val = TargetValidation::new("signature", &syms, reserved_targets, output_window);
+        let mut total_sign_bytes = 0u64;
         for block in blocks {
-            if let CrcTarget::Symbol(sym) = &block.target
-                && seen_symbols.insert(sym.as_str())
-            {
-                unique_symbols.push(sym.as_str());
-            }
-        }
-        let resolved_symbols =
-            resolve_symbols_across_elfs(elf_sources, &unique_symbols, "signature")?;
-
-        let mut resolved_targets: Vec<(u32, AddressRange)> = Vec::with_capacity(blocks.len());
-        let mut total_sign_bytes: u64 = 0;
-        for block in blocks {
-            let range_len = block.range.len();
-            if range_len > DEFAULT_MAX_BIN_BYTES {
-                return Err(format!(
-                    "signature range size {range_len} bytes exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)"
-                ));
-            }
-            total_sign_bytes = total_sign_bytes
-                .checked_add(range_len)
-                .ok_or_else(|| "cumulative signature range size overflows u64".to_string())?;
-            if total_sign_bytes > DEFAULT_MAX_BIN_BYTES {
-                return Err(format!(
-                    "cumulative signature range size {total_sign_bytes} bytes exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)"
-                ));
-            }
+            enforce_range_byte_budget(block.range, &mut total_sign_bytes, "signature")?;
             if block.cmd.trim().is_empty() {
                 return Err("signature block command must not be empty".to_string());
             }
             if block.sig_len == 0 {
                 return Err("signature block expected length (sig_len) must be > 0".to_string());
             }
-            if block.sig_len as u64 > DEFAULT_MAX_BIN_BYTES {
+            let w = block.sig_len as u64;
+            if w > DEFAULT_MAX_BIN_BYTES {
                 return Err(format!(
-                    "signature length {} exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)",
-                    block.sig_len
+                    "signature length {w} exceeds limit ({DEFAULT_MAX_BIN_BYTES} bytes)"
                 ));
             }
-            let width = block.sig_len as u64;
-            let target_addr =
-                self.resolve_target_addr(&block.target, &resolved_symbols, width, "signature")?;
-            let target_end = u64::from(target_addr) + width;
-            if target_end > 0x1_0000_0000 {
-                return Err(format!(
-                    "signature target 0x{target_addr:08x} ({} bytes) overflows 32-bit address space",
-                    block.sig_len
-                ));
-            }
-            let target_label = format_target_label(&block.target, target_addr, target_end);
-            let target_range = AddressRange::new(target_addr, target_end)?;
-            if block.range.overlaps(target_range) {
-                return Err(format!(
-                    "signature target {target_label} overlaps signed input range 0x{:08x}..0x{:08x}",
-                    block.range.start, block.range.end
-                ));
-            }
-            if let Some(window) = output_window
-                && (u64::from(target_range.start) < u64::from(window.start)
-                    || target_range.end > window.end)
-            {
-                return Err(format!(
-                    "signature target {target_label} falls outside output --range 0x{:08x}..0x{:08x}",
-                    window.start, window.end
-                ));
-            }
-            for &reserved in reserved_targets {
-                if reserved.overlaps(target_range) {
-                    return Err(format!(
-                        "signature target {target_label} overlaps existing target 0x{:08x}..0x{:08x}",
-                        reserved.start, reserved.end
-                    ));
-                }
-            }
-            for &(_, prev_target) in &resolved_targets {
-                if prev_target.overlaps(target_range) {
-                    return Err(format!(
-                        "signature target {target_label} overlaps another signature target 0x{:08x}..0x{:08x}",
-                        prev_target.start, prev_target.end
-                    ));
-                }
-            }
-            resolved_targets.push((target_addr, target_range));
+            self.validate_target(&block.target, w, Some(block.range), &mut val)?;
         }
 
         let mut results = Vec::with_capacity(blocks.len());
-        for (block, (target_addr, _)) in blocks.iter().zip(resolved_targets) {
+        for (block, r) in blocks.iter().zip(val.batch) {
             let digest = self.compute_sha256_range(block.range, block.fill_byte);
             let raw_buf: Vec<u8>;
             let payload: &[u8] = match block.input_mode {
@@ -1985,21 +1733,70 @@ impl FlashImage {
                     &raw_buf
                 }
             };
-            let sig_bytes = signer::invoke_external_signer(block, target_addr, &digest, payload)?;
+            let sig_bytes = signer::invoke_external_signer(block, r.start, &digest, payload)?;
             let signature_sha256 = sha256(&sig_bytes);
-            self.write_bytes(target_addr, &sig_bytes)?;
+            self.write_bytes(r.start, &sig_bytes)?;
             results.push(SignBlockResult {
                 cmd: block.cmd.clone(),
                 input_mode: block.input_mode,
                 handoff: block.handoff,
                 range: block.range,
-                target_addr,
+                target_addr: r.start,
                 sig_len: sig_bytes.len(),
                 digest,
                 signature_sha256,
             });
         }
         Ok(results)
+    }
+
+    fn validate_target(
+        &self,
+        target: &CrcTarget,
+        width: u64,
+        input_range: Option<AddressRange>,
+        val: &mut TargetValidation<'_>,
+    ) -> Result<u32, String> {
+        let kind = val.kind;
+        let addr = self.resolve_target_addr(target, val.symbols, width, kind)?;
+        let end = u64::from(addr) + width;
+        if end > 0x1_0000_0000 {
+            return Err(format!(
+                "{kind} target address 0x{addr:08x} ({width} bytes) overflows 32-bit address space"
+            ));
+        }
+        let label = format_target_label(target, addr, end);
+        let range = AddressRange::new(addr, end)?;
+        if let Some(in_range) = input_range
+            && in_range.overlaps(range)
+        {
+            return Err(format!(
+                "{kind} target {label} overlaps {} input range 0x{:08x}..0x{:08x}",
+                val.input_label, in_range.start, in_range.end
+            ));
+        }
+        if let Some(w) = val.window
+            && (u64::from(range.start) < u64::from(w.start) || range.end > w.end)
+        {
+            return Err(format!(
+                "{kind} target {label} falls outside output --range 0x{:08x}..0x{:08x}",
+                w.start, w.end
+            ));
+        }
+        if let Some(r) = val.reserved.iter().find(|r| r.overlaps(range)) {
+            return Err(format!(
+                "{kind} target {label} overlaps existing target 0x{:08x}..0x{:08x}",
+                r.start, r.end
+            ));
+        }
+        if let Some(p) = val.batch.iter().find(|p| p.overlaps(range)) {
+            return Err(format!(
+                "{kind} target {label} overlaps another {kind} target 0x{:08x}..0x{:08x}",
+                p.start, p.end
+            ));
+        }
+        val.batch.push(range);
+        Ok(addr)
     }
 
     /// Encode this image to Intel HEX (I32HEX).
@@ -2016,6 +1813,73 @@ impl FlashImage {
     pub fn to_bin(&self, opts: &BinOptions) -> Result<Vec<u8>, String> {
         encode_bin(self, opts)
     }
+}
+
+struct TargetValidation<'a> {
+    kind: &'static str,
+    input_label: &'static str,
+    symbols: &'a HashMap<&'a str, u32>,
+    reserved: &'a [AddressRange],
+    window: Option<AddressRange>,
+    batch: Vec<AddressRange>,
+}
+
+impl<'a> TargetValidation<'a> {
+    fn new(
+        kind: &'static str,
+        symbols: &'a HashMap<&'a str, u32>,
+        reserved: &'a [AddressRange],
+        window: Option<AddressRange>,
+    ) -> Self {
+        let input_label = if kind == "signature" { "signed" } else { kind };
+        Self {
+            kind,
+            input_label,
+            symbols,
+            reserved,
+            window,
+            batch: Vec::new(),
+        }
+    }
+}
+
+fn resolve_target_symbols<'a>(
+    elf_sources: &[ElfSource<'_>],
+    targets: impl IntoIterator<Item = &'a CrcTarget>,
+    kind: &str,
+) -> Result<HashMap<&'a str, u32>, String> {
+    let mut seen = HashSet::new();
+    let syms: Vec<&'a str> = targets
+        .into_iter()
+        .filter_map(|t| match t {
+            CrcTarget::Symbol(s) if seen.insert(s.as_str()) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    resolve_symbols_across_elfs(elf_sources, &syms, kind)
+}
+
+fn enforce_range_byte_budget(
+    range: AddressRange,
+    total: &mut u64,
+    kind: &str,
+) -> Result<(), String> {
+    let (len, limit) = (range.len(), DEFAULT_MAX_BIN_BYTES);
+    if len > limit {
+        return Err(format!(
+            "{kind} range size {len} bytes (0x{:08x}..0x{:08x}) exceeds limit ({limit} bytes)",
+            range.start, range.end
+        ));
+    }
+    *total = total
+        .checked_add(len)
+        .ok_or_else(|| format!("cumulative {kind} range size overflows u64"))?;
+    if *total > limit {
+        return Err(format!(
+            "cumulative {kind} range size ({total} bytes) exceeds limit ({limit} bytes)"
+        ));
+    }
+    Ok(())
 }
 
 fn format_target_label(target: &CrcTarget, target_addr: u32, target_end: u64) -> String {
@@ -2193,7 +2057,7 @@ mod tests {
         let elf = build_tricore_flash_elf_with_crc_slot();
         let img = FlashImage::from_elf32(&elf).unwrap();
         assert_eq!(img.arch_label(), "tricore");
-        assert_eq!(img.entry(), 0x8000_0000);
+        assert_eq!(img.entry(), Some(0x8000_0000));
         assert_eq!(img.regions().len(), 3);
         // Sorted by address despite reverse PT_LOAD order in ELF.
         assert_eq!(img.regions()[0].start, 0x8000_0000);
@@ -2237,6 +2101,7 @@ mod tests {
         let elf = build_rh850_flash_elf();
         let img = FlashImage::from_elf32(&elf).unwrap();
         assert_eq!(img.arch_label(), "rh850");
+        assert_eq!(img.entry(), Some(0x0000_0000));
         assert_eq!(img.regions().len(), 2);
         assert_eq!(img.regions()[0].start, 0x0000_0000);
         assert_eq!(img.regions()[1].start, RH850_OPBT_ORIGIN);
@@ -2244,10 +2109,12 @@ mod tests {
         let hex = img.to_ihex(&IhexOptions::default()).unwrap();
         let decoded_hex = decode_ihex(&hex).unwrap();
         assert_eq!(decoded_hex.regions, img.regions());
+        assert_eq!(decoded_hex.start_address, Some(0x0000_0000));
 
         let s37 = img.to_srec(&SrecOptions::default()).unwrap();
         let decoded_s37 = decode_srec(&s37).unwrap();
         assert_eq!(decoded_s37.regions, img.regions());
+        assert_eq!(decoded_s37.start_address, Some(0x0000_0000));
 
         // S19/S28 reject OPBT at 0xFF32_0080, but succeed when windowed to Code Flash.
         assert!(
@@ -2338,7 +2205,7 @@ mod tests {
         // Streaming CRC-32 across a sparse 16 MiB window must match direct profile update.
         let mut sparse = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 Region {
                     start: 0x8000_0000,
@@ -2382,7 +2249,7 @@ mod tests {
     fn rejects_oversized_gap_fill_and_read_range() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0xAA; 4],
@@ -2400,7 +2267,7 @@ mod tests {
     fn ihex_splits_records_cleanly_at_64k_boundary() {
         let img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_FFF8,
+            Some(0x8000_FFF8),
             vec![Region {
                 start: 0x8000_FFF8,
                 data: (0u8..24).collect(),
@@ -2581,7 +2448,7 @@ mod tests {
     fn merges_ihex_srec_elf_and_bin_deterministically_and_detects_overlaps() {
         let boot_img = FlashImage::from_regions(
             0,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0xB0, 0x07, 0x10, 0xAD],
@@ -2604,7 +2471,7 @@ mod tests {
 
         let extra_srec = FlashImage::from_regions(
             0,
-            0,
+            Some(0x8002_0100),
             vec![Region {
                 start: 0x8002_0100,
                 data: vec![0x55, 0xAA],
@@ -2657,7 +2524,7 @@ mod tests {
 
         assert_eq!(merged_a, merged_b);
         assert_eq!(merged_a.arch_label(), "tricore");
-        assert_eq!(merged_a.entry(), 0x8000_0000);
+        assert_eq!(merged_a.entry(), Some(0x8000_0000));
         assert_eq!(merged_a.regions().len(), 4);
         assert_eq!(
             merged_a.to_ihex(&IhexOptions::default()).unwrap(),
@@ -2816,7 +2683,7 @@ mod tests {
     fn write_bytes_overwrites_in_region_in_place_without_reallocation() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 Region {
                     start: 0x8000_0000,
@@ -2861,7 +2728,7 @@ mod tests {
     fn write_bytes_falls_back_to_merge_for_gaps_and_boundary_spanning_writes() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 Region {
                     start: 0x8000_0010,
@@ -2905,7 +2772,7 @@ mod tests {
     fn apply_crc_blocks_supports_chained_hierarchical_crc_blocks() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0x00; 32],
@@ -3154,7 +3021,7 @@ mod tests {
     fn apply_crc_blocks_enforces_per_block_and_cumulative_byte_budget() {
         let base_img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0x01, 0x02, 0x03, 0x04],
@@ -3264,7 +3131,7 @@ mod tests {
     fn remap_shifts_offset_and_range_and_rejects_overflow_and_overlap() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 Region {
                     start: 0x8000_0000,
@@ -3284,7 +3151,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.moved_regions, 2);
         assert_eq!(res.moved_bytes, 6);
-        assert_eq!(img.entry(), 0xA000_0000);
+        assert_eq!(img.entry(), Some(0xA000_0000));
         assert_eq!(img.regions()[0].start, 0xA000_0000);
         assert_eq!(img.regions()[1].start, 0xA001_0000);
 
@@ -3327,7 +3194,7 @@ mod tests {
     fn align_pads_region_boundaries_to_power_of_two_and_coalesces_shared_pages() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0010,
+            Some(0x8000_0010),
             vec![
                 Region {
                     start: 0x8000_0010,
@@ -3369,7 +3236,7 @@ mod tests {
         // Reject 32-bit overflow during align.
         let mut high = FlashImage::from_regions(
             EM_TRICORE,
-            0,
+            None,
             vec![Region {
                 start: 0xFFFF_FFF0,
                 data: vec![0x01; 16],
@@ -3500,7 +3367,7 @@ mod tests {
     fn apply_hash_and_sign_blocks_enforce_byte_budget() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0xAA; 16],
@@ -3608,7 +3475,7 @@ mod tests {
     fn remap_history_is_atomic_and_excluded_from_partial_eq() {
         let mut remapped = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0x11, 0x22, 0x33, 0x44],
@@ -3622,7 +3489,7 @@ mod tests {
         // Equivalent image constructed directly at 0xA000_0000 compares equal despite empty remap history.
         let direct = FlashImage::from_regions(
             EM_TRICORE,
-            0xA000_0000,
+            Some(0xA000_0000),
             vec![Region {
                 start: 0xA000_0000,
                 data: vec![0x11, 0x22, 0x33, 0x44],
@@ -3653,7 +3520,7 @@ mod tests {
     fn remap_symbol_span_handles_offset_range_chained_and_straddling() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0xAA; 16],
@@ -3701,7 +3568,7 @@ mod tests {
 
         let mut neg = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0xBB; 16],
@@ -3950,7 +3817,7 @@ mod tests {
     fn align_multi_span_preserves_already_aligned_and_is_atomic_on_errors() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 // Already aligned to 256 bytes: should be moved without reallocation.
                 Region {
@@ -4007,7 +3874,7 @@ mod tests {
         // 32-bit overflow is atomic when an earlier region is valid.
         let mut overflow_img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 Region {
                     start: 0x8000_0010,
@@ -4034,7 +3901,7 @@ mod tests {
     fn write_bytes_coalesces_adjacent_and_bridging_writes_and_enforces_limit() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 Region {
                     start: 0x8000_0010,
@@ -4088,7 +3955,7 @@ mod tests {
         // Atomic DEFAULT_MAX_BIN_BYTES enforcement on gap write.
         let mut big = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0xAA; DEFAULT_MAX_BIN_BYTES as usize],
@@ -4105,7 +3972,7 @@ mod tests {
     fn apply_patches_merges_multi_patch_batch_preserves_order_and_enforces_limit() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 Region {
                     start: 0x8000_0000,
@@ -4178,7 +4045,7 @@ mod tests {
         // Enforce DEFAULT_MAX_BIN_BYTES atomically across batch patches.
         let mut big = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0x55; DEFAULT_MAX_BIN_BYTES as usize - 2],
@@ -4210,7 +4077,7 @@ mod tests {
     fn remap_offset_updates_in_place_without_cloning_and_is_atomic_on_later_region_overflow() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 Region {
                     start: 0x8000_0000,
@@ -4235,7 +4102,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.moved_regions, 2);
         assert_eq!(res.moved_bytes, 96);
-        assert_eq!(img.entry(), 0x8100_0000);
+        assert_eq!(img.entry(), Some(0x8100_0000));
         assert_eq!(img.regions()[0].start, 0x8100_0000);
         assert_eq!(img.regions()[1].start, 0xF100_0000);
         assert_eq!(img.regions()[0].data.as_ptr(), ptr0);
@@ -4267,5 +4134,140 @@ mod tests {
         );
         assert_eq!(img, snap);
         assert_eq!(img.applied_remaps(), snap_remaps.as_slice());
+    }
+
+    #[test]
+    fn rh850_zero_entry_relocates_under_offset_and_range_remaps() {
+        let code = [0x00, 0x00, 0x60, 0x00, 0x7F, 0x00, 0x01, 0x02];
+        let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+        b.entry(0x0000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &code));
+        b.add_text_section(".text", 0x0000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+        let elf = b.build();
+
+        // 1. Offset remap shifts Some(0x0000_0000) to Bank B and emits 05 + S7 for Bank B.
+        let mut offset_img = FlashImage::from_elf32(&elf).unwrap();
+        assert_eq!(offset_img.entry(), Some(0x0000_0000));
+        offset_img
+            .apply_remap(&RemapSpec::Offset { delta: 0x0020_0000 })
+            .unwrap();
+        assert_eq!(offset_img.entry(), Some(0x0020_0000));
+        assert_eq!(offset_img.regions()[0].start, 0x0020_0000);
+
+        let offset_hex = offset_img.to_ihex(&IhexOptions::default()).unwrap();
+        assert_eq!(
+            decode_ihex(&offset_hex).unwrap().start_address,
+            Some(0x0020_0000)
+        );
+        let offset_srec = offset_img.to_srec(&SrecOptions::default()).unwrap();
+        assert_eq!(
+            decode_srec(&offset_srec).unwrap().start_address,
+            Some(0x0020_0000)
+        );
+
+        // 2. Range remap covering 0x0000_0000 shifts Some(0x0000_0000) to Bank B and emits 05 + S7.
+        let mut range_img = FlashImage::from_elf32(&elf).unwrap();
+        range_img
+            .apply_remap(&RemapSpec::parse("0x00000000..0x00100000->0x00400000").unwrap())
+            .unwrap();
+        assert_eq!(range_img.entry(), Some(0x0040_0000));
+        assert_eq!(range_img.regions()[0].start, 0x0040_0000);
+
+        let range_hex = range_img.to_ihex(&IhexOptions::default()).unwrap();
+        assert_eq!(
+            decode_ihex(&range_hex).unwrap().start_address,
+            Some(0x0040_0000)
+        );
+        let range_srec = range_img.to_srec(&SrecOptions::default()).unwrap();
+        assert_eq!(
+            decode_srec(&range_srec).unwrap().start_address,
+            Some(0x0040_0000)
+        );
+
+        // 3. Offset remap that pushes a present entry outside 32-bit address space returns an error
+        //    without mutating the image, even when all regions remain in range.
+        let mut underflow_img = FlashImage::from_regions(
+            EM_V800,
+            Some(0x0000_0000),
+            vec![Region {
+                start: 0x0010_0000,
+                data: vec![0xAA; 8],
+            }],
+        )
+        .unwrap();
+        let snapshot = underflow_img.clone();
+        let err = underflow_img
+            .apply_remap(&RemapSpec::Offset { delta: -0x1000 })
+            .unwrap_err();
+        assert!(
+            err.contains("entry 0x00000000") && err.contains("outside 32-bit address space"),
+            "{err}"
+        );
+        assert_eq!(underflow_img, snapshot);
+    }
+
+    #[test]
+    fn rh850_merge_named_preserves_zero_entry_over_nonzero_application() {
+        let boot_elf = {
+            let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+            b.entry(0x0000_0000)
+                .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &[0xB0; 8]));
+            b.add_text_section(".text", 0x0000_0000, SHF_ALLOC | SHF_EXECINSTR, &[0xB0; 8]);
+            b.build()
+        };
+        let app_elf = {
+            let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+            b.entry(0x0001_0000)
+                .add_phdr(ProgramHeaderSpec::load_bytes(0x0001_0000, &[0xA1; 16]));
+            b.add_text_section(".text", 0x0001_0000, SHF_ALLOC | SHF_EXECINSTR, &[0xA1; 16]);
+            b.build()
+        };
+
+        let boot_img = FlashImage::from_elf32(&boot_elf).unwrap();
+        let app_img = FlashImage::from_elf32(&app_elf).unwrap();
+        let cal_img = FlashImage::from_bin(0x0002_0000, &[0xCA, 0x1B]).unwrap();
+        assert_eq!(cal_img.entry(), None);
+
+        let merged_boot_first = FlashImage::merge_named(vec![
+            NamedImage {
+                source: "boot.elf".to_string(),
+                image: boot_img.clone(),
+            },
+            NamedImage {
+                source: "app.elf".to_string(),
+                image: app_img.clone(),
+            },
+            NamedImage {
+                source: "cal.bin@0x00020000".to_string(),
+                image: cal_img.clone(),
+            },
+        ])
+        .unwrap();
+        let merged_app_first = FlashImage::merge_named(vec![
+            NamedImage {
+                source: "app.elf".to_string(),
+                image: app_img,
+            },
+            NamedImage {
+                source: "cal.bin@0x00020000".to_string(),
+                image: cal_img.clone(),
+            },
+            NamedImage {
+                source: "boot.elf".to_string(),
+                image: boot_img,
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(merged_boot_first, merged_app_first);
+        assert_eq!(merged_boot_first.entry(), Some(0x0000_0000));
+
+        // Merging only raw binaries keeps entry as None.
+        let merged_bins = FlashImage::merge_named(vec![NamedImage {
+            source: "cal.bin@0x00020000".to_string(),
+            image: cal_img,
+        }])
+        .unwrap();
+        assert_eq!(merged_bins.entry(), None);
     }
 }
