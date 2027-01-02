@@ -2979,3 +2979,234 @@ fn test_dense_reachability_mask_ordering_and_diagnostics() {
     assert_eq!(unknown, vec!["a_unk", "z_unk"]);
     assert_eq!(dynamic, vec!["b_dyn", "m_dyn"]);
 }
+
+#[test]
+fn test_single_core_tricore_traps_without_isrs_accounting_sarif_and_csv() {
+    let mut eb = ElfBuilder::new(EM_TRICORE);
+    eb.text_base = 0x8000_1000;
+
+    let main_addr = eb.add_func("rust_main", &[0x00, 0x90]); // 2 B
+    let trap_small_addr = eb.add_func("trap_small_handler", &[0x00, 0x90]); // 2 B
+    let trap_bus_addr = 0x8000_1004u32;
+    let trap_helper_addr = trap_bus_addr + 6;
+    let mut trap_bus_code = encode_tricore_rel24(0x6D, trap_bus_addr, trap_helper_addr).to_vec();
+    trap_bus_code.extend_from_slice(&[0x00, 0x90]); // CALL32 + RET16 (6 B)
+    let actual_bus_addr = eb.add_func("trap_bus_handler", &trap_bus_code);
+    assert_eq!(actual_bus_addr, trap_bus_addr);
+    let actual_helper_addr = eb.add_func("trap_helper", &[0x00, 0x90]);
+    assert_eq!(actual_helper_addr, trap_helper_addr);
+
+    eb.add_stack_size(main_addr, 64);
+    eb.add_stack_size(trap_small_addr, 32);
+    eb.add_stack_size(trap_bus_addr, 80);
+    eb.add_stack_size(trap_helper_addr, 48);
+
+    // Single-core .traptab (no __USTACK0/__ISTACK0 symbols -> legacy single-core mode).
+    // Slot 0: J32 -> trap_small_handler (32 B, 1 CSA)
+    // Slot 4: JA32 -> trap_bus_handler -> trap_helper (80 + 48 = 128 B, 1 hw + 1 call = 2 CSA)
+    let traptab_addr = 0x8000_0100u32;
+    let mut traptab = vec![0u8; 8 * 32];
+    traptab[0..4].copy_from_slice(&encode_tricore_rel24(0x1D, traptab_addr, trap_small_addr));
+    traptab[4 * 32..4 * 32 + 4].copy_from_slice(&encode_tricore_abs24(0x9D, trap_bus_addr));
+    eb.add_raw_section(RawSection {
+        name: ".traptab".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+        sh_addr: traptab_addr,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: traptab,
+    });
+
+    let elf = eb.build();
+
+    // Budget exceeded by entry (64 B, 0 CSA) + worst trap (128 B, 2 CSA) = 192 B, 2 CSA.
+    let fail_cfg = AnalyzerConfig {
+        max_stack: Some(160),
+        max_csa: Some(1),
+        ..Default::default()
+    };
+    let rep = analyze_elf_with_config(&elf, &fail_cfg).unwrap();
+    assert!(rep.cores.is_empty(), "expected single-core mode");
+    assert!(rep.isrs.is_empty(), "expected no ISRs");
+    assert_eq!(rep.traps.len(), 2);
+    assert_eq!(rep.system_worst_stack_bytes, 64 + 128);
+    assert_eq!(rep.system_worst_csa_frames, 2);
+    assert!(
+        !rep.budget_passed(),
+        "single-core trap overflow must fail budget_passed()"
+    );
+
+    let sarif = render_sarif(&rep, Some("single_core_traps.elf"));
+    assert!(
+        sarif.contains("\"ruleId\": \"RUSTAUTO-STACK-005\"")
+            && sarif
+                .contains("System stack budget exceeded (entries + trap handlers): 192 B > 160 B"),
+        "expected RUSTAUTO-STACK-005 trap message in SARIF:\n{sarif}"
+    );
+    assert!(
+        sarif.contains("\"ruleId\": \"RUSTAUTO-STACK-006\"")
+            && sarif.contains(
+                "System CSA budget exceeded (entries + trap handlers): 2 frames > 1 frames"
+            ),
+        "expected RUSTAUTO-STACK-006 trap message in SARIF:\n{sarif}"
+    );
+
+    let csv = render_csv(&rep);
+    let small_row = csv
+        .lines()
+        .find(|l| l.starts_with("trap,trap_small_handler,"))
+        .expect("missing trap_small_handler CSV row");
+    assert!(
+        small_row.ends_with(",pass,trap_small_handler"),
+        "unexpected trap_small_handler row: {small_row}"
+    );
+    let bus_row = csv
+        .lines()
+        .find(|l| l.starts_with("trap,trap_bus_handler,"))
+        .expect("missing trap_bus_handler CSV row");
+    assert!(
+        bus_row.ends_with(",fail,trap_bus_handler -> trap_helper"),
+        "unexpected trap_bus_handler row: {bus_row}"
+    );
+    let sys_row = csv
+        .lines()
+        .find(|l| l.starts_with("system,system_total,"))
+        .expect("missing system_total CSV row");
+    assert!(
+        sys_row.contains(",192,2,") && sys_row.ends_with(",fail,"),
+        "unexpected system_total row: {sys_row}"
+    );
+
+    // Within budget: entry + worst trap fits in 192 B and 2 CSA frames.
+    let pass_cfg = AnalyzerConfig {
+        max_stack: Some(192),
+        max_csa: Some(2),
+        ..Default::default()
+    };
+    let rep_ok = analyze_elf_with_config(&elf, &pass_cfg).unwrap();
+    assert!(rep_ok.budget_passed());
+    let sarif_ok = render_sarif(&rep_ok, Some("single_core_traps.elf"));
+    assert!(!sarif_ok.contains("\"ruleId\": \"RUSTAUTO-STACK-005\""));
+    assert!(!sarif_ok.contains("\"ruleId\": \"RUSTAUTO-STACK-006\""));
+    let csv_ok = render_csv(&rep_ok);
+    let bus_row_ok = csv_ok
+        .lines()
+        .find(|l| l.starts_with("trap,trap_bus_handler,"))
+        .expect("missing trap_bus_handler CSV row");
+    assert!(
+        bus_row_ok.ends_with(",pass,trap_bus_handler -> trap_helper"),
+        "unexpected passing trap_bus_handler row: {bus_row_ok}"
+    );
+}
+
+#[test]
+fn test_single_core_tricore_traps_with_isrs_combined_totals_and_overflow() {
+    let mut eb = ElfBuilder::new(EM_TRICORE);
+    eb.text_base = 0x8000_1000;
+
+    // rust_main (0x8000_1000, 6 B) calls work (0x8000_1006, 2 B) -> 96 B, 1 CSA
+    let main_addr = 0x8000_1000u32;
+    let work_addr = main_addr + 6;
+    let mut main_code = encode_tricore_rel24(0x6D, main_addr, work_addr).to_vec();
+    main_code.extend_from_slice(&[0x00, 0x90]);
+    assert_eq!(eb.add_func("rust_main", &main_code), main_addr);
+    assert_eq!(eb.add_func("work", &[0x00, 0x90]), work_addr);
+
+    let isr_addr = eb.add_func("isr_timer", &[0x00, 0x90]);
+    let trap0_addr = eb.add_func("trap_mmu_handler", &[0x00, 0x90]);
+    let trap6_addr = eb.add_func("trap_sys_handler", &[0x00, 0x90]);
+
+    eb.add_stack_size(main_addr, 64);
+    eb.add_stack_size(work_addr, 32);
+    eb.add_stack_size(isr_addr, 48);
+    eb.add_stack_size(trap0_addr, 112);
+    eb.add_stack_size(trap6_addr, 160);
+
+    // .traptab: slot 0 J32 -> trap_mmu_handler (112 B, 1 CSA), slot 6 CALLA32 -> trap_sys_handler (160 B, 2 CSA)
+    let traptab_addr = 0x8000_0100u32;
+    let mut traptab = vec![0u8; 8 * 32];
+    traptab[0..4].copy_from_slice(&encode_tricore_rel24(0x1D, traptab_addr, trap0_addr));
+    traptab[6 * 32..6 * 32 + 4].copy_from_slice(&encode_tricore_abs24(0xED, trap6_addr));
+    eb.add_raw_section(RawSection {
+        name: ".traptab".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+        sh_addr: traptab_addr,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: traptab,
+    });
+
+    let elf = eb.build();
+
+    let cfg = AnalyzerConfig {
+        isrs: vec![IsrSpec {
+            symbol: "isr_timer".to_string(),
+            priority: 2,
+        }],
+        max_stack: Some(280),
+        max_csa: Some(3),
+        ..Default::default()
+    };
+    let rep = analyze_elf_with_config(&elf, &cfg).unwrap();
+    assert!(rep.cores.is_empty());
+    assert_eq!(rep.isrs.len(), 1);
+    assert_eq!(rep.traps.len(), 2);
+    // Entry (96 B, 1 CSA) + ISR (48 B, 1 CSA) + worst trap (160 B, 2 CSA) = 304 B, 4 CSA.
+    assert_eq!(rep.system_worst_stack_bytes, 96 + 48 + 160);
+    assert_eq!(rep.system_worst_csa_frames, 1 + 1 + 2);
+    assert!(!rep.budget_passed());
+
+    let json = render_json(&rep);
+    assert!(json.contains("\"system_worst_stack_bytes\": 304"));
+    assert!(json.contains("\"system_worst_csa_frames\": 4"));
+    assert!(json.contains("\"budget_passed\": false"));
+
+    let sarif = render_sarif(&rep, Some("single_core_isr_traps.elf"));
+    assert!(
+        sarif.contains("\"ruleId\": \"RUSTAUTO-STACK-005\"")
+            && sarif.contains(
+                "System stack budget exceeded (entries + ISR preemption + trap handlers): 304 B > 280 B"
+            ),
+        "unexpected SARIF stack violation:\n{sarif}"
+    );
+    assert!(
+        sarif.contains("\"ruleId\": \"RUSTAUTO-STACK-006\"")
+            && sarif.contains(
+                "System CSA budget exceeded (entries + ISR preemption + trap handlers): 4 frames > 3 frames"
+            ),
+        "unexpected SARIF CSA violation:\n{sarif}"
+    );
+
+    let csv = render_csv(&rep);
+    let sys_trap_row = csv
+        .lines()
+        .find(|l| l.starts_with("trap,trap_sys_handler,"))
+        .expect("missing trap_sys_handler CSV row");
+    assert!(
+        sys_trap_row.ends_with(",pass,trap_sys_handler"),
+        "unexpected trap_sys_handler row: {sys_trap_row}"
+    );
+    let sys_row = csv
+        .lines()
+        .find(|l| l.starts_with("system,system_total,"))
+        .expect("missing system_total CSV row");
+    assert!(
+        sys_row.contains(",304,4,") && sys_row.ends_with(",fail,"),
+        "unexpected system_total row: {sys_row}"
+    );
+
+    // Checked arithmetic overflow when trap stack overflows system total.
+    let mut ovf_cfg = cfg;
+    ovf_cfg
+        .stack_overrides
+        .insert("trap_sys_handler".to_string(), u64::MAX);
+    let err = analyze_elf_with_config(&elf, &ovf_cfg).unwrap_err();
+    assert!(
+        err.contains("system stack usage overflow"),
+        "expected system stack usage overflow error, got: {err}"
+    );
+}

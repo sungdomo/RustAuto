@@ -2041,14 +2041,24 @@ pub fn analyze_elf_with_config(
         .iter()
         .try_fold(0u64, |acc, l| acc.checked_add(l.max_csa_frames))
         .ok_or_else(|| "CSA frame count overflow across ISR preemption levels".to_string())?;
-    let system_worst_stack_bytes = max_entry_stack
-        .checked_add(isr_stack_sum)
-        .ok_or_else(|| "system stack usage overflow".to_string())?;
+    let worst_trap_stack_bytes = traps.iter().map(|t| t.worst_stack_bytes).max().unwrap_or(0);
+    let worst_trap_csa_frames = traps.iter().map(|t| t.worst_csa_frames).max().unwrap_or(0);
+    let system_worst_stack_bytes = if !cores.is_empty() {
+        max_entry_stack
+            .checked_add(isr_stack_sum)
+            .ok_or_else(|| "system stack usage overflow".to_string())?
+    } else {
+        max_entry_stack
+            .checked_add(isr_stack_sum)
+            .and_then(|v| v.checked_add(worst_trap_stack_bytes))
+            .ok_or_else(|| "system stack usage overflow".to_string())?
+    };
     let system_worst_csa_frames = if !cores.is_empty() {
         cores.iter().map(|c| c.worst_csa_frames).max().unwrap_or(0)
     } else {
         max_entry_csa
             .checked_add(isr_csa_sum)
+            .and_then(|v| v.checked_add(worst_trap_csa_frames))
             .ok_or_else(|| "system CSA frame count overflow".to_string())?
     };
 
