@@ -681,6 +681,8 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
     let mut debuginfo_enabled = false;
     let mut target_features: Vec<String> = Vec::new();
     let mut target_cpu: Option<String> = None;
+    let mut lto_flag: Option<String> = None;
+    let mut linker_plugin_lto_flag: Option<String> = None;
     let mut remap_path_prefixes: Vec<String> = Vec::new();
     let mut emit_stack_sizes = false;
     let mut stack_protector: Option<&'static str> = None;
@@ -730,6 +732,20 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
                 if let Some(v) = val {
                     target_cpu = Some(v.to_string());
                 }
+            }
+            "lto" => {
+                lto_flag = match val {
+                    Some(v) if parse_rustc_bool(v) == Some(false) => None,
+                    Some(v) => Some(format!("-C lto={v}")),
+                    None => Some("-C lto".to_string()),
+                };
+            }
+            "linker-plugin-lto" => {
+                linker_plugin_lto_flag = match val {
+                    Some(v) if parse_rustc_bool(v) == Some(false) => None,
+                    Some(v) => Some(format!("-C linker-plugin-lto={v}")),
+                    None => Some("-C linker-plugin-lto".to_string()),
+                };
             }
             _ => {}
         }
@@ -928,6 +944,17 @@ pub fn validate_rustc_args_detailed<S: AsRef<str>>(
     for z_flag in &disallowed_z_flags {
         errors.push(format!(
             "unqualified unstable flag '-Z {z_flag}' is disallowed for safety target '{target_val}'; only '-Z emit-stack-sizes' and '-Z stack-protector=basic|strong|all|none' are permitted (see qualification/SAFETY_MANUAL.md Section 2)"
+        ));
+    }
+
+    if let Some(flag) = lto_flag.as_deref() {
+        errors.push(format!(
+            "LTO flag '{flag}' is disallowed for safety target '{target_val}'; Full LTO and ThinLTO are excluded from the v1 ASIL D qualified subset (see qualification/TOOL_CLASSIFICATION.md and UP-LLVM-003)"
+        ));
+    }
+    if let Some(flag) = linker_plugin_lto_flag.as_deref() {
+        errors.push(format!(
+            "LTO flag '{flag}' is disallowed for safety target '{target_val}'; cross-language linker-plugin LTO is excluded from the v1 ASIL D qualified subset (see qualification/TOOL_CLASSIFICATION.md and UP-LLVM-003)"
         ));
     }
 
@@ -1218,6 +1245,12 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
     let mut no_rtti: Option<bool> = None;
     let mut stack_size_section = false;
     let mut stack_protector: Option<&'static str> = None;
+    let mut lto_flag: Option<String> = None;
+    let mut fast_math = false;
+    let mut unsafe_math_optimizations = false;
+    let mut finite_math_only = false;
+    let mut reciprocal_math = false;
+    let mut fp_contract_fast: Option<String> = None;
     let mut file_prefix_maps: Vec<String> = Vec::new();
     let mut debuginfo_enabled = false;
     let mut has_compile_flag = false;
@@ -1322,6 +1355,34 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
             stack_protector = Some("-fstack-protector-all");
         } else if arg == "-fno-stack-protector" {
             stack_protector = None;
+        } else if arg == "-flto" || arg.starts_with("-flto=") {
+            lto_flag = Some(arg.to_string());
+        } else if arg == "-fno-lto" {
+            lto_flag = None;
+        } else if arg == "-ffast-math" {
+            fast_math = true;
+        } else if arg == "-fno-fast-math" {
+            fast_math = false;
+            unsafe_math_optimizations = false;
+            finite_math_only = false;
+            reciprocal_math = false;
+            fp_contract_fast = None;
+        } else if arg == "-funsafe-math-optimizations" {
+            unsafe_math_optimizations = true;
+        } else if arg == "-fno-unsafe-math-optimizations" {
+            unsafe_math_optimizations = false;
+        } else if arg == "-ffinite-math-only" {
+            finite_math_only = true;
+        } else if arg == "-fno-finite-math-only" {
+            finite_math_only = false;
+        } else if arg == "-freciprocal-math" {
+            reciprocal_math = true;
+        } else if arg == "-fno-reciprocal-math" {
+            reciprocal_math = false;
+        } else if arg == "-ffp-contract=fast" || arg == "-ffp-contract=fast-honor-pragmas" {
+            fp_contract_fast = Some(arg.to_string());
+        } else if arg == "-ffp-contract=off" || arg == "-ffp-contract=on" {
+            fp_contract_fast = None;
         } else if let Some(val) = arg.strip_prefix("-ffile-prefix-map=") {
             if !val.is_empty() {
                 file_prefix_maps.push(arg.to_string());
@@ -1394,6 +1455,34 @@ pub fn validate_clang_args_detailed<S: AsRef<str>>(
         ));
     } else {
         validated_flags.push(effective_opt.to_string());
+    }
+
+    if let Some(flag) = lto_flag.as_deref() {
+        errors.push(format!(
+            "LTO flag '{flag}' is disallowed for safety target '{target_val}'; Full LTO and ThinLTO are excluded from the v1 ASIL D qualified subset (see qualification/TOOL_CLASSIFICATION.md and UP-LLVM-003)"
+        ));
+    }
+
+    let mut active_fast_math_flags: Vec<&str> = Vec::new();
+    if fast_math {
+        active_fast_math_flags.push("-ffast-math");
+    }
+    if unsafe_math_optimizations {
+        active_fast_math_flags.push("-funsafe-math-optimizations");
+    }
+    if finite_math_only {
+        active_fast_math_flags.push("-ffinite-math-only");
+    }
+    if reciprocal_math {
+        active_fast_math_flags.push("-freciprocal-math");
+    }
+    if let Some(flag) = fp_contract_fast.as_deref() {
+        active_fast_math_flags.push(flag);
+    }
+    for flag in active_fast_math_flags {
+        errors.push(format!(
+            "fast-math flag '{flag}' is disallowed for safety target '{target_val}'; strict IEEE-754 floating-point semantics are required (see qualification/SAFETY_MANUAL.md Section 3)"
+        ));
     }
 
     let is_release = match config.profile {
