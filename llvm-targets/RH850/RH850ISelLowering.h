@@ -8,8 +8,8 @@
 #define LLVM_LIB_TARGET_RH850_RH850ISELLOWERING_H
 
 #include "RH850.h"
+#include "RustAutoISelLowering.h"
 #include "llvm/CodeGen/SelectionDAG.h"
-#include "llvm/CodeGen/TargetLowering.h"
 
 namespace llvm {
 
@@ -17,7 +17,7 @@ class CCState;
 class CCValAssign;
 class RH850Subtarget;
 
-class RH850TargetLowering : public TargetLowering {
+class RH850TargetLowering : public rustauto::RustAutoTargetLoweringBase {
   const RH850Subtarget &Subtarget;
 
 public:

@@ -24,8 +24,9 @@ pub use dwarf::{
 
 pub mod memory;
 pub use memory::{
-    MemoryRegion, MemoryUsageReport, PlacementKind, RegionUsage, SectionPlacement, SymbolKind,
-    SymbolPlacement, UnmappedSection, analyze_elf32_memory, parse_linker_script_memory,
+    MemoryAnalysisOptions, MemoryRegion, MemoryUsageReport, PlacementKind, RegionUsage,
+    SectionPlacement, SymbolKind, SymbolPlacement, UnmappedSection, analyze_elf32_memory,
+    analyze_elf32_memory_with_options, parse_linker_script_memory,
 };
 
 pub const EM_V800: u16 = 36;
@@ -35,6 +36,11 @@ pub const ET_REL: u16 = 1;
 pub const ET_EXEC: u16 = 2;
 
 pub const PT_LOAD: u32 = 1;
+
+/// Maximum allowed `p_memsz` for a single `PT_LOAD` segment (64 MiB).
+pub const MAX_LOAD_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum allowed cumulative `p_memsz` across all `PT_LOAD` segments (64 MiB).
+pub const MAX_TOTAL_LOAD_BYTES: usize = 64 * 1024 * 1024;
 
 pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
@@ -274,11 +280,12 @@ pub fn parse_elf32(bytes: &[u8]) -> Result<(Elf32Header, Vec<Elf32Phdr>), String
     Ok((hdr, phdrs))
 }
 
-pub fn validate_for_arch(
+pub(crate) fn validate_parsed_elf32(
     bytes: &[u8],
+    hdr: &Elf32Header,
+    phdrs: &[Elf32Phdr],
     arch: Architecture,
 ) -> Result<Elf32ValidationReport, String> {
-    let (hdr, phdrs) = parse_elf32(bytes)?;
     let expected_machine = match arch {
         Architecture::TriCore => EM_TRICORE,
         Architecture::Rh850 => EM_V800,
@@ -297,7 +304,7 @@ pub fn validate_for_arch(
 
     let mut load_segments = 0usize;
     let mut total_filesz = 0u32;
-    for ph in &phdrs {
+    for ph in phdrs {
         if ph.p_type == PT_LOAD {
             load_segments += 1;
             if ph.p_memsz < ph.p_filesz {
@@ -327,6 +334,91 @@ pub fn validate_for_arch(
         load_segments,
         total_filesz,
     })
+}
+
+/// Extracts all non-empty `PT_LOAD` segments from an ELF32 image, zero-padding each
+/// segment up to `p_memsz`, while enforcing per-segment and cumulative size limits.
+pub fn extract_elf32_load_segments(elf_bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, String> {
+    let (_hdr, phdrs) = parse_elf32(elf_bytes)?;
+    let mut validated: Vec<(u32, &[u8], usize)> = Vec::new();
+    let mut total_memsz: usize = 0;
+
+    for (idx, ph) in phdrs.iter().enumerate() {
+        if ph.p_type != PT_LOAD {
+            continue;
+        }
+        if ph.p_memsz < ph.p_filesz {
+            return Err(format!("PT_LOAD segment {idx} has p_memsz < p_filesz"));
+        }
+        if ph.p_memsz == 0 {
+            continue;
+        }
+        let memsz = ph.p_memsz as usize;
+        if memsz > MAX_LOAD_SEGMENT_BYTES {
+            return Err(format!(
+                "PT_LOAD segment {idx} p_memsz ({memsz} bytes) exceeds per-segment limit ({MAX_LOAD_SEGMENT_BYTES} bytes)"
+            ));
+        }
+        total_memsz = total_memsz.checked_add(memsz).ok_or_else(|| {
+            format!(
+                "PT_LOAD segment {idx} cumulative p_memsz overflow (limit {MAX_TOTAL_LOAD_BYTES} bytes)"
+            )
+        })?;
+        if total_memsz > MAX_TOTAL_LOAD_BYTES {
+            return Err(format!(
+                "PT_LOAD segment {idx} cumulative p_memsz ({total_memsz} bytes) exceeds total limit ({MAX_TOTAL_LOAD_BYTES} bytes)"
+            ));
+        }
+        let last_offset = ph.p_memsz - 1;
+        if ph.p_paddr.checked_add(last_offset).is_none() {
+            return Err(format!(
+                "PT_LOAD segment {idx} physical address wraps 32-bit space (p_paddr=0x{:08x}, p_memsz=0x{:x})",
+                ph.p_paddr, ph.p_memsz
+            ));
+        }
+        if ph.p_vaddr.checked_add(last_offset).is_none() {
+            return Err(format!(
+                "PT_LOAD segment {idx} virtual address wraps 32-bit space (p_vaddr=0x{:08x}, p_memsz=0x{:x})",
+                ph.p_vaddr, ph.p_memsz
+            ));
+        }
+        let off = ph.p_offset as usize;
+        let filesz = ph.p_filesz as usize;
+        let end = off
+            .checked_add(filesz)
+            .ok_or_else(|| format!("PT_LOAD segment {idx} offset overflow"))?;
+        let payload = elf_bytes
+            .get(off..end)
+            .ok_or_else(|| format!("PT_LOAD segment {idx} extends past EOF"))?;
+        let load_addr = if ph.p_paddr != 0 {
+            ph.p_paddr
+        } else {
+            ph.p_vaddr
+        };
+        validated.push((load_addr, payload, memsz));
+    }
+
+    let mut segments = Vec::with_capacity(validated.len());
+    for (idx, (load_addr, payload, memsz)) in validated.into_iter().enumerate() {
+        let mut data = Vec::new();
+        data.try_reserve_exact(memsz).map_err(|e| {
+            format!("failed to allocate {memsz} bytes for PT_LOAD segment {idx}: {e}")
+        })?;
+        data.extend_from_slice(payload);
+        if memsz > payload.len() {
+            data.resize(memsz, 0);
+        }
+        segments.push((load_addr, data));
+    }
+    Ok(segments)
+}
+
+pub fn validate_for_arch(
+    bytes: &[u8],
+    arch: Architecture,
+) -> Result<Elf32ValidationReport, String> {
+    let (hdr, phdrs) = parse_elf32(bytes)?;
+    validate_parsed_elf32(bytes, &hdr, &phdrs, arch)
 }
 
 pub fn parse_elf32_sections(bytes: &[u8], hdr: &Elf32Header) -> Result<Vec<Elf32Shdr>, String> {
@@ -651,6 +743,65 @@ mod tests {
         corrupted[0] = b'X';
         let err2 = validate_for_arch(&corrupted, Architecture::TriCore).unwrap_err();
         assert!(err2.contains("magic"), "{err2}");
+    }
+
+    #[test]
+    fn validate_parsed_elf32_matches_validate_for_arch_on_valid_and_invalid_inputs() {
+        let valid = build_minimal_exec_elf32(EM_TRICORE, 0, 0x8000_0000, 0x8000_0000, &[0; 4]);
+        let (hdr, phdrs) = parse_elf32(&valid).unwrap();
+        assert_eq!(
+            validate_parsed_elf32(&valid, &hdr, &phdrs, Architecture::TriCore),
+            validate_for_arch(&valid, Architecture::TriCore)
+        );
+        assert_eq!(
+            validate_parsed_elf32(&valid, &hdr, &phdrs, Architecture::Rh850),
+            validate_for_arch(&valid, Architecture::Rh850)
+        );
+
+        // Zero PT_LOAD segments on ET_EXEC.
+        let no_load = test_support::Elf32Builder::new(ET_EXEC, EM_TRICORE).build();
+        let (hdr, phdrs) = parse_elf32(&no_load).unwrap();
+        assert_eq!(
+            validate_parsed_elf32(&no_load, &hdr, &phdrs, Architecture::TriCore),
+            validate_for_arch(&no_load, Architecture::TriCore)
+        );
+
+        // PT_LOAD with p_memsz < p_filesz.
+        let mut bad_memsz_hdr = hdr.clone();
+        bad_memsz_hdr.e_type = ET_EXEC;
+        let bad_phdr = Elf32Phdr {
+            p_type: PT_LOAD,
+            p_offset: 0,
+            p_vaddr: 0x8000_0000,
+            p_paddr: 0x8000_0000,
+            p_filesz: 16,
+            p_memsz: 8,
+            p_flags: PF_R | PF_X,
+            p_align: 4,
+        };
+        let err = validate_parsed_elf32(&valid, &bad_memsz_hdr, &[bad_phdr], Architecture::TriCore)
+            .unwrap_err();
+        assert!(err.contains("p_memsz < p_filesz"), "{err}");
+
+        // PT_LOAD alignment mismatch.
+        let bad_align_phdr = Elf32Phdr {
+            p_type: PT_LOAD,
+            p_offset: 2,
+            p_vaddr: 0x8000_0000,
+            p_paddr: 0x8000_0000,
+            p_filesz: 4,
+            p_memsz: 4,
+            p_flags: PF_R | PF_X,
+            p_align: 4,
+        };
+        let err = validate_parsed_elf32(
+            &valid,
+            &bad_memsz_hdr,
+            &[bad_align_phdr],
+            Architecture::TriCore,
+        )
+        .unwrap_err();
+        assert!(err.contains("alignment mismatch"), "{err}");
     }
 
     fn build_test_rel_elf32(e_shstrndx_override: Option<u16>) -> Vec<u8> {
@@ -1067,5 +1218,163 @@ mod tests {
         sections = parse_elf32_sections(&trunc_str, &hdr).unwrap();
         let err_str = parse_elf32_symbols(&trunc_str, &sections).unwrap_err();
         assert!(err_str.contains("symtab strtab out of bounds"), "{err_str}");
+    }
+
+    #[test]
+    fn extract_elf32_load_segments_rejects_single_segment_above_limit() {
+        use test_support::{Elf32Builder, ProgramHeaderSpec};
+
+        let oversized = (MAX_LOAD_SEGMENT_BYTES as u32) + 1;
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder.entry(0x8000_0000).add_phdr(ProgramHeaderSpec::raw(
+            PT_LOAD,
+            0,
+            0x8000_0000,
+            0,
+            oversized,
+        ));
+        let elf = builder.build();
+
+        let err = extract_elf32_load_segments(&elf).unwrap_err();
+        assert!(err.contains(&oversized.to_string()), "{err}");
+        assert!(err.contains(&MAX_LOAD_SEGMENT_BYTES.to_string()), "{err}");
+    }
+
+    #[test]
+    fn extract_elf32_load_segments_rejects_cumulative_size_above_limit() {
+        use test_support::{Elf32Builder, ProgramHeaderSpec};
+
+        let half_plus_page = (MAX_TOTAL_LOAD_BYTES / 2 + 4096) as u32;
+        assert!((half_plus_page as usize) <= MAX_LOAD_SEGMENT_BYTES);
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_V800);
+        builder
+            .entry(0xFE00_0000)
+            .add_phdr(ProgramHeaderSpec::raw(
+                PT_LOAD,
+                0,
+                0x1000_0000,
+                0,
+                half_plus_page,
+            ))
+            .add_phdr(ProgramHeaderSpec {
+                p_flags: PF_R | PF_W,
+                ..ProgramHeaderSpec::raw(PT_LOAD, 0, 0x2000_0000, 0, half_plus_page)
+            });
+        let elf = builder.build();
+
+        let err = extract_elf32_load_segments(&elf).unwrap_err();
+        assert!(err.contains("cumulative"), "{err}");
+        assert!(err.contains(&MAX_TOTAL_LOAD_BYTES.to_string()), "{err}");
+    }
+
+    #[test]
+    fn extract_elf32_load_segments_rejects_memsz_less_than_filesz() {
+        use test_support::{Elf32Builder, ProgramHeaderSpec, SegmentPayload};
+
+        // Zero p_memsz with non-zero p_filesz must fail before skipping empty segments.
+        let mut zero_memsz_builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        zero_memsz_builder
+            .entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec {
+                payload: SegmentPayload::Bytes(vec![1, 2, 3, 4]),
+                ..ProgramHeaderSpec::raw(PT_LOAD, 84, 0x8000_0000, 4, 0)
+            });
+        let err = extract_elf32_load_segments(&zero_memsz_builder.build()).unwrap_err();
+        assert_eq!(err, "PT_LOAD segment 0 has p_memsz < p_filesz");
+
+        // Non-zero p_memsz < p_filesz must also fail with the standardized message.
+        let mut smaller_memsz_builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        smaller_memsz_builder
+            .entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec {
+                payload: SegmentPayload::Bytes(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+                ..ProgramHeaderSpec::raw(PT_LOAD, 84, 0x8000_0000, 8, 4)
+            });
+        let err2 = extract_elf32_load_segments(&smaller_memsz_builder.build()).unwrap_err();
+        assert_eq!(err2, "PT_LOAD segment 0 has p_memsz < p_filesz");
+    }
+
+    #[test]
+    fn extract_elf32_load_segments_checks_32bit_wraparound_and_exact_boundary() {
+        use test_support::{Elf32Builder, ProgramHeaderSpec};
+
+        // Physical address wraparound.
+        let mut paddr_builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        paddr_builder
+            .entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec {
+                p_vaddr: 0x8000_0000,
+                ..ProgramHeaderSpec::raw(PT_LOAD, 0, 0xFFFF_F000, 0, 0x2000)
+            });
+        let err = extract_elf32_load_segments(&paddr_builder.build()).unwrap_err();
+        assert!(err.contains("physical address wraps 32-bit space"), "{err}");
+
+        // Virtual address wraparound.
+        let mut vaddr_builder = Elf32Builder::new(ET_EXEC, EM_V800);
+        vaddr_builder
+            .entry(0xFE00_0000)
+            .add_phdr(ProgramHeaderSpec {
+                p_vaddr: 0xFFFF_F000,
+                ..ProgramHeaderSpec::raw(PT_LOAD, 0, 0x0000_0000, 0, 0x2000)
+            });
+        let err = extract_elf32_load_segments(&vaddr_builder.build()).unwrap_err();
+        assert!(err.contains("virtual address wraps 32-bit space"), "{err}");
+
+        // Exact 0xFFFF_FFFF boundary does not wrap and is accepted.
+        let mut exact_builder = Elf32Builder::new(ET_EXEC, EM_V800);
+        exact_builder
+            .entry(0xFFFF_F000)
+            .add_phdr(ProgramHeaderSpec::raw(PT_LOAD, 0, 0xFFFF_F000, 0, 0x1000));
+        let segs = extract_elf32_load_segments(&exact_builder.build()).unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].0, 0xFFFF_F000);
+        assert_eq!(segs[0].1.len(), 0x1000);
+        assert!(segs[0].1.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn extract_elf32_load_segments_handles_paddr_fallback_bss_padding_and_eof() {
+        use test_support::{Elf32Builder, ProgramHeaderSpec};
+
+        let code = [0xAA, 0xBB, 0xCC, 0xDD];
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder
+            .entry(0x8000_0000)
+            // Non-PT_LOAD segment is skipped.
+            .add_phdr(ProgramHeaderSpec::raw(2, 0, 0x9000_0000, 0, 16))
+            // Zero-size PT_LOAD segment is skipped.
+            .add_phdr(ProgramHeaderSpec::raw(PT_LOAD, 0, 0x7000_0000, 0, 0))
+            // Non-zero p_paddr preferred over p_vaddr, with .bss zero-padding.
+            .add_phdr(ProgramHeaderSpec {
+                p_vaddr: 0x7001_0000,
+                p_paddr: 0x8001_0000,
+                p_memsz: 12,
+                p_align: 4,
+                ..ProgramHeaderSpec::load_bytes(0x7001_0000, &code)
+            })
+            // p_paddr == 0 falls back to p_vaddr, with .bss zero-padding.
+            .add_phdr(ProgramHeaderSpec {
+                p_paddr: 0,
+                p_memsz: 8,
+                p_align: 4,
+                ..ProgramHeaderSpec::load_bytes(0xFE00_0000, &[0x7F, 0x00, 0x00, 0x00])
+            });
+        let segs = extract_elf32_load_segments(&builder.build()).unwrap();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].0, 0x8001_0000);
+        assert_eq!(
+            segs[0].1,
+            vec![0xAA, 0xBB, 0xCC, 0xDD, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(segs[1].0, 0xFE00_0000);
+        assert_eq!(segs[1].1, vec![0x7F, 0x00, 0x00, 0x00, 0, 0, 0, 0]);
+
+        // Segment extending past EOF is rejected.
+        let mut eof_builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        eof_builder
+            .entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::raw(PT_LOAD, 0x1000, 0x8000_0000, 16, 16));
+        let err = extract_elf32_load_segments(&eof_builder.build()).unwrap_err();
+        assert_eq!(err, "PT_LOAD segment 0 extends past EOF");
     }
 }

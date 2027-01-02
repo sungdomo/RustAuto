@@ -4,6 +4,7 @@ use rustauto_elf::{
     demangle_or_raw, demangle_symbol, extract_crate_name, parse_linker_script_memory,
 };
 use rustauto_targets::json::{JsonValue, parse_json};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -1377,6 +1378,17 @@ fn classify_delta(old_size: u64, new_size: u64) -> DiffStatus {
 
 /// Compute deterministic region, section, and symbol deltas between `baseline` and `current`.
 pub fn compute_diff(baseline: &MemoryUsageReport, current: &MemoryUsageReport) -> DiffReport {
+    compute_diff_with_options(baseline, current, true)
+}
+
+/// Compute deterministic region, section, and optional symbol deltas between
+/// `baseline` and `current`. When `include_symbols` is `false`, symbol map
+/// construction is skipped while preserving `has_symbol_diff` metadata.
+pub fn compute_diff_with_options(
+    baseline: &MemoryUsageReport,
+    current: &MemoryUsageReport,
+    include_symbols: bool,
+) -> DiffReport {
     let old_regions: BTreeMap<&str, &RegionUsage> = baseline
         .regions
         .iter()
@@ -1439,37 +1451,67 @@ pub fn compute_diff(baseline: &MemoryUsageReport, current: &MemoryUsageReport) -
         });
     }
 
-    // Section deltas keyed by (region, section, placement).
-    let mut old_secs: BTreeMap<(String, String, PlacementKind), u64> = BTreeMap::new();
+    // Section deltas keyed by borrowed (region, section, placement).
+    let mut old_secs: BTreeMap<(&str, &str, PlacementKind), u64> = BTreeMap::new();
     for r in &baseline.regions {
         for s in &r.sections {
             *old_secs
-                .entry((r.region.name.clone(), s.name.clone(), s.placement))
+                .entry((r.region.name.as_str(), s.name.as_str(), s.placement))
                 .or_insert(0) += s.size;
         }
     }
-    let mut new_secs: BTreeMap<(String, String, PlacementKind), u64> = BTreeMap::new();
+    let mut new_secs: BTreeMap<(&str, &str, PlacementKind), u64> = BTreeMap::new();
     for r in &current.regions {
         for s in &r.sections {
             *new_secs
-                .entry((r.region.name.clone(), s.name.clone(), s.placement))
+                .entry((r.region.name.as_str(), s.name.as_str(), s.placement))
                 .or_insert(0) += s.size;
         }
     }
-    let sec_keys: BTreeSet<(String, String, PlacementKind)> =
-        old_secs.keys().chain(new_secs.keys()).cloned().collect();
     let mut section_diffs = Vec::new();
-    for key in sec_keys {
-        let old_size = old_secs.get(&key).copied().unwrap_or(0);
-        let new_size = new_secs.get(&key).copied().unwrap_or(0);
+    let mut old_sec_iter = old_secs.into_iter();
+    let mut new_sec_iter = new_secs.into_iter();
+    let mut next_old_sec = old_sec_iter.next();
+    let mut next_new_sec = new_sec_iter.next();
+    loop {
+        let (key, old_size, new_size) = match (next_old_sec, next_new_sec) {
+            (Some((ok, os)), Some((nk, ns))) => match ok.cmp(&nk) {
+                Ordering::Less => {
+                    next_old_sec = old_sec_iter.next();
+                    next_new_sec = Some((nk, ns));
+                    (ok, os, 0)
+                }
+                Ordering::Greater => {
+                    next_old_sec = Some((ok, os));
+                    next_new_sec = new_sec_iter.next();
+                    (nk, 0, ns)
+                }
+                Ordering::Equal => {
+                    next_old_sec = old_sec_iter.next();
+                    next_new_sec = new_sec_iter.next();
+                    (ok, os, ns)
+                }
+            },
+            (Some((ok, os)), None) => {
+                next_old_sec = old_sec_iter.next();
+                next_new_sec = None;
+                (ok, os, 0)
+            }
+            (None, Some((nk, ns))) => {
+                next_old_sec = None;
+                next_new_sec = new_sec_iter.next();
+                (nk, 0, ns)
+            }
+            (None, None) => break,
+        };
         let delta_bytes = new_size as i64 - old_size as i64;
         if delta_bytes == 0 {
             continue;
         }
         let status = classify_delta(old_size, new_size);
         section_diffs.push(SectionDiff {
-            region: key.0,
-            section: key.1,
+            region: key.0.to_string(),
+            section: key.1.to_string(),
             placement: key.2,
             old_size,
             new_size,
@@ -1490,109 +1532,143 @@ pub fn compute_diff(baseline: &MemoryUsageReport, current: &MemoryUsageReport) -
     // Symbol deltas when both baseline and current carry symbol tables.
     let has_symbol_diff = baseline.has_symtab && current.has_symtab;
     let mut symbol_diffs = Vec::new();
-    if has_symbol_diff {
-        struct SymAgg {
+    if include_symbols && has_symbol_diff {
+        struct SymAgg<'a> {
             size: u64,
             kind: SymbolKind,
-            demangled_name: Option<String>,
-            crate_name: Option<String>,
-            file: Option<String>,
+            demangled_name: Option<&'a str>,
+            crate_name: Option<&'a str>,
+            file: Option<&'a str>,
         }
-        let mut old_syms: BTreeMap<(String, String, PlacementKind, String), SymAgg> =
-            BTreeMap::new();
+        let mut old_syms: BTreeMap<(&str, &str, PlacementKind, &str), SymAgg<'_>> = BTreeMap::new();
         for r in &baseline.regions {
             for sym in &r.symbols {
                 let entry = old_syms
                     .entry((
-                        r.region.name.clone(),
-                        sym.section.clone(),
+                        r.region.name.as_str(),
+                        sym.section.as_str(),
                         sym.placement,
-                        sym.name.clone(),
+                        sym.name.as_str(),
                     ))
                     .or_insert_with(|| SymAgg {
                         size: 0,
                         kind: sym.kind,
-                        demangled_name: sym.demangled_name.clone(),
-                        crate_name: sym.crate_name.clone(),
-                        file: sym.file.clone(),
+                        demangled_name: sym.demangled_name.as_deref(),
+                        crate_name: sym.crate_name.as_deref(),
+                        file: sym.file.as_deref(),
                     });
                 entry.size = entry.size.saturating_add(sym.size);
                 if entry.demangled_name.is_none() && sym.demangled_name.is_some() {
-                    entry.demangled_name = sym.demangled_name.clone();
+                    entry.demangled_name = sym.demangled_name.as_deref();
                 }
                 if entry.crate_name.is_none() && sym.crate_name.is_some() {
-                    entry.crate_name = sym.crate_name.clone();
+                    entry.crate_name = sym.crate_name.as_deref();
                 }
                 if entry.file.is_none() && sym.file.is_some() {
-                    entry.file = sym.file.clone();
+                    entry.file = sym.file.as_deref();
                 }
             }
         }
 
-        let mut new_syms: BTreeMap<(String, String, PlacementKind, String), SymAgg> =
-            BTreeMap::new();
+        let mut new_syms: BTreeMap<(&str, &str, PlacementKind, &str), SymAgg<'_>> = BTreeMap::new();
         for r in &current.regions {
             for sym in &r.symbols {
                 let entry = new_syms
                     .entry((
-                        r.region.name.clone(),
-                        sym.section.clone(),
+                        r.region.name.as_str(),
+                        sym.section.as_str(),
                         sym.placement,
-                        sym.name.clone(),
+                        sym.name.as_str(),
                     ))
                     .or_insert_with(|| SymAgg {
                         size: 0,
                         kind: sym.kind,
-                        demangled_name: sym.demangled_name.clone(),
-                        crate_name: sym.crate_name.clone(),
-                        file: sym.file.clone(),
+                        demangled_name: sym.demangled_name.as_deref(),
+                        crate_name: sym.crate_name.as_deref(),
+                        file: sym.file.as_deref(),
                     });
                 entry.size = entry.size.saturating_add(sym.size);
                 if entry.demangled_name.is_none() && sym.demangled_name.is_some() {
-                    entry.demangled_name = sym.demangled_name.clone();
+                    entry.demangled_name = sym.demangled_name.as_deref();
                 }
                 if entry.crate_name.is_none() && sym.crate_name.is_some() {
-                    entry.crate_name = sym.crate_name.clone();
+                    entry.crate_name = sym.crate_name.as_deref();
                 }
                 if entry.file.is_none() && sym.file.is_some() {
-                    entry.file = sym.file.clone();
+                    entry.file = sym.file.as_deref();
                 }
             }
         }
 
-        let sym_keys: BTreeSet<(String, String, PlacementKind, String)> =
-            old_syms.keys().chain(new_syms.keys()).cloned().collect();
-        for key in sym_keys {
-            let old_entry = old_syms.get(&key);
-            let new_entry = new_syms.get(&key);
-            let old_size = old_entry.map(|e| e.size).unwrap_or(0);
-            let new_size = new_entry.map(|e| e.size).unwrap_or(0);
+        let mut old_sym_iter = old_syms.into_iter();
+        let mut new_sym_iter = new_syms.into_iter();
+        let mut next_old_sym = old_sym_iter.next();
+        let mut next_new_sym = new_sym_iter.next();
+        loop {
+            let (key, old_entry, new_entry) = match (next_old_sym, next_new_sym) {
+                (Some((ok, oe)), Some((nk, ne))) => match ok.cmp(&nk) {
+                    Ordering::Less => {
+                        next_old_sym = old_sym_iter.next();
+                        next_new_sym = Some((nk, ne));
+                        (ok, Some(oe), None)
+                    }
+                    Ordering::Greater => {
+                        next_old_sym = Some((ok, oe));
+                        next_new_sym = new_sym_iter.next();
+                        (nk, None, Some(ne))
+                    }
+                    Ordering::Equal => {
+                        next_old_sym = old_sym_iter.next();
+                        next_new_sym = new_sym_iter.next();
+                        (ok, Some(oe), Some(ne))
+                    }
+                },
+                (Some((ok, oe)), None) => {
+                    next_old_sym = old_sym_iter.next();
+                    next_new_sym = None;
+                    (ok, Some(oe), None)
+                }
+                (None, Some((nk, ne))) => {
+                    next_old_sym = None;
+                    next_new_sym = new_sym_iter.next();
+                    (nk, None, Some(ne))
+                }
+                (None, None) => break,
+            };
+            let old_size = old_entry.as_ref().map(|e| e.size).unwrap_or(0);
+            let new_size = new_entry.as_ref().map(|e| e.size).unwrap_or(0);
             let delta_bytes = new_size as i64 - old_size as i64;
             if delta_bytes == 0 {
                 continue;
             }
             let kind = new_entry
+                .as_ref()
                 .map(|e| e.kind)
-                .or_else(|| old_entry.map(|e| e.kind))
+                .or_else(|| old_entry.as_ref().map(|e| e.kind))
                 .unwrap_or(SymbolKind::Func);
             let demangled_name = new_entry
-                .and_then(|e| e.demangled_name.clone())
-                .or_else(|| old_entry.and_then(|e| e.demangled_name.clone()))
-                .or_else(|| demangle_symbol(&key.3));
+                .as_ref()
+                .and_then(|e| e.demangled_name)
+                .or_else(|| old_entry.as_ref().and_then(|e| e.demangled_name))
+                .map(str::to_string)
+                .or_else(|| demangle_symbol(key.3));
             let crate_name = new_entry
-                .and_then(|e| e.crate_name.clone())
-                .or_else(|| old_entry.and_then(|e| e.crate_name.clone()))
-                .or_else(|| extract_crate_name(&key.3));
+                .as_ref()
+                .and_then(|e| e.crate_name)
+                .or_else(|| old_entry.as_ref().and_then(|e| e.crate_name))
+                .map(str::to_string)
+                .or_else(|| extract_crate_name(key.3));
             let file = new_entry
-                .and_then(|e| e.file.clone())
-                .or_else(|| old_entry.and_then(|e| e.file.clone()));
+                .and_then(|e| e.file)
+                .or_else(|| old_entry.and_then(|e| e.file))
+                .map(str::to_string);
             let status = classify_delta(old_size, new_size);
             symbol_diffs.push(SymbolDiff {
-                region: key.0,
-                section: key.1,
+                region: key.0.to_string(),
+                section: key.1.to_string(),
                 placement: key.2,
                 kind,
-                name: key.3,
+                name: key.3.to_string(),
                 demangled_name,
                 crate_name,
                 file,
@@ -3477,5 +3553,194 @@ mod tests {
             format_signed_bytes_i128(signed_byte_delta(u64::MAX, 0)),
             format!("-{}", u64::MAX)
         );
+    }
+
+    #[test]
+    fn compute_diff_with_options_skips_symbols_and_merges_borrowed_keys_accurately() {
+        let mut old = sample_report(1024, 256, 0);
+        old.has_symtab = true;
+        old.regions[0].sections.push(SectionPlacement {
+            name: ".text".to_string(),
+            sh_type: 1,
+            sh_flags: 6,
+            vma: 0x8000_0000,
+            lma: 0x8000_0000,
+            size: 1024,
+            placement: PlacementKind::Vma,
+        });
+        old.regions[0].sections.push(SectionPlacement {
+            name: ".rodata".to_string(),
+            sh_type: 1,
+            sh_flags: 2,
+            vma: 0x8000_0400,
+            lma: 0x8000_0400,
+            size: 128,
+            placement: PlacementKind::Vma,
+        });
+        old.regions[0].symbols = vec![
+            SymbolPlacement {
+                name: "unchanged_fn".to_string(),
+                demangled_name: None,
+                crate_name: None,
+                kind: SymbolKind::Func,
+                section: ".text".to_string(),
+                placement: PlacementKind::Vma,
+                addr: 0x8000_0000,
+                size: 100,
+                file: Some("core.c".to_string()),
+                aliases: Vec::new(),
+            },
+            SymbolPlacement {
+                name: "grown_fn".to_string(),
+                demangled_name: None,
+                crate_name: None,
+                kind: SymbolKind::Func,
+                section: ".text".to_string(),
+                placement: PlacementKind::Vma,
+                addr: 0x8000_0100,
+                size: 64,
+                file: Some("old_file.c".to_string()),
+                aliases: Vec::new(),
+            },
+            SymbolPlacement {
+                name: "removed_fn".to_string(),
+                demangled_name: None,
+                crate_name: None,
+                kind: SymbolKind::Func,
+                section: ".text".to_string(),
+                placement: PlacementKind::Vma,
+                addr: 0x8000_0200,
+                size: 80,
+                file: Some("legacy.c".to_string()),
+                aliases: Vec::new(),
+            },
+            SymbolPlacement {
+                name: "dup_obj".to_string(),
+                demangled_name: None,
+                crate_name: None,
+                kind: SymbolKind::Object,
+                section: ".rodata".to_string(),
+                placement: PlacementKind::Vma,
+                addr: 0x8000_0400,
+                size: 16,
+                file: None,
+                aliases: Vec::new(),
+            },
+            SymbolPlacement {
+                name: "dup_obj".to_string(),
+                demangled_name: None,
+                crate_name: None,
+                kind: SymbolKind::Object,
+                section: ".rodata".to_string(),
+                placement: PlacementKind::Vma,
+                addr: 0x8000_0410,
+                size: 24,
+                file: Some("tables.c".to_string()),
+                aliases: Vec::new(),
+            },
+        ];
+
+        let mut new = sample_report(1280, 256, 0);
+        new.has_symtab = true;
+        new.regions[0].sections.push(SectionPlacement {
+            name: ".text".to_string(),
+            sh_type: 1,
+            sh_flags: 6,
+            vma: 0x8000_0000,
+            lma: 0x8000_0000,
+            size: 1280,
+            placement: PlacementKind::Vma,
+        });
+        new.regions[0].sections.push(SectionPlacement {
+            name: ".rodata".to_string(),
+            sh_type: 1,
+            sh_flags: 2,
+            vma: 0x8000_0500,
+            lma: 0x8000_0500,
+            size: 128,
+            placement: PlacementKind::Vma,
+        });
+        new.regions[0].symbols = vec![
+            SymbolPlacement {
+                name: "unchanged_fn".to_string(),
+                demangled_name: None,
+                crate_name: None,
+                kind: SymbolKind::Func,
+                section: ".text".to_string(),
+                placement: PlacementKind::Vma,
+                addr: 0x8000_0000,
+                size: 100,
+                file: Some("core.c".to_string()),
+                aliases: Vec::new(),
+            },
+            SymbolPlacement {
+                name: "grown_fn".to_string(),
+                demangled_name: None,
+                crate_name: None,
+                kind: SymbolKind::Func,
+                section: ".text".to_string(),
+                placement: PlacementKind::Vma,
+                addr: 0x8000_0100,
+                size: 192,
+                file: None,
+                aliases: Vec::new(),
+            },
+            SymbolPlacement {
+                name: "added_fn".to_string(),
+                demangled_name: None,
+                crate_name: None,
+                kind: SymbolKind::Func,
+                section: ".text".to_string(),
+                placement: PlacementKind::Vma,
+                addr: 0x8000_0300,
+                size: 128,
+                file: Some("feature.c".to_string()),
+                aliases: Vec::new(),
+            },
+            SymbolPlacement {
+                name: "dup_obj".to_string(),
+                demangled_name: None,
+                crate_name: None,
+                kind: SymbolKind::Object,
+                section: ".rodata".to_string(),
+                placement: PlacementKind::Vma,
+                addr: 0x8000_0500,
+                size: 20,
+                file: None,
+                aliases: Vec::new(),
+            },
+        ];
+
+        let with_syms = compute_diff(&old, &new);
+        let without_syms = compute_diff_with_options(&old, &new, false);
+
+        assert!(with_syms.has_symbol_diff);
+        assert!(without_syms.has_symbol_diff);
+        assert_eq!(without_syms.regions, with_syms.regions);
+        assert_eq!(without_syms.sections, with_syms.sections);
+        assert!(without_syms.symbols.is_empty());
+
+        // Only `.text` changed; `.rodata` was unchanged and must be omitted.
+        assert_eq!(with_syms.sections.len(), 1);
+        assert_eq!(with_syms.sections[0].section, ".text");
+        assert_eq!(with_syms.sections[0].delta_bytes, 256);
+
+        // Expected symbol diffs ordered by |delta| desc, delta desc, name asc:
+        // added_fn (+128), grown_fn (+128), removed_fn (-80), dup_obj (-20).
+        // `unchanged_fn` is omitted.
+        let names: Vec<&str> = with_syms.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["added_fn", "grown_fn", "removed_fn", "dup_obj"]);
+        assert_eq!(with_syms.symbols[0].status, DiffStatus::Added);
+        assert_eq!(with_syms.symbols[0].file.as_deref(), Some("feature.c"));
+        // `grown_fn` inherits old file when new file is None.
+        assert_eq!(with_syms.symbols[1].status, DiffStatus::Grown);
+        assert_eq!(with_syms.symbols[1].file.as_deref(), Some("old_file.c"));
+        assert_eq!(with_syms.symbols[2].status, DiffStatus::Removed);
+        // `dup_obj` aggregated 16 + 24 = 40 in old vs 20 in new -> -20, inheriting "tables.c".
+        assert_eq!(with_syms.symbols[3].old_size, 40);
+        assert_eq!(with_syms.symbols[3].new_size, 20);
+        assert_eq!(with_syms.symbols[3].delta_bytes, -20);
+        assert_eq!(with_syms.symbols[3].status, DiffStatus::Shrunk);
+        assert_eq!(with_syms.symbols[3].file.as_deref(), Some("tables.c"));
     }
 }

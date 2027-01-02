@@ -6,7 +6,7 @@
 
 // Primary ABI: Renesas CC-RH (arguments in r6-r9, return in r10/r11).
 def CC_RH850_CCRH : CallingConv<[
-  CCCustom<"CC_RH850_ByVal">,
+  CCCustom<"rustauto::CC_RustAuto_ByVal">,
   CCIfType<[i8, i16], CCPromoteToType<i32>>,
   CCCustom<"CC_RH850_Split64">,
   CCCustom<"CC_RH850_F64">,
@@ -21,7 +21,7 @@ def CC_RH850_CCRH : CallingConv<[
 // through CC_RH850_CCRH (using remaining r6..r9 before spilling to stack)
 // and saved into a callee register save area.
 def CC_RH850_VarArg : CallingConv<[
-  CCCustom<"CC_RH850_ByVal">,
+  CCCustom<"rustauto::CC_RustAuto_ByVal">,
   CCIfType<[i8, i16], CCPromoteToType<i32>>,
   CCIfType<[v4f32, v4i32], CCAssignToStack<16, 4>>,
   CCIfType<[f64], CCAssignToStack<8, 4>>,
