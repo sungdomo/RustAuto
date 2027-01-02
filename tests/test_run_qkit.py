@@ -1601,6 +1601,112 @@ class TestRunQkit(unittest.TestCase):
                     self.assertEqual(res["status"], "FAIL", msg=res)
                     self.assertIn(needle, res["detail"])
 
+    def test_fail_closed_input_validation_cli_api_and_gates(self) -> None:
+        mod = _load_run_qkit_module()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = root / "toolchain"
+            self._create_mock_clang_prefix(prefix)
+
+            # 1. CLI rejections exit 2, list allowed values, and write no TQR files
+            cli_cases = [
+                ("opt3", ["--opt-levels", "3"], ("3", "0, 2, z")),
+                ("opt3_clang", ["--opt-levels", "3", "--with-clang"], ("3", "0, 2, z")),
+                (
+                    "bad_target",
+                    ["--target", "x86_64-unknown-linux-gnu"],
+                    ("x86_64-unknown-linux-gnu", "tricore-tc18-unknown-none-eabi"),
+                ),
+                ("dup_opt", ["--opt-levels", "2,2"], ("duplicate", "2")),
+                ("empty_opt", ["--opt-levels", ""], ("at least one level", "0, 2, z")),
+                ("empty_entry", ["--opt-levels", "0,,2"], ("empty optimization level", "0, 2, z")),
+            ]
+            for name, extra_args, needles in cli_cases:
+                with self.subTest(cli_case=name):
+                    out_dir = root / f"cli_{name}"
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(SCRIPT),
+                            "--prefix",
+                            str(prefix),
+                            "--out-dir",
+                            str(out_dir),
+                            *extra_args,
+                        ],
+                        cwd=ROOT_DIR,
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 2, msg=proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertNotIn("FileExistsError", proc.stderr)
+                    for needle in needles:
+                        self.assertIn(needle, proc.stderr)
+                    self.assertFalse((out_dir / "TQR.json").exists())
+                    self.assertFalse((out_dir / "TQR.md").exists())
+
+            # 2. Direct run_qkit() raises ValueError and writes no TQR files
+            api_cases = [
+                ("unqualified_target", "x86_64-unknown-linux-gnu", ["2"]),
+                ("unqualified_opt", "tricore-tc18-unknown-none-eabi", ["3"]),
+                ("duplicate_opt", "tricore-tc18-unknown-none-eabi", ["2", "2"]),
+                ("empty_opts", "tricore-tc18-unknown-none-eabi", []),
+                ("empty_entry", "tricore-tc18-unknown-none-eabi", ["0", ""]),
+            ]
+            for name, bad_target, bad_opts in api_cases:
+                with self.subTest(api_case=name):
+                    out_dir = root / f"api_{name}"
+                    with self.assertRaises(ValueError):
+                        mod.run_qkit(
+                            prefix=prefix,
+                            out_dir=out_dir,
+                            target=bad_target,
+                            opt_levels=bad_opts,
+                            skip_compile=True,
+                            source_date_epoch=1735689600,
+                        )
+                    self.assertFalse((out_dir / "TQR.json").exists())
+                    self.assertFalse((out_dir / "TQR.md").exists())
+
+            # 3. Direct internal gate calls return FAIL without invoking compilers
+            def _forbid_run(*_args, **_kwargs):
+                raise AssertionError("_run must not be invoked for invalid gate inputs")
+
+            with mock.patch.object(mod, "_run", side_effect=_forbid_run):
+                for bad_opts in (["3"], ["2", "2"], []):
+                    with self.subTest(gate_opts=bad_opts):
+                        res_rust = mod._gate_repro_compile(
+                            prefix,
+                            "tricore-tc18-unknown-none-eabi",
+                            bad_opts,
+                            jobs=1,
+                        )
+                        res_clang = mod._gate_repro_compile_clang(
+                            prefix,
+                            "tricore-tc18-unknown-none-eabi",
+                            bad_opts,
+                            jobs=1,
+                        )
+                        self.assertEqual(res_rust["status"], "FAIL", msg=res_rust)
+                        self.assertEqual(res_clang["status"], "FAIL", msg=res_clang)
+
+                res_rust_tgt = mod._gate_repro_compile(
+                    prefix,
+                    "x86_64-unknown-linux-gnu",
+                    ["2"],
+                    jobs=1,
+                )
+                res_clang_tgt = mod._gate_repro_compile_clang(
+                    prefix,
+                    "x86_64-unknown-linux-gnu",
+                    ["2"],
+                    jobs=1,
+                )
+                self.assertEqual(res_rust_tgt["status"], "FAIL", msg=res_rust_tgt)
+                self.assertEqual(res_clang_tgt["status"], "FAIL", msg=res_clang_tgt)
+
 
 if __name__ == "__main__":
     unittest.main()

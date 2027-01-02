@@ -40,6 +40,153 @@
 
 namespace llvm::rustauto {
 
+inline bool CC_RustAuto_ByVal(unsigned ValNo, MVT ValVT, MVT LocVT,
+                              CCValAssign::LocInfo LocInfo,
+                              ISD::ArgFlagsTy ArgFlags, CCState &State) {
+  if (!ArgFlags.isByVal())
+    return false;
+  uint64_t Size = std::max<uint64_t>(4, ArgFlags.getByValSize());
+  Size = alignTo(Size, 4);
+  Align Alignment =
+      Align(std::max<uint64_t>(4, ArgFlags.getNonZeroByValAlign().value()));
+  int64_t Offset = State.AllocateStack(Size, Alignment);
+  State.addLoc(CCValAssign::getMem(ValNo, ValVT, Offset, LocVT, LocInfo));
+  return true;
+}
+
+class RustAutoTargetLoweringBase : public TargetLowering {
+protected:
+  explicit RustAutoTargetLoweringBase(const TargetMachine &TM,
+                                      const TargetSubtargetInfo &STI)
+      : TargetLowering(TM, STI) {}
+
+  void configureCommonIntAndStackLegalization(LegalizeAction SelectCCAction) {
+    for (MVT VT : MVT::integer_valuetypes()) {
+      setLoadExtAction(ISD::EXTLOAD, VT, MVT::i1, Promote);
+      setLoadExtAction(ISD::SEXTLOAD, VT, MVT::i1, Promote);
+      setLoadExtAction(ISD::ZEXTLOAD, VT, MVT::i1, Promote);
+    }
+    setLoadExtAction(ISD::EXTLOAD, MVT::i32, MVT::i8, Legal);
+    setLoadExtAction(ISD::SEXTLOAD, MVT::i32, MVT::i8, Legal);
+    setLoadExtAction(ISD::ZEXTLOAD, MVT::i32, MVT::i8, Legal);
+    setLoadExtAction(ISD::EXTLOAD, MVT::i32, MVT::i16, Legal);
+    setLoadExtAction(ISD::SEXTLOAD, MVT::i32, MVT::i16, Legal);
+    setLoadExtAction(ISD::ZEXTLOAD, MVT::i32, MVT::i16, Legal);
+
+    setTruncStoreAction(MVT::i32, MVT::i8, Legal);
+    setTruncStoreAction(MVT::i32, MVT::i16, Legal);
+    setTruncStoreAction(MVT::i32, MVT::i1, Expand);
+
+    setOperationAction(ISD::Constant, MVT::i32, Legal);
+    setOperationAction(ISD::ADD, MVT::i32, Legal);
+    setOperationAction(ISD::SUB, MVT::i32, Legal);
+    setOperationAction(ISD::MUL, MVT::i32, Legal);
+    setOperationAction(ISD::AND, MVT::i32, Legal);
+    setOperationAction(ISD::OR, MVT::i32, Legal);
+    setOperationAction(ISD::XOR, MVT::i32, Legal);
+    setOperationAction(ISD::SHL, MVT::i32, Legal);
+    setOperationAction(ISD::SRL, MVT::i32, Legal);
+    setOperationAction(ISD::SRA, MVT::i32, Legal);
+    setOperationAction(ISD::LOAD, MVT::i32, Legal);
+    setOperationAction(ISD::STORE, MVT::i32, Legal);
+    setOperationAction(ISD::BR, MVT::Other, Legal);
+    setOperationAction(ISD::BRIND, MVT::Other, Legal);
+    setOperationAction(ISD::BR_JT, MVT::Other, Expand);
+    setOperationAction(ISD::TRAP, MVT::Other, Legal);
+    setOperationAction(ISD::DEBUGTRAP, MVT::Other, Expand);
+    setOperationAction(ISD::UBSANTRAP, MVT::Other, Expand);
+    setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Legal);
+    setOperationAction(ISD::ATOMIC_LOAD, MVT::i32, Legal);
+    setOperationAction(ISD::ATOMIC_STORE, MVT::i32, Legal);
+    setOperationAction(ISD::ATOMIC_SWAP, MVT::i32, Legal);
+    setOperationAction(ISD::ATOMIC_CMP_SWAP, MVT::i32, Legal);
+    setOperationAction(ISD::ATOMIC_CMP_SWAP_WITH_SUCCESS, MVT::i32, Expand);
+
+    setOperationAction(ISD::GlobalAddress, MVT::i32, Custom);
+    setOperationAction(ISD::ConstantPool, MVT::i32, Custom);
+    setOperationAction(ISD::ExternalSymbol, MVT::i32, Custom);
+    setOperationAction(ISD::BlockAddress, MVT::i32, Custom);
+    setOperationAction(ISD::JumpTable, MVT::i32, Custom);
+
+    setOperationAction(ISD::BR_CC, MVT::i32, Custom);
+    setOperationAction(ISD::SETCC, MVT::i32, Custom);
+    setOperationAction(ISD::BRCOND, MVT::Other, Expand);
+    setOperationAction(ISD::SELECT, MVT::i32, Legal);
+    setOperationAction(ISD::SELECT_CC, MVT::i32, SelectCCAction);
+
+    setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i1, Expand);
+    setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i8, Legal);
+    setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i16, Legal);
+
+    setOperationAction(ISD::SDIV, MVT::i32, Expand);
+    setOperationAction(ISD::UDIV, MVT::i32, Expand);
+    setOperationAction(ISD::SREM, MVT::i32, Expand);
+    setOperationAction(ISD::UREM, MVT::i32, Expand);
+    setOperationAction(ISD::SDIVREM, MVT::i32, Legal);
+    setOperationAction(ISD::UDIVREM, MVT::i32, Legal);
+
+    setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i32, Custom);
+    setOperationAction(ISD::VASTART, MVT::Other, Custom);
+    setOperationAction(ISD::VAARG, MVT::Other, Expand);
+    setOperationAction(ISD::VACOPY, MVT::Other, Expand);
+    setOperationAction(ISD::VAEND, MVT::Other, Expand);
+    setOperationAction(ISD::STACKSAVE, MVT::Other, Expand);
+    setOperationAction(ISD::STACKRESTORE, MVT::Other, Expand);
+    setOperationAction(ISD::PREFETCH, MVT::Other, Expand);
+  }
+
+  void configureCommonF32Legalization(LegalizeAction SelectCCAction) {
+    setOperationAction(ISD::ConstantFP, MVT::f32, Expand);
+    setOperationAction(ISD::FADD, MVT::f32, Legal);
+    setOperationAction(ISD::FSUB, MVT::f32, Legal);
+    setOperationAction(ISD::FMUL, MVT::f32, Legal);
+    setOperationAction(ISD::FDIV, MVT::f32, Legal);
+    setOperationAction(ISD::LOAD, MVT::f32, Legal);
+    setOperationAction(ISD::STORE, MVT::f32, Legal);
+    setOperationAction(ISD::BITCAST, MVT::f32, Legal);
+    setOperationAction(ISD::BITCAST, MVT::i32, Legal);
+    setOperationAction(ISD::SELECT, MVT::f32, Legal);
+    setOperationAction(ISD::SINT_TO_FP, MVT::i32, Legal);
+    setOperationAction(ISD::UINT_TO_FP, MVT::i32, Legal);
+    setOperationAction(ISD::FP_TO_SINT, MVT::f32, Legal);
+    setOperationAction(ISD::FP_TO_UINT, MVT::f32, Legal);
+    setOperationAction(ISD::SETCC, MVT::f32, Custom);
+    setOperationAction(ISD::BR_CC, MVT::f32, Custom);
+    setOperationAction(ISD::SELECT_CC, MVT::f32, SelectCCAction);
+
+    setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::f32, Expand);
+    setTruncStoreAction(MVT::f64, MVT::f32, Expand);
+    setLoadExtAction(ISD::EXTLOAD, MVT::f32, MVT::f16, Expand);
+    setTruncStoreAction(MVT::f32, MVT::f16, Expand);
+    setLoadExtAction(ISD::EXTLOAD, MVT::f32, MVT::bf16, Expand);
+    setTruncStoreAction(MVT::f32, MVT::bf16, Expand);
+    setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::f16, Expand);
+    setTruncStoreAction(MVT::f64, MVT::f16, Expand);
+    setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::bf16, Expand);
+    setTruncStoreAction(MVT::f64, MVT::bf16, Expand);
+  }
+
+  void expandCommonFPOps(MVT VT, bool ExpandFSqrt) {
+    static constexpr unsigned CommonFPExpandOps[] = {
+        ISD::FCOPYSIGN,      ISD::FREM,           ISD::FSIN,
+        ISD::FCOS,           ISD::FSINCOS,        ISD::FPOW,
+        ISD::FPOWI,          ISD::FLOG,           ISD::FLOG2,
+        ISD::FLOG10,         ISD::FEXP,           ISD::FEXP2,
+        ISD::FFLOOR,         ISD::FCEIL,          ISD::FTRUNC,
+        ISD::FRINT,          ISD::FNEARBYINT,     ISD::FROUND,
+        ISD::FROUNDEVEN,     ISD::FMINIMUM,       ISD::FMAXIMUM,
+        ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT, ISD::IS_FPCLASS,
+        ISD::LRINT,          ISD::LLRINT,         ISD::LROUND,
+        ISD::LLROUND,        ISD::FCANONICALIZE,  ISD::FLDEXP,
+        ISD::FFREXP,
+    };
+    for (unsigned Opc : CommonFPExpandOps)
+      setOperationAction(Opc, VT, Expand);
+    if (ExpandFSqrt)
+      setOperationAction(ISD::FSQRT, VT, Expand);
+  }
+};
+
 inline StringRef getEffectiveGlobalSection(const GlobalValue *GV,
                                            const TargetMachine &TM) {
   if (GV->hasSection())
@@ -89,6 +236,104 @@ inline SDValue lowerConstantPoolCommon(SDValue Op, SelectionDAG &DAG,
           : DAG.getTargetConstantPool(CP->getConstVal(), MVT::i32,
                                       CP->getAlign(), CP->getOffset());
   return WrapAddr(TargetSym, dl, DAG);
+}
+
+template <typename WrapAddrFn>
+inline SDValue lowerExternalSymbolCommon(SDValue Op, SelectionDAG &DAG,
+                                         WrapAddrFn &&WrapAddr) {
+  auto *N = cast<ExternalSymbolSDNode>(Op);
+  SDLoc dl(Op);
+  SDValue TargetSym = DAG.getTargetExternalSymbol(N->getSymbol(), MVT::i32);
+  return WrapAddr(TargetSym, dl, DAG);
+}
+
+template <typename WrapAddrFn>
+inline SDValue lowerBlockAddressCommon(SDValue Op, SelectionDAG &DAG,
+                                       WrapAddrFn &&WrapAddr) {
+  auto *N = cast<BlockAddressSDNode>(Op);
+  SDLoc dl(Op);
+  SDValue TargetSym = DAG.getTargetBlockAddress(N->getBlockAddress(), MVT::i32,
+                                                N->getOffset());
+  return WrapAddr(TargetSym, dl, DAG);
+}
+
+template <typename WrapAddrFn>
+inline SDValue lowerJumpTableCommon(SDValue Op, SelectionDAG &DAG,
+                                    WrapAddrFn &&WrapAddr) {
+  auto *N = cast<JumpTableSDNode>(Op);
+  SDLoc dl(Op);
+  SDValue TargetSym = DAG.getTargetJumpTable(N->getIndex(), MVT::i32);
+  return WrapAddr(TargetSym, dl, DAG);
+}
+
+inline SDValue lowerI64ToF64ConversionCommon(SDValue Op, SelectionDAG &DAG,
+                                             bool HasHardwareF64,
+                                             unsigned SIntToF64Opc,
+                                             unsigned UIntToF64Opc) {
+  if (!HasHardwareF64 || Op.getValueType() != MVT::f64 ||
+      Op.getOperand(0).getValueType() != MVT::i64)
+    return SDValue();
+  SDLoc dl(Op);
+  unsigned TargetOpc =
+      (Op.getOpcode() == ISD::SINT_TO_FP) ? SIntToF64Opc : UIntToF64Opc;
+  SDValue Zero = DAG.getIntPtrConstant(0, dl);
+  SDValue One = DAG.getIntPtrConstant(1, dl);
+  SDValue Lo =
+      DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, Op.getOperand(0), Zero);
+  SDValue Hi =
+      DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, Op.getOperand(0), One);
+  return DAG.getNode(TargetOpc, dl, MVT::f64, Lo, Hi);
+}
+
+template <typename BuildF64Fn>
+inline SDValue lowerI64ToF64BitcastCommon(SDValue Op, SelectionDAG &DAG,
+                                          bool HasHardwareF64,
+                                          BuildF64Fn &&BuildF64) {
+  if (!HasHardwareF64 || Op.getValueType() != MVT::f64 ||
+      Op.getOperand(0).getValueType() != MVT::i64)
+    return SDValue();
+
+  SDLoc dl(Op);
+  SDValue Src = Op.getOperand(0);
+  SDValue Zero = DAG.getIntPtrConstant(0, dl);
+  SDValue One = DAG.getIntPtrConstant(1, dl);
+  SDValue Lo = DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, Src, Zero);
+  SDValue Hi = DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, Src, One);
+  return BuildF64(Lo, Hi, dl, DAG);
+}
+
+template <typename SplitF64Fn>
+inline bool replaceF64ToI64NodeResultsCommon(
+    SDNode *N, SmallVectorImpl<SDValue> &Results, SelectionDAG &DAG,
+    bool HasHardwareF64, SplitF64Fn &&SplitF64, unsigned F64ToSIntOpc,
+    unsigned F64ToUIntOpc) {
+  SDLoc dl(N);
+  switch (N->getOpcode()) {
+  case ISD::BITCAST: {
+    if (!HasHardwareF64 || N->getValueType(0) != MVT::i64 ||
+        N->getOperand(0).getValueType() != MVT::f64)
+      return true;
+    SDValue Split = SplitF64(N->getOperand(0), dl, DAG);
+    Results.push_back(DAG.getNode(ISD::BUILD_PAIR, dl, MVT::i64,
+                                  Split.getValue(0), Split.getValue(1)));
+    return true;
+  }
+  case ISD::FP_TO_SINT:
+  case ISD::FP_TO_UINT: {
+    if (!HasHardwareF64 || N->getValueType(0) != MVT::i64 ||
+        N->getOperand(0).getValueType() != MVT::f64)
+      return true;
+    unsigned TargetOpc =
+        (N->getOpcode() == ISD::FP_TO_SINT) ? F64ToSIntOpc : F64ToUIntOpc;
+    SDValue Res = DAG.getNode(TargetOpc, dl, DAG.getVTList(MVT::i32, MVT::i32),
+                              N->getOperand(0));
+    Results.push_back(DAG.getNode(ISD::BUILD_PAIR, dl, MVT::i64,
+                                  Res.getValue(0), Res.getValue(1)));
+    return true;
+  }
+  default:
+    return false;
+  }
 }
 
 template <typename MachineFunctionInfoT>

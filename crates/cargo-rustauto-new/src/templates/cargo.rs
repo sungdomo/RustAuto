@@ -94,13 +94,28 @@ large_stack_arrays = "deny"
 empty_loop = "deny"
 "#;
 
+pub const fn multicore_hal_max_cores(target: &CatalogTarget) -> usize {
+    match target.arch {
+        Architecture::TriCore => 6,
+        Architecture::Rh850 => 4,
+    }
+}
+
+pub const fn multicore_hal_bringup_feature(target: &CatalogTarget, cores: usize) -> &'static str {
+    if cores >= multicore_hal_max_cores(target) {
+        "bringup-flash-smp"
+    } else {
+        "bringup-flash"
+    }
+}
+
 pub fn render_cargo_toml(
     package_name: &str,
     template: TemplateKind,
     target: &CatalogTarget,
     rustauto_cc_path: Option<&Path>,
     rustauto_bmhd_path: Option<&Path>,
-    rustauto_hal_dep: Option<(&str, &Path)>,
+    rustauto_hal_dep: Option<(&str, &Path, &str)>,
 ) -> String {
     let is_std = target.os == "rustauto";
     let mut out = format!(
@@ -116,9 +131,9 @@ pub fn render_cargo_toml(
                 escape_quoted(&path_str(bmhd_path))
             ));
         }
-        if let Some((hal_crate, hal_path)) = rustauto_hal_dep {
+        if let Some((hal_crate, hal_path, hal_feature)) = rustauto_hal_dep {
             out.push_str(&format!(
-                "{hal_crate} = {{ path = \"{}\", features = [\"bringup-flash-smp\"] }}\n",
+                "{hal_crate} = {{ path = \"{}\", features = [\"{hal_feature}\"] }}\n",
                 escape_quoted(&path_str(hal_path))
             ));
         }

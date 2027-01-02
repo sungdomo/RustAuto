@@ -134,11 +134,13 @@ static uint64_t ieee_unpack_sig(uint64_t abs_bits, int mant_bits, int exp_bias,
   int exp = (int)(abs_bits >> mant_bits);
   uint64_t sig = abs_bits & mant_mask;
   if (exp == 0) {
-    exp = 1;
-    while ((sig & implicit_bit) == 0ULL) {
-      sig <<= 1;
-      --exp;
+    if (sig == 0ULL) {
+      *exp_out = 1 - exp_bias;
+      return 0ULL;
     }
+    int shift = __builtin_clzll((unsigned long long)sig) - (63 - mant_bits);
+    sig <<= shift;
+    exp = 1 - shift;
   } else {
     sig |= implicit_bit;
   }
@@ -495,20 +497,19 @@ DEFINE_IEEE_FMA(fma, fma_round, double, uint64_t, f64_to_u64, u64_to_f64,
 
 #undef DEFINE_IEEE_FMA
 
-static uint64_t ieee_fmod_bits(uint64_t ux, uint64_t uy, int mant_bits,
-                               int exp_bits, uint64_t nan_bits) {
-  uint64_t implicit_bit = 1ULL << mant_bits;
-  uint64_t mant_mask = implicit_bit - 1ULL;
-  uint64_t inf_bits = ((1ULL << exp_bits) - 1ULL) << mant_bits;
-  uint64_t sign_bit = 1ULL << (mant_bits + exp_bits);
-  uint64_t abs_mask = sign_bit - 1ULL;
+static uint64_t fmod_bits_f64(uint64_t ux, uint64_t uy) {
+  const uint64_t implicit_bit = 0x0010000000000000ULL;
+  const uint64_t mant_mask = 0x000FFFFFFFFFFFFFULL;
+  const uint64_t inf_bits = 0x7FF0000000000000ULL;
+  const uint64_t sign_bit = 0x8000000000000000ULL;
+  const uint64_t abs_mask = 0x7FFFFFFFFFFFFFFFULL;
 
   uint64_t sx = ux & sign_bit;
   uint64_t ax = ux & abs_mask;
   uint64_t ay = uy & abs_mask;
 
   if (ay == 0ULL || ax >= inf_bits || ay > inf_bits)
-    return nan_bits;
+    return f64_to_u64((double)NAN);
   if (ax <= ay) {
     if (ax == ay)
       return sx;
@@ -516,42 +517,161 @@ static uint64_t ieee_fmod_bits(uint64_t ux, uint64_t uy, int mant_bits,
   }
 
   int ex, ey;
-  uint64_t ix = ieee_unpack_sig(ax, mant_bits, 0, &ex);
-  uint64_t iy = ieee_unpack_sig(ay, mant_bits, 0, &ey);
+  uint64_t ix = ieee_unpack_sig(ax, 52, 0, &ex);
+  uint64_t iy = ieee_unpack_sig(ay, 52, 0, &ey);
 
   int n = ex - ey;
-  while (n > 0) {
+  if (iy == implicit_bit) {
+    if (n >= 52)
+      return sx;
+    ix = (ix << n) & mant_mask;
+    if (ix == 0ULL)
+      return sx;
+  } else {
     if (ix >= iy)
       ix -= iy;
     if (ix == 0ULL)
       return sx;
-    ix <<= 1;
-    --n;
+    if (n > 0) {
+      /*
+       * Precompute a 16-bit reciprocal of iy using a single 32-bit division
+       * so freestanding 32-bit targets never pull in __udivdi3/__umoddi3.
+       * Since y_top * 2^37 > iy and inv < 2^32 / y_top, q never overestimates
+       * floor(ix / iy) and underestimates by at most 1 (error < 39/32 < 2).
+       */
+      uint32_t y_top = (uint32_t)(iy >> 37) + 1u;
+      uint32_t inv = 0xFFFFFFFFu / y_top;
+      while (n >= 11) {
+        ix <<= 11;
+        n -= 11;
+        uint32_t x_top = (uint32_t)(ix >> 48);
+        uint64_t q = ((uint64_t)x_top * (uint64_t)inv) >> 21;
+        ix -= q * iy;
+        if (ix >= iy)
+          ix -= iy;
+        if (ix == 0ULL)
+          return sx;
+      }
+      if (n > 0) {
+        ix <<= n;
+        uint32_t x_top = (uint32_t)(ix >> 48);
+        uint64_t q = ((uint64_t)x_top * (uint64_t)inv) >> 21;
+        ix -= q * iy;
+        if (ix >= iy)
+          ix -= iy;
+        if (ix == 0ULL)
+          return sx;
+      }
+    }
   }
-  if (ix >= iy)
-    ix -= iy;
-  if (ix == 0ULL)
-    return sx;
 
-  while ((ix & implicit_bit) == 0ULL) {
-    ix <<= 1;
-    --ey;
-  }
+  int shift = __builtin_clzll((unsigned long long)ix) - 11;
+  ix <<= shift;
+  ey -= shift;
   if (ey >= 1)
-    return sx | ((uint64_t)ey << mant_bits) | (ix & mant_mask);
+    return sx | ((uint64_t)ey << 52) | (ix & mant_mask);
+  ix >>= (1 - ey);
+  return sx | ix;
+}
+
+static uint32_t fmod_bits_f32(uint32_t ux, uint32_t uy) {
+  const uint32_t implicit_bit = 0x00800000u;
+  const uint32_t mant_mask = 0x007FFFFFu;
+  const uint32_t inf_bits = 0x7F800000u;
+  const uint32_t sign_bit = 0x80000000u;
+  const uint32_t abs_mask = 0x7FFFFFFFu;
+
+  uint32_t sx = ux & sign_bit;
+  uint32_t ax = ux & abs_mask;
+  uint32_t ay = uy & abs_mask;
+
+  if (ay == 0u || ax >= inf_bits || ay > inf_bits)
+    return f32_to_u32(NAN);
+  if (ax <= ay) {
+    if (ax == ay)
+      return sx;
+    return ux;
+  }
+
+  int ex = (int)(ax >> 23);
+  uint32_t ix = ax & mant_mask;
+  if (ex == 0) {
+    int shift = __builtin_clz((unsigned int)ix) - 8;
+    ix <<= shift;
+    ex = 1 - shift;
+  } else {
+    ix |= implicit_bit;
+  }
+
+  int ey = (int)(ay >> 23);
+  uint32_t iy = ay & mant_mask;
+  if (ey == 0) {
+    int shift = __builtin_clz((unsigned int)iy) - 8;
+    iy <<= shift;
+    ey = 1 - shift;
+  } else {
+    iy |= implicit_bit;
+  }
+
+  int n = ex - ey;
+  if (iy == implicit_bit) {
+    if (n >= 23)
+      return sx;
+    ix = (ix << n) & mant_mask;
+    if (ix == 0u)
+      return sx;
+  } else {
+    if (ix >= iy)
+      ix -= iy;
+    if (ix == 0u)
+      return sx;
+    if (n > 0) {
+      /*
+       * Precompute a reciprocal of iy in pure 32-bit arithmetic (x_top * inv
+       * <= 4095 * 1048320 < 2^32) so the reduction loop uses only shifts,
+       * multiplies, and subtracts with zero divisions inside the loop.
+       */
+      uint32_t y_top = (iy >> 11) + 1u;
+      uint32_t inv = 0xFFFFFFFFu / y_top;
+      while (n >= 8) {
+        ix <<= 8;
+        n -= 8;
+        uint32_t x_top = ix >> 20;
+        uint32_t q = (x_top * inv) >> 23;
+        ix -= q * iy;
+        if (ix >= iy)
+          ix -= iy;
+        if (ix == 0u)
+          return sx;
+      }
+      if (n > 0) {
+        ix <<= n;
+        uint32_t x_top = ix >> 20;
+        uint32_t q = (x_top * inv) >> 23;
+        ix -= q * iy;
+        if (ix >= iy)
+          ix -= iy;
+        if (ix == 0u)
+          return sx;
+      }
+    }
+  }
+
+  int shift = __builtin_clz((unsigned int)ix) - 8;
+  ix <<= shift;
+  ey -= shift;
+  if (ey >= 1)
+    return sx | ((uint32_t)ey << 23) | (ix & mant_mask);
   ix >>= (1 - ey);
   return sx | ix;
 }
 
 double fmod(double x, double y) {
-  return u64_to_f64(
-      ieee_fmod_bits(f64_to_u64(x), f64_to_u64(y), 52, 11, f64_to_u64((double)NAN)));
+  return u64_to_f64(fmod_bits_f64(f64_to_u64(x), f64_to_u64(y)));
 }
 
 float fmodf(float x, float y) {
-  return u32_to_f32((uint32_t)ieee_fmod_bits(
-      (uint64_t)f32_to_u32(x), (uint64_t)f32_to_u32(y), 23, 8,
-      (uint64_t)f32_to_u32(NAN)));
+  return u32_to_f32(fmod_bits_f32(f32_to_u32(x), f32_to_u32(y)));
 }
 
 double ldexp(double x, int exp) {
