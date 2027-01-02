@@ -5,13 +5,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "MCTargetDesc/TriCoreMCTargetDesc.h"
+#include "RustAutoAsmParser.h"
 #include "TargetInfo/TriCoreTargetInfo.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCParser/AsmLexer.h"
-#include "llvm/MC/MCParser/MCParsedAsmOperand.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
@@ -22,9 +22,9 @@
 #include "llvm/Support/MathExtras.h"
 #include <cstdint>
 #include <memory>
-#include <utility>
 
 using namespace llvm;
+using namespace llvm::rustauto;
 
 namespace {
 
@@ -70,56 +70,20 @@ static bool isTriCoreExtRegId(MCRegister Reg) {
   return false;
 }
 
-class TriCoreOperand : public MCParsedAsmOperand {
-  enum KindTy { k_Token, k_Register, k_Expr, k_Mem } Kind;
-  std::string Tok;
-  MCRegister Reg;
-  const MCExpr *Expr = nullptr;
+class TriCoreOperand : public RustAutoAsmOperandBase {
   RelocPart Part = RelocPart::None;
-  MCRegister BaseReg;
-  const MCExpr *OffsetExpr = nullptr;
-  SMLoc Start, End;
 
 public:
-  TriCoreOperand(StringRef T, SMLoc S, SMLoc E)
-      : Kind(k_Token), Tok(T.str()), Start(S), End(E) {}
-  TriCoreOperand(MCRegister R, SMLoc S, SMLoc E)
-      : Kind(k_Register), Reg(R), Start(S), End(E) {}
+  using RustAutoAsmOperandBase::RustAutoAsmOperandBase;
   TriCoreOperand(const MCExpr *E, RelocPart P, SMLoc S, SMLoc EndLoc)
-      : Kind(k_Expr), Expr(E), Part(P), Start(S), End(EndLoc) {}
-  TriCoreOperand(MCRegister Base, const MCExpr *Off, SMLoc S, SMLoc EndLoc)
-      : Kind(k_Mem), BaseReg(Base), OffsetExpr(Off), Start(S), End(EndLoc) {}
+      : RustAutoAsmOperandBase(E, S, EndLoc), Part(P) {}
 
-  bool isToken() const override { return Kind == k_Token; }
-  bool isImm() const override { return Kind == k_Expr; }
-  bool isReg() const override { return Kind == k_Register; }
-  MCRegister getReg() const override { return Reg; }
-  bool isMem() const override { return Kind == k_Mem; }
-  StringRef getToken() const { return Tok; }
-  const MCExpr *getExpr() const { return Expr; }
   RelocPart getRelocPart() const { return Part; }
-  MCRegister getMemBase() const { return BaseReg; }
-  const MCExpr *getMemOffset() const { return OffsetExpr; }
-  SMLoc getStartLoc() const override { return Start; }
-  SMLoc getEndLoc() const override { return End; }
-
-  bool isDataReg() const { return isReg() && isTriCoreDataRegId(Reg); }
-  bool isAddrReg() const { return isReg() && isTriCoreAddrRegId(Reg); }
-  bool isExtReg() const { return isReg() && isTriCoreExtRegId(Reg); }
+  bool isDataReg() const { return isReg() && isTriCoreDataRegId(getReg()); }
+  bool isAddrReg() const { return isReg() && isTriCoreAddrRegId(getReg()); }
+  bool isExtReg() const { return isReg() && isTriCoreExtRegId(getReg()); }
   bool evalConstImm(int64_t &Val) const {
-    return Kind == k_Expr && Part == RelocPart::None &&
-           Expr->evaluateAsAbsolute(Val);
-  }
-
-  void print(raw_ostream &OS, const MCAsmInfo &) const override {
-    if (Kind == k_Token)
-      OS << "Tok(" << Tok << ")";
-    else if (Kind == k_Register)
-      OS << "Reg(" << Reg.id() << ")";
-    else if (Kind == k_Expr)
-      OS << "Expr";
-    else
-      OS << "Mem(Reg=" << BaseReg.id() << ")";
+    return Part == RelocPart::None && RustAutoAsmOperandBase::evalConstImm(Val);
   }
 };
 
@@ -174,27 +138,6 @@ static MCRegister parseTriCoreRegisterName(StringRef Name) {
   return MCRegister();
 }
 
-enum class MatchResult {
-  Matched,
-  NoMatch,
-  Error,
-};
-
-static const TriCoreOperand &getOperand(const OperandVector &Operands,
-                                        size_t Idx) {
-  return static_cast<const TriCoreOperand &>(*Operands[Idx]);
-}
-
-static MCOperand regOp(MCRegister R) { return MCOperand::createReg(R); }
-static MCOperand regOp(const TriCoreOperand &Op) { return regOp(Op.getReg()); }
-static MCOperand baseOp(const TriCoreOperand &Op) {
-  return regOp(Op.getMemBase());
-}
-static MCOperand immOp(int64_t V) { return MCOperand::createImm(V); }
-static MCOperand exprOp(const TriCoreOperand &Op) {
-  return MCOperand::createExpr(Op.getExpr());
-}
-
 static bool evalCSR(const TriCoreOperand &Op, int64_t &Val) {
   if (Op.evalConstImm(Val))
     return true;
@@ -209,19 +152,18 @@ static bool evalMemOff(const TriCoreOperand &Op, int64_t &Off) {
   return Op.isMem() && Op.getMemOffset()->evaluateAsAbsolute(Off);
 }
 
-template <typename... Ops>
-static MatchResult emitInst(MCInst &Inst, unsigned Opc, Ops &&...Operands) {
-  Inst.setOpcode(Opc);
-  (Inst.addOperand(std::forward<Ops>(Operands)), ...);
-  return MatchResult::Matched;
-}
+class TriCoreAsmParser
+    : public RustAutoAsmParserBase<TriCoreAsmParser, TriCoreOperand> {
+  friend class RustAutoAsmParserBase<TriCoreAsmParser, TriCoreOperand>;
 
-class TriCoreAsmParser : public MCTargetAsmParser {
-  MCAsmParser &Parser;
+  static constexpr const char *targetName() { return "TriCore"; }
+  static MCRegister parseRegisterName(StringRef Name) {
+    return parseTriCoreRegisterName(Name);
+  }
 
-  MatchResult error(SMLoc Loc, const Twine &Msg) {
-    Parser.Error(Loc, Msg);
-    return MatchResult::Error;
+  bool parseInstructionOperand(OperandVector &Operands,
+                               StringRef /*Mnemonic*/) {
+    return parseOperand(Operands);
   }
 
   MatchResult matchLoad(SMLoc IDLoc, StringRef Mnemonic,
@@ -243,60 +185,13 @@ class TriCoreAsmParser : public MCTargetAsmParser {
   MatchResult match6Op(SMLoc IDLoc, StringRef Mnemonic,
                        const OperandVector &Operands, MCInst &Inst);
 
-  bool matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
-                               OperandVector &Operands, MCStreamer &Out,
-                               uint64_t &ErrorInfo,
-                               bool MatchingInlineAsm) override;
-
-  bool parseRegister(MCRegister &Reg, SMLoc &StartLoc, SMLoc &EndLoc) override;
-  ParseStatus tryParseRegister(MCRegister &Reg, SMLoc &StartLoc,
-                               SMLoc &EndLoc) override;
-
-  bool parseInstruction(ParseInstructionInfo &Info, StringRef Name,
-                        SMLoc NameLoc, OperandVector &Operands) override;
-
   bool parseOperand(OperandVector &Operands);
 
-  ParseStatus parseDirective(AsmToken DirectiveID) override {
-    return ParseStatus::NoMatch;
-  }
-
-  void convertToMapAndConstraints(unsigned Kind,
-                                  const OperandVector &Operands) override {}
-
 public:
-  TriCoreAsmParser(const MCSubtargetInfo &STI, MCAsmParser &Parser,
-                   const MCInstrInfo &MII, const MCTargetOptions &Options)
-      : MCTargetAsmParser(Options, STI, MII), Parser(Parser) {
-    MCAsmParserExtension::Initialize(Parser);
-  }
+  using RustAutoAsmParserBase::RustAutoAsmParserBase;
 };
 
 } // end anonymous namespace
-
-ParseStatus TriCoreAsmParser::tryParseRegister(MCRegister &Reg, SMLoc &StartLoc,
-                                               SMLoc &EndLoc) {
-  const AsmToken &Tok = Parser.getTok();
-  if (Tok.isNot(AsmToken::Identifier))
-    return ParseStatus::NoMatch;
-  MCRegister Candidate = parseTriCoreRegisterName(Tok.getIdentifier());
-  if (!Candidate)
-    return ParseStatus::NoMatch;
-  StartLoc = Tok.getLoc();
-  EndLoc = Tok.getEndLoc();
-  Reg = Candidate;
-  Parser.Lex();
-  return ParseStatus::Success;
-}
-
-bool TriCoreAsmParser::parseRegister(MCRegister &Reg, SMLoc &StartLoc,
-                                     SMLoc &EndLoc) {
-  if (tryParseRegister(Reg, StartLoc, EndLoc).isSuccess())
-    return false;
-  StartLoc = Parser.getTok().getLoc();
-  EndLoc = Parser.getTok().getEndLoc();
-  return Parser.Error(StartLoc, "expected TriCore register");
-}
 
 bool TriCoreAsmParser::parseOperand(OperandVector &Operands) {
   SMLoc S = Parser.getTok().getLoc();
@@ -355,30 +250,6 @@ bool TriCoreAsmParser::parseOperand(OperandVector &Operands) {
   if (Parser.parseExpression(Expr, E))
     return true;
   Operands.push_back(std::make_unique<TriCoreOperand>(Expr, Part, S, E));
-  return false;
-}
-
-bool TriCoreAsmParser::parseInstruction(ParseInstructionInfo &Info,
-                                        StringRef Name, SMLoc NameLoc,
-                                        OperandVector &Operands) {
-  std::string Lower = Name.lower();
-  Operands.push_back(
-      std::make_unique<TriCoreOperand>(Lower, NameLoc, NameLoc));
-
-  if (Parser.getLexer().isNot(AsmToken::EndOfStatement)) {
-    if (parseOperand(Operands))
-      return true;
-    while (Parser.getLexer().is(AsmToken::Comma)) {
-      Parser.Lex(); // consume ','
-      if (parseOperand(Operands))
-        return true;
-    }
-  }
-
-  if (Parser.getLexer().isNot(AsmToken::EndOfStatement))
-    return Parser.Error(Parser.getTok().getLoc(),
-                        "unexpected token in TriCore instruction");
-  Parser.Lex(); // consume EndOfStatement
   return false;
 }
 
@@ -1193,39 +1064,6 @@ MatchResult TriCoreAsmParser::match6Op(SMLoc IDLoc, StringRef Mnemonic,
                     regOp(Op3), immOp(Pos), immOp(Width));
   }
   return MatchResult::NoMatch;
-}
-
-bool TriCoreAsmParser::matchAndEmitInstruction(
-    SMLoc IDLoc, unsigned &Opcode, OperandVector &Operands, MCStreamer &Out,
-    uint64_t &ErrorInfo, bool MatchingInlineAsm) {
-  if (Operands.empty() || !Operands[0]->isToken())
-    return Parser.Error(IDLoc, "invalid TriCore instruction");
-
-  StringRef Mnemonic = getOperand(Operands, 0).getToken();
-  MCInst Inst;
-  MatchResult Res = [&] {
-    switch (Operands.size()) {
-    case 1: return match1Op(IDLoc, Mnemonic, Inst);
-    case 2: return match2Op(IDLoc, Mnemonic, Operands, Inst);
-    case 3: return match3Op(IDLoc, Mnemonic, Operands, Inst);
-    case 4: return match4Op(IDLoc, Mnemonic, Operands, Inst);
-    case 5: return match5Op(IDLoc, Mnemonic, Operands, Inst);
-    case 6: return match6Op(IDLoc, Mnemonic, Operands, Inst);
-    default: return MatchResult::NoMatch;
-    }
-  }();
-
-  if (Res == MatchResult::Error)
-    return true;
-  if (Res == MatchResult::NoMatch)
-    return Parser.Error(IDLoc,
-                        Operands.size() == 1
-                            ? "unsupported TriCore mnemonic: " + Mnemonic
-                            : "unsupported TriCore instruction or operands: " +
-                                  Mnemonic);
-
-  Out.emitInstruction(Inst, getSTI());
-  return false;
 }
 
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void
