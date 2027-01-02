@@ -1439,8 +1439,9 @@ impl DwarfDebugInfo {
         {
             ranges.push((low_pc, high_pc));
         }
-        if let Some(ranges_off) = root.attr_u64(DW_AT_RANGES) {
-            let off = ranges_off as usize;
+        if let Some(ranges_off) = root.attr_u64(DW_AT_RANGES)
+            && let Ok(off) = usize::try_from(ranges_off)
+        {
             if root.version >= 5 {
                 parse_debug_rnglists_entry(debug_rnglists, off, base_addr, &mut ranges);
             } else {
@@ -2348,6 +2349,9 @@ fn format_cu_file_path(name: &str, comp_dir: Option<&str>) -> String {
     }
 }
 
+const MAX_DEBUG_RANGES_PER_CU: usize = 4096;
+const MAX_DEBUG_RANGE_STEPS_PER_CU: usize = 8192;
+
 fn parse_debug_ranges_entry(
     debug_ranges: &[u8],
     offset: usize,
@@ -2356,20 +2360,14 @@ fn parse_debug_ranges_entry(
 ) {
     let mut cursor = offset;
     let mut base = initial_base;
-    while cursor + 8 <= debug_ranges.len() {
-        let begin = u32::from_le_bytes([
-            debug_ranges[cursor],
-            debug_ranges[cursor + 1],
-            debug_ranges[cursor + 2],
-            debug_ranges[cursor + 3],
-        ]);
-        let end = u32::from_le_bytes([
-            debug_ranges[cursor + 4],
-            debug_ranges[cursor + 5],
-            debug_ranges[cursor + 6],
-            debug_ranges[cursor + 7],
-        ]);
-        cursor += 8;
+    let mut steps = 0usize;
+    while steps < MAX_DEBUG_RANGE_STEPS_PER_CU && out.len() < MAX_DEBUG_RANGES_PER_CU {
+        let Ok(slice) = take_bytes(debug_ranges, &mut cursor, debug_ranges.len(), 8) else {
+            break;
+        };
+        steps += 1;
+        let begin = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+        let end = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
         if begin == 0 && end == 0 {
             break;
         }
@@ -2377,9 +2375,10 @@ fn parse_debug_ranges_entry(
             base = end;
             continue;
         }
-        let abs_begin = base.wrapping_add(begin);
-        let abs_end = base.wrapping_add(end);
-        if abs_begin != DWARF_TOMBSTONE_ADDR && abs_end > abs_begin {
+        if let (Some(abs_begin), Some(abs_end)) = (base.checked_add(begin), base.checked_add(end))
+            && abs_begin != DWARF_TOMBSTONE_ADDR
+            && abs_end > abs_begin
+        {
             out.push((abs_begin, abs_end));
         }
     }
@@ -2394,7 +2393,12 @@ fn parse_debug_rnglists_entry(
     let mut cursor = offset;
     let mut base = initial_base;
     let limit = debug_rnglists.len();
-    while cursor < limit {
+    let mut steps = 0usize;
+    while cursor < limit
+        && steps < MAX_DEBUG_RANGE_STEPS_PER_CU
+        && out.len() < MAX_DEBUG_RANGES_PER_CU
+    {
+        steps += 1;
         let kind = debug_rnglists[cursor];
         cursor += 1;
         match kind {
@@ -2412,9 +2416,13 @@ fn parse_debug_rnglists_entry(
                 let Ok(end_off) = read_uleb128(debug_rnglists, &mut cursor, limit) else {
                     break;
                 };
-                let abs_begin = base.wrapping_add(start_off as u32);
-                let abs_end = base.wrapping_add(end_off as u32);
-                if abs_begin != DWARF_TOMBSTONE_ADDR && abs_end > abs_begin {
+                if let (Ok(start_u32), Ok(end_u32)) =
+                    (u32::try_from(start_off), u32::try_from(end_off))
+                    && let (Some(abs_begin), Some(abs_end)) =
+                        (base.checked_add(start_u32), base.checked_add(end_u32))
+                    && abs_begin != DWARF_TOMBSTONE_ADDR
+                    && abs_end > abs_begin
+                {
                     out.push((abs_begin, abs_end));
                 }
             }
@@ -2436,8 +2444,11 @@ fn parse_debug_rnglists_entry(
                 let Ok(len) = read_uleb128(debug_rnglists, &mut cursor, limit) else {
                     break;
                 };
-                let abs_end = abs_begin.saturating_add(len as u32);
-                if abs_begin != DWARF_TOMBSTONE_ADDR && abs_end > abs_begin {
+                if let Ok(len_u32) = u32::try_from(len)
+                    && let Some(abs_end) = abs_begin.checked_add(len_u32)
+                    && abs_begin != DWARF_TOMBSTONE_ADDR
+                    && abs_end > abs_begin
+                {
                     out.push((abs_begin, abs_end));
                 }
             }
@@ -3576,5 +3587,47 @@ mod tests {
             db.resolve_symbol_at_offset("g_arr", 16).unwrap().1,
             OffsetResolveOutcome::Ambiguous(_)
         ));
+    }
+
+    #[test]
+    fn debug_ranges_and_rnglists_handle_overflow_truncation_and_dos_caps() {
+        // 1. cursor + 8 overflow when offset is near usize::MAX must not panic or read OOB.
+        let mut ranges = Vec::new();
+        let buf = [0u8; 32];
+        parse_debug_ranges_entry(&buf, usize::MAX, 0, &mut ranges);
+        parse_debug_ranges_entry(&buf, usize::MAX - 4, 0, &mut ranges);
+        assert!(ranges.is_empty());
+
+        // 2. Unbounded unterminated .debug_ranges is capped at MAX_DEBUG_RANGES_PER_CU.
+        let mut huge_ranges = Vec::new();
+        for i in 0..(MAX_DEBUG_RANGES_PER_CU + 500) {
+            let start = 0x8000_0000u32 + (i as u32) * 8;
+            let end = start + 4;
+            huge_ranges.extend_from_slice(&start.to_le_bytes());
+            huge_ranges.extend_from_slice(&end.to_le_bytes());
+        }
+        let mut out = Vec::new();
+        parse_debug_ranges_entry(&huge_ranges, 0, 0, &mut out);
+        assert_eq!(out.len(), MAX_DEBUG_RANGES_PER_CU);
+
+        // 3. .debug_rnglists rejects u64 > u32::MAX without truncating to u32.
+        let mut rnglists = Vec::new();
+        // DW_RLE_OFFSET_PAIR with start_off = 0, end_off = (1 << 32) + 0x10 (would truncate to 0x10).
+        rnglists.push(DW_RLE_OFFSET_PAIR);
+        push_uleb(&mut rnglists, 0);
+        push_uleb(&mut rnglists, (1u64 << 32) + 0x10);
+        // DW_RLE_START_LENGTH with start = 0x8000_0000, len = (1 << 32) + 0x20 (would truncate to 0x20).
+        rnglists.push(DW_RLE_START_LENGTH);
+        rnglists.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+        push_uleb(&mut rnglists, (1u64 << 32) + 0x20);
+        // Valid DW_RLE_START_LENGTH entry after the invalid ones.
+        rnglists.push(DW_RLE_START_LENGTH);
+        rnglists.extend_from_slice(&0x8000_1000u32.to_le_bytes());
+        push_uleb(&mut rnglists, 0x40);
+        rnglists.push(DW_RLE_END_OF_LIST);
+
+        let mut rng_out = Vec::new();
+        parse_debug_rnglists_entry(&rnglists, 0, 0x8000_0000, &mut rng_out);
+        assert_eq!(rng_out, vec![(0x8000_1000, 0x8000_1040)]);
     }
 }

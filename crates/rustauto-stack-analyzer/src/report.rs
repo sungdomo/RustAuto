@@ -200,14 +200,26 @@ pub fn render_json_with_options(report: &AnalysisReport, demangle: bool) -> Stri
     s.push_str("],\n");
     s.push_str("  \"functions\": {\n");
     for (i, fi) in report.functions.values().enumerate() {
-        s.push_str(&format!(
-            "    {}: {{\"frame_bytes\": {}, \"stack_size_source\": \"{}\", \
-             \"has_svlcx\": {}}}",
-            escape_json_string(&fmt_sym(&fi.name, demangle)),
-            fi.frame_bytes,
-            fi.stack_size_source.as_str(),
-            fi.has_svlcx
-        ));
+        if demangle {
+            s.push_str(&format!(
+                "    {}: {{\"demangled_name\": {}, \"frame_bytes\": {}, \"stack_size_source\": \"{}\", \
+                 \"has_svlcx\": {}}}",
+                escape_json_string(&fi.name),
+                escape_json_string(&fmt_sym(&fi.name, true)),
+                fi.frame_bytes,
+                fi.stack_size_source.as_str(),
+                fi.has_svlcx
+            ));
+        } else {
+            s.push_str(&format!(
+                "    {}: {{\"frame_bytes\": {}, \"stack_size_source\": \"{}\", \
+                 \"has_svlcx\": {}}}",
+                escape_json_string(&fi.name),
+                fi.frame_bytes,
+                fi.stack_size_source.as_str(),
+                fi.has_svlcx
+            ));
+        }
         s.push_str(if i + 1 < report.functions.len() {
             ",\n"
         } else {

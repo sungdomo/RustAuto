@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 
 const MAX_RECURSION_DEPTH: usize = 64;
 const MAX_OUTPUT_LEN: usize = 4096;
+const MAX_PARSE_STEPS: usize = 4096;
 
 /// Detected mangling scheme for a symbol name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +159,7 @@ struct V0Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    steps: usize,
 }
 
 impl<'a> V0Parser<'a> {
@@ -167,7 +169,16 @@ impl<'a> V0Parser<'a> {
             bytes: input.as_bytes(),
             pos: 0,
             depth: 0,
+            steps: 0,
         }
+    }
+
+    fn bump_step(&mut self) -> Option<()> {
+        self.steps += 1;
+        if self.steps > MAX_PARSE_STEPS {
+            return None;
+        }
+        Some(())
     }
 
     fn peek(&self) -> Option<u8> {
@@ -241,16 +252,17 @@ impl<'a> V0Parser<'a> {
     }
 
     fn parse_ident(&mut self) -> Option<(u64, String)> {
+        self.bump_step()?;
         let disambig = self.parse_opt_disambiguator()?;
         let is_punycode = self.eat(b'u');
         let len = self.parse_decimal()?;
+        if len > MAX_OUTPUT_LEN {
+            return None;
+        }
         // Optional `_` separator if the identifier starts with a digit or `_`.
         let _ = self.eat(b'_');
         let end = self.pos.checked_add(len)?;
-        if end > self.bytes.len() {
-            return None;
-        }
-        let raw_ident = &self.input[self.pos..end];
+        let raw_ident = self.input.get(self.pos..end)?;
         self.pos = end;
         let decoded = if is_punycode {
             decode_punycode_rust(raw_ident)?
@@ -261,11 +273,15 @@ impl<'a> V0Parser<'a> {
     }
 
     fn with_backref<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        self.bump_step()?;
         if self.depth >= MAX_RECURSION_DEPTH {
             return None;
         }
         let backref_pos = usize::try_from(self.parse_base62()?).ok()?;
-        if backref_pos >= self.pos || backref_pos >= self.bytes.len() {
+        if backref_pos >= self.pos
+            || backref_pos >= self.bytes.len()
+            || !self.input.is_char_boundary(backref_pos)
+        {
             return None;
         }
         let saved_pos = self.pos;
@@ -286,6 +302,7 @@ impl<'a> V0Parser<'a> {
     }
 
     fn parse_path(&mut self, out: &mut String, in_value: bool) -> Option<()> {
+        self.bump_step()?;
         if self.depth >= MAX_RECURSION_DEPTH {
             return None;
         }
@@ -378,6 +395,7 @@ impl<'a> V0Parser<'a> {
                 }
                 let mut first = true;
                 while !self.eat(b'E') {
+                    self.bump_step()?;
                     if !first {
                         out.push_str(", ");
                     }
@@ -420,6 +438,7 @@ impl<'a> V0Parser<'a> {
     }
 
     fn parse_const(&mut self, out: &mut String) -> Option<()> {
+        self.bump_step()?;
         if self.depth >= MAX_RECURSION_DEPTH {
             return None;
         }
@@ -455,8 +474,8 @@ impl<'a> V0Parser<'a> {
                     }
                     self.pos += 1;
                 }
-                let hex = &self.input[start..self.pos];
-                if !self.eat(b'_') || hex.is_empty() {
+                let hex = self.input.get(start..self.pos)?;
+                if !self.eat(b'_') || hex.is_empty() || hex.len() > MAX_OUTPUT_LEN {
                     return None;
                 }
                 if ty_buf == "bool" {
@@ -486,6 +505,7 @@ impl<'a> V0Parser<'a> {
     }
 
     fn parse_type(&mut self, out: &mut String) -> Option<()> {
+        self.bump_step()?;
         if self.depth >= MAX_RECURSION_DEPTH {
             return None;
         }
@@ -549,6 +569,7 @@ impl<'a> V0Parser<'a> {
                 out.push('(');
                 let mut count = 0usize;
                 while !self.eat(b'E') {
+                    self.bump_step()?;
                     if count > 0 {
                         out.push_str(", ");
                     }
@@ -598,17 +619,21 @@ impl<'a> V0Parser<'a> {
                 }
                 let mut first = true;
                 while !self.eat(b'E') {
+                    self.bump_step()?;
                     if !first {
                         out.push_str(" + ");
                     }
                     first = false;
                     self.parse_path(out, false)?;
+                    Self::check_out_len(out)?;
                     while self.eat(b'p') {
+                        self.bump_step()?;
                         let (_, assoc) = self.parse_ident()?;
                         out.push_str(", ");
                         out.push_str(&assoc);
                         out.push_str(" = ");
                         self.parse_type(out)?;
+                        Self::check_out_len(out)?;
                     }
                 }
                 if self.eat(b'L') {
@@ -645,6 +670,7 @@ impl<'a> V0Parser<'a> {
         out.push_str("fn(");
         let mut first = true;
         while !self.eat(b'E') {
+            self.bump_step()?;
             if !first {
                 out.push_str(", ");
             }
@@ -659,10 +685,12 @@ impl<'a> V0Parser<'a> {
             out.push_str(" -> ");
             out.push_str(&ret);
         }
+        Self::check_out_len(out)?;
         Some(())
     }
 
     fn extract_crate_from_path(&mut self) -> Option<String> {
+        self.bump_step()?;
         if self.depth >= MAX_RECURSION_DEPTH {
             return None;
         }
@@ -852,10 +880,8 @@ fn parse_rust_legacy_segments(rest: &str) -> Option<(Vec<&str>, bool)> {
             return None;
         }
         let end = pos.checked_add(len)?;
-        if end > bytes.len() {
-            return None;
-        }
-        segments.push(&rest[pos..end]);
+        let seg = rest.get(pos..end)?;
+        segments.push(seg);
         pos = end;
     }
     if pos + 1 != bytes.len() || bytes.get(pos) != Some(&b'E') || segments.is_empty() {
@@ -905,7 +931,9 @@ fn unescape_rust_legacy_segment(seg: &str) -> String {
             out.push('$');
             i += 1;
         } else {
-            let ch = s[i..].chars().next().unwrap();
+            let Some(ch) = s.get(i..).and_then(|tail| tail.chars().next()) else {
+                break;
+            };
             out.push(ch);
             i += ch.len_utf8();
         }
@@ -1003,6 +1031,7 @@ struct ItaniumParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    steps: usize,
     subs: Vec<String>,
 }
 
@@ -1013,8 +1042,17 @@ impl<'a> ItaniumParser<'a> {
             bytes: input.as_bytes(),
             pos: 0,
             depth: 0,
+            steps: 0,
             subs: Vec::new(),
         }
+    }
+
+    fn bump_step(&mut self) -> Option<()> {
+        self.steps += 1;
+        if self.steps > MAX_PARSE_STEPS {
+            return None;
+        }
+        Some(())
     }
 
     fn peek(&self) -> Option<u8> {
@@ -1034,13 +1072,18 @@ impl<'a> ItaniumParser<'a> {
         }
     }
 
-    fn push_sub(&mut self, s: String) {
+    fn push_sub(&mut self, s: String) -> Option<()> {
+        if s.len() > MAX_OUTPUT_LEN {
+            return None;
+        }
         if self.subs.len() < 256 {
             self.subs.push(s);
         }
+        Some(())
     }
 
     fn parse_source_name(&mut self) -> Option<String> {
+        self.bump_step()?;
         let mut len = 0usize;
         let start = self.pos;
         while let Some(b) = self.peek() {
@@ -1050,14 +1093,11 @@ impl<'a> ItaniumParser<'a> {
             len = len.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
             self.pos += 1;
         }
-        if self.pos == start || len == 0 {
+        if self.pos == start || len == 0 || len > MAX_OUTPUT_LEN {
             return None;
         }
         let end = self.pos.checked_add(len)?;
-        if end > self.bytes.len() {
-            return None;
-        }
-        let name = self.input[self.pos..end].to_string();
+        let name = self.input.get(self.pos..end)?.to_string();
         self.pos = end;
         Some(name)
     }
@@ -1119,6 +1159,7 @@ impl<'a> ItaniumParser<'a> {
     }
 
     fn parse_substitution(&mut self) -> Option<String> {
+        self.bump_step()?;
         if !self.eat(b'S') {
             return None;
         }
@@ -1177,6 +1218,7 @@ impl<'a> ItaniumParser<'a> {
     }
 
     fn parse_template_args(&mut self) -> Option<String> {
+        self.bump_step()?;
         if !self.eat(b'I') {
             return None;
         }
@@ -1184,8 +1226,16 @@ impl<'a> ItaniumParser<'a> {
             return None;
         }
         self.depth += 1;
+        let res = self.parse_template_args_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_template_args_inner(&mut self) -> Option<String> {
         let mut args = Vec::new();
+        let mut total_len = 2usize; // '<' and '>'
         while !self.eat(b'E') {
+            self.bump_step()?;
             let arg = if self.eat(b'L') {
                 // Literal template argument: L<type><value>E
                 let _ty = self.parse_type()?;
@@ -1197,9 +1247,8 @@ impl<'a> ItaniumParser<'a> {
                     }
                     self.pos += 1;
                 }
-                let val = &self.input[start..self.pos];
-                if !self.eat(b'E') || val.is_empty() {
-                    self.depth -= 1;
+                let val = self.input.get(start..self.pos)?;
+                if !self.eat(b'E') || val.is_empty() || val.len() > MAX_OUTPUT_LEN {
                     return None;
                 }
                 if neg {
@@ -1208,25 +1257,19 @@ impl<'a> ItaniumParser<'a> {
                     val.to_string()
                 }
             } else {
-                match self.parse_type() {
-                    Some(t) => t,
-                    None => {
-                        self.depth -= 1;
-                        return None;
-                    }
-                }
+                self.parse_type()?
             };
-            args.push(arg);
-            if args.len() > 64 {
-                self.depth -= 1;
+            total_len = total_len.saturating_add(arg.len() + usize::from(!args.is_empty()) * 2);
+            if total_len > MAX_OUTPUT_LEN || args.len() >= 64 {
                 return None;
             }
+            args.push(arg);
         }
-        self.depth -= 1;
         Some(format!("<{}>", args.join(", ")))
     }
 
     fn parse_nested_name(&mut self) -> Option<(String, bool, bool)> {
+        self.bump_step()?;
         if !self.eat(b'N') {
             return None;
         }
@@ -1250,13 +1293,20 @@ impl<'a> ItaniumParser<'a> {
         }
 
         let mut parts: Vec<String> = Vec::new();
+        let mut total_len = 0usize;
         let mut last_class_name = String::new();
         while !self.eat(b'E') {
+            self.bump_step()?;
             if self.pos >= self.bytes.len() {
                 return None;
             }
             if self.peek() == Some(b'S') {
                 let sub = self.parse_substitution()?;
+                total_len =
+                    total_len.saturating_add(sub.len() + usize::from(!parts.is_empty()) * 2);
+                if total_len > MAX_OUTPUT_LEN {
+                    return None;
+                }
                 if let Some(last) = sub.rsplit("::").next() {
                     last_class_name = last.to_string();
                 }
@@ -1265,11 +1315,15 @@ impl<'a> ItaniumParser<'a> {
             }
             if self.peek() == Some(b'I') {
                 let targs = self.parse_template_args()?;
+                total_len = total_len.saturating_add(targs.len());
+                if total_len > MAX_OUTPUT_LEN {
+                    return None;
+                }
                 let last = parts.last_mut()?;
                 last.push_str(&targs);
-                let joined = parts.join("::");
                 if self.peek() != Some(b'E') {
-                    self.push_sub(joined);
+                    let joined = parts.join("::");
+                    self.push_sub(joined)?;
                 }
                 continue;
             }
@@ -1293,18 +1347,27 @@ impl<'a> ItaniumParser<'a> {
                 self.parse_operator_name()?.to_string()
             };
 
+            total_len = total_len.saturating_add(comp.len() + usize::from(!parts.is_empty()) * 2);
+            if total_len > MAX_OUTPUT_LEN {
+                return None;
+            }
             parts.push(comp);
             if self.peek() != Some(b'E') {
-                self.push_sub(parts.join("::"));
+                self.push_sub(parts.join("::"))?;
             }
         }
         if parts.is_empty() {
             return None;
         }
-        Some((parts.join("::"), is_const, is_volatile))
+        let joined = parts.join("::");
+        if joined.len() > MAX_OUTPUT_LEN {
+            return None;
+        }
+        Some((joined, is_const, is_volatile))
     }
 
     fn parse_name(&mut self) -> Option<(String, bool, bool)> {
+        self.bump_step()?;
         if self.peek() == Some(b'N') {
             self.parse_nested_name()
         } else if self.peek2() == Some((b'S', b't')) {
@@ -1315,15 +1378,21 @@ impl<'a> ItaniumParser<'a> {
                 format!("std::{}", self.parse_operator_name()?)
             };
             if self.peek() == Some(b'I') {
-                self.push_sub(name.clone());
+                self.push_sub(name.clone())?;
                 name.push_str(&self.parse_template_args()?);
+            }
+            if name.len() > MAX_OUTPUT_LEN {
+                return None;
             }
             Some((name, false, false))
         } else if self.peek().is_some_and(|b| b.is_ascii_digit()) {
             let mut name = self.parse_source_name()?;
             if self.peek() == Some(b'I') {
-                self.push_sub(name.clone());
+                self.push_sub(name.clone())?;
                 name.push_str(&self.parse_template_args()?);
+            }
+            if name.len() > MAX_OUTPUT_LEN {
+                return None;
             }
             Some((name, false, false))
         } else {
@@ -1333,13 +1402,14 @@ impl<'a> ItaniumParser<'a> {
     }
 
     fn parse_type(&mut self) -> Option<String> {
+        self.bump_step()?;
         if self.depth >= MAX_RECURSION_DEPTH {
             return None;
         }
         self.depth += 1;
         let res = self.parse_type_inner();
         self.depth -= 1;
-        res
+        res.filter(|s| s.len() <= MAX_OUTPUT_LEN)
     }
 
     fn parse_type_inner(&mut self) -> Option<String> {
@@ -1374,56 +1444,64 @@ impl<'a> ItaniumParser<'a> {
                 self.pos += 1;
                 let inner = self.parse_type()?;
                 let res = format!("{inner}*");
-                self.push_sub(res.clone());
+                self.push_sub(res.clone())?;
                 Some(res)
             }
             b'R' => {
                 self.pos += 1;
                 let inner = self.parse_type()?;
                 let res = format!("{inner}&");
-                self.push_sub(res.clone());
+                self.push_sub(res.clone())?;
                 Some(res)
             }
             b'O' => {
                 self.pos += 1;
                 let inner = self.parse_type()?;
                 let res = format!("{inner}&&");
-                self.push_sub(res.clone());
+                self.push_sub(res.clone())?;
                 Some(res)
             }
             b'K' => {
                 self.pos += 1;
                 let inner = self.parse_type()?;
                 let res = format!("{inner} const");
-                self.push_sub(res.clone());
+                self.push_sub(res.clone())?;
                 Some(res)
             }
             b'V' => {
                 self.pos += 1;
                 let inner = self.parse_type()?;
                 let res = format!("{inner} volatile");
-                self.push_sub(res.clone());
+                self.push_sub(res.clone())?;
                 Some(res)
             }
             b'S' => {
                 let mut res = self.parse_substitution()?;
                 if self.peek() == Some(b'I') {
-                    res.push_str(&self.parse_template_args()?);
-                    self.push_sub(res.clone());
+                    let targs = self.parse_template_args()?;
+                    if res.len().saturating_add(targs.len()) > MAX_OUTPUT_LEN {
+                        return None;
+                    }
+                    res.push_str(&targs);
+                    self.push_sub(res.clone())?;
                 }
                 Some(res)
             }
             b'N' => {
                 let (name, _, _) = self.parse_nested_name()?;
-                self.push_sub(name.clone());
+                self.push_sub(name.clone())?;
                 Some(name)
             }
             b'0'..=b'9' => {
                 let mut name = self.parse_source_name()?;
-                self.push_sub(name.clone());
+                self.push_sub(name.clone())?;
                 if self.peek() == Some(b'I') {
-                    name.push_str(&self.parse_template_args()?);
-                    self.push_sub(name.clone());
+                    let targs = self.parse_template_args()?;
+                    if name.len().saturating_add(targs.len()) > MAX_OUTPUT_LEN {
+                        return None;
+                    }
+                    name.push_str(&targs);
+                    self.push_sub(name.clone())?;
                 }
                 Some(name)
             }
@@ -1481,12 +1559,15 @@ impl<'a> ItaniumParser<'a> {
         }
 
         let mut params = Vec::new();
+        let mut params_len = 0usize;
         while self.pos < self.bytes.len() {
+            self.bump_step()?;
             let ty = self.parse_type()?;
-            params.push(ty);
-            if params.len() > 64 {
+            params_len = params_len.saturating_add(ty.len() + 2);
+            if params.len() >= 64 || name.len().saturating_add(params_len) > MAX_OUTPUT_LEN {
                 return None;
             }
+            params.push(ty);
         }
 
         let mut out = name;
@@ -1684,5 +1765,104 @@ mod tests {
             "my_crate::foo@0x80001000"
         );
         assert_eq!(demangle_with_suffix("plain_fn@sec1"), "plain_fn@sec1");
+    }
+
+    #[test]
+    fn handles_non_ascii_utf8_boundaries_without_panicking() {
+        // Multi-byte UTF-8 characters split mid-codepoint by length prefixes or backrefs.
+        let cases = [
+            // Rust v0 parse_ident splitting a 2-byte UTF-8 char ("é" = 0xC3 0xA9)
+            "_RC1é",
+            "_RNvCs1_1é",
+            // Rust v0 with_backref jumping into the middle of a multi-byte char
+            "_RINvC2é3fooB4_E",
+            "_RINvC2é3fooB5_E",
+            // Rust legacy segment splitting a multi-byte UTF-8 char
+            "_ZN1é17h0123456789abcdefE",
+            "_ZN2é17h0123456789abcdefE",
+            // Itanium parse_source_name splitting a multi-byte UTF-8 char
+            "_Z1év",
+            "_ZN1é3fooEv",
+            // Itanium literal template arg with non-ASCII
+            "_Z3fooILiéEEv",
+        ];
+        for raw in cases {
+            let _ = demangle_symbol(raw);
+            let _ = extract_crate_name(raw);
+        }
+    }
+
+    #[test]
+    fn rejects_itanium_billion_laughs_and_rust_v0_exponential_backrefs() {
+        // Itanium Billion Laughs: nested substitutions doubling in size each step.
+        let mut itanium_bomb = String::from("_ZN1aS_");
+        for i in 0..30u8 {
+            let ch = if i < 10 {
+                (b'0' + i) as char
+            } else {
+                (b'A' + (i - 10)) as char
+            };
+            itanium_bomb.push('S');
+            itanium_bomb.push(ch);
+            itanium_bomb.push('_');
+        }
+        itanium_bomb.push('E');
+        assert_eq!(demangle_symbol(&itanium_bomb), None);
+
+        // Itanium template substitution bomb: _Z1f1aIS_ES0_IS0_ES1_IS1_E...
+        let mut template_bomb = String::from("_Z1f1aI1bES0_IS0_E");
+        for i in 1..25u8 {
+            let ch = if i < 10 {
+                (b'0' + i) as char
+            } else {
+                (b'A' + (i - 10)) as char
+            };
+            let _ = write!(template_bomb, "S{ch}_IS{ch}_E");
+        }
+        assert_eq!(demangle_symbol(&template_bomb), None);
+
+        // Rust v0 exponential backref DAG (2^30 fanout via nested tuples/impl paths).
+        // Build a chain where each tuple/path references the previous one twice.
+        let mut v0_dag = String::from("_RINvC1a1f");
+        // Offset 0 is "INvC1a1f...", start chain of tuples referencing previous tuple twice.
+        // At pos p_0 = 8: TiiE; then p_1: TB<p_0>B<p_0>E; ... 30 levels deep.
+        let mut offsets = Vec::new();
+        let base_prefix_len = v0_dag.len() - 2; // relative to after "_R"
+        offsets.push(base_prefix_len);
+        v0_dag.push_str("TiiE");
+        for _ in 0..30 {
+            let prev = *offsets.last().unwrap();
+            let cur = v0_dag.len() - 2;
+            offsets.push(cur);
+            let enc = encode_base62(prev as u64);
+            let _ = write!(v0_dag, "TB{enc}B{enc}E");
+        }
+        v0_dag.push('E');
+        assert_eq!(demangle_symbol(&v0_dag), None);
+    }
+
+    fn encode_base62(n: u64) -> String {
+        if n == 0 {
+            return "_".to_string();
+        }
+        let mut v = n - 1;
+        let mut digits = Vec::new();
+        loop {
+            let d = (v % 62) as u8;
+            let ch = match d {
+                0..=9 => (b'0' + d) as char,
+                10..=35 => (b'a' + (d - 10)) as char,
+                _ => (b'A' + (d - 36)) as char,
+            };
+            digits.push(ch);
+            v /= 62;
+            if v == 0 {
+                break;
+            }
+        }
+        digits.reverse();
+        let mut s: String = digits.into_iter().collect();
+        s.push('_');
+        s
     }
 }

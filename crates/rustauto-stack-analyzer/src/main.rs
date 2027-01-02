@@ -1169,9 +1169,79 @@ mod tests {
         let json = render_json_with_options(&report, true);
         assert!(json.contains("\"ecu_app::step\""), "{json}");
         assert!(json.contains("\"can::send(unsigned int)\""), "{json}");
+        assert!(
+            json.contains("\"_RNvCs1234_7ecu_app4step\": {\"demangled_name\": \"ecu_app::step\""),
+            "{json}"
+        );
 
         let sarif = render_sarif_with_options(&report, Some("fw.elf"), true);
         assert!(sarif.contains("ecu_app::step"), "{sarif}");
         assert!(sarif.contains("can::send(unsigned int)"), "{sarif}");
+    }
+
+    #[test]
+    fn json_demangle_avoids_duplicate_function_keys_on_hash_collisions() {
+        use rustauto_stack_analyzer::{FuncInfo, StackSizeSource};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut functions = BTreeMap::new();
+        for (raw, frame_bytes) in [
+            ("_ZN8my_crate3foo17h0000000000000001E", 16u64),
+            ("_ZN8my_crate3foo17h0000000000000002E", 32u64),
+        ] {
+            functions.insert(
+                raw.to_string(),
+                FuncInfo {
+                    name: raw.to_string(),
+                    addr: 0x8000_0000,
+                    size: 16,
+                    frame_bytes,
+                    has_stack_size: true,
+                    stack_size_source: StackSizeSource::Section,
+                    has_svlcx: false,
+                    direct_calls: BTreeSet::new(),
+                    indirect_calls: 0,
+                    indirect_call_sites: Vec::new(),
+                    bound_indirect_callees: BTreeSet::new(),
+                },
+            );
+        }
+
+        let report = AnalysisReport {
+            arch: "tricore".to_string(),
+            e_machine: 44,
+            functions,
+            recursive_sccs: Vec::new(),
+            unresolved_indirect_callers: Vec::new(),
+            unknown_frame_functions: Vec::new(),
+            dynamic_stack_functions: Vec::new(),
+            traps: Vec::new(),
+            cores: Vec::new(),
+            diagnostics: Vec::new(),
+            entries: Vec::new(),
+            isrs: Vec::new(),
+            isr_preemption_levels: Vec::new(),
+            system_worst_stack_bytes: 32,
+            system_worst_csa_frames: 1,
+            elf_stack_budget_bytes: None,
+            elf_csa_budget_frames: None,
+            effective_max_stack_bytes: None,
+            effective_max_csa_frames: None,
+        };
+
+        let json = render_json_with_options(&report, true);
+        assert!(
+            json.contains(
+                "\"_ZN8my_crate3foo17h0000000000000001E\": {\"demangled_name\": \"my_crate::foo\""
+            ),
+            "{json}"
+        );
+        assert!(
+            json.contains(
+                "\"_ZN8my_crate3foo17h0000000000000002E\": {\"demangled_name\": \"my_crate::foo\""
+            ),
+            "{json}"
+        );
+        assert_eq!(json.matches("\"my_crate::foo\":").count(), 0, "{json}");
     }
 }
