@@ -478,6 +478,13 @@ impl ArchProfile {
         self.is_tricore()
     }
 
+    fn max_core_id(self) -> u8 {
+        match self {
+            Self::TriCore => 5,
+            Self::Rh850 => 3,
+        }
+    }
+
     fn primary_entry_candidates(self) -> &'static [&'static str] {
         match self {
             Self::TriCore => &["rust_main", "main", "_start"],
@@ -485,11 +492,15 @@ impl ArchProfile {
         }
     }
 
-    fn secondary_core_range(self) -> std::ops::RangeInclusive<u8> {
+    fn single_core_entry_candidates(self) -> &'static [&'static str] {
         match self {
-            Self::TriCore => 1..=5,
-            Self::Rh850 => 1..=3,
+            Self::TriCore => &["_start", "main", "rust_main"],
+            Self::Rh850 => &["_start", "main", "_main", "rust_main", "_rust_main"],
         }
+    }
+
+    fn secondary_core_range(self) -> std::ops::RangeInclusive<u8> {
+        1..=self.max_core_id()
     }
 
     fn secondary_main_for_core(
@@ -571,7 +582,14 @@ fn validate_config_symbols(
             missing.push((sym.clone(), "isr_cores".to_string()));
         }
     }
+    let max_core = arch.max_core_id();
     for (&core_id, core_cfg) in &cfg.cores {
+        if core_id > max_core {
+            return Err(format!(
+                "core id {core_id} in configuration 'cores' out of range for {}: expected 0..={max_core}",
+                arch.name()
+            ));
+        }
         let core_label = arch.core_label(core_id);
         for entry in &core_cfg.entries {
             if !funcs.contains_key(entry) {
@@ -583,6 +601,16 @@ fn validate_config_symbols(
                 missing.push((
                     isr.symbol.clone(),
                     format!("cores.{core_label}.isrs (priority {})", isr.priority),
+                ));
+            }
+        }
+    }
+    for (sym, cids) in &cfg.isr_cores {
+        for &core_id in cids {
+            if core_id > max_core {
+                return Err(format!(
+                    "core id {core_id} in configuration 'isr_cores.{sym}' out of range for {}: expected 0..={max_core}",
+                    arch.name()
                 ));
             }
         }
@@ -1369,15 +1397,13 @@ pub fn analyze_elf_with_config(
                 && sh.sh_size >= 4
                 && parse_rh850_vector_section_kind(&sh.name).is_some()
         });
-    let has_any_vectors = has_tricore_vectors || has_rh850_vectors;
-
     let mut funcs: BTreeMap<String, FuncInfo> = BTreeMap::new();
     let mut func_shndx: HashMap<String, usize> = HashMap::new();
     let mut addr_to_func: BTreeMap<u32, String> = BTreeMap::new();
     let mut addr_to_exec_sym: BTreeMap<u32, String> = BTreeMap::new();
     let mut sec_off_to_func: HashMap<(usize, u32), String> = HashMap::new();
     for sym in &syms {
-        if has_any_vectors
+        if has_tricore_vectors
             && !sym.name.is_empty()
             && sym.st_shndx != 0
             && sym.st_shndx < 0xFF00
@@ -1703,7 +1729,7 @@ pub fn analyze_elf_with_config(
     let discovered_vectors = if has_tricore_vectors {
         discover_tricore_vectors(bytes, &sections, &addr_to_func, &addr_to_exec_sym)
     } else if has_rh850_vectors {
-        discover_rh850_vectors(bytes, &sections, &addr_to_func, &addr_to_exec_sym)
+        discover_rh850_vectors(bytes, &sections, &addr_to_func)
     } else {
         Vec::new()
     };
@@ -1870,7 +1896,7 @@ pub fn analyze_elf_with_config(
     } else {
         roots = cfg.entries.clone();
         if roots.is_empty() {
-            for cand in ["_start", "main", "rust_main"] {
+            for &cand in arch.single_core_entry_candidates() {
                 if funcs.contains_key(cand) {
                     roots.push(cand.to_string());
                 }

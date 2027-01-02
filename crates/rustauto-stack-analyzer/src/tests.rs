@@ -3591,3 +3591,285 @@ fn test_rh850_ccrh_secondary_mains_and_per_pe_stack_sections() {
     assert!(!rep.cores[3].budget_passed()); // 600 > 512
     assert!(!rep.budget_passed());
 }
+
+#[test]
+fn test_rh850_overridden_default_handlers_not_dropped_while_halt_stubs_filtered() {
+    let mut eb = ElfBuilder::new(EM_V800);
+    eb.text_base = 0x0000_2000;
+    eb.stack_sec_size = Some(512);
+
+    let main_addr = eb.add_func("rust_main", &[0x7F, 0x00]); // 2 B
+    // User-overridden `_default_exception_handler` (non-halt: `eiret`, 4 B).
+    let exc_addr = eb.add_func("_default_exception_handler", &[0xE0, 0x07, 0x48, 0x01]);
+    // User-overridden `_default_eiint_handler` (non-halt: `eiret`, 4 B).
+    let eiint_addr = eb.add_func("_default_eiint_handler", &[0xE0, 0x07, 0x48, 0x01]);
+    // Unoverridden bsp/common/rh850_vectors.inc-style halt stub:
+    //   mov imm32, r11 (0x062B, 0x0000_1000)
+    //   st.w r10, 0[r11] (0x576B, 0x0001)
+    //   stsr 14, r12, 0 (0x67EE, 0x0040)
+    //   st.w r12, 4[r11] (0x676B, 0x0005)
+    //   halt (0x07E0, 0x0120)
+    let mut bsp_halt_code = Vec::new();
+    bsp_halt_code.extend_from_slice(&0x062Bu16.to_le_bytes());
+    bsp_halt_code.extend_from_slice(&0x0000_1000u32.to_le_bytes());
+    bsp_halt_code.extend_from_slice(&0x576Bu16.to_le_bytes());
+    bsp_halt_code.extend_from_slice(&0x0001u16.to_le_bytes());
+    bsp_halt_code.extend_from_slice(&0x67EEu16.to_le_bytes());
+    bsp_halt_code.extend_from_slice(&0x0040u16.to_le_bytes());
+    bsp_halt_code.extend_from_slice(&0x676Bu16.to_le_bytes());
+    bsp_halt_code.extend_from_slice(&0x0005u16.to_le_bytes());
+    bsp_halt_code.extend_from_slice(&0x07E0u16.to_le_bytes());
+    bsp_halt_code.extend_from_slice(&0x0120u16.to_le_bytes());
+    let bsp_halt_addr = eb.add_func("bsp_unoverridden_halt", &bsp_halt_code);
+    // Pure `halt` stub for EIINT channel 8.
+    let pure_halt_addr = eb.add_func("eiint_halt_stub", &[0xE0, 0x07, 0x20, 0x01]);
+
+    // Weak `STT_NOTYPE` trampoline `_syserr_handler`: `mov 1, r10; jr _default_exception_handler`.
+    let tramp_addr = 0x0000_3000u32;
+    let mut tramp_code = Vec::new();
+    tramp_code.extend_from_slice(&0x5201u16.to_le_bytes()); // mov 1, r10
+    tramp_code.extend_from_slice(&encode_rh850_jr22(tramp_addr + 2, exc_addr));
+    eb.add_raw_section(RawSection {
+        name: ".text.tramp".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+        sh_addr: tramp_addr,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: tramp_code,
+    });
+
+    eb.add_stack_size(main_addr, 64);
+    eb.add_stack_size(exc_addr, 96);
+    eb.add_stack_size(eiint_addr, 80);
+    eb.add_stack_size(bsp_halt_addr, 128);
+    eb.add_stack_size(pure_halt_addr, 128);
+
+    // .vectortable:
+    //   slot 1 (SYSERR): jr tramp_addr (STT_NOTYPE -> _default_exception_handler)
+    //   slot 3 (FETRAP): jr _default_exception_handler (direct)
+    //   slot 4 (TRAP0):  jr bsp_unoverridden_halt (must be filtered out)
+    let vt_addr = 0x0000_0000u32;
+    let mut vt = vec![0u8; 32 * 16];
+    vt[16..20].copy_from_slice(&encode_rh850_jr22(vt_addr + 16, tramp_addr));
+    vt[3 * 16..3 * 16 + 4].copy_from_slice(&encode_rh850_jr22(vt_addr + 3 * 16, exc_addr));
+    vt[4 * 16..4 * 16 + 4].copy_from_slice(&encode_rh850_jr22(vt_addr + 4 * 16, bsp_halt_addr));
+    eb.add_raw_section(RawSection {
+        name: ".vectortable".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+        sh_addr: vt_addr,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: vt,
+    });
+
+    // .eiint_table: ch 7 -> _default_eiint_handler, ch 8 -> eiint_halt_stub (filtered).
+    let mut eiint_tbl = vec![0u8; 16 * 4];
+    eiint_tbl[7 * 4..8 * 4].copy_from_slice(&eiint_addr.to_le_bytes());
+    eiint_tbl[8 * 4..9 * 4].copy_from_slice(&pure_halt_addr.to_le_bytes());
+    eb.add_raw_section(RawSection {
+        name: ".eiint_table".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC,
+        sh_addr: 0x0000_0200,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: eiint_tbl,
+    });
+
+    let rep = analyze_elf_with_config(&eb.build(), &AnalyzerConfig::default()).unwrap();
+    let trap_syms: Vec<&str> = rep.traps.iter().map(|t| t.symbol.as_str()).collect();
+    assert_eq!(
+        trap_syms,
+        vec!["_default_exception_handler", "_default_exception_handler"],
+        "overridden _default_exception_handler must be discovered both via trampoline and directly; halt stub must be filtered"
+    );
+    let isr_syms: Vec<&str> = rep.isrs.iter().map(|i| i.symbol.as_str()).collect();
+    assert_eq!(
+        isr_syms,
+        vec!["_default_eiint_handler"],
+        "overridden _default_eiint_handler must be discovered; halt stub must be filtered"
+    );
+    // Single-core total = rust_main(64) + _default_eiint_handler(80) + _default_exception_handler(96) = 240 B
+    assert_eq!(rep.system_worst_stack_bytes, 64 + 80 + 96);
+    assert!(rep.budget_passed());
+}
+
+#[test]
+fn test_single_core_rh850_ccrh_entries_and_trap_stack_totals() {
+    let mut eb = ElfBuilder::new(EM_V800);
+    eb.text_base = 0x0000_2000;
+    eb.stack_sec_size = Some(128);
+
+    // `aaa_helper` is alphabetically first so fallback would pick it if `_rust_main`/`_main` were missed.
+    let helper_addr = eb.add_func("aaa_helper", &[0x7F, 0x00]);
+    let ccrh_main_addr = eb.add_func("_rust_main", &[0x7F, 0x00]);
+    let c_main_addr = eb.add_func("_main", &[0x7F, 0x00]);
+    let trap_addr = eb.add_func("syserr_handler", &[0xE0, 0x07, 0x48, 0x01]); // eiret
+
+    eb.add_stack_size(helper_addr, 16);
+    eb.add_stack_size(ccrh_main_addr, 64);
+    eb.add_stack_size(c_main_addr, 48);
+    eb.add_stack_size(trap_addr, 80);
+
+    let vt_addr = 0x0000_0000u32;
+    let mut vt = vec![0u8; 32 * 16];
+    vt[16..20].copy_from_slice(&encode_rh850_jr22(vt_addr + 16, trap_addr));
+    eb.add_raw_section(RawSection {
+        name: ".vectortable".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+        sh_addr: vt_addr,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: vt,
+    });
+
+    let rep = analyze_elf_with_config(&eb.build(), &AnalyzerConfig::default()).unwrap();
+    assert!(rep.cores.is_empty(), "expected single-core RH850 mode");
+    let entry_names: Vec<&str> = rep.entries.iter().map(|e| e.entry.as_str()).collect();
+    assert_eq!(entry_names, vec!["_main", "_rust_main"]);
+    assert_eq!(rep.traps.len(), 1);
+    assert_eq!(rep.traps[0].symbol, "syserr_handler");
+    // Entry (64 B) + trap (80 B) = 144 B > 128 B budget.
+    assert_eq!(rep.system_worst_stack_bytes, 144);
+    assert_eq!(rep.system_worst_csa_frames, 0);
+    assert!(!rep.budget_passed());
+
+    let sarif = render_sarif(&rep, Some("single_rh850.elf"));
+    assert!(sarif.contains("\"ruleId\": \"RUSTAUTO-STACK-005\""));
+    assert!(
+        sarif.contains("System stack budget exceeded (entries + trap handlers): 144 B > 128 B")
+    );
+
+    let csv = render_csv(&rep);
+    let trap_row = csv
+        .lines()
+        .find(|l| l.starts_with("trap,syserr_handler,"))
+        .expect("missing trap row");
+    assert!(
+        trap_row.ends_with(",pass,syserr_handler"),
+        "trap_row={trap_row}"
+    );
+}
+
+#[test]
+fn test_unified_stack_csv_and_sarif_011_properties_and_core_id_validation() {
+    // 1) Unified-stack CSV core_ustack has no separate budget / no false-fail contradiction,
+    //    and SARIF RUSTAUTO-STACK-011 emits unified_stack and worst_total_stack_bytes properties.
+    let mut eb = ElfBuilder::new(EM_V800);
+    eb.text_base = 0x0000_2000;
+    eb.stack_sec_size = Some(160);
+    let pe0 = eb.add_func("rust_main", &[0x7F, 0x00]);
+    let pe1 = eb.add_func("rust_main_pe1", &[0x7F, 0x00]);
+    let isr = eb.add_func("isr_tick", &[0xE0, 0x07, 0x48, 0x01]);
+    let trap = eb.add_func("trap_syserr", &[0xE0, 0x07, 0x48, 0x01]);
+    eb.add_stack_size(pe0, 64);
+    eb.add_stack_size(pe1, 32);
+    eb.add_stack_size(isr, 80);
+    eb.add_stack_size(trap, 48);
+
+    let vt_addr = 0x0000_0000u32;
+    let mut vt = vec![0u8; 32 * 16];
+    vt[16..20].copy_from_slice(&encode_rh850_jr22(vt_addr + 16, trap));
+    vt[16 * 16..16 * 16 + 4].copy_from_slice(&encode_rh850_jr22(vt_addr + 16 * 16, isr));
+    eb.add_raw_section(RawSection {
+        name: ".vectortable".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+        sh_addr: vt_addr,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: vt,
+    });
+
+    let rh850_elf = eb.build();
+    let rep = analyze_elf_with_config(&rh850_elf, &AnalyzerConfig::default()).unwrap();
+    // pe0: user(64) + isr(80) + trap(48) = 192 > 160 (fail)
+    let csv = render_csv(&rep);
+    let pe0_ustack = csv
+        .lines()
+        .find(|l| l.starts_with("core_ustack,pe0,"))
+        .expect("missing core_ustack,pe0 row");
+    assert!(
+        pe0_ustack.contains(",64,0,,,,,,false,false,false,false,pass,rust_main"),
+        "core_ustack for unified stack must not show a contradictory budget/fail: {pe0_ustack}"
+    );
+    let pe0_core = csv
+        .lines()
+        .find(|l| l.starts_with("core,pe0,"))
+        .expect("missing core,pe0 row");
+    assert!(
+        pe0_core.contains(",192,0,,,160,,,false,false,false,false,fail,"),
+        "core row must report combined 192 vs 160 fail: {pe0_core}"
+    );
+
+    let sarif = render_sarif(&rep, Some("rh850_unified.elf"));
+    assert!(sarif.contains("\"unified_stack\": true"));
+    assert!(sarif.contains("\"worst_total_stack_bytes\": 192"));
+    assert!(sarif.contains("\"worst_isr_stack_bytes\": 80"));
+    assert!(sarif.contains("\"worst_trap_stack_bytes\": 48"));
+    assert!(sarif.contains("\"stack_budget_bytes\": 160"));
+
+    // 2) Architecture-specific core-ID validation rejects >3 on RH850 and >5 on TriCore.
+    let bad_rh850_cores = parse_config_json(r#"{"cores": {"pe4": {"max_ustack": 256}}}"#).unwrap();
+    let err_rh850 = analyze_elf_with_config(&rh850_elf, &bad_rh850_cores).unwrap_err();
+    assert!(
+        err_rh850.contains("out of range for rh850: expected 0..=3"),
+        "unexpected RH850 core-ID error: {err_rh850}"
+    );
+    let bad_rh850_isr = parse_config_json(r#"{"isr_cores": {"isr_tick": "pe5"}}"#).unwrap();
+    let err_rh850_isr = analyze_elf_with_config(&rh850_elf, &bad_rh850_isr).unwrap_err();
+    assert!(
+        err_rh850_isr.contains("out of range for rh850: expected 0..=3"),
+        "unexpected RH850 isr_cores error: {err_rh850_isr}"
+    );
+
+    let mut tc_eb = ElfBuilder::new(EM_TRICORE);
+    tc_eb.add_func("rust_main", &[0x00, 0x90]);
+    let tc_elf = tc_eb.build();
+    let bad_tc_cores = parse_config_json(r#"{"cores": {"cpu6": {"max_ustack": 256}}}"#).unwrap();
+    let err_tc = analyze_elf_with_config(&tc_elf, &bad_tc_cores).unwrap_err();
+    assert!(
+        err_tc.contains("out of range for tricore: expected 0..=5"),
+        "unexpected TriCore core-ID error: {err_tc}"
+    );
+
+    // RH850 vector section suffix bounds: pe3 valid, pe4 ignored.
+    assert!(parse_rh850_vector_section_kind(".vectortable_pe3").is_some());
+    assert!(parse_rh850_vector_section_kind(".vectortable_pe4").is_none());
+    assert!(parse_rh850_vector_section_kind(".eiint_table_pe4").is_none());
+}
+
+#[test]
+fn test_rh850_vector_slot_stops_scanning_on_eiret_and_feret() {
+    let slot_addr = 0x0000_0010u32;
+    let target = 0x0000_2000u32;
+    let trailing_jr = encode_rh850_jr22(slot_addr + 4, target);
+
+    // Slot containing `eiret` (0x07E0, 0x0148) followed by unreachable `jr target`.
+    let mut slot_eiret = [0u8; 16];
+    slot_eiret[0..2].copy_from_slice(&0x07E0u16.to_le_bytes());
+    slot_eiret[2..4].copy_from_slice(&0x0148u16.to_le_bytes());
+    slot_eiret[4..8].copy_from_slice(&trailing_jr);
+    assert_eq!(
+        decode::decode_rh850_vector_slot(&slot_eiret, slot_addr),
+        None
+    );
+
+    // Slot containing `feret` (0x07E0, 0x014A) followed by unreachable `jr target`.
+    let mut slot_feret = [0u8; 16];
+    slot_feret[0..2].copy_from_slice(&0x07E0u16.to_le_bytes());
+    slot_feret[2..4].copy_from_slice(&0x014Au16.to_le_bytes());
+    slot_feret[4..8].copy_from_slice(&trailing_jr);
+    assert_eq!(
+        decode::decode_rh850_vector_slot(&slot_feret, slot_addr),
+        None
+    );
+}
