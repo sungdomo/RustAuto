@@ -212,6 +212,104 @@ int main(void) {
   if (rustauto_get_oom_hook() != NULL)
     return fail(35);
 
+  /* Fragmented start_bin (> HEAP_SAME_BIN_PROBE unaligned nodes) + guaranteed bin */
+  {
+    void *slots[16];
+    void *guards[16];
+    for (size_t i = 0u; i < 16u; ++i) {
+      slots[i] = malloc(64u);
+      guards[i] = malloc(32u);
+      if (!slots[i] || !guards[i])
+        return fail(36);
+      memset(guards[i], (int)(0x30u + i), 32u);
+    }
+    for (size_t i = 0u; i < 16u; ++i) {
+      if (((uintptr_t)slots[i] & 63u) != 0u) {
+        free(slots[i]);
+        slots[i] = NULL;
+      }
+    }
+    void *aa = aligned_alloc(64u, 64u);
+    void *ma = memalign(128u, 48u);
+    if (!aa || ((uintptr_t)aa & 63u) != 0u || !ma ||
+        ((uintptr_t)ma & 127u) != 0u)
+      return fail(37);
+    memset(aa, 0x61, 64u);
+    memset(ma, 0x62, 48u);
+    free(ma);
+    free(aa);
+    for (size_t i = 0u; i < 16u; ++i) {
+      if (slots[i])
+        free(slots[i]);
+      const unsigned char *g = (const unsigned char *)guards[i];
+      for (size_t j = 0u; j < 32u; ++j) {
+        if (g[j] != (unsigned char)(0x30u + i))
+          return fail(38);
+      }
+      free(guards[i]);
+    }
+    struct mallinfo2 mi_frag = mallinfo2();
+    if (!check_mallinfo_invariants(&mi_frag) || mi_frag.uordblks != 0u ||
+        mi_frag.ordblks != 1u || mi_frag.keepcost != initial_largest)
+      return fail(39);
+  }
+
+  /* Near-OOM fallback: fitting block buried > HEAP_SAME_BIN_PROBE deep in start_bin */
+  {
+    void *cand = aligned_alloc(128u, 128u);
+    void *cand_guard = malloc(16u);
+    if (!cand || ((uintptr_t)cand & 127u) != 0u || !cand_guard)
+      return fail(40);
+
+    void *decoys[16];
+    void *dguards[16];
+    for (size_t i = 0u; i < 16u; ++i) {
+      decoys[i] = malloc(128u);
+      dguards[i] = malloc(16u);
+      if (!decoys[i] || !dguards[i])
+        return fail(41);
+    }
+
+    /* Drain all blocks >= 256 B so fit_bin and guaranteed_bin are empty. */
+    void *drain[256];
+    size_t n_drain = 0u;
+    while (n_drain < 256u) {
+      void *blk = malloc(256u);
+      if (!blk)
+        break;
+      drain[n_drain++] = blk;
+    }
+
+    /* Bury aligned cand behind > HEAP_SAME_BIN_PROBE unaligned 128 B blocks. */
+    free(cand);
+    for (size_t i = 0u; i < 16u; ++i) {
+      if (((uintptr_t)decoys[i] & 127u) != 0u) {
+        free(decoys[i]);
+        decoys[i] = NULL;
+      }
+    }
+
+    void *reused = aligned_alloc(128u, 128u);
+    if (!reused || ((uintptr_t)reused & 127u) != 0u)
+      return fail(42);
+    memset(reused, 0x7E, 128u);
+
+    free(reused);
+    for (size_t i = 0u; i < n_drain; ++i)
+      free(drain[i]);
+    for (size_t i = 0u; i < 16u; ++i) {
+      if (decoys[i])
+        free(decoys[i]);
+      free(dguards[i]);
+    }
+    free(cand_guard);
+
+    struct mallinfo2 mi_oom = mallinfo2();
+    if (!check_mallinfo_invariants(&mi_oom) || mi_oom.uordblks != 0u ||
+        mi_oom.ordblks != 1u || mi_oom.keepcost != initial_largest)
+      return fail(43);
+  }
+
   /* Exercise malloc_stats (writes summary to stderr) */
   malloc_stats();
 

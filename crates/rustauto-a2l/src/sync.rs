@@ -385,6 +385,12 @@ pub fn sync_a2l_multi_elf(
     }
 
     let parsed = parse_a2l(a2l_source)?;
+    if let Some(first_inc) = parsed.includes.first() {
+        return Err(format!(
+            "line {}: /include '{}' is not supported by in-memory A2L sync; use sync_a2l_file_multi_elf",
+            first_inc.line, first_inc.path
+        ));
+    }
     let mut report = empty_report();
     for dup in &parsed.duplicate_record_layouts {
         if let Some(existing) = parsed.record_layouts.get(&dup.name)
@@ -2547,5 +2553,27 @@ ASAP2_VERSION 1 71
             DiagnosticKind::AmbiguousOffset
         );
         assert_eq!(chk.report.diagnostics[0].block_name, "OffsetPadding");
+    }
+
+    #[test]
+    fn rejects_include_directives_in_string_sync_apis() {
+        let elf = build_calibration_elf(EM_TRICORE);
+        let a2l = r#"/begin PROJECT P ""
+  /begin MODULE M ""
+    /include "sub/meas.a2l"
+    /include "sub/other.a2l"
+  /end MODULE
+/end PROJECT
+"#;
+        let err_str = sync_a2l_str(&elf, a2l, &A2lSyncOptions::default()).unwrap_err();
+        assert!(
+            err_str.contains("line 3")
+                && err_str.contains("sub/meas.a2l")
+                && err_str.contains("sync_a2l_file_multi_elf"),
+            "unexpected sync_a2l_str error: {err_str}"
+        );
+
+        let err_multi = sync_a2l_multi_elf(&[&elf], a2l, &A2lSyncOptions::default()).unwrap_err();
+        assert_eq!(err_str, err_multi);
     }
 }

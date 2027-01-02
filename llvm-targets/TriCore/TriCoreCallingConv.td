@@ -9,7 +9,7 @@
 // E4/E6. By-value aggregates are placed on the stack.
 def CC_TriCore : CallingConv<[
   CCIfType<[i8, i16], CCPromoteToType<i32>>,
-  CCCustom<"CC_TriCore_ByVal">,
+  CCCustom<"rustauto::CC_RustAuto_ByVal">,
   CCCustom<"CC_TriCore_Pointer">,
   CCCustom<"CC_TriCore_Split64">,
   CCIfType<[i32, f32], CCAssignToReg<[D4, D5, D6, D7]>>,
@@ -20,7 +20,7 @@ def CC_TriCore : CallingConv<[
 // Per TriCore EABI v2.4, unnamed variadic arguments are always passed on stack.
 def CC_TriCore_VarArg : CallingConv<[
   CCIfType<[i8, i16], CCPromoteToType<i32>>,
-  CCCustom<"CC_TriCore_ByVal">,
+  CCCustom<"rustauto::CC_RustAuto_ByVal">,
   CCAssignToStack<4, 4>
 ]>;
 

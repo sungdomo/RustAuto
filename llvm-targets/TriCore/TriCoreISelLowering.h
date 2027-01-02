@@ -7,9 +7,9 @@
 #ifndef LLVM_LIB_TARGET_TRICORE_TRICOREISELLOWERING_H
 #define LLVM_LIB_TARGET_TRICORE_TRICOREISELLOWERING_H
 
+#include "RustAutoISelLowering.h"
 #include "TriCore.h"
 #include "llvm/CodeGen/SelectionDAG.h"
-#include "llvm/CodeGen/TargetLowering.h"
 
 namespace llvm {
 
@@ -17,7 +17,7 @@ class CCState;
 class CCValAssign;
 class TriCoreSubtarget;
 
-class TriCoreTargetLowering : public TargetLowering {
+class TriCoreTargetLowering : public rustauto::RustAutoTargetLoweringBase {
   const TriCoreSubtarget &Subtarget;
 
 public:
