@@ -613,7 +613,14 @@ where
                 rustauto_bmhd_dep.as_deref(),
                 None,
             );
-            let cargo_config = templates::render_cargo_config(target, cpu, board, &assets);
+            let cargo_config = templates::render_cargo_config_with_options(
+                target,
+                cpu,
+                board,
+                &assets,
+                Some(&package_name),
+                !cfg.no_linker_map,
+            );
             let build_rs = bsp
                 .needs_custom_link
                 .then(|| templates::render_bsp_build_rs(target, cpu, board, &assets));
@@ -641,7 +648,14 @@ where
                 rustauto_bmhd_dep.as_deref(),
                 hal_dep_ref,
             );
-            let cargo_config = templates::render_cargo_config(target, cpu, board, &assets);
+            let cargo_config = templates::render_cargo_config_with_options(
+                target,
+                cpu,
+                board,
+                &assets,
+                Some(&package_name),
+                !cfg.no_linker_map,
+            );
             let build_rs = bsp
                 .needs_custom_link
                 .then(|| templates::render_bsp_build_rs(target, cpu, board, &assets));
@@ -665,7 +679,14 @@ where
                 rustauto_bmhd_dep.as_deref(),
                 None,
             );
-            let cargo_config = templates::render_cargo_config(target, cpu, board, &assets);
+            let cargo_config = templates::render_cargo_config_with_options(
+                target,
+                cpu,
+                board,
+                &assets,
+                Some(&package_name),
+                !cfg.no_linker_map,
+            );
             let main_rs = templates::render_std_main_rs_for(target, board);
             write_cargo_project_files(
                 &cfg.project_dir,
@@ -691,7 +712,14 @@ where
                 rustauto_bmhd_dep.as_deref(),
                 None,
             );
-            let cargo_config = templates::render_cargo_config(target, cpu, board, &assets);
+            let cargo_config = templates::render_cargo_config_with_options(
+                target,
+                cpu,
+                board,
+                &assets,
+                Some(&package_name),
+                !cfg.no_linker_map,
+            );
             let build_rs = templates::render_c_ffi_build_rs(target, cpu, board, &assets);
             let main_rs = templates::render_c_ffi_main_rs_for(target, board);
             write_cargo_project_files(
@@ -796,13 +824,14 @@ where
             write_project_file(
                 &cfg.project_dir,
                 ".cargo/config.toml",
-                &templates::render_workspace_cargo_config(
+                &templates::render_workspace_cargo_config_with_options(
                     &package_name,
                     target,
                     cpu,
                     board,
                     &assets,
                     cores,
+                    !cfg.no_linker_map,
                 ),
                 &mut written,
             )?;
@@ -1341,7 +1370,14 @@ where
     write_project_file(
         &cfg.project_dir,
         ".cargo/config.toml",
-        &templates::render_cargo_config(target, cpu, board, &assets),
+        &templates::render_cargo_config_with_options(
+            target,
+            cpu,
+            board,
+            &assets,
+            Some(&package_name),
+            !cfg.no_linker_map,
+        ),
         &mut written,
     )?;
     write_project_file(

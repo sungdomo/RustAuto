@@ -1541,3 +1541,267 @@ fn demangle_and_group_by_crate_and_file_match_region_totals_and_preserve_json_ba
     assert!(diff_s.contains("ecu_app::step"), "diff={diff_s}");
     assert!(diff_s.contains("+64"), "diff={diff_s}");
 }
+
+#[test]
+fn map_subcommand_and_flag_analyze_lld_map_with_includes_cref_gc_and_formats() {
+    let td = PrivateTempDir::new("rustauto-size-map-mode").unwrap();
+    let board_dir = td.path().join("board");
+    let shared_dir = td.path().join("shared");
+    fs::create_dir_all(&board_dir).unwrap();
+    fs::create_dir_all(&shared_dir).unwrap();
+
+    // Split linker script using nested INCLUDE + -L search path.
+    fs::write(
+        shared_dir.join("banks.ld"),
+        "MEMORY {\n  PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = 64K\n  DSPR0 (rwx) : ORIGIN = 0x70000000, LENGTH = 16K\n}\n",
+    )
+    .unwrap();
+    let board_ld = board_dir.join("ecu.ld");
+    fs::write(
+        &board_ld,
+        "INCLUDE \"banks.ld\"\nSECTIONS { .text : { *(.text*) } > PFLASH0 }\n",
+    )
+    .unwrap();
+
+    let map_path = td.path().join("ecu.map");
+    fs::write(
+        &map_path,
+        concat!(
+            "             VMA              LMA     Size Align Out     In      Symbol\n",
+            "        80000000         80000000      240     4 .text\n",
+            "        80000000         80000000      100     4         crt0.o:(.text.reset)\n",
+            "        80000000         80000000       40     1                 _start\n",
+            "        80000100         80000100       80     8         libecu.a(ctrl.o):(.text.step)\n",
+            "        80000100         80000100       80     1                 _RNvCs1234_7ecu_app4step\n",
+            "        800001a0         800001a0       a0    32         app.o:(.text.main)\n",
+            "        800001a0         800001a0       a0     1                 main\n",
+            "        70000000         80000240       40     4 .data\n",
+            "        70000000         80000240       40     4         libecu.a(cal.o):(.data.g_cal)\n",
+            "        70000000         80000240       40     1                 g_cal\n",
+        ),
+    )
+    .unwrap();
+
+    let cref_path = td.path().join("ecu.cref");
+    fs::write(
+        &cref_path,
+        concat!(
+            "Cross Reference Table\n\n",
+            "Symbol                                            File\n",
+            "_start                                            crt0.o\n",
+            "main                                              app.o\n",
+            "                                                  crt0.o\n",
+            "_RNvCs1234_7ecu_app4step                          libecu.a(ctrl.o)\n",
+            "                                                  app.o\n",
+            "g_cal                                             libecu.a(cal.o)\n",
+            "                                                  libecu.a(ctrl.o)\n",
+        ),
+    )
+    .unwrap();
+
+    let gc_path = td.path().join("gc.log");
+    fs::write(
+        &gc_path,
+        "removing unused section libecu.a(unused.o):(.text.dead_code)\n",
+    )
+    .unwrap();
+
+    let json_out = td.path().join("map.json");
+    let csv_out = td.path().join("map.csv");
+
+    // 1. `rustauto-size map <file.map>` works without any ELF32 binary.
+    let out = Command::new(BIN)
+        .args([
+            "map",
+            map_path.to_str().unwrap(),
+            "--script",
+            board_ld.to_str().unwrap(),
+            "-L",
+            shared_dir.to_str().unwrap(),
+            "--cref",
+            cref_path.to_str().unwrap(),
+            "--gc-sections-log",
+            gc_path.to_str().unwrap(),
+            "--why",
+            "g_cal",
+            "--demangle",
+            "--top",
+            "5",
+            "--json-out",
+            json_out.to_str().unwrap(),
+            "--csv-out",
+            csv_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("PFLASH0"), "{stdout}");
+    assert!(stdout.contains("DSPR0"), "{stdout}");
+    assert!(stdout.contains("libecu.a(ctrl.o)"), "{stdout}");
+    assert!(stdout.contains("ecu_app::step"), "{stdout}");
+    assert!(
+        stdout.contains("crt0.o (_start) -> app.o (main) -> libecu.a(ctrl.o) (_RNvCs1234_7ecu_app4step) -> libecu.a(cal.o) (g_cal)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Alignment Padding Waste (32 bytes"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Discarded Sections (--print-gc-sections, 1 total)"),
+        "{stdout}"
+    );
+
+    // Deterministic JSON and CSV outputs.
+    let json_text = fs::read_to_string(&json_out).unwrap();
+    assert!(json_text.contains("\"mode\": \"map\""), "{json_text}");
+    assert!(
+        json_text.contains("\"total_padding_bytes\": 32"),
+        "{json_text}"
+    );
+    assert!(json_text.contains("\"total_discarded\": 1"), "{json_text}");
+
+    let csv_text = fs::read_to_string(&csv_out).unwrap();
+    assert!(
+        csv_text.starts_with(
+            "region,origin,length,used_bytes,free_bytes,overflow_bytes,padding_bytes,used_percent\n"
+        ),
+        "{csv_text}"
+    );
+    assert!(
+        csv_text.contains("PFLASH0,0x80000000,65536,640,"),
+        "{csv_text}"
+    );
+
+    // 2. `--map <path>` mode also works without `<elf32>` and matches `map` JSON deterministically.
+    let out_flag = Command::new(BIN)
+        .args([
+            "--map",
+            map_path.to_str().unwrap(),
+            "--script",
+            board_ld.to_str().unwrap(),
+            "-L",
+            shared_dir.to_str().unwrap(),
+            "--cref",
+            cref_path.to_str().unwrap(),
+            "--gc-sections-log",
+            gc_path.to_str().unwrap(),
+            "--why",
+            "g_cal",
+            "--demangle",
+            "--top",
+            "5",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_flag.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out_flag.stdout), json_text);
+}
+
+#[test]
+fn overflow_subcommand_diagnoses_tricore_and_rh850_overflows_with_relink_fallback() {
+    let td = PrivateTempDir::new("rustauto-size-overflow").unwrap();
+
+    // RH850 script where CFLASH starts at 0x00000000 (verifies .debug_info at 0x0 is ignored!).
+    let rh_ld = td.path().join("rh850.ld");
+    fs::write(
+        &rh_ld,
+        "MEMORY {\n  CFLASH (rx) : ORIGIN = 0x00000000, LENGTH = 1K\n  LOCAL_RAM (rwx) : ORIGIN = 0xFEDE0000, LENGTH = 256\n}\n",
+    )
+    .unwrap();
+
+    let rh_map = td.path().join("rh850_overflow.map");
+    let map_content = concat!(
+        "             VMA              LMA     Size Align Out     In      Symbol\n",
+        "               0                0      500     4 .text\n",
+        "               0                0      100     4         start.o:(.text.reset)\n",
+        "               0                0       40     1                 _start\n",
+        "             100              100      400     4         libdsp.a(fir.o):(.text.fir_big)\n",
+        "             100              100      400     1                 fir_big\n",
+        "        fede0000              500      140     4 .data\n",
+        "        fede0000              500      140     4         libdsp.a(lut.o):(.data.big_lut)\n",
+        "        fede0000              500      140     1                 big_lut\n",
+        "               0                0     8000     1 .debug_info\n",
+        "               0                0     8000     1         libdsp.a(fir.o):(.debug_info)\n",
+        "\nCross Reference Table\n\n",
+        "Symbol                                            File\n",
+        "_start                                            start.o\n",
+        "fir_big                                           libdsp.a(fir.o)\n",
+        "                                                  start.o\n",
+    );
+
+    // Invoke `overflow` when map file does not yet exist, using `--relink-cmd` fallback
+    // to write the map file and emit LLD overflow stderr.
+    let writer_script = td.path().join("relink.sh");
+    fs::write(
+        &writer_script,
+        format!(
+            "#!/bin/sh\ncat <<'EOF' > \"{}\"\n{map_content}EOF\necho \"ld.lld: error: section '.text' will not fit in region 'CFLASH': overflowed by 576 bytes\" >&2\nexit 1\n",
+            rh_map.display()
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(BIN)
+        .args([
+            "overflow",
+            rh_map.to_str().unwrap(),
+            "--script",
+            rh_ld.to_str().unwrap(),
+            "--relink-cmd",
+            &format!("sh \"{}\"", writer_script.display()),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json_s = String::from_utf8_lossy(&out.stdout);
+    assert!(json_s.contains("\"mode\": \"overflow\""), "{json_s}");
+    assert!(
+        json_s.contains("\"overflowing_region_count\": 2"),
+        "{json_s}"
+    );
+    // CFLASH: 0x500 (.text) + 0x140 (.data LMA) = 0x640 = 1600 bytes vs 1024 -> 576 bytes overflow
+    // (.debug_info 0x8000 at VMA=0 MUST NOT be counted in CFLASH!)
+    assert!(json_s.contains("\"name\": \"CFLASH\""), "{json_s}");
+    assert!(json_s.contains("\"overflow_bytes\": 576"), "{json_s}");
+    // LOCAL_RAM: 0x140 = 320 bytes vs 256 -> 64 bytes overflow
+    assert!(json_s.contains("\"name\": \"LOCAL_RAM\""), "{json_s}");
+    assert!(json_s.contains("\"overflow_bytes\": 64"), "{json_s}");
+    assert!(json_s.contains("libdsp.a(fir.o)"), "{json_s}");
+    assert!(
+        json_s.contains("start.o (_start) -> libdsp.a(fir.o) (fir_big)"),
+        "{json_s}"
+    );
+    assert!(json_s.contains("linker_overflow_diagnostics"), "{json_s}");
+
+    // Also check table and CSV output on the generated map directly.
+    let out_csv = Command::new(BIN)
+        .args([
+            "overflow",
+            rh_map.to_str().unwrap(),
+            "--script",
+            rh_ld.to_str().unwrap(),
+            "--region",
+            "CFLASH",
+            "--csv",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_csv.status.code(), Some(0));
+    let csv_s = String::from_utf8_lossy(&out_csv.stdout);
+    assert!(csv_s.contains("CFLASH,1024,1600,576,"), "{csv_s}");
+    assert!(!csv_s.contains("LOCAL_RAM,"), "{csv_s}");
+}

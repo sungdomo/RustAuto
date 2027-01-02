@@ -120,6 +120,8 @@ test-cmake-validation-toolchain:
 			-DRUSTAUTO_CPU="$$cpu" >/dev/null; \
 		grep -qx "ABI=eabi" "$$root/ok-$$cpu/tc_vars.txt"; \
 		grep -q "RUSTAUTO_ABI" "$$root/ok-$$cpu/tc_vars.txt"; \
+		grep -q "RUSTAUTO_LINKER_MAP" "$$root/ok-$$cpu/tc_vars.txt"; \
+		grep -q "RUSTAUTO_LINKER_CREF" "$$root/ok-$$cpu/tc_vars.txt"; \
 	done; \
 	if cmake -S "$$root/probe-none" -B "$$root/bad-abi-tc" \
 		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
@@ -435,7 +437,14 @@ test-cmake-validation-memory-report:
 	grep -q -- "--script memory.x" "$$root/mem-target.log"; \
 	grep -q -- "--baseline old.json" "$$root/mem-target.log"; \
 	grep -q -- "--symbols" "$$root/mem-target.log"; \
-	grep -q -- "--sections" "$$root/mem-target.log"
+	grep -q -- "--sections" "$$root/mem-target.log"; \
+	rm -rf "$$root/mem-map-only"; \
+	RUSTAUTO_SIZE="$$root/custom-size" cmake -S "$$root/probe-mem" -B "$$root/mem-map-only" \
+		-DMEM_REPORT_MODULE="$(CURDIR)/cmake/rustauto-memory-report.cmake" >/dev/null; \
+	RUSTAUTO_SIZE_LOG="$$root/mem-map-only.log" cmake --build "$$root/mem-map-only" --target probe_app_map_report >/dev/null; \
+	test ! -e "$$root/mem-map-only/probe_app"; \
+	grep -q -- "^map .*probe_app\.map" "$$root/mem-map-only.log"; \
+	grep -q -- "--script memory.x" "$$root/mem-map-only.log"
 
 test-cmake-validation-staticlib-mock:
 	@set -e; \

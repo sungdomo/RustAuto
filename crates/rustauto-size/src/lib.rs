@@ -8,6 +8,14 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+pub mod map_report;
+pub use map_report::{
+    ArchiveMemberUsage, GcSummary, MapAnalysisOptions, MapAnalysisReport, MapRegionUsage,
+    MapSectionAttribution, MapSymbolUsage, analyze_lld_map, evaluate_map_budgets, render_map_csv,
+    render_map_json, render_map_table, render_overflow_csv, render_overflow_json,
+    render_overflow_table,
+};
+
 const EMBEDDED_TARGETS_JSON: &str = include_str!("../../../bsp/common/ld/targets.json");
 const EMBEDDED_RH850_MEMORY_X: &str = include_str!("../../../bsp/rh850-u2x/memory.x");
 
@@ -458,6 +466,15 @@ pub fn evaluate_budgets(report: &MemoryUsageReport, budget: &BudgetConfig) -> Bu
 
     eval.passed = eval.violations.is_empty();
     eval
+}
+
+/// Resolve board profile `MEMORY` regions by explicit profile name without
+/// needing an ELF32 binary to infer architecture.
+pub fn load_profile_regions_by_name(
+    profile: &str,
+    targets_json_raw: Option<&str>,
+) -> Result<(String, Vec<MemoryRegion>), String> {
+    load_profile_regions(Some(profile), Architecture::TriCore, targets_json_raw)
 }
 
 /// Resolve board profile `MEMORY` regions from `bsp/common/ld/targets.json`
@@ -2316,7 +2333,7 @@ pub fn render_json_with_options(
     JsonValue::Object(root).to_json_pretty()
 }
 
-fn csv_escape(field: &str) -> String {
+pub(crate) fn csv_escape(field: &str) -> String {
     let is_formula_trigger = |c: char| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r');
     let needs_formula_prefix = field.chars().next().is_some_and(is_formula_trigger)
         || field

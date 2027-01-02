@@ -22,11 +22,22 @@ pub use dwarf::{
     ScalarEncoding,
 };
 
+pub mod map;
+pub use map::{
+    CrefEntry, CrefTable, DEFAULT_MAX_RETENTION_DEPTH, GcDiscardedSection, LldMapReport,
+    LldOverflowMessage, MapInputSection, MapOutputSection, MapPaddingGap, MapSymbol, PaddingKind,
+    RetentionChain, RetentionStep, build_retention_chain, parse_gc_sections_log, parse_lld_cref,
+    parse_lld_map, parse_lld_overflow_diagnostics,
+};
+
 pub mod memory;
 pub use memory::{
+    DEFAULT_MAX_INCLUDE_DEPTH, DEFAULT_MAX_INCLUDE_FILES, LinkerScriptIncludeOptions,
     MemoryAnalysisOptions, MemoryRegion, MemoryUsageReport, PlacementKind, RegionUsage,
     SectionPlacement, SymbolKind, SymbolPlacement, UnmappedSection, analyze_elf32_memory,
     analyze_elf32_memory_with_options, parse_linker_script_memory,
+    parse_linker_script_memory_from_file, parse_linker_script_memory_from_file_with_options,
+    resolve_linker_script_includes_from_file,
 };
 
 pub const EM_V800: u16 = 36;
