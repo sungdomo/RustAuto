@@ -20,6 +20,7 @@ from unittest import mock
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = ROOT_DIR / "scripts" / "clang-tidy-report.py"
 C11_PRESET = ROOT_DIR / "cmake" / "clang-tidy" / "c11-automotive.clang-tidy"
+CPP17_PRESET = ROOT_DIR / "cmake" / "clang-tidy" / "cpp17-automotive.clang-tidy"
 TAXONOMY_PATH = ROOT_DIR / "cmake" / "clang-tidy" / "rule-taxonomies.json"
 
 
@@ -913,6 +914,278 @@ class TestClangTidyReportFailClosed(unittest.TestCase):
             self.assertEqual(rows[1]["title"], "'  =SUM(A1:A2)")
             self.assertEqual(rows[1]["category"], "'-Advisory")
             self.assertEqual(rows[1]["notes"], '\'=a,"b"')
+
+    def test_classify_analysis_outcome_shared_helper(self) -> None:
+        comp = CTR._compliance
+        lint_rec = {"level": "error", "rule_id": "cert-err33-c"}
+        parse_rec = {"level": "error", "rule_id": "clang-diagnostic-error"}
+
+        clean = comp.classify_analysis_outcome([(0, [])])
+        self.assertFalse(clean.hard_analysis_error)
+        self.assertTrue(clean.allow_compliance_artifacts)
+        self.assertEqual(clean.resolve_exit_code(), 0)
+        self.assertEqual(clean.resolve_exit_code(strict_deviations=True, has_missing_rationale=True), 1)
+
+        lint_only = comp.classify_analysis_outcome([(2, [lint_rec])])
+        self.assertFalse(lint_only.hard_analysis_error)
+        self.assertTrue(lint_only.allow_compliance_artifacts)
+        self.assertEqual(lint_only.first_nonzero_rc, 2)
+        self.assertEqual(lint_only.resolve_exit_code(), 2)
+        self.assertEqual(lint_only.resolve_exit_code(strict_deviations=True, has_missing_rationale=True), 2)
+
+        parse_err = comp.classify_analysis_outcome([(1, [parse_rec])])
+        self.assertTrue(parse_err.hard_analysis_error)
+        self.assertTrue(parse_err.has_parse_error)
+        self.assertFalse(parse_err.allow_compliance_artifacts)
+        self.assertEqual(parse_err.resolve_exit_code(), 1)
+
+        mixed_crash = comp.classify_analysis_outcome([(2, [lint_rec]), (139, [])])
+        self.assertTrue(mixed_crash.hard_analysis_error)
+        self.assertTrue(mixed_crash.has_silent_worker_failure)
+        self.assertFalse(mixed_crash.allow_compliance_artifacts)
+        self.assertEqual(mixed_crash.first_nonzero_rc, 2)
+        self.assertEqual(mixed_crash.resolve_exit_code(), 2)
+
+        scan_err_clean = comp.classify_analysis_outcome([(0, [])], suppression_scan_error=True)
+        self.assertTrue(scan_err_clean.hard_analysis_error)
+        self.assertFalse(scan_err_clean.allow_compliance_artifacts)
+        self.assertEqual(scan_err_clean.resolve_exit_code(), 2)
+
+        scan_err_lint = comp.classify_analysis_outcome([(3, [lint_rec])], suppression_scan_error=True)
+        self.assertTrue(scan_err_lint.hard_analysis_error)
+        self.assertFalse(scan_err_lint.allow_compliance_artifacts)
+        self.assertEqual(scan_err_lint.resolve_exit_code(), 3)
+
+    def test_lint_violation_writes_compliance_artifacts_and_reports_strict_deviations(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            src = tmp / "lint_fail.c"
+            src.write_text(
+                "int f(void) {\n"
+                "    int x = 0; // NOLINT(bugprone-narrowing-conversions)\n"
+                "    return x;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            mock_tidy = tmp / "mock-lint-tidy"
+            mock_tidy.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "if '--list-checks' in sys.argv[1:]:\n"
+                "    print('Enabled checks:')\n"
+                "    print('    cert-err33-c')\n"
+                "    print('    bugprone-narrowing-conversions')\n"
+                "    sys.exit(0)\n"
+                f"print('{src}:1:5: error: ignoring return value [cert-err33-c,-warnings-as-errors]')\n"
+                "sys.exit(3)\n",
+                encoding="utf-8",
+            )
+            mock_tidy.chmod(mock_tidy.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            txt_out = tmp / "tidy.txt"
+            sarif_out = tmp / "tidy.sarif"
+            mat_json = tmp / "matrix.json"
+            mat_md = tmp / "matrix.md"
+            mat_csv = tmp / "matrix.csv"
+            dev_json = tmp / "deviations.json"
+
+            res = self._run_cli(
+                [
+                    "--clang-tidy",
+                    str(mock_tidy),
+                    "--text",
+                    str(txt_out),
+                    "--sarif",
+                    str(sarif_out),
+                    "--compliance-matrix",
+                    str(mat_json),
+                    "--compliance-matrix-md",
+                    str(mat_md),
+                    "--compliance-matrix-csv",
+                    str(mat_csv),
+                    "--deviation-register",
+                    str(dev_json),
+                    "--strict-deviations",
+                    str(src),
+                ]
+            )
+            self.assertEqual(res.returncode, 3)
+            self.assertTrue(txt_out.is_file())
+            self.assertTrue(sarif_out.is_file())
+            self.assertTrue(mat_json.is_file())
+            self.assertTrue(mat_md.is_file())
+            self.assertTrue(mat_csv.is_file())
+            self.assertTrue(dev_json.is_file())
+
+            mat_doc = json.loads(mat_json.read_text(encoding="utf-8"))
+            self.assertFalse(mat_doc["analysis_error"])
+            by_key = {(r["standard"], r["rule_id"]): r for r in mat_doc["rules"]}
+            self.assertEqual(by_key[("SEI-CERT-C", "ERR33-C")]["status"], "fail")
+            self.assertEqual(by_key[("SEI-CERT-C", "ERR33-C")]["diagnostic_count"], 1)
+
+            dev_doc = json.loads(dev_json.read_text(encoding="utf-8"))
+            self.assertEqual(dev_doc["summary"]["missing_rationale_count"], 1)
+            self.assertIn("lacks a rationale comment (--strict-deviations)", res.stderr)
+            self.assertIn(str(src), res.stderr)
+
+    def test_parallel_mixed_lint_violation_and_silent_worker_crash_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            src_lint = tmp / "a_lint.c"
+            src_crash = tmp / "b_crash.c"
+            src_lint.write_text("int a(void) { return 0; }\n", encoding="utf-8")
+            src_crash.write_text("int b(void) { return 0; }\n", encoding="utf-8")
+
+            mock_tidy = tmp / "mock-parallel-tidy"
+            mock_tidy.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--list-checks' in args:\n"
+                "    print('Enabled checks:')\n"
+                "    print('    cert-err33-c')\n"
+                "    sys.exit(0)\n"
+                "if any(a.endswith('a_lint.c') for a in args):\n"
+                f"    print('{src_lint}:1:5: error: ignoring return value [cert-err33-c,-warnings-as-errors]')\n"
+                "    sys.exit(2)\n"
+                "print('clang-tidy: internal crash', file=sys.stderr)\n"
+                "sys.exit(139)\n",
+                encoding="utf-8",
+            )
+            mock_tidy.chmod(mock_tidy.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            txt_out = tmp / "par.txt"
+            sarif_out = tmp / "par.sarif"
+            mat_json = tmp / "par.matrix.json"
+            mat_md = tmp / "par.matrix.md"
+            mat_csv = tmp / "par.matrix.csv"
+            dev_json = tmp / "par.dev.json"
+
+            res = self._run_cli(
+                [
+                    "--clang-tidy",
+                    str(mock_tidy),
+                    "-j",
+                    "2",
+                    "--text",
+                    str(txt_out),
+                    "--sarif",
+                    str(sarif_out),
+                    "--compliance-matrix",
+                    str(mat_json),
+                    "--compliance-matrix-md",
+                    str(mat_md),
+                    "--compliance-matrix-csv",
+                    str(mat_csv),
+                    "--deviation-register",
+                    str(dev_json),
+                    str(src_lint),
+                    str(src_crash),
+                ]
+            )
+            self.assertEqual(res.returncode, 2)
+            self.assertTrue(txt_out.is_file())
+            self.assertTrue(sarif_out.is_file())
+            self.assertFalse(mat_json.exists())
+            self.assertFalse(mat_md.exists())
+            self.assertFalse(mat_csv.exists())
+            self.assertFalse(dev_json.exists())
+            self.assertIn("refusing to write compliance matrix or deviation register artifacts.", res.stderr)
+
+    def test_suppression_scan_error_refuses_compliance_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            src = tmp / "unit.c"
+            src.write_text("int f(void) { return 0; }\n", encoding="utf-8")
+            mock_tidy = tmp / "mock-scan-tidy"
+            mock_tidy.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "if '--list-checks' in sys.argv[1:]:\n"
+                "    print('Enabled checks:')\n"
+                "    print('    cert-err33-c')\n"
+                "    sys.exit(0)\n"
+                "if os.environ.get('EMIT_LINT') == '1':\n"
+                f"    print('{src}:1:5: error: ignoring return value [cert-err33-c,-warnings-as-errors]')\n"
+                "    sys.exit(3)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_tidy.chmod(mock_tidy.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+            for label, env_ov, expected_rc in (("clean", {}, 2), ("lint", {"EMIT_LINT": "1"}, 3)):
+                mat_json = tmp / f"{label}-mat.json"
+                dev_json = tmp / f"{label}-dev.json"
+                res = self._run_cli(
+                    [
+                        "--clang-tidy",
+                        str(mock_tidy),
+                        "--header-filter",
+                        "[invalid-regex",
+                        "--compliance-matrix",
+                        str(mat_json),
+                        "--deviation-register",
+                        str(dev_json),
+                        str(src),
+                    ],
+                    env_overrides=env_ov,
+                )
+                self.assertEqual(res.returncode, expected_rc, msg=label)
+                self.assertFalse(mat_json.exists(), msg=label)
+                self.assertFalse(dev_json.exists(), msg=label)
+
+    @unittest.skipUnless(shutil.which("clang-tidy"), "clang-tidy binary not available in PATH")
+    def test_real_clang_tidy_default_presets_lint_violation_writes_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            code = (
+                "int narrow(double d) {\n"
+                "    int x = d;\n"
+                "    return x; // NOLINT(cert-err33-c)\n"
+                "}\n"
+            )
+            cases = (
+                ("c11", C11_PRESET, "c", "-std=c11"),
+                ("cpp17", CPP17_PRESET, "cpp", "-std=c++17"),
+            )
+            for label, preset, ext, std_flag in cases:
+                src = tmp / f"lint_{label}.{ext}"
+                src.write_text(code, encoding="utf-8")
+                mat_json = tmp / f"{label}.matrix.json"
+                mat_md = tmp / f"{label}.matrix.md"
+                mat_csv = tmp / f"{label}.matrix.csv"
+                dev_json = tmp / f"{label}.dev.json"
+
+                res = self._run_cli(
+                    [
+                        "--config-file",
+                        str(preset),
+                        "--compliance-matrix",
+                        str(mat_json),
+                        "--compliance-matrix-md",
+                        str(mat_md),
+                        "--compliance-matrix-csv",
+                        str(mat_csv),
+                        "--deviation-register",
+                        str(dev_json),
+                        "--strict-deviations",
+                        str(src),
+                        f"--compiler-arg={std_flag}",
+                    ]
+                )
+                self.assertNotEqual(res.returncode, 0, msg=label)
+                self.assertTrue(mat_json.is_file(), msg=f"{label}: {res.stderr}")
+                self.assertTrue(mat_md.is_file(), msg=label)
+                self.assertTrue(mat_csv.is_file(), msg=label)
+                self.assertTrue(dev_json.is_file(), msg=label)
+                self.assertIn("lacks a rationale comment (--strict-deviations)", res.stderr, msg=label)
+
+                mat_doc = json.loads(mat_json.read_text(encoding="utf-8"))
+                self.assertFalse(mat_doc["analysis_error"], msg=label)
+                by_key = {(r["standard"], r["rule_id"]): r for r in mat_doc["rules"]}
+                self.assertEqual(by_key[("SEI-CERT-C", "INT31-C")]["status"], "fail", msg=label)
+                dev_doc = json.loads(dev_json.read_text(encoding="utf-8"))
+                self.assertEqual(dev_doc["summary"]["missing_rationale_count"], 1, msg=label)
 
 
 if __name__ == "__main__":
