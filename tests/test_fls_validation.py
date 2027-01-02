@@ -22,7 +22,21 @@ class TestFlsValidation(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertIn("--self-test", proc.stdout)
+        self.assertIn("--prefix", proc.stdout)
         self.assertIn("--json", proc.stdout)
+
+    def test_missing_prefix_fails_closed(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "--prefix", str(Path(td) / "missing")],
+                cwd=td,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
 
     def test_builtin_self_test_passes(self) -> None:
         proc = subprocess.run(

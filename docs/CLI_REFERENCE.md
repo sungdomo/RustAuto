@@ -26,7 +26,7 @@ export PATH="${HOME}/.local/rustauto/bin:${HOME}/.local/rustauto/current/bin:${P
 
 ## Shipped Helper Scripts (`<prefix>/scripts/`)
 
-Every release tarball and installed toolchain prefix also ships seven offline helper scripts in `<prefix>/scripts/` (alongside `elf32_util.py` and `rustauto_tools/compliance.py`):
+Every release tarball and installed toolchain prefix also ships eleven offline helper scripts in `<prefix>/scripts/` (alongside `cli_util.py`, `qemu_util.py`, `elf32_util.py`, and `rustauto_tools/compliance.py`):
 
 | Script | Purpose |
 | :--- | :--- |
@@ -36,7 +36,11 @@ Every release tarball and installed toolchain prefix also ships seven offline he
 | `scripts/verify-tricore-flash-elf.py` | Verify TriCore TC3xx/TC4xx multi-core Flash ELF32 layout, UCB BMHD CRC-32, copy/clear tables, and `_start` disassembly |
 | `scripts/clang-tidy-report.py` | Parallel `clang-tidy` runner exporting plain-text, SARIF 2.1.0, ISO 26262-6 compliance matrices, and deviation registers (see [Section 8](#8-scriptsclang-tidy-reportpy)) |
 | `scripts/clippy-report.py` | Cargo Clippy compliance runner exporting plain-text, SARIF 2.1.0, ISO 26262-6 / FLS compliance matrices, and strict inline `#[allow]`/`#[expect]` deviation registers (see [Section 8b](#8b-scriptsclippy-reportpy)) |
-| `scripts/run-qkit.py` | Customer Qualification Kit (QKit) runner for ISO 26262-8 Clause 11 emitting deterministic `TQR.json` and `TQR.md` reports (see [Section 10](#10-scriptsrun-qkitpy)) |
+| `scripts/run-qkit.py` | Customer Qualification Kit (QKit) runner for ISO 26262-8 Clause 11 & Clause 12 emitting deterministic `TQR.json`, `TQR.md`, sub-reports, and assessor evidence bundles (see [Section 12](#12-scriptsrun-qkitpy)) |
+| `scripts/verify-traceability.py` | Verify bidirectional ISO 26262-8 traceability (`FLS` ↔ `REQ-*` ↔ validation tests ↔ `TQR.json`) in repository or installed-prefix (`--prefix`) mode |
+| `scripts/test-fls-validation.py` | Run FLS-mapped `#![no_std]` Rust conformance validation (host differential vs. TriCore QEMU, TC1.8 ELF/DWARF, `panic=abort` traps, stack canary) against `--prefix` or repo |
+| `scripts/test-core-alloc.py` | Run custom `#![no_std]` `core`/`alloc` test harness validation suite (host differential vs. TriCore QEMU + negative fail-closed test + TC1.8/RH850 ELF/DWARF) against `--prefix` or repo |
+| `scripts/audit-target-libs.py` | Run ISO 26262-8 Clause 12 target-library audit (`compiler_builtins` & `core` subset, symbol hygiene, soft-float vs. hardware DFPU lowering) against `--prefix` or repo |
 
 ---
 
@@ -1209,7 +1213,13 @@ python3 scripts/run-qkit.py --self-test
 | `--with-clang` | Run `QKIT-SAFETY-CHECK-CLANG` and `QKIT-REPRO-COMPILE-CLANG` gates (also auto-enabled when an ingested manifest has `compiler_kind` of `clang` or `clang++`) |
 | `--qemu-tricore` | Run optional TriCore `tc37x` QEMU `#![no_std]` execution gate (`QKIT-QEMU-TRICORE`) |
 | `--qemu-rh850` | Run optional RH850 `rh850-u2b` (`g4mh2`) QEMU `#![no_std]` execution gate (`QKIT-QEMU-RH850`, host emulation; non-silicon) |
-| `--source-date-epoch <sec>` | Override report timestamp with deterministic Unix epoch seconds |
+| `--with-fls` | Run staged FLS conformance validation gate (`QKIT-FLS-VALIDATION`) and emit `fls_validation_report.json` |
+| `--with-clause12` | Run staged ISO 26262-8 Clause 12 target-library audit gate (`QKIT-CLAUSE12-AUDIT`) and emit `clause12_audit.json` / `clause12_audit.md` |
+| `--with-core-alloc` | Run staged `#![no_std]` `core`/`alloc` custom test harness gate (`QKIT-CORE-ALLOC`) and emit `core_alloc_report.json` |
+| `--with-traceability` | Run staged ISO 26262-8 bidirectional traceability verification gate (`QKIT-TRACEABILITY`) in installed-prefix mode |
+| `--full-qualification` | Enable all four extended qualification gates (`--with-fls`, `--with-clause12`, `--with-core-alloc`, `--with-traceability`) |
+| `--bundle-out <path>` | Export a deterministic assessor evidence archive (`.tar.gz`) containing `TQR.json`, `TQR.md`, sub-reports, `traceability.json`, and `SHA256SUMS` |
+| `--source-date-epoch <sec>` | Override report timestamp and bundle archive timestamps with deterministic Unix epoch seconds |
 | `-j`, `--jobs <N>` | Maximum concurrent worker threads for qualification checks |
 | `--self-test` | Run built-in mock pass/fail self-tests and exit |
 | `-h`, `--help` | Print help message and exit `0` |
