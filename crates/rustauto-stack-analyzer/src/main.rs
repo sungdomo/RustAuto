@@ -748,6 +748,14 @@ fn main() {
             }
         }
     } else {
+        let has_isrs = !report.isrs.is_empty();
+        let has_traps = !report.traps.is_empty();
+        let system_scope = match (has_isrs, has_traps) {
+            (true, true) => Some("entries + ISR preemption + trap handlers"),
+            (true, false) => Some("entries + ISR preemption"),
+            (false, true) => Some("entries + trap handlers"),
+            (false, false) => None,
+        };
         if let Some(limit) = report.effective_max_stack_bytes {
             for e in &report.entries {
                 if e.worst_stack_bytes > limit {
@@ -758,9 +766,11 @@ fn main() {
                     failed = true;
                 }
             }
-            if !report.isrs.is_empty() && report.system_worst_stack_bytes > limit {
+            if let Some(scope) = system_scope
+                && report.system_worst_stack_bytes > limit
+            {
                 eprintln!(
-                    "system stack budget exceeded (entries + ISR preemption): {} B > {} B",
+                    "system stack budget exceeded ({scope}): {} B > {} B",
                     report.system_worst_stack_bytes, limit
                 );
                 failed = true;
@@ -776,9 +786,11 @@ fn main() {
                     failed = true;
                 }
             }
-            if !report.isrs.is_empty() && report.system_worst_csa_frames > limit {
+            if let Some(scope) = system_scope
+                && report.system_worst_csa_frames > limit
+            {
                 eprintln!(
-                    "system CSA budget exceeded (entries + ISR preemption): {} > {}",
+                    "system CSA budget exceeded ({scope}): {} > {}",
                     report.system_worst_csa_frames, limit
                 );
                 failed = true;
