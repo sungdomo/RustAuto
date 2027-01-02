@@ -1059,16 +1059,18 @@ Zero-dependency live target-capture and offline execution-time profiler, WCET an
 ### Usage
 
 ```bash
-rustauto-prof [report|check|capture] [TRACE] [OPTIONS]
+rustauto-prof [report|check|diff|capture] [TRACE] [OPTIONS]
+rustauto-prof diff <OLD> <NEW> [OPTIONS]
 ```
 
 ### Subcommands
 
 | Subcommand | Description |
 | :--- | :--- |
-| `report <TRACE>` | Analyze a `RAPR` v1 binary trace (or `--reassemble-chunks` input) and emit WCET tables/JSON, Chrome Trace JSON, and/or folded flamegraph stacks (default subcommand) |
-| `check <TRACE>` | Evaluate a `RAPR` v1 binary trace (or `--reassemble-chunks` input) against `--budget <FILE>` and exit with code `1` on any threshold or missing-symbol violation |
-| `capture --elf <PATH>` | Capture a live `RAPR` v1 trace from QEMU, a remote GDB-RSP server, or winIDEA, optionally save it to `--out <PATH>`, and chain directly into report exports and/or `--budget` gating |
+| `report <TRACE>` | Analyze a `RAPR` v1 binary trace (or `--reassemble-chunks` input) and emit inclusive + exclusive WCET tables/JSON, Chrome Trace JSON, and/or folded flamegraph stacks (default subcommand) |
+| `check <TRACE>` | Evaluate a `RAPR` v1 binary trace (or `--reassemble-chunks` input) against `--budget <FILE>` and/or `--max-delta <FN>:<LIMIT>` and exit with code `1` on any threshold, delta, overflow, or missing-symbol violation |
+| `diff <OLD> <NEW>` | Compare baseline `<OLD>` (`RAPR` v1 binary trace or unfiltered `rustauto-prof --json` snapshot) against `<NEW>` trace and emit deterministic table or JSON cycle deltas (optional `--budget` / `--max-delta` regression gating) |
+| `capture --elf <PATH>` | Capture a live `RAPR` v1 trace from QEMU, a remote GDB-RSP server, or winIDEA, optionally save it to `--out <PATH>`, and chain directly into report exports, `--baseline` diffing, and/or `--budget` gating |
 
 ### Input & Analysis Flags
 
@@ -1076,16 +1078,21 @@ rustauto-prof [report|check|capture] [TRACE] [OPTIONS]
 | :--- | :--- |
 | `<TRACE>` | Input binary `RAPR` v1 trace dump file (required for `report`/`check` unless `--trace` or `--reassemble-chunks` is supplied) |
 | `--trace <PATH>` | Input binary `RAPR` v1 trace dump file (alternative to positional `<TRACE>`) |
+| `--baseline <PATH>` | Compare against a baseline `RAPR` v1 binary trace or unfiltered `rustauto-prof --json` snapshot (supported on `report`, `check`, and `capture`; partial/filtered JSON snapshots with `snapshot_filters.is_partial=true` are rejected with exit code `1`) |
+| `--baseline-elf <PATH>` | Optional ELF32 binary for symbol resolution of a binary `RAPR` v1 baseline trace (defaults to `--elf`) |
 | `--reassemble-chunks <PATH>` | Combine streamed `RAPR` v1 chunk files or a chunk directory in lexical order into a validated `RAPR` v1 trace before reporting or checking budgets (repeatable) |
 | `--elf <PATH>` | ELF32 binary for offline function symbol resolution via `rustauto-elf` (required for `capture`) |
 | `--format <FMT>` | Stdout format: `table` (default), `json`, `chrome-trace`, or `folded` (when a `--budget` check fails under `chrome-trace` or `folded`, `stdout` stays valid export data while a plain-text violation summary is written to `stderr`) |
-| `--json` | Shorthand for `--format json` |
+| `--json` | Shorthand for `--format json` (single-trace JSON reports include `snapshot_filters` metadata `{core_id?, per_core, is_partial}` plus both inclusive and exclusive `self_*_cycles` fields) |
 | `--chrome-trace <PATH>` | Write Chrome Trace Event JSON (Perfetto / `chrome://tracing`) to `<PATH>` |
 | `--folded <PATH>` | Write Brendan Gregg folded flamegraph stacks (`root;child;leaf <self_cycles>`) to `<PATH>` |
-| `--budget <PATH>` | Check WCET cycle limits, dropped spans, PMU overflows, and missing budgeted symbols against JSON budget file `<PATH>` |
+| `--budget <PATH>` | Check WCET inclusive/exclusive cycle limits, delta regression limits, dropped spans, PMU overflows, and missing budgeted symbols against JSON budget file `<PATH>` |
+| `--max-delta <FN>:<LIMIT>` | Fail if function `max_cycles` grows more than `<CYCLES>` (e.g. `100`, `+100`) or `<PCT>%` relative growth vs `--baseline` / `diff` (repeatable; use `<FN>:self:<LIMIT>` to gate exclusive `self_max_cycles`; fails closed with exit code `1` if used without a baseline) |
 | `--allow-missing-symbols` | Allow budgeted function symbols absent from the trace without failing the budget check (default: fail closed on missing symbols) |
 | `--cpu-hz <HZ>` | Override CPU clock frequency in Hz for Chrome Trace microsecond timestamps |
-| `--sort <KEY>` | Sort functions by `max` (default), `mean`, `p99`, `total`, `calls`, or `name` |
+| `--per-core` | Group function statistics by `(core_id, function)` in table and JSON outputs (and diff by `(core_id, function)` in diff mode) |
+| `--core <ID>` | Filter analysis, Chrome Trace, and folded stack exports to a single core ID (marks emitted JSON snapshots as `snapshot_filters.is_partial=true`) |
+| `--sort <KEY>` | Sort functions by `max` (default), `mean`, `p99`, `total`, `self-max`, `self-mean`, `self-p99`, `self-total`, `calls`, or `name` |
 | `--demangle` | Demangle Rust (v0/legacy) and common C++ Itanium symbols in table, JSON, Chrome Trace, and folded flamegraph outputs (raw symbol names remain used for `--budget` matching) |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
@@ -1121,12 +1128,19 @@ Target firmware serializes its `SpanRingBuffer` into a RAM buffer (typically `#[
 
 ### Budget JSON Format (`--budget <FILE>`)
 
-Accepts either a flat map of function names to maximum allowed WCET cycles (`{"control_loop": 5000, "pid_step": 1200}`) or a structured object:
+Accepts either a flat map of function names to maximum allowed WCET cycles (`{"control_loop": 5000, "pid_step": 1200}`) or a structured object supporting both static inclusive/exclusive limits and baseline delta rules:
 
 ```json
 {
   "functions": {
-    "control_loop": 5000,
+    "control_loop": {
+      "max_cycles": 5000,
+      "self_max_cycles": 1500,
+      "max_delta_cycles": 100,
+      "max_delta_percent": 5.0,
+      "self_max_delta_cycles": 50,
+      "self_max_delta_percent": 10.0
+    },
     "pid_step": 1200
   },
   "max_dropped": 0,
@@ -1135,8 +1149,11 @@ Accepts either a flat map of function names to maximum allowed WCET cycles (`{"c
 }
 ```
 
+- **Fail-closed delta rules**: `max_delta_cycles`, `max_delta_percent`, `self_max_delta_cycles`, and `self_max_delta_percent` (as well as CLI `--max-delta`) require `--baseline <PATH>` or `diff <OLD> <NEW>`. Configuring delta rules without a baseline records a `missing_baseline` violation and exits with code `1`.
+- **Unfiltered snapshot enforcement**: Single-trace JSON reports emit a `snapshot_filters` object (`{"per_core": false, "is_partial": false}` when unfiltered; `{"core_id": 1, "per_core": false, "is_partial": true}` when filtered with `--core`). Passing a partial/filtered JSON snapshot (`is_partial: true`) as `--baseline` or `<OLD>` in `diff` fails closed with exit code `1`.
+- **Architecture & clock validation**: `diff` and `--baseline` reject mismatched `arch` values with exit code `1` and flag `cpu_hz` changes clearly in both table warnings and JSON (`cpu_hz_changed: true`).
 - **Fail-closed overflow default**: `fail_on_overflow` defaults to `true` for both flat budget maps and structured budgets. Any trace containing spans with `SPAN_FLAG_OVERFLOW` (or wrapped timestamps where `end_cycles < start_cycles`) triggers an `overflow_spans` violation and causes `rustauto-prof check` to exit `1` unless the structured budget explicitly sets `"fail_on_overflow": false`.
-- **Overflow exclusion**: Overflowed spans are excluded from `min_cycles`, `mean_cycles`, `p99_cycles`, `max_cycles`, `total_cycles`, and `ipc` calculations—as well as folded flamegraph self-cycle accounting and Chrome Trace duration intervals—while still being counted in `calls`, `overflow_count`, and `overflow_spans`.
+- **Overflow exclusion**: Overflowed spans are excluded from inclusive (`min_cycles`, `mean_cycles`, `p99_cycles`, `max_cycles`, `total_cycles`), exclusive (`self_min_cycles`, `self_mean_cycles`, `self_p99_cycles`, `self_max_cycles`, `self_total_cycles`), and `ipc` calculations—as well as folded flamegraph self-cycle accounting and Chrome Trace duration intervals—while still being counted in `calls`, `overflow_count`, and `overflow_spans`.
 
 By default, symbol matching **fails closed**: any budgeted function absent from the trace records a `missing_symbol` violation and exits with code `1`. If `--elf <PATH>` is omitted while non-hex function names are missing, the diagnostic appends a hint suggesting `--elf <PATH>` (raw hex address keys such as `"0x80001000"` work without `--elf`). For partial scenario traces against a shared ECU budget file, opt out by passing `--allow-missing-symbols` or setting `"allow_missing": true` in the structured budget JSON. Both table and JSON outputs (`budget_check.matched_functions` and `budget_check.missing_functions`) report how many configured budget entries matched the trace. When a budget check fails under `--format folded` or `--format chrome-trace`, `stdout` remains strictly valid folded stacks or Chrome Trace JSON and the violation summary is written to `stderr`.
 
@@ -1144,13 +1161,39 @@ By default, symbol matching **fails closed**: any budgeted function absent from 
 
 | Code | Meaning |
 | :---: | :--- |
-| `0` | Capture, analysis, and optional `--budget` check passed (or `--help` / `--version` displayed) |
-| `1` | Capture/trace/ELF/budget parse error, RAM-window/bounds rejection, I/O error, or `--budget` threshold/overflow violation |
+| `0` | Capture, analysis, diff, and optional `--budget` / `--max-delta` checks passed (or `--help` / `--version` displayed) |
+| `1` | Capture/trace/ELF/budget/snapshot parse error, partial baseline snapshot, architecture mismatch, unenforced delta rule without baseline, RAM-window/bounds rejection, I/O error, or `--budget` / `--max-delta` threshold/overflow violation |
 | `2` | Invalid command-line arguments |
 
 ### Examples
 
 ```bash
+# Inspect per-core inclusive and exclusive self-time hotspots sorted by self-max
+rustauto-prof report capture.rapr \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
+  --per-core \
+  --sort self-max
+
+# Filter a multi-core trace to Core 1
+rustauto-prof report capture.rapr \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
+  --core 1 \
+  --sort self-max
+
+# Diff two RAPR v1 traces (or an unfiltered JSON snapshot vs a new RAPR v1 trace) and gate regressions
+rustauto-prof diff baseline/profile.json pr_branch.rapr \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
+  --max-delta control_loop:5% \
+  --max-delta pid_step:self:50 \
+  --json
+
+# Gate a PR trace against a saved baseline and structured delta budget file
+rustauto-prof check pr_branch.rapr \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app \
+  --baseline baseline/profile.json \
+  --budget wcet-budget.json \
+  --json
+
 # One-command QEMU live timing capture + trace archive + CI WCET budget gate
 rustauto-prof capture \
   --elf target/tricore-tc162-unknown-none-eabi/release/ecu_app \

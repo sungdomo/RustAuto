@@ -1059,3 +1059,300 @@ fn cli_check_writes_stderr_diagnostics_under_folded_and_chrome_trace_formats() {
     );
     assert!(chrome_stderr.contains("--elf <PATH>"), "{chrome_stderr}");
 }
+
+type RawSpan = (u32, u32, u64, u64, u64, u16, u16, u16);
+
+fn write_raw_rapr_trace(path: &std::path::Path, arch_id: u32, cpu_hz: u32, spans: &[RawSpan]) {
+    let mut bytes = Vec::with_capacity(32 + spans.len() * 40);
+    bytes.extend_from_slice(b"RAPR");
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // version
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // flags (has instructions)
+    bytes.extend_from_slice(&arch_id.to_le_bytes());
+    bytes.extend_from_slice(&cpu_hz.to_le_bytes());
+    bytes.extend_from_slice(&(spans.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // dropped
+    bytes.extend_from_slice(&40u32.to_le_bytes()); // record_size
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    for &(func_addr, caller_addr, start, end, insns, core_id, depth, flags) in spans {
+        bytes.extend_from_slice(&func_addr.to_le_bytes());
+        bytes.extend_from_slice(&caller_addr.to_le_bytes());
+        bytes.extend_from_slice(&start.to_le_bytes());
+        bytes.extend_from_slice(&end.to_le_bytes());
+        bytes.extend_from_slice(&insns.to_le_bytes());
+        bytes.extend_from_slice(&core_id.to_le_bytes());
+        bytes.extend_from_slice(&depth.to_le_bytes());
+        bytes.extend_from_slice(&flags.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn cli_report_shows_self_time_per_core_and_core_filter() {
+    let td = PrivateTempDir::new("rustauto-prof-self-per-core").unwrap();
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    let text = b.add_text(0x8000_0000, SHF_EXECINSTR, &[0u8; 0x300]);
+    b.add_func_symbol("control_loop", 0x8000_0100, 0x80, text)
+        .add_func_symbol("pid_step", 0x8000_0200, 0x40, text);
+    let elf_path = td.path().join("ecu.elf");
+    fs::write(&elf_path, b.build()).unwrap();
+
+    let trace_path = td.path().join("multicore.rapr");
+    write_raw_rapr_trace(
+        &trace_path,
+        1, // TriCore
+        300_000_000,
+        &[
+            // Core 0: control_loop(400) -> pid_step(100) => control_loop self=300, pid_step self=100
+            (0x8000_0100, 0, 100, 500, 200, 0, 0, 0),
+            (0x8000_0200, 0x8000_0100, 200, 300, 80, 0, 1, 0),
+            // Core 1: control_loop(1000) -> pid_step(850) => control_loop self=150, pid_step self=850
+            (0x8000_0100, 0, 100, 1100, 600, 1, 0, 0),
+            (0x8000_0200, 0x8000_0100, 150, 1000, 500, 1, 1, 0),
+        ],
+    );
+
+    // 1. --per-core --sort self-max table output
+    let per_core_table = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "report",
+            trace_path.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--per-core",
+            "--sort",
+            "self-max",
+        ])
+        .output()
+        .unwrap();
+    assert!(per_core_table.status.success());
+    let table_str = String::from_utf8(per_core_table.stdout).unwrap();
+    assert!(table_str.contains("Core"), "{table_str}");
+    assert!(table_str.contains("SelfMax"), "{table_str}");
+    assert!(table_str.contains("850"), "{table_str}");
+
+    // 2. --core 1 --json emits partial snapshot with only core 1 spans
+    let core1_json_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "report",
+            trace_path.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--core",
+            "1",
+            "--sort",
+            "self-max",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(core1_json_out.status.success());
+    let core1_str = String::from_utf8(core1_json_out.stdout).unwrap();
+    let core1_val = parse_json(&core1_str).unwrap();
+    let JsonValue::Object(root) = core1_val else {
+        panic!("expected JSON object");
+    };
+    assert_eq!(root.get("total_spans").and_then(JsonValue::as_u64), Some(2));
+    let sf = root
+        .get("snapshot_filters")
+        .and_then(JsonValue::as_object)
+        .unwrap();
+    assert_eq!(sf.get("is_partial"), Some(&JsonValue::Bool(true)));
+    assert_eq!(sf.get("core_id").and_then(JsonValue::as_u64), Some(1));
+    let funcs = root.get("functions").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(funcs.len(), 2);
+    let first = funcs[0].as_object().unwrap();
+    assert_eq!(
+        first.get("name").and_then(JsonValue::as_str),
+        Some("pid_step")
+    );
+    assert_eq!(first.get("core_id").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(
+        first.get("self_max_cycles").and_then(JsonValue::as_u64),
+        Some(850)
+    );
+}
+
+#[test]
+fn cli_diff_and_delta_gating_work_with_rapr_and_json_baselines_and_reject_partial_snapshots() {
+    let td = PrivateTempDir::new("rustauto-prof-diff-e2e").unwrap();
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    let text = b.add_text(0x8000_0000, SHF_EXECINSTR, &[0u8; 0x400]);
+    b.add_func_symbol("control_loop", 0x8000_0100, 0x80, text)
+        .add_func_symbol("pid_step", 0x8000_0200, 0x40, text)
+        .add_func_symbol("new_filter", 0x8000_0300, 0x40, text);
+    let elf_path = td.path().join("ecu.elf");
+    fs::write(&elf_path, b.build()).unwrap();
+
+    let old_trace = td.path().join("old.rapr");
+    write_raw_rapr_trace(
+        &old_trace,
+        1,
+        200_000_000,
+        &[
+            (0x8000_0100, 0, 100, 500, 200, 0, 0, 0),
+            (0x8000_0200, 0x8000_0100, 200, 400, 150, 0, 1, 0),
+        ],
+    );
+
+    let new_trace = td.path().join("new.rapr");
+    write_raw_rapr_trace(
+        &new_trace,
+        1,
+        300_000_000,
+        &[
+            // control_loop grew from 400 -> 500 (+100 / +25%), self grew 200 -> 260 (+60 / +30%)
+            (0x8000_0100, 0, 100, 600, 250, 0, 0, 0),
+            // pid_step grew from 200 -> 240 (+40 / +20%)
+            (0x8000_0200, 0x8000_0100, 200, 440, 180, 0, 1, 0),
+            // added function
+            (0x8000_0300, 0, 700, 820, 90, 0, 0, 0),
+        ],
+    );
+
+    // 1. Generate unfiltered JSON snapshot from old_trace and filtered snapshot with --core 0.
+    let full_snap = td.path().join("old_full.json");
+    let snap_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "report",
+            old_trace.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(snap_out.status.success());
+    fs::write(&full_snap, &snap_out.stdout).unwrap();
+
+    let partial_snap = td.path().join("old_partial.json");
+    let part_out = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "report",
+            old_trace.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--core",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(part_out.status.success());
+    fs::write(&partial_snap, &part_out.stdout).unwrap();
+
+    // 2. diff <old.rapr> <new.rapr> --json detects cpu_hz change and deltas.
+    let diff_rapr = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "diff",
+            old_trace.to_str().unwrap(),
+            new_trace.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(diff_rapr.status.code(), Some(0));
+    let diff_json = parse_json(&String::from_utf8(diff_rapr.stdout).unwrap()).unwrap();
+    let root = diff_json.as_object().unwrap();
+    assert_eq!(root.get("cpu_hz_changed"), Some(&JsonValue::Bool(true)));
+    let funcs = root.get("functions").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(funcs.len(), 3);
+
+    // 3. diff <old_full.json> <new.rapr> --max-delta control_loop:50 exits 1 on regression.
+    let diff_fail = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "diff",
+            full_snap.to_str().unwrap(),
+            new_trace.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--max-delta",
+            "control_loop:50",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(diff_fail.status.code(), Some(1));
+    let diff_fail_stdout = String::from_utf8(diff_fail.stdout).unwrap();
+    assert!(
+        diff_fail_stdout.contains("Budget check: FAIL"),
+        "{diff_fail_stdout}"
+    );
+    assert!(
+        diff_fail_stdout.contains("max_delta_cycles"),
+        "{diff_fail_stdout}"
+    );
+
+    // 4. check <new.rapr> --baseline <old_full.json> --max-delta control_loop:120 passes (exit 0).
+    let check_pass = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "check",
+            new_trace.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--baseline",
+            full_snap.to_str().unwrap(),
+            "--max-delta",
+            "control_loop:120",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(check_pass.status.code(), Some(0));
+
+    // 5. Partial JSON snapshot as baseline fails closed with exit 1 and actionable message.
+    let partial_fail = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "diff",
+            partial_snap.to_str().unwrap(),
+            new_trace.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(partial_fail.status.code(), Some(1));
+    let partial_stderr = String::from_utf8(partial_fail.stderr).unwrap();
+    assert!(partial_stderr.contains("partial"), "{partial_stderr}");
+
+    // 6. Delta rules without --baseline fail closed with exit 1.
+    let no_base_flag = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "check",
+            new_trace.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--max-delta",
+            "control_loop:50",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(no_base_flag.status.code(), Some(1));
+    let no_base_stdout = String::from_utf8(no_base_flag.stdout).unwrap();
+    assert!(
+        no_base_stdout.contains("missing_baseline"),
+        "{no_base_stdout}"
+    );
+
+    let delta_budget = td.path().join("delta_budget.json");
+    fs::write(
+        &delta_budget,
+        r#"{"functions": {"control_loop": {"max_delta_percent": 10.0}}}"#,
+    )
+    .unwrap();
+    let no_base_budget = Command::new(env!("CARGO_BIN_EXE_rustauto-prof"))
+        .args([
+            "check",
+            new_trace.to_str().unwrap(),
+            "--elf",
+            elf_path.to_str().unwrap(),
+            "--budget",
+            delta_budget.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(no_base_budget.status.code(), Some(1));
+    let no_base_json = String::from_utf8(no_base_budget.stdout).unwrap();
+    assert!(no_base_json.contains("missing_baseline"), "{no_base_json}");
+}
