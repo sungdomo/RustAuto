@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 import re
 import shutil
@@ -36,6 +37,14 @@ GENERATED_SCRIPTS = (
 
 
 class TestGenBspLinkerScripts(unittest.TestCase):
+    @staticmethod
+    def _load_gen_module():
+        spec = importlib.util.spec_from_file_location("gen_bsp_linker_scripts", GEN_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
     def _run_gen(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(GEN_SCRIPT), *args],
@@ -202,6 +211,176 @@ class TestGenBspLinkerScripts(unittest.TestCase):
                     if has_hvtab:
                         self.assertGreater(syms["__HVTAB_CPU0"], syms["__INTTAB_CPU0"])
                         self.assertEqual(syms["__HVTAB_CPU0"] % 256, 0)
+
+    def test_for_loop_expansion_and_empty_list(self) -> None:
+        mod = self._load_gen_module()
+        with tempfile.TemporaryDirectory(prefix="rustauto-gen-ld-loop-") as td:
+            tmp_root = Path(td)
+            tpl_rel = "tpl.x.in"
+            (tmp_root / tpl_rel).write_text(
+                "{{HEADER_COMMENTS}}\n"
+                "{{@for CORE in cores}}\n"
+                "PROVIDE(__SYM{{CORE}} = {{VAL}});\n"
+                "{{@endfor}}\n"
+                "END\n",
+                encoding="utf-8",
+            )
+            rendered = mod.render_target(
+                tmp_root,
+                {
+                    "output": "out.ld",
+                    "template": tpl_rel,
+                    "header_comments": ["/* test */"],
+                    "vars": {"VAL": "4K"},
+                    "loops": {"cores": ["1", "2", "3"]},
+                },
+            )
+            self.assertIn("PROVIDE(__SYM1 = 4K);\nPROVIDE(__SYM2 = 4K);\nPROVIDE(__SYM3 = 4K);\nEND\n", rendered)
+
+            rendered_empty = mod.render_target(
+                tmp_root,
+                {
+                    "output": "out.ld",
+                    "template": tpl_rel,
+                    "header_comments": ["/* test */"],
+                    "vars": {"VAL": "4K"},
+                    "loops": {"cores": []},
+                },
+            )
+            self.assertNotIn("PROVIDE(__SYM", rendered_empty)
+            self.assertTrue(rendered_empty.endswith("/* test */\nEND\n"))
+
+    def test_for_loop_interactions_with_if_and_blocks(self) -> None:
+        mod = self._load_gen_module()
+        with tempfile.TemporaryDirectory(prefix="rustauto-gen-ld-interact-") as td:
+            tmp_root = Path(td)
+            tpl_rel = "interact.x.in"
+            (tmp_root / tpl_rel).write_text(
+                "{{HEADER_COMMENTS}}\n"
+                "{{@if include_opt}}\n"
+                "{{@for PE in pes}}\n"
+                "OPT_PE{{PE}}\n"
+                "{{@endfor}}\n"
+                "{{@endif}}\n"
+                "{{@blocks order}}\n"
+                "{{@block alpha}}\n"
+                "ALPHA_START\n"
+                "{{@for CORE in cores}}\n"
+                "{{@if extra}}\n"
+                "EXTRA_{{CORE}}\n"
+                "{{@endif}}\n"
+                "CORE_{{CORE}} {{REGION}}\n"
+                "{{@endfor}}\n"
+                "ALPHA_END\n"
+                "{{@endblock}}\n"
+                "{{@block beta}}\n"
+                "BETA\n"
+                "{{@endblock}}\n"
+                "{{@endblocks}}\n",
+                encoding="utf-8",
+            )
+
+            rendered_on = mod.render_target(
+                tmp_root,
+                {
+                    "output": "on.ld",
+                    "template": tpl_rel,
+                    "header_comments": ["/* on */"],
+                    "vars": {"REGION": "PFLASH0"},
+                    "flags": {"include_opt": True, "extra": True},
+                    "loops": {"pes": ["0", "1"], "cores": ["1", "2"]},
+                    "blocks": {"order": ["beta", "alpha"]},
+                },
+            )
+            expected_body_on = (
+                "/* on */\n"
+                "OPT_PE0\n"
+                "OPT_PE1\n"
+                "BETA\n\n"
+                "ALPHA_START\n"
+                "EXTRA_1\n"
+                "CORE_1 PFLASH0\n"
+                "EXTRA_2\n"
+                "CORE_2 PFLASH0\n"
+                "ALPHA_END\n"
+            )
+            self.assertTrue(rendered_on.endswith(expected_body_on), msg=rendered_on)
+
+            # When include_opt is False, 'pes' loop is stripped by _expand_conditionals
+            # before _expand_loops runs, so omitting 'pes' from loops must succeed.
+            rendered_off = mod.render_target(
+                tmp_root,
+                {
+                    "output": "off.ld",
+                    "template": tpl_rel,
+                    "header_comments": ["/* off */"],
+                    "vars": {"REGION": "PFLASH00"},
+                    "flags": {"include_opt": False, "extra": False},
+                    "loops": {"cores": ["1"]},
+                    "blocks": {"order": ["alpha", "beta"]},
+                },
+            )
+            expected_body_off = (
+                "/* off */\n"
+                "ALPHA_START\n"
+                "CORE_1 PFLASH00\n"
+                "ALPHA_END\n\n"
+                "BETA\n"
+            )
+            self.assertTrue(rendered_off.endswith(expected_body_off), msg=rendered_off)
+
+    def test_for_loop_error_handling(self) -> None:
+        mod = self._load_gen_module()
+        with tempfile.TemporaryDirectory(prefix="rustauto-gen-ld-err-") as td:
+            tmp_root = Path(td)
+
+            # Unknown loop key
+            tpl_missing = "missing.x.in"
+            (tmp_root / tpl_missing).write_text(
+                "{{@for X in missing_key}}\n{{X}}\n{{@endfor}}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Unknown template loop: missing_key"):
+                mod.render_target(
+                    tmp_root,
+                    {"output": "err.ld", "template": tpl_missing, "loops": {}},
+                )
+
+            # Non-list or non-string loop configuration
+            for bad_loops in (
+                {"cores": "123"},
+                {"cores": [1, 2]},
+                ["1", "2"],
+                None,
+            ):
+                with self.assertRaises(ValueError):
+                    mod.render_target(
+                        tmp_root,
+                        {"output": "err.ld", "template": tpl_missing, "loops": bad_loops},
+                    )
+
+            # Direct _expand_loops validation for non-list-of-strings
+            with self.assertRaisesRegex(ValueError, "must be a list of strings"):
+                mod._expand_loops("{{@for X in k}}\n{{X}}\n{{@endfor}}\n", {"k": [1, 2]})
+
+            # Unclosed {{@for}}
+            with self.assertRaisesRegex(ValueError, "Unclosed"):
+                mod._expand_loops("{{@for X in k}}\n{{X}}\n", {"k": ["1"]})
+
+            # Unmatched {{@endfor}}
+            with self.assertRaisesRegex(ValueError, "Unexpected"):
+                mod._expand_loops("hello\n{{@endfor}}\n", {"k": ["1"]})
+
+            # Nested {{@for}}
+            nested_tpl = (
+                "{{@for A in outer}}\n"
+                "{{@for B in inner}}\n"
+                "{{A}}_{{B}}\n"
+                "{{@endfor}}\n"
+                "{{@endfor}}\n"
+            )
+            with self.assertRaisesRegex(ValueError, "Nested"):
+                mod._expand_loops(nested_tpl, {"outer": ["1"], "inner": ["a"]})
 
 
 if __name__ == "__main__":

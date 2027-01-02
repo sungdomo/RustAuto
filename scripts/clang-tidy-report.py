@@ -1909,199 +1909,227 @@ def main(argv: list[str] | None = None) -> int:
             first_nonzero_rc = proc.returncode
             break
 
-    nolint_entries: list[dict[str, object]] = []
-    records: list[dict[str, object]] = []
-    enabled_checks: set[str] | None = None
-    if needs_compliance and (first_nonzero_rc == 0 or args.sarif):
-        assert catalog is not None and suppression_manifest is not None
-        records = parse_diagnostics(combined)
-        include_system_headers = _config_requests_system_headers(args.config_file, args.extra_arg)
-        scan_files: list[str] = list(args.sources)
-        for rec in records:
-            rec_file = str(rec["file"])
-            if rec_file not in scan_files:
-                scan_files.append(rec_file)
-        try:
-            nolint_entries = scan_nolint_sources(
-                scan_files,
-                build_dir=args.build_dir,
-                compiler_args=args.compiler_arg,
-                header_filter=args.header_filter,
-                include_system_headers=include_system_headers,
-                compiler=args.compiler,
-                clang_tidy=args.clang_tidy,
-            )
-        except ValueError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            if first_nonzero_rc == 0:
-                return 2
-            nolint_entries = []
-
-        has_wildcard_nolint = any(
-            any(_compliance.is_wildcard_check(str(c)) for c in entry.get("checks", []))
-            for entry in nolint_entries
-        )
-        if first_nonzero_rc == 0 and (
-            needs_matrix
-            or (has_wildcard_nolint and (args.strict_deviations or args.deviation_register or args.deviation_permits))
-        ):
-            try:
-                enabled_checks = query_enabled_checks(args, args.sources)
-            except (OSError, RuntimeError) as exc:
-                print(f"ERROR: {exc}", file=sys.stderr)
-                return 1
-
-        if args.sarif:
-            sarif_doc = build_sarif(
-                records,
-                taxonomy_catalog=catalog,
-                nolint_entries=nolint_entries,
-                permit_catalog=permit_catalog,
-                as_of_date=eval_date_str,
-                enabled_checks=enabled_checks,
-            )
-            sarif_path = Path(args.sarif)
-            sarif_path.parent.mkdir(parents=True, exist_ok=True)
-            sarif_path.write_text(json.dumps(sarif_doc, indent=2) + "\n", encoding="utf-8")
-
-    if first_nonzero_rc != 0:
-        if needs_matrix or args.deviation_register:
-            print(
-                f"ERROR: clang-tidy exited with status {first_nonzero_rc}; "
-                "refusing to write compliance matrix or deviation register artifacts.",
-                file=sys.stderr,
-            )
+    if not needs_compliance:
         return first_nonzero_rc
 
-    dev_reg: dict[str, object] | None = None
-    if needs_compliance:
-        assert catalog is not None and suppression_manifest is not None
-        if needs_matrix:
-            matrix = build_compliance_matrix(
-                records,
-                catalog,
-                suppression_manifest=suppression_manifest,
-                nolint_entries=nolint_entries,
-                config_file=args.config_file,
-                sources=args.sources,
-                enabled_checks=enabled_checks,
-            )
-            if args.compliance_matrix:
-                mat_path = Path(args.compliance_matrix)
-                mat_path.parent.mkdir(parents=True, exist_ok=True)
-                mat_path.write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
-            if args.compliance_matrix_md:
-                md_path = Path(args.compliance_matrix_md)
-                md_path.parent.mkdir(parents=True, exist_ok=True)
-                md_path.write_text(format_compliance_matrix_markdown(matrix), encoding="utf-8")
-            if args.compliance_matrix_csv:
-                csv_path = Path(args.compliance_matrix_csv)
-                csv_path.parent.mkdir(parents=True, exist_ok=True)
-                csv_path.write_text(format_compliance_matrix_csv(matrix), encoding="utf-8")
+    assert catalog is not None and suppression_manifest is not None
+    worker_outcomes: list[tuple[int, list[dict[str, object]]]] = []
+    for proc in results:
+        worker_output = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+        worker_outcomes.append((proc.returncode, parse_diagnostics(worker_output)))
 
-        dev_reg = build_deviation_register(
-            suppression_manifest,
-            nolint_entries,
-            catalog,
-            config_file=args.config_file,
-            strict_mode=bool(args.strict_deviations),
+    records = (
+        worker_outcomes[0][1]
+        if len(worker_outcomes) == 1
+        else parse_diagnostics(combined)
+    )
+
+    include_system_headers = _config_requests_system_headers(args.config_file, args.extra_arg)
+    scan_files: list[str] = list(args.sources)
+    for rec in records:
+        rec_file = str(rec["file"])
+        if rec_file not in scan_files:
+            scan_files.append(rec_file)
+
+    suppression_scan_error = False
+    try:
+        nolint_entries = scan_nolint_sources(
+            scan_files,
+            build_dir=args.build_dir,
+            compiler_args=args.compiler_arg,
+            header_filter=args.header_filter,
+            include_system_headers=include_system_headers,
+            compiler=args.compiler,
+            clang_tidy=args.clang_tidy,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        suppression_scan_error = True
+        nolint_entries = []
+
+    outcome = _compliance.classify_analysis_outcome(
+        worker_outcomes,
+        error_rule_prefixes=("clang-diagnostic",),
+        suppression_scan_error=suppression_scan_error,
+    )
+
+    enabled_checks: set[str] | None = None
+    has_wildcard_nolint = any(
+        any(_compliance.is_wildcard_check(str(c)) for c in entry.get("checks", []))
+        for entry in nolint_entries
+    )
+    if outcome.allow_compliance_artifacts and (
+        needs_matrix
+        or (has_wildcard_nolint and (args.strict_deviations or args.deviation_register or args.deviation_permits))
+    ):
+        try:
+            enabled_checks = query_enabled_checks(args, args.sources)
+        except (OSError, RuntimeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return outcome.first_nonzero_rc if outcome.first_nonzero_rc != 0 else 1
+
+    if args.sarif:
+        sarif_doc = build_sarif(
+            records,
+            taxonomy_catalog=catalog,
+            nolint_entries=nolint_entries,
             permit_catalog=permit_catalog,
             as_of_date=eval_date_str,
             enabled_checks=enabled_checks,
-            records=records,
         )
-        if args.deviation_register:
-            dev_path = Path(args.deviation_register)
-            dev_path.parent.mkdir(parents=True, exist_ok=True)
-            dev_path.write_text(json.dumps(dev_reg, indent=2) + "\n", encoding="utf-8")
+        sarif_path = Path(args.sarif)
+        sarif_path.parent.mkdir(parents=True, exist_ok=True)
+        sarif_path.write_text(json.dumps(sarif_doc, indent=2) + "\n", encoding="utf-8")
 
-    if dev_reg is not None:
-        mandatory_violations = dev_reg.get("mandatory_violations", [])
-        if isinstance(mandatory_violations, list) and mandatory_violations:
-            for item in mandatory_violations:
-                if item.get("source") == "preset":
-                    print(
-                        f"ERROR: preset suppression '{item['check_id']}' violates Mandatory rule(s): "
-                        f"{'; '.join(item.get('validation_errors', []))}",
-                        file=sys.stderr,
-                    )
-                else:
-                    checks = ", ".join(str(c) for c in item.get("checks", ["*"]))
-                    print(
-                        f"ERROR: {item['file']}:{item['line']}: {item['directive']}({checks}) "
-                        f"violates Mandatory rule(s): {'; '.join(item.get('validation_errors', []))}",
-                        file=sys.stderr,
-                    )
-            return 1
+    if not outcome.allow_compliance_artifacts:
+        if needs_matrix or args.deviation_register:
+            if outcome.suppression_scan_error and outcome.first_nonzero_rc == 0:
+                print(
+                    "ERROR: suppression scanning failed; "
+                    "refusing to write compliance matrix or deviation register artifacts.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"ERROR: clang-tidy failed with compiler/tool error (exit {outcome.first_nonzero_rc}); "
+                    "refusing to write compliance matrix or deviation register artifacts.",
+                    file=sys.stderr,
+                )
+        return outcome.resolve_exit_code()
 
-        enforcement_failed = False
-        if args.strict_deviations:
-            for entry in dev_reg.get("missing_rationale", []):
+    if needs_matrix:
+        matrix = build_compliance_matrix(
+            records,
+            catalog,
+            suppression_manifest=suppression_manifest,
+            nolint_entries=nolint_entries,
+            config_file=args.config_file,
+            sources=args.sources,
+            enabled_checks=enabled_checks,
+        )
+        if args.compliance_matrix:
+            mat_path = Path(args.compliance_matrix)
+            mat_path.parent.mkdir(parents=True, exist_ok=True)
+            mat_path.write_text(json.dumps(matrix, indent=2) + "\n", encoding="utf-8")
+        if args.compliance_matrix_md:
+            md_path = Path(args.compliance_matrix_md)
+            md_path.parent.mkdir(parents=True, exist_ok=True)
+            md_path.write_text(format_compliance_matrix_markdown(matrix), encoding="utf-8")
+        if args.compliance_matrix_csv:
+            csv_path = Path(args.compliance_matrix_csv)
+            csv_path.parent.mkdir(parents=True, exist_ok=True)
+            csv_path.write_text(format_compliance_matrix_csv(matrix), encoding="utf-8")
+
+    dev_reg = build_deviation_register(
+        suppression_manifest,
+        nolint_entries,
+        catalog,
+        config_file=args.config_file,
+        strict_mode=bool(args.strict_deviations),
+        permit_catalog=permit_catalog,
+        as_of_date=eval_date_str,
+        enabled_checks=enabled_checks,
+        records=records,
+    )
+    if args.deviation_register:
+        dev_path = Path(args.deviation_register)
+        dev_path.parent.mkdir(parents=True, exist_ok=True)
+        dev_path.write_text(json.dumps(dev_reg, indent=2) + "\n", encoding="utf-8")
+
+    has_mandatory_violation = False
+    enforcement_failed = False
+    mandatory_violations = dev_reg.get("mandatory_violations", [])
+    if isinstance(mandatory_violations, list) and mandatory_violations:
+        has_mandatory_violation = True
+        for item in mandatory_violations:
+            if item.get("source") == "preset":
+                print(
+                    f"ERROR: preset suppression '{item['check_id']}' violates Mandatory rule(s): "
+                    f"{'; '.join(item.get('validation_errors', []))}",
+                    file=sys.stderr,
+                )
+            else:
+                checks = ", ".join(str(c) for c in item.get("checks", ["*"]))
+                print(
+                    f"ERROR: {item['file']}:{item['line']}: {item['directive']}({checks}) "
+                    f"violates Mandatory rule(s): {'; '.join(item.get('validation_errors', []))}",
+                    file=sys.stderr,
+                )
+
+    raw_missing = dev_reg.get("missing_rationale", [])
+    missing_rationale_entries = raw_missing if isinstance(raw_missing, list) else []
+
+    if args.strict_deviations:
+        for entry in missing_rationale_entries:
+            checks = ", ".join(str(c) for c in entry.get("checks", ["*"]))
+            reason_err = entry.get("rationale_error")
+            if not reason_err or reason_err == "missing rationale":
+                reason_err = "lacks a rationale comment"
+            print(
+                f"ERROR: {entry['file']}:{entry['line']}: {entry['directive']}({checks}) "
+                f"{reason_err} (--strict-deviations).",
+                file=sys.stderr,
+            )
+            enforcement_failed = True
+        for entry in dev_reg.get("stale_suppressions", []):
+            print(
+                f"ERROR: {entry['file']}:{entry['line']}: stale suppression ({entry['kind']}): "
+                f"{entry['message']} (--strict-deviations).",
+                file=sys.stderr,
+            )
+            enforcement_failed = True
+
+    if args.deviation_permits is not None or args.strict_deviations:
+        flag_label = "--strict-deviations" if args.strict_deviations else "--deviation-permits"
+        for entry in dev_reg.get("invalid_permits", []):
+            if entry.get("source") == "preset":
+                print(
+                    f"ERROR: preset suppression '{entry['check_id']}' failed permit validation: "
+                    f"{'; '.join(entry.get('validation_errors', []))} ({flag_label}).",
+                    file=sys.stderr,
+                )
+            else:
                 checks = ", ".join(str(c) for c in entry.get("checks", ["*"]))
-                reason_err = entry.get("rationale_error") or "lacks a substantive rationale comment"
                 print(
                     f"ERROR: {entry['file']}:{entry['line']}: {entry['directive']}({checks}) "
-                    f"{reason_err} (--strict-deviations).",
+                    f"failed permit validation ({entry.get('permit_status')}): "
+                    f"{'; '.join(entry.get('validation_errors', []))} ({flag_label}).",
                     file=sys.stderr,
                 )
-                enforcement_failed = True
-            for entry in dev_reg.get("stale_suppressions", []):
+            enforcement_failed = True
+        for entry in dev_reg.get("expired_permits", []):
+            if entry.get("source") == "catalog":
                 print(
-                    f"ERROR: {entry['file']}:{entry['line']}: stale suppression ({entry['kind']}): "
-                    f"{entry['message']} (--strict-deviations).",
+                    f"ERROR: {entry.get('reason', 'expired catalog permit')} ({flag_label}).",
                     file=sys.stderr,
                 )
-                enforcement_failed = True
-
-        if args.deviation_permits is not None or args.strict_deviations:
-            flag_label = "--strict-deviations" if args.strict_deviations else "--deviation-permits"
-            for entry in dev_reg.get("invalid_permits", []):
-                if entry.get("source") == "preset":
-                    print(
-                        f"ERROR: preset suppression '{entry['check_id']}' failed permit validation: "
-                        f"{'; '.join(entry.get('validation_errors', []))} ({flag_label}).",
-                        file=sys.stderr,
-                    )
-                else:
-                    checks = ", ".join(str(c) for c in entry.get("checks", ["*"]))
-                    print(
-                        f"ERROR: {entry['file']}:{entry['line']}: {entry['directive']}({checks}) "
-                        f"failed permit validation ({entry.get('permit_status')}): "
-                        f"{'; '.join(entry.get('validation_errors', []))} ({flag_label}).",
-                        file=sys.stderr,
-                    )
-                enforcement_failed = True
-            for entry in dev_reg.get("expired_permits", []):
-                if entry.get("source") == "catalog":
-                    print(
-                        f"ERROR: {entry.get('reason', 'expired catalog permit')} ({flag_label}).",
-                        file=sys.stderr,
-                    )
-                elif entry.get("source") == "preset":
-                    print(
-                        f"ERROR: preset suppression '{entry['check_id']}' references expired permit "
-                        f"'{entry.get('permit_id')}' (expired {entry.get('expires_on')}) ({flag_label}).",
-                        file=sys.stderr,
-                    )
-                else:
-                    print(
-                        f"ERROR: {entry['file']}:{entry['line']}: permit '{entry.get('permit_id')}' "
-                        f"expired on {entry.get('expires_on')} ({flag_label}).",
-                        file=sys.stderr,
-                    )
-                enforcement_failed = True
-            for entry in dev_reg.get("stale_permits", []):
+            elif entry.get("source") == "preset":
                 print(
-                    f"ERROR: stale deviation permit '{entry['permit_id']}' has zero matching source suppressions "
-                    f"({flag_label}).",
+                    f"ERROR: preset suppression '{entry['check_id']}' references expired permit "
+                    f"'{entry.get('permit_id')}' (expired {entry.get('expires_on')}) ({flag_label}).",
                     file=sys.stderr,
                 )
-                enforcement_failed = True
+            else:
+                print(
+                    f"ERROR: {entry['file']}:{entry['line']}: permit '{entry.get('permit_id')}' "
+                    f"expired on {entry.get('expires_on')} ({flag_label}).",
+                    file=sys.stderr,
+                )
+            enforcement_failed = True
+        for entry in dev_reg.get("stale_permits", []):
+            print(
+                f"ERROR: stale deviation permit '{entry['permit_id']}' has zero matching source suppressions "
+                f"({flag_label}).",
+                file=sys.stderr,
+            )
+            enforcement_failed = True
 
-        if enforcement_failed:
-            return 1
-
-    return 0
+    return outcome.resolve_exit_code(
+        strict_deviations=bool(args.strict_deviations),
+        has_missing_rationale=bool(missing_rationale_entries),
+        has_mandatory_violation=has_mandatory_violation,
+        has_deviation_error=enforcement_failed,
+    )
 
 
 if __name__ == "__main__":

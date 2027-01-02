@@ -2,6 +2,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
 
+/// Output length of a SHA-256 digest in bytes.
+pub const SHA256_LEN: usize = 32;
+
 const INITIAL_STATE: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
@@ -96,7 +99,8 @@ impl Default for Sha256 {
 }
 
 impl Sha256 {
-    pub fn new() -> Self {
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             state: INITIAL_STATE,
             buffer: [0u8; 64],
@@ -133,7 +137,8 @@ impl Sha256 {
         }
     }
 
-    pub fn finalize(mut self) -> [u8; 32] {
+    #[must_use]
+    pub fn finalize(mut self) -> [u8; SHA256_LEN] {
         let bit_len = self.total_len_bytes.wrapping_mul(8);
         self.buffer[self.buffer_len] = 0x80;
         self.buffer_len += 1;
@@ -150,7 +155,7 @@ impl Sha256 {
         let block = self.buffer;
         compress(&mut self.state, &block);
 
-        let mut out = [0u8; 32];
+        let mut out = [0u8; SHA256_LEN];
         for (i, word) in self.state.iter().enumerate() {
             out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
         }
@@ -158,7 +163,7 @@ impl Sha256 {
     }
 
     pub fn finalize_hex(self) -> String {
-        to_hex(&self.finalize())
+        format_digest_hex(&self.finalize())
     }
 }
 
@@ -215,10 +220,20 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-fn to_hex(bytes: &[u8; 32]) -> String {
+/// Compute the FIPS 180-4 SHA-256 digest of `data` in a single call.
+#[must_use]
+pub fn sha256(data: &[u8]) -> [u8; SHA256_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+/// Format a 32-byte SHA-256 digest as a 64-character lowercase hexadecimal string.
+#[must_use]
+pub fn format_digest_hex(digest: &[u8; SHA256_LEN]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in bytes {
+    let mut out = String::with_capacity(SHA256_LEN * 2);
+    for &b in digest {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
@@ -372,6 +387,18 @@ mod tests {
             sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+        assert_eq!(
+            sha256_bytes(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            ),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+        assert_eq!(
+            format_digest_hex(&sha256(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            )),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
         let million_a = vec![b'a'; 1_000_000];
         assert_eq!(
             sha256_bytes(&million_a),
@@ -388,6 +415,23 @@ mod tests {
             h.update(chunk);
         }
         assert_eq!(h.finalize_hex(), single);
+    }
+
+    #[test]
+    fn streaming_update_matches_single_shot_across_chunk_boundaries() {
+        const CONST_HASHER: Sha256 = Sha256::new();
+        assert_eq!(SHA256_LEN, 32);
+        assert_eq!(CONST_HASHER.finalize(), sha256(b""));
+
+        let msg: Vec<u8> = (0u8..200).collect();
+        let expected = sha256(&msg);
+        for chunk_size in [1, 3, 7, 55, 56, 63, 64, 65, 128] {
+            let mut h = Sha256::new();
+            for chunk in msg.chunks(chunk_size) {
+                h.update(chunk);
+            }
+            assert_eq!(h.finalize(), expected, "chunk_size={chunk_size}");
+        }
     }
 
     #[test]

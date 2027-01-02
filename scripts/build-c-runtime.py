@@ -2,15 +2,25 @@
 """Build standalone C11/C++17 multilib runtimes and Clang BareMetal multilib.yaml."""
 
 import argparse
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import cli_util  # noqa: E402
 
 SCRIPT_PATH = os.path.abspath(__file__)
 ROOT = os.path.abspath(os.path.join(os.path.dirname(SCRIPT_PATH), ".."))
@@ -210,45 +220,26 @@ def is_fresh(
     )
 
 
-def _sha256_file_uncached(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(1 << 20)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+_sha256_file_uncached = cli_util.sha256_file
 
 
 def _sha256_file(path: str, cache: dict[str, str]) -> str:
-    real = os.path.realpath(path)
-    digest = cache.get(real)
-    if digest is not None:
-        return digest
-    digest = _sha256_file_uncached(real)
-    cache[real] = digest
-    return digest
+    return cli_util.cached_sha256_file(
+        path,
+        cache,
+        hasher=_sha256_file_uncached,
+        normalize_key=os.path.realpath,
+    )
 
 
 def _prefetch_sha256(paths: list[str], cache: dict[str, str], workers: int) -> None:
-    unique_real: list[str] = []
-    seen: set[str] = set()
-    for path in paths:
-        real = os.path.realpath(path)
-        if real not in cache and real not in seen and os.path.isfile(real):
-            seen.add(real)
-            unique_real.append(real)
-    if not unique_real:
-        return
-    if workers <= 1 or len(unique_real) == 1:
-        for real in unique_real:
-            cache[real] = _sha256_file_uncached(real)
-        return
-    with ThreadPoolExecutor(max_workers=min(workers, len(unique_real))) as pool:
-        futs = [(real, pool.submit(_sha256_file_uncached, real)) for real in unique_real]
-        for real, fut in futs:
-            cache[real] = fut.result()
+    cli_util.prefetch_sha256(
+        paths,
+        cache,
+        workers=workers,
+        hasher=_sha256_file_uncached,
+        normalize_key=os.path.realpath,
+    )
 
 
 def _collect_tree_files(
@@ -310,12 +301,24 @@ def load_digest_manifest(path: str) -> dict[str, str]:
 
 def save_digest_manifest(path: str, digests: dict[str, str]) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = atomic_temp_path(path)
-    try:
+    with _atomic_replace(path) as tmp_path:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(digests, f, indent=2, sort_keys=True)
             f.write("\n")
-        os.replace(tmp_path, path)
+
+
+def atomic_temp_path(target: str) -> str:
+    parent = os.path.dirname(target)
+    base, ext = os.path.splitext(os.path.basename(target))
+    return os.path.join(parent, f".{base}.tmp.{os.getpid()}.{threading.get_ident()}{ext}")
+
+
+@contextlib.contextmanager
+def _atomic_replace(target: str):
+    tmp_path = atomic_temp_path(target)
+    try:
+        yield tmp_path
+        os.replace(tmp_path, target)
     except BaseException:
         if os.path.lexists(tmp_path):
             try:
@@ -325,10 +328,22 @@ def save_digest_manifest(path: str, digests: dict[str, str]) -> None:
         raise
 
 
-def atomic_temp_path(target: str) -> str:
-    parent = os.path.dirname(target)
-    base, ext = os.path.splitext(os.path.basename(target))
-    return os.path.join(parent, f".{base}.tmp.{os.getpid()}.{threading.get_ident()}{ext}")
+def _run_atomic_command(
+    target: str,
+    build_cmd: Callable[[str], list[str]],
+    empty_output_prefix: str,
+) -> str:
+    with _atomic_replace(target) as tmp_path:
+        cmd = build_cmd(tmp_path)
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"FAILED ({res.returncode}): {' '.join(cmd)}\n"
+                f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+            )
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+            raise RuntimeError(f"{empty_output_prefix}: {' '.join(cmd)}")
+    return target
 
 
 def discover_builtin_sources() -> list[str]:
@@ -357,50 +372,20 @@ def discover_builtin_sources() -> list[str]:
 
 def run_atomic_tool(cmd_prefix: list[str], out_path: str) -> str:
     """Run a compiler/assembler command writing to a temp path, then atomically replace out_path."""
-    tmp_path = atomic_temp_path(out_path)
-    cmd = cmd_prefix + ["-o", tmp_path]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"FAILED ({res.returncode}): {' '.join(cmd)}\n"
-                f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
-            )
-        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
-            raise RuntimeError(f"Tool produced missing or empty output: {' '.join(cmd)}")
-        os.replace(tmp_path, out_path)
-        return out_path
-    except BaseException:
-        if os.path.lexists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        raise
+    return _run_atomic_command(
+        out_path,
+        lambda tmp_path: cmd_prefix + ["-o", tmp_path],
+        "Tool produced missing or empty output",
+    )
 
 
 def archive_atomic(lib_path: str, objs: list[str]) -> str:
     """Create a static archive atomically via a temp file + os.replace."""
-    tmp_path = atomic_temp_path(lib_path)
-    cmd = [LLVM_AR, "rcsD", tmp_path] + objs
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"FAILED ({res.returncode}): {' '.join(cmd)}\n"
-                f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
-            )
-        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
-            raise RuntimeError(f"llvm-ar produced missing or empty archive: {' '.join(cmd)}")
-        os.replace(tmp_path, lib_path)
-        return lib_path
-    except BaseException:
-        if os.path.lexists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        raise
+    return _run_atomic_command(
+        lib_path,
+        lambda tmp_path: [LLVM_AR, "rcsD", tmp_path] + objs,
+        "llvm-ar produced missing or empty archive",
+    )
 
 
 def copy_file_if_newer(src: str, dst: str, force: bool = False) -> bool:
@@ -413,18 +398,9 @@ def copy_file_if_newer(src: str, dst: str, force: bool = False) -> bool:
         except OSError:
             pass
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    tmp_path = atomic_temp_path(dst)
-    try:
+    with _atomic_replace(dst) as tmp_path:
         shutil.copy2(src, tmp_path)
-        os.replace(tmp_path, dst)
-        return True
-    except BaseException:
-        if os.path.lexists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        raise
+    return True
 
 
 def sync_headers(dst_include: str, force: bool = False) -> int:
@@ -474,19 +450,10 @@ def write_text_if_changed(path: str, content: str, force: bool = False) -> bool:
         except OSError:
             pass
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = atomic_temp_path(path)
-    try:
+    with _atomic_replace(path) as tmp_path:
         with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(content)
-        os.replace(tmp_path, path)
-        return True
-    except BaseException:
-        if os.path.lexists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        raise
+    return True
 
 
 def prepare_variant(
@@ -600,6 +567,7 @@ def prepare_variant(
     libc_srcs = [
         "crt_start.c",
         "stack_protector.c",
+        "atomic64.c",
         "string.c",
         "twoway.c",
         "decimal_float.c",

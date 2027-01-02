@@ -7,8 +7,9 @@ deviation register generation shared across C/C++ and Rust static analysis.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 import csv
+from dataclasses import dataclass
 import datetime
 import fnmatch
 import io
@@ -677,18 +678,24 @@ def _permit_covers_checks(
     taxonomy_catalog: dict[str, object],
 ) -> bool:
     """Return True if every check in check_list is explicitly covered by permit['checks'] or permit['rules']."""
+    if not check_list:
+        return False
     raw_checks = [str(c).strip() for c in permit.get("checks", [])] if isinstance(permit.get("checks"), list) else []
     raw_rules = [str(r).strip() for r in permit.get("rules", [])] if isinstance(permit.get("rules"), list) else []
     permit_checks = {c for c in raw_checks if c and not _is_permit_wildcard_token(c)}
     permit_rules = {r for r in raw_rules if r and not _is_permit_wildcard_token(r)}
+    raw_checks_map = taxonomy_catalog.get("checks", {})
+    checks_map = raw_checks_map if isinstance(raw_checks_map, dict) else {}
 
     for chk in check_list:
-        if is_wildcard_check(chk):
+        cleaned = str(chk).strip()
+        if not cleaned or _is_permit_wildcard_token(cleaned):
             return False
-        if chk in permit_checks:
+        if cleaned in permit_checks:
             continue
         if permit_rules:
-            mapped = resolve_check_mappings(chk, taxonomy_catalog)
+            raw_mapped = checks_map.get(cleaned, [])
+            mapped = [m for m in raw_mapped if isinstance(m, dict)] if isinstance(raw_mapped, list) else []
             if any(
                 str(m.get("rule_id", "")) in permit_rules
                 or f"{m.get('taxonomy', '')}:{m.get('rule_id', '')}" in permit_rules
@@ -1219,9 +1226,10 @@ def build_sarif(
 
 
 def has_parse_or_tool_error(
-    records: list[dict[str, object]],
+    records: Sequence[dict[str, object]],
     *,
     error_rule_prefixes: tuple[str, ...] = ("clang-diagnostic",),
+    error_rule_patterns: tuple[re.Pattern[str], ...] = (),
 ) -> bool:
     """Return True if parsed diagnostics include a compiler/parse error."""
     for rec in records:
@@ -1230,7 +1238,91 @@ def has_parse_or_tool_error(
         rid = str(rec.get("rule_id", ""))
         if any(rid.startswith(prefix) for prefix in error_rule_prefixes):
             return True
+        if any(pattern.match(rid) for pattern in error_rule_patterns):
+            return True
     return False
+
+
+@dataclass(frozen=True)
+class AnalysisOutcome:
+    """Classification of a static analysis run for compliance artifact gating."""
+
+    first_nonzero_rc: int
+    hard_analysis_error: bool
+    has_parse_error: bool
+    has_silent_worker_failure: bool
+    suppression_scan_error: bool
+
+    @property
+    def allow_compliance_artifacts(self) -> bool:
+        """Return True when compliance matrices and deviation registers may be written."""
+        return not self.hard_analysis_error
+
+    def resolve_exit_code(
+        self,
+        *,
+        strict_deviations: bool = False,
+        has_missing_rationale: bool = False,
+        has_mandatory_violation: bool = False,
+        has_deviation_error: bool = False,
+    ) -> int:
+        """Return the final process exit code for this analysis outcome."""
+        if self.hard_analysis_error:
+            if self.first_nonzero_rc != 0:
+                return self.first_nonzero_rc
+            if self.suppression_scan_error:
+                return 2
+            return 1
+        if self.first_nonzero_rc != 0:
+            return self.first_nonzero_rc
+        if has_mandatory_violation or has_deviation_error:
+            return 1
+        if strict_deviations and has_missing_rationale:
+            return 1
+        return 0
+
+
+def classify_analysis_outcome(
+    worker_outcomes: Sequence[tuple[int, Sequence[dict[str, object]]]],
+    *,
+    error_rule_prefixes: tuple[str, ...] = ("clang-diagnostic",),
+    error_rule_patterns: tuple[re.Pattern[str], ...] = (),
+    suppression_scan_error: bool = False,
+) -> AnalysisOutcome:
+    """Classify worker return codes and diagnostics into hard errors vs. lint violations.
+
+    A run is classified as a hard analysis error (blocking compliance matrix and
+    deviation register emission) when any of the following holds:
+    - Any worker emitted a compiler/parse error diagnostic.
+    - Any worker exited non-zero without any "error"-level diagnostics (tool crash/misconfiguration).
+    - Inline suppression scanning failed.
+    """
+    first_nonzero_rc = 0
+    has_parse_error = False
+    has_silent_worker_failure = False
+
+    for rc, records in worker_outcomes:
+        if rc != 0 and first_nonzero_rc == 0:
+            first_nonzero_rc = rc
+        if has_parse_or_tool_error(
+            records,
+            error_rule_prefixes=error_rule_prefixes,
+            error_rule_patterns=error_rule_patterns,
+        ):
+            has_parse_error = True
+        if rc != 0 and not any(str(rec.get("level", "")) == "error" for rec in records):
+            has_silent_worker_failure = True
+
+    hard_analysis_error = bool(
+        has_parse_error or has_silent_worker_failure or suppression_scan_error
+    )
+    return AnalysisOutcome(
+        first_nonzero_rc=first_nonzero_rc,
+        hard_analysis_error=hard_analysis_error,
+        has_parse_error=has_parse_error,
+        has_silent_worker_failure=has_silent_worker_failure,
+        suppression_scan_error=bool(suppression_scan_error),
+    )
 
 
 def _make_summary_bucket(include_manual_review: bool) -> dict[str, int]:
@@ -1265,6 +1357,7 @@ def build_compliance_matrix(
     enabled_checks: set[str] | frozenset[str] | None = None,
     analysis_error: bool = False,
     error_rule_prefixes: tuple[str, ...] = ("clang-diagnostic",),
+    error_rule_patterns: tuple[re.Pattern[str], ...] = (),
     include_manual_review: bool = False,
 ) -> dict[str, object]:
     """Build a per-rule ISO 26262-6 compliance matrix across all cataloged standards."""
@@ -1275,7 +1368,12 @@ def build_compliance_matrix(
     supp_list = list(inline_suppressions) if inline_suppressions else []
     active_checks = set(enabled_checks) if enabled_checks is not None else set()
     effective_analysis_error = bool(
-        analysis_error or has_parse_or_tool_error(records, error_rule_prefixes=error_rule_prefixes)
+        analysis_error
+        or has_parse_or_tool_error(
+            records,
+            error_rule_prefixes=error_rule_prefixes,
+            error_rule_patterns=error_rule_patterns,
+        )
     )
 
     diag_counts_by_check: dict[str, int] = {}
@@ -1702,7 +1800,7 @@ def build_deviation_register(
                             f"permit '{preset_pid}' expired on {expires_on} (as of {eval_date.isoformat()})"
                         )
 
-                    checks_ok = _permit_covers_checks(p_obj, [check_id], taxonomy_catalog) if check_id else True
+                    checks_ok = bool(check_id) and _permit_covers_checks(p_obj, [check_id], taxonomy_catalog)
                     if not checks_ok:
                         if cand_status == "approved":
                             cand_status = "rule_mismatch"

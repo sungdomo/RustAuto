@@ -13,6 +13,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+import cli_util  # noqa: E402
 import elf32_util  # noqa: E402
 
 COPY_SECTIONS = (".pspr_code", ".data", ".sdata", ".sdata3", ".sdata4")
@@ -74,6 +75,15 @@ EF_TRICORE_TC162 = 0x100000
 SHF_ALLOC = 0x2
 
 
+class VerificationError(AssertionError):
+    """Raised when TriCore flash ELF verification checks fail."""
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise VerificationError(message)
+
+
 def _parse_elf32_checked(data: bytes, *, path: Path | None = None) -> elf32_util.Elf32:
     try:
         elf = elf32_util.parse_elf32_bytes(data, path=str(path) if path is not None else None)
@@ -81,7 +91,7 @@ def _parse_elf32_checked(data: bytes, *, path: Path | None = None) -> elf32_util
         elf.section_headers()
         return elf
     except ValueError as exc:
-        raise AssertionError(str(exc)) from exc
+        raise VerificationError(str(exc)) from exc
 
 
 def section_lma(sec: elf32_util.SectionHeader, phdrs: list[elf32_util.ProgramHeader]) -> int:
@@ -98,7 +108,7 @@ def section_lma(sec: elf32_util.SectionHeader, phdrs: list[elf32_util.ProgramHea
             and off + size <= ph.p_offset + ph.p_filesz
         ):
             return ph.p_paddr + (vaddr - ph.p_vaddr)
-    raise AssertionError(f"Section {sec.name} (0x{vaddr:08x}) not covered by PT_LOAD")
+    raise VerificationError(f"Section {sec.name} (0x{vaddr:08x}) not covered by PT_LOAD")
 
 
 def extract_function_disasm(dis_text: str, func_name: str) -> str:
@@ -120,7 +130,7 @@ def extract_function_disasm(dis_text: str, func_name: str) -> str:
             break
         out.append(line)
     if not out:
-        raise AssertionError(f"Function <{func_name}> not found in disassembly")
+        raise VerificationError(f"Function <{func_name}> not found in disassembly")
     return "\n".join(out)
 
 
@@ -131,38 +141,44 @@ def parse_imm(token: str) -> int:
 def verify_bmhd_section(elf: elf32_util.Elf32, bmhd_sec: elf32_util.SectionHeader) -> None:
     """Verify .bmhd_0 placement in UCB space, BMHDID, IEEE 802.3 CRC32, and inverted CRC32."""
     addr = bmhd_sec.sh_addr
-    assert not (0x80000000 <= addr < 0x80400000), (
-        f".bmhd_0 must be placed in UCB memory, not PFLASH: 0x{addr:08x}"
+    _require(
+        not (0x80000000 <= addr < 0x80400000),
+        f".bmhd_0 must be placed in UCB memory, not PFLASH: 0x{addr:08x}",
     )
     blob = elf.section_bytes(bmhd_sec.name)
-    assert len(blob) >= 512, f".bmhd_0 too small ({len(blob)} bytes, expected 512)"
+    _require(len(blob) >= 512, f".bmhd_0 too small ({len(blob)} bytes, expected 512)")
 
     is_tc4xx = elf.e_flags == EF_TRICORE_TC18
     if is_tc4xx:
-        assert 0xAE404800 <= addr < 0xAE406000, (
-            f"TC4xx .bmhd_0 out of DMU UCB range (0xAE404800..0xAE406000): 0x{addr:08x}"
+        _require(
+            0xAE404800 <= addr < 0xAE406000,
+            f"TC4xx .bmhd_0 out of DMU UCB range (0xAE404800..0xAE406000): 0x{addr:08x}",
         )
         sal, _bmi, bmhdid, _stad, crcbmhd, crcbmhd_n = struct.unpack_from("<IHHIII", blob, 0)
-        assert sal == addr, f"TC4xx BMHD SAL (0x{sal:08x}) != section address (0x{addr:08x})"
+        _require(sal == addr, f"TC4xx BMHD SAL (0x{sal:08x}) != section address (0x{addr:08x})")
         expected_crc = zlib.crc32(blob[:12]) & 0xFFFFFFFF
     else:
-        assert 0xAF400000 <= addr < 0xAF402000, (
-            f"TC3xx .bmhd_0 out of UCB range (0xAF400000..0xAF402000): 0x{addr:08x}"
+        _require(
+            0xAF400000 <= addr < 0xAF402000,
+            f"TC3xx .bmhd_0 out of UCB range (0xAF400000..0xAF402000): 0x{addr:08x}",
         )
         _bmi, bmhdid, _stad, crcbmhd, crcbmhd_n = struct.unpack_from("<HHIII", blob, 0)
         expected_crc = zlib.crc32(blob[:8]) & 0xFFFFFFFF
 
-    assert bmhdid == BMHD_ID, f".bmhd_0 invalid BMHDID: 0x{bmhdid:04x} != 0x{BMHD_ID:04x}"
-    assert crcbmhd == expected_crc, (
-        f".bmhd_0 CRC32 mismatch: got 0x{crcbmhd:08x}, expected 0x{expected_crc:08x}"
+    _require(bmhdid == BMHD_ID, f".bmhd_0 invalid BMHDID: 0x{bmhdid:04x} != 0x{BMHD_ID:04x}")
+    _require(
+        crcbmhd == expected_crc,
+        f".bmhd_0 CRC32 mismatch: got 0x{crcbmhd:08x}, expected 0x{expected_crc:08x}",
     )
     expected_inv = (~expected_crc) & 0xFFFFFFFF
-    assert crcbmhd_n == expected_inv, (
-        f".bmhd_0 inverted CRC32 mismatch: got 0x{crcbmhd_n:08x}, expected 0x{expected_inv:08x}"
+    _require(
+        crcbmhd_n == expected_inv,
+        f".bmhd_0 inverted CRC32 mismatch: got 0x{crcbmhd_n:08x}, expected 0x{expected_inv:08x}",
     )
     (confirmation,) = struct.unpack_from("<I", blob, 0x1F0)
-    assert confirmation in BMHD_CONFIRMATION_CODES, (
-        f".bmhd_0 invalid confirmation code: 0x{confirmation:08x}"
+    _require(
+        confirmation in BMHD_CONFIRMATION_CODES,
+        f".bmhd_0 invalid confirmation code: 0x{confirmation:08x}",
     )
 
 
@@ -176,9 +192,10 @@ def verify_monotonic_pflash_sections(shdrs: list[elf32_util.SectionHeader]) -> N
     prev_name = ""
     prev_addr = -1
     for sh in pflash_secs:
-        assert sh.sh_addr >= prev_addr, (
+        _require(
+            sh.sh_addr >= prev_addr,
             f"Non-monotonic PFLASH section order: {sh.name} (0x{sh.sh_addr:08x}) "
-            f"follows {prev_name} (0x{prev_addr:08x})"
+            f"follows {prev_name} (0x{prev_addr:08x})",
         )
         prev_name = sh.name
         prev_addr = sh.sh_addr
@@ -188,14 +205,16 @@ def verify_monotonic_pflash_sections(shdrs: list[elf32_util.SectionHeader]) -> N
         trap_sh = by_name[".traptab_tc0"]
         int_sh = by_name[".inttab_tc0"]
         if trap_sh.sh_size > 0:
-            assert trap_sh.sh_addr + trap_sh.sh_size <= int_sh.sh_addr, (
+            _require(
+                trap_sh.sh_addr + trap_sh.sh_size <= int_sh.sh_addr,
                 f".traptab_tc0 (0x{trap_sh.sh_addr:08x}, size 0x{trap_sh.sh_size:x}) "
-                f"must precede .inttab_tc0 (0x{int_sh.sh_addr:08x})"
+                f"must precede .inttab_tc0 (0x{int_sh.sh_addr:08x})",
             )
         else:
-            assert trap_sh.sh_addr <= int_sh.sh_addr, (
+            _require(
+                trap_sh.sh_addr <= int_sh.sh_addr,
                 f".traptab_tc0 (0x{trap_sh.sh_addr:08x}) "
-                f"must not follow .inttab_tc0 (0x{int_sh.sh_addr:08x})"
+                f"must not follow .inttab_tc0 (0x{int_sh.sh_addr:08x})",
             )
 
 
@@ -218,76 +237,88 @@ def verify_flash_elf(
     # 1. Verify monotonic PFLASH layout, non-empty 256-byte aligned .traptab_tc0, and UCB BMHD.
     verify_monotonic_pflash_sections(shdrs)
     if ".traptab_tc0" not in secs:
-        raise AssertionError("Missing required section: .traptab_tc0")
+        raise VerificationError("Missing required section: .traptab_tc0")
     traptab = secs[".traptab_tc0"]
-    assert traptab.sh_size >= 256 and traptab.sh_addr % 256 == 0, (
+    _require(
+        traptab.sh_size >= 256 and traptab.sh_addr % 256 == 0,
         f".traptab_tc0 must be >= 256 bytes and 256-byte aligned: "
-        f"addr=0x{traptab.sh_addr:08x} size={traptab.sh_size}"
+        f"addr=0x{traptab.sh_addr:08x} size={traptab.sh_size}",
     )
     traptab_sym = syms.get("__TRAPTAB_CPU0")
     start_sym = syms.get("_start")
-    assert traptab_sym == traptab.sh_addr, (
-        f"__TRAPTAB_CPU0 (0x{traptab_sym or 0:08x}) != .traptab_tc0 (0x{traptab.sh_addr:08x})"
+    _require(
+        traptab_sym == traptab.sh_addr,
+        f"__TRAPTAB_CPU0 (0x{traptab_sym or 0:08x}) != .traptab_tc0 (0x{traptab.sh_addr:08x})",
     )
     if start_sym is not None:
-        assert traptab_sym != start_sym, (
-            f"__TRAPTAB_CPU0 (0x{traptab_sym:08x}) must not alias _start"
+        _require(
+            traptab_sym != start_sym,
+            f"__TRAPTAB_CPU0 (0x{traptab_sym:08x}) must not alias _start",
         )
     if ".bmhd_0" in secs and secs[".bmhd_0"].sh_size > 0:
         verify_bmhd_section(elf, secs[".bmhd_0"])
     elif require_bmhd:
-        raise AssertionError("Missing required non-empty .bmhd_0 section in UCB memory")
+        raise VerificationError("Missing required non-empty .bmhd_0 section in UCB memory")
 
     # 2. Verify required sections exist, are non-empty, 4-byte aligned, and placed in expected regions.
     for name in COPY_SECTIONS + CLEAR_SECTIONS + (".clear_sec", ".copy_sec", ".csa"):
         if name not in secs:
-            raise AssertionError(f"Missing required section: {name}")
+            raise VerificationError(f"Missing required section: {name}")
 
     pspr = secs[".pspr_code"]
-    assert 0x70100000 <= pspr.sh_addr < 0x70110000, f".pspr_code VMA out of PSPR0: 0x{pspr.sh_addr:08x}"
-    assert pspr.sh_size > 0 and pspr.sh_addr % 4 == 0 and pspr.sh_size % 4 == 0, (
-        f".pspr_code invalid size/alignment: addr=0x{pspr.sh_addr:08x} size={pspr.sh_size}"
+    _require(0x70100000 <= pspr.sh_addr < 0x70110000, f".pspr_code VMA out of PSPR0: 0x{pspr.sh_addr:08x}")
+    _require(
+        pspr.sh_size > 0 and pspr.sh_addr % 4 == 0 and pspr.sh_size % 4 == 0,
+        f".pspr_code invalid size/alignment: addr=0x{pspr.sh_addr:08x} size={pspr.sh_size}",
     )
 
     for name in (".data", ".sdata", ".sdata3", ".sdata4", ".bss", ".sbss", ".sbss3", ".sbss4"):
         s = secs[name]
-        assert 0x70000000 <= s.sh_addr < 0x7003C000, f"{name} VMA out of DSPR0: 0x{s.sh_addr:08x}"
-        assert s.sh_size > 0, f"{name} must be non-empty in flash verification test"
-        assert s.sh_addr % 4 == 0 and s.sh_size % 4 == 0, (
-            f"{name} must be 4-byte aligned: addr=0x{s.sh_addr:08x} size={s.sh_size}"
+        _require(0x70000000 <= s.sh_addr < 0x7003C000, f"{name} VMA out of DSPR0: 0x{s.sh_addr:08x}")
+        _require(s.sh_size > 0, f"{name} must be non-empty in flash verification test")
+        _require(
+            s.sh_addr % 4 == 0 and s.sh_size % 4 == 0,
+            f"{name} must be 4-byte aligned: addr=0x{s.sh_addr:08x} size={s.sh_size}",
         )
 
     csa = secs[".csa"]
-    assert 0x70000000 <= csa.sh_addr < 0x7003C000, f".csa out of DSPR0: 0x{csa.sh_addr:08x}"
-    assert csa.sh_addr % 64 == 0 and csa.sh_size % 64 == 0 and csa.sh_size >= 128, (
-        f".csa invalid alignment/size: addr=0x{csa.sh_addr:08x} size={csa.sh_size}"
+    _require(0x70000000 <= csa.sh_addr < 0x7003C000, f".csa out of DSPR0: 0x{csa.sh_addr:08x}")
+    _require(
+        csa.sh_addr % 64 == 0 and csa.sh_size % 64 == 0 and csa.sh_size >= 128,
+        f".csa invalid alignment/size: addr=0x{csa.sh_addr:08x} size={csa.sh_size}",
     )
     csa_begin = syms.get("__CSA_BEGIN")
     csa_end = syms.get("__CSA_END")
-    assert csa_begin is not None and csa_end is not None, "Missing __CSA_BEGIN/__CSA_END"
-    assert 0x70000000 <= csa_begin < csa_end <= 0x7003C000, (
-        f"CSA symbols out of 0x7000_0000 DSPR0 range: 0x{csa_begin:08x}..0x{csa_end:08x}"
+    _require(csa_begin is not None and csa_end is not None, "Missing __CSA_BEGIN/__CSA_END")
+    _require(
+        0x70000000 <= csa_begin < csa_end <= 0x7003C000,
+        f"CSA symbols out of 0x7000_0000 DSPR0 range: 0x{csa_begin:08x}..0x{csa_end:08x}",
     )
-    assert (csa_end - csa_begin) % 64 == 0, "CSA size must be a multiple of 64 bytes"
+    _require((csa_end - csa_begin) % 64 == 0, "CSA size must be a multiple of 64 bytes")
 
     # 3. Verify paired .sdata* and .sbss* contiguity and 16-bit signed SDA offset range.
     for sdata_name, sbss_name, base_sym in SDA_PAIRS:
         sd = secs[sdata_name]
         sb = secs[sbss_name]
         base = syms.get(base_sym)
-        assert base is not None, f"Missing SDA base symbol {base_sym}"
-        assert base == sd.sh_addr, f"{base_sym} (0x{base:08x}) != {sdata_name} (0x{sd.sh_addr:08x})"
-        assert sb.sh_addr == sd.sh_addr + sd.sh_size, (
-            f"{sbss_name} (0x{sb.sh_addr:08x}) is not contiguous with {sdata_name} end (0x{sd.sh_addr + sd.sh_size:08x})"
+        _require(base is not None, f"Missing SDA base symbol {base_sym}")
+        _require(base == sd.sh_addr, f"{base_sym} (0x{base:08x}) != {sdata_name} (0x{sd.sh_addr:08x})")
+        _require(
+            sb.sh_addr == sd.sh_addr + sd.sh_size,
+            f"{sbss_name} (0x{sb.sh_addr:08x}) is not contiguous with {sdata_name} end (0x{sd.sh_addr + sd.sh_size:08x})",
         )
         span = (sb.sh_addr + sb.sh_size) - base
-        assert span < 0x8000, f"SDA group {sdata_name}+{sbss_name} exceeds 16-bit signed range: {span}"
+        _require(span < 0x8000, f"SDA group {sdata_name}+{sbss_name} exceeds 16-bit signed range: {span}")
 
     # 4. Verify __copy_table entries in .copy_sec.
     copy_sec = secs[".copy_sec"]
-    assert 0x80000000 <= copy_sec.sh_addr < 0x80400000, f".copy_sec not in PFLASH: 0x{copy_sec.sh_addr:08x}"
-    assert syms.get("__copy_table") == copy_sec.sh_addr, "__copy_table symbol must match .copy_sec address"
+    _require(0x80000000 <= copy_sec.sh_addr < 0x80400000, f".copy_sec not in PFLASH: 0x{copy_sec.sh_addr:08x}")
+    _require(syms.get("__copy_table") == copy_sec.sh_addr, "__copy_table symbol must match .copy_sec address")
     copy_blob = elf.section_bytes(".copy_sec")
+    _require(
+        len(copy_blob) % 12 == 0,
+        f".copy_sec size ({len(copy_blob)} bytes) must be a multiple of 12",
+    )
     copy_entries = []
     terminated = False
     for off in range(0, len(copy_blob), 12):
@@ -296,7 +327,7 @@ def verify_flash_elf(
             terminated = True
             break
         copy_entries.append((src, dst, length))
-    assert terminated, "__copy_table missing (-1, -1, -1) terminator"
+    _require(terminated, "__copy_table missing (-1, -1, -1) terminator")
 
     copy_by_dst: dict[int, tuple[int, int]] = {}
     for src, dst, length in copy_entries:
@@ -313,19 +344,24 @@ def verify_flash_elf(
     for name in expected_copy:
         s = secs[name]
         expected_lma = section_lma(s, phdrs)
-        assert s.sh_addr in copy_by_dst, f"Missing __copy_table entry for {name} (dst=0x{s.sh_addr:08x})"
+        _require(s.sh_addr in copy_by_dst, f"Missing __copy_table entry for {name} (dst=0x{s.sh_addr:08x})")
         got_src, got_len = copy_by_dst[s.sh_addr]
-        assert got_src == expected_lma, (
-            f"__copy_table src mismatch for {name}: got 0x{got_src:08x}, expected LMA 0x{expected_lma:08x}"
+        _require(
+            got_src == expected_lma,
+            f"__copy_table src mismatch for {name}: got 0x{got_src:08x}, expected LMA 0x{expected_lma:08x}",
         )
-        assert 0x80000000 <= got_src < 0x80400000, f"__copy_table src for {name} not in PFLASH: 0x{got_src:08x}"
-        assert got_len == s.sh_size, f"__copy_table len mismatch for {name}: got {got_len}, expected {s.sh_size}"
+        _require(0x80000000 <= got_src < 0x80400000, f"__copy_table src for {name} not in PFLASH: 0x{got_src:08x}")
+        _require(got_len == s.sh_size, f"__copy_table len mismatch for {name}: got {got_len}, expected {s.sh_size}")
 
     # 5. Verify __clear_table entries in .clear_sec.
     clear_sec = secs[".clear_sec"]
-    assert 0x80000000 <= clear_sec.sh_addr < 0x80400000, f".clear_sec not in PFLASH: 0x{clear_sec.sh_addr:08x}"
-    assert syms.get("__clear_table") == clear_sec.sh_addr, "__clear_table symbol must match .clear_sec address"
+    _require(0x80000000 <= clear_sec.sh_addr < 0x80400000, f".clear_sec not in PFLASH: 0x{clear_sec.sh_addr:08x}")
+    _require(syms.get("__clear_table") == clear_sec.sh_addr, "__clear_table symbol must match .clear_sec address")
     clear_blob = elf.section_bytes(".clear_sec")
+    _require(
+        len(clear_blob) % 8 == 0,
+        f".clear_sec size ({len(clear_blob)} bytes) must be a multiple of 8",
+    )
     clear_entries = []
     terminated = False
     for off in range(0, len(clear_blob), 8):
@@ -334,7 +370,7 @@ def verify_flash_elf(
             terminated = True
             break
         clear_entries.append((dst, length))
-    assert terminated, "__clear_table missing (-1, -1) terminator"
+    _require(terminated, "__clear_table missing (-1, -1) terminator")
 
     clear_by_dst: dict[int, int] = {}
     for dst, length in clear_entries:
@@ -349,27 +385,29 @@ def verify_flash_elf(
 
     for name in expected_clear:
         s = secs[name]
-        assert s.sh_addr in clear_by_dst, f"Missing __clear_table entry for {name} (dst=0x{s.sh_addr:08x})"
+        _require(s.sh_addr in clear_by_dst, f"Missing __clear_table entry for {name} (dst=0x{s.sh_addr:08x})")
         got_len = clear_by_dst[s.sh_addr]
-        assert got_len == s.sh_size, f"__clear_table len mismatch for {name}: got {got_len}, expected {s.sh_size}"
+        _require(got_len == s.sh_size, f"__clear_table len mismatch for {name}: got {got_len}, expected {s.sh_size}")
 
     if ".noinit" in secs:
         noinit = secs[".noinit"]
-        assert noinit.sh_type == 8, f".noinit must be SHT_NOBITS (NOLOAD), got sh_type={noinit.sh_type}"
-        assert 0x70000000 <= noinit.sh_addr < 0x7003C000, (
-            f".noinit VMA out of DSPR0: 0x{noinit.sh_addr:08x}"
+        _require(noinit.sh_type == 8, f".noinit must be SHT_NOBITS (NOLOAD), got sh_type={noinit.sh_type}")
+        _require(
+            0x70000000 <= noinit.sh_addr < 0x7003C000,
+            f".noinit VMA out of DSPR0: 0x{noinit.sh_addr:08x}",
         )
         noinit_end = noinit.sh_addr + noinit.sh_size
         for dst, length in clear_entries:
-            assert not (dst < noinit_end and noinit.sh_addr < dst + length), (
+            _require(
+                not (dst < noinit_end and noinit.sh_addr < dst + length),
                 f".noinit (0x{noinit.sh_addr:08x}+{noinit.sh_size}) must not be cleared by "
-                f"__clear_table entry (0x{dst:08x}+{length})"
+                f"__clear_table entry (0x{dst:08x}+{length})",
             )
 
     # 6. Verify multi-core startup symbols.
     missing_mc = [sym for sym in MULTICORE_SYMBOLS if sym not in syms]
     if missing_mc:
-        raise AssertionError(f"Missing multi-core startup symbols: {missing_mc}")
+        raise VerificationError(f"Missing multi-core startup symbols: {missing_mc}")
 
     # 7. Verify _start disassembly instructions, vector registers, and table references.
     start_dis = extract_function_disasm(dis_path.read_text(encoding="utf-8"), "_start")
@@ -395,7 +433,7 @@ def verify_flash_elf(
 
     for label, pat in required_patterns:
         if not re.search(pat, start_dis, re.IGNORECASE):
-            raise AssertionError(f"_start disassembly missing required instruction: {label}")
+            raise VerificationError(f"_start disassembly missing required instruction: {label}")
 
     # Reconstruct 32-bit addresses formed by movh d<r>, hi + addi d<r>, d<r>, lo in _start.
     loaded_addrs = set()
@@ -416,7 +454,7 @@ def verify_flash_elf(
     for tbl_sym in ("__copy_table", "__clear_table"):
         tbl_addr = syms[tbl_sym]
         if tbl_addr not in loaded_addrs:
-            raise AssertionError(
+            raise VerificationError(
                 f"_start disassembly does not load {tbl_sym} (0x{tbl_addr:08x}); loaded={sorted(hex(a) for a in loaded_addrs)}"
             )
 
@@ -426,11 +464,15 @@ def verify_flash_elf(
         reloc_syms = obj.relocation_symbols()
         missing_relocs = [s for s in REQUIRED_START_RELOCS if s not in reloc_syms]
         if missing_relocs:
-            raise AssertionError(f"{obj_path} missing startup relocations: {missing_relocs}")
+            raise VerificationError(f"{obj_path} missing startup relocations: {missing_relocs}")
 
     # 9. Optionally verify LSL-declared post-link CRC checksum slots.
     if crc_manifest is not None:
         manifest_data = json.loads(crc_manifest.read_text(encoding="utf-8"))
+        _require(
+            isinstance(manifest_data, dict),
+            f"LSL CRC manifest must be a JSON object, got {type(manifest_data).__name__}",
+        )
         try:
             elf32_util.patch_elf32_crcs(
                 elf_bytes,
@@ -439,7 +481,7 @@ def verify_flash_elf(
                 verify_only=True,
             )
         except (ValueError, RuntimeError) as exc:
-            raise AssertionError(f"LSL CRC manifest verification failed: {exc}") from exc
+            raise VerificationError(f"LSL CRC manifest verification failed: {exc}") from exc
 
 
 def _build_bmhd_blob(*, is_tc4xx: bool, ucb_addr: int, corrupt: str | None = None) -> bytes:
@@ -759,7 +801,7 @@ def run_self_test() -> None:
 
         # Patched ELF must pass full verify_flash_elf (including BMHD, tables, and LSL CRC)
         patched_bytes, results = elf32_util.patch_elf32_crcs(elf_bytes, manifest_data, path=str(elf_p))
-        assert len(results) == 1
+        _require(len(results) == 1, f"Expected 1 patched CRC result, got {len(results)}")
         elf_p.write_bytes(patched_bytes)
         verify_flash_elf(elf_p, dis_p, require_bmhd=True, crc_manifest=manifest_p)
 
@@ -769,10 +811,10 @@ def run_self_test() -> None:
         elf_p.write_bytes(bytes(tampered))
         try:
             verify_flash_elf(elf_p, dis_p, require_bmhd=True, crc_manifest=manifest_p)
-        except AssertionError:
+        except VerificationError:
             pass
         else:
-            raise AssertionError("Self-test failed to reject tampered LSL CRC slot")
+            raise VerificationError("Self-test failed to reject tampered LSL CRC slot")
 
     print("verify-tricore-flash-elf.py --self-test PASS")
 
@@ -793,18 +835,24 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.self_test:
-        run_self_test()
+        try:
+            run_self_test()
+        except (VerificationError, AssertionError, OSError, json.JSONDecodeError, ValueError) as exc:
+            cli_util.die(str(exc))
         return 0
     if not args.elf or not args.dis:
         ap.error("--elf and --dis are required unless --self-test is given")
 
-    verify_flash_elf(
-        args.elf,
-        args.dis,
-        args.obj,
-        require_bmhd=args.require_bmhd,
-        crc_manifest=args.crc_manifest,
-    )
+    try:
+        verify_flash_elf(
+            args.elf,
+            args.dis,
+            args.obj,
+            require_bmhd=args.require_bmhd,
+            crc_manifest=args.crc_manifest,
+        )
+    except (VerificationError, AssertionError, OSError, json.JSONDecodeError, ValueError) as exc:
+        cli_util.die(str(exc))
     print(f"[verify-tricore-flash-elf] PASS: {args.elf}")
     return 0
 

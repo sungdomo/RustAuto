@@ -9,6 +9,7 @@ pub use rustauto_capture::{
 use rustauto_targets::Architecture;
 use rustauto_targets::cli::{ArgParser, ArgToken};
 use rustauto_targets::json::{JsonValue, parse_json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1041,24 +1042,378 @@ pub(super) fn parse_toml_section_inner(line: &str) -> Option<&str> {
     }
 }
 
-pub(super) fn section_matches_target(inner: &str, target: &str) -> bool {
-    let Some(dot) = inner.find('.') else {
-        return false;
+const MAX_CFG_DEPTH: usize = 64;
+
+/// Target `cfg(...)` facts used to evaluate Cargo `[target.'cfg(...)']` tables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetCfgFacts {
+    flags: BTreeSet<String>,
+    values: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl TargetCfgFacts {
+    /// Insert a bare cfg flag (e.g. `unix`, `windows`).
+    pub fn insert_flag(&mut self, flag: impl Into<String>) {
+        self.flags.insert(flag.into());
+    }
+
+    /// Insert a key-value cfg entry (e.g. `target_os = "none"`).
+    pub fn insert_kv(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.values
+            .entry(key.into())
+            .or_default()
+            .insert(value.into());
+    }
+
+    /// Returns `true` if a bare cfg flag is present.
+    pub fn has_flag(&self, flag: &str) -> bool {
+        self.flags.contains(flag)
+    }
+
+    /// Returns `true` if `key = "value"` is present in these cfg facts.
+    pub fn matches_kv(&self, key: &str, value: &str) -> bool {
+        self.values
+            .get(key)
+            .is_some_and(|vals| vals.contains(value))
+    }
+
+    /// Returns `true` if neither flags nor key-value pairs were populated.
+    pub fn is_empty(&self) -> bool {
+        self.flags.is_empty() && self.values.is_empty()
+    }
+
+    /// Parse `rustc --print cfg --target <target>` stdout into [`TargetCfgFacts`].
+    pub fn from_rustc_output(output: &str) -> Self {
+        let mut facts = Self::default();
+        for raw_line in output.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((raw_key, raw_val)) = line.split_once('=') {
+                let key = raw_key.trim();
+                let val_part = raw_val.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                let val = if let Some((decoded, rest)) = parse_toml_string_literal(val_part)
+                    && rest.trim().is_empty()
+                {
+                    decoded
+                } else {
+                    val_part.to_string()
+                };
+                facts.insert_kv(key, val);
+            } else {
+                facts.insert_flag(line);
+            }
+        }
+        facts
+    }
+
+    /// Derive baseline cfg facts from a target triple when `rustc` is unavailable.
+    pub fn from_target_triple(target: &str) -> Self {
+        let mut facts = Self::default();
+        let triple = if target.ends_with(".json") {
+            Path::new(target)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(target)
+        } else {
+            target
+        };
+
+        let parts: Vec<&str> = triple.split('-').filter(|p| !p.is_empty()).collect();
+        let (raw_arch, vendor, raw_os, tail) = match parts.as_slice() {
+            [arch @ ("tricore" | "rh850"), _cpu, vendor, os, tail] => (*arch, *vendor, *os, *tail),
+            [arch, vendor, os, tail, ..] => (*arch, *vendor, *os, *tail),
+            [arch, "none", tail] => (*arch, "unknown", "none", *tail),
+            [arch, vendor, os] => (*arch, *vendor, *os, ""),
+            [arch, os] => (*arch, "unknown", *os, ""),
+            [arch] => (*arch, "unknown", "unknown", ""),
+            [] => ("unknown", "unknown", "unknown", ""),
+        };
+
+        let arch = match raw_arch {
+            "i386" | "i586" | "i686" => "x86",
+            a if a.starts_with("thumb") || a.starts_with("armv") => "arm",
+            a if a.starts_with("riscv32") => "riscv32",
+            a if a.starts_with("riscv64") => "riscv64",
+            other => other,
+        };
+        let os = match raw_os {
+            "darwin" => "macos",
+            other => other,
+        };
+        let (env, abi) = match tail {
+            "" | "elf" => ("", ""),
+            "eabi" | "eabihf" | "ccrh" | "sim" | "macabi" => ("", tail),
+            "gnueabi" => ("gnu", "eabi"),
+            "gnueabihf" => ("gnu", "eabihf"),
+            "musleabi" => ("musl", "eabi"),
+            "musleabihf" => ("musl", "eabihf"),
+            "gnu" | "musl" | "msvc" | "sgx" | "uclibc" | "newlib" => (tail, ""),
+            other => (other, ""),
+        };
+        let endian = match arch {
+            "powerpc" | "powerpc64" | "s390x" | "mips" | "mips64" | "sparc" | "sparc64"
+            | "m68k" => "big",
+            _ => "little",
+        };
+        let pointer_width = match arch {
+            "x86_64" | "aarch64" | "riscv64" | "powerpc64" | "mips64" | "s390x" | "sparc64"
+            | "loongarch64" | "wasm64" => "64",
+            "avr" | "msp430" => "16",
+            _ => "32",
+        };
+
+        facts.insert_kv("target_arch", arch);
+        facts.insert_kv("target_vendor", vendor);
+        facts.insert_kv("target_os", os);
+        facts.insert_kv("target_env", env);
+        facts.insert_kv("target_abi", abi);
+        facts.insert_kv("target_endian", endian);
+        facts.insert_kv("target_pointer_width", pointer_width);
+
+        match os {
+            "windows" => {
+                facts.insert_flag("windows");
+                facts.insert_kv("target_family", "windows");
+            }
+            "linux" | "macos" | "freebsd" | "netbsd" | "openbsd" | "dragonfly" | "android"
+            | "ios" => {
+                facts.insert_flag("unix");
+                facts.insert_kv("target_family", "unix");
+            }
+            _ => {}
+        }
+
+        facts
+    }
+
+    /// Resolve cfg facts by invoking `rustc --print cfg --target <target>` when
+    /// `rustc` exists on disk, falling back to triple-derived facts otherwise.
+    pub fn resolve(target: &str, rustc: &Path, cwd: &Path) -> Self {
+        if rustc.is_file()
+            && let Ok(output) = Command::new(rustc)
+                .current_dir(cwd)
+                .args(["--print", "cfg", "--target", target])
+                .output()
+            && output.status.success()
+        {
+            let parsed = Self::from_rustc_output(&String::from_utf8_lossy(&output.stdout));
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        Self::from_target_triple(target)
+    }
+}
+
+struct CfgParser<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> CfgParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn remaining(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn skip_ws(&mut self) {
+        let trimmed = self.remaining().trim_start();
+        self.pos = self.src.len() - trimmed.len();
+    }
+
+    fn peek_byte(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    fn consume_char(&mut self, expected: char) -> bool {
+        self.skip_ws();
+        if self.remaining().starts_with(expected) {
+            self.pos += expected.len_utf8();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_ident(&mut self) -> Result<&'a str, String> {
+        self.skip_ws();
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        let Some(&first) = bytes.get(start) else {
+            return Err("unexpected end of cfg expression".to_string());
+        };
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return Err(format!(
+                "expected identifier in cfg expression near `{}`",
+                self.remaining()
+            ));
+        }
+        self.pos += 1;
+        while let Some(&b) = bytes.get(self.pos) {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(&self.src[start..self.pos])
+    }
+
+    fn parse_string_literal(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        let rem = self.remaining();
+        if !rem.starts_with('"') {
+            return Err(format!("expected double-quoted string value near `{rem}`"));
+        }
+        let Some((val, after)) = parse_toml_string_literal(rem) else {
+            return Err("unterminated string literal in cfg expression".to_string());
+        };
+        self.pos = self.src.len() - after.len();
+        Ok(val)
+    }
+
+    fn eval_predicate(&mut self, facts: &TargetCfgFacts, depth: usize) -> Result<bool, String> {
+        if depth > MAX_CFG_DEPTH {
+            return Err("cfg expression nesting exceeds maximum depth".to_string());
+        }
+        let ident = self.parse_ident()?;
+        match ident {
+            "all" | "any" => {
+                if !self.consume_char('(') {
+                    return Err(format!("expected `(` after `{ident}`"));
+                }
+                let is_all = ident == "all";
+                let mut result = is_all;
+                if self.consume_char(')') {
+                    return Ok(result);
+                }
+                loop {
+                    let item = self.eval_predicate(facts, depth + 1)?;
+                    if is_all {
+                        result &= item;
+                    } else {
+                        result |= item;
+                    }
+                    if self.consume_char(',') {
+                        if self.consume_char(')') {
+                            break;
+                        }
+                    } else if self.consume_char(')') {
+                        break;
+                    } else {
+                        return Err(format!(
+                            "expected `,` or `)` in `{ident}(...)` near `{}`",
+                            self.remaining()
+                        ));
+                    }
+                }
+                Ok(result)
+            }
+            "not" => {
+                if !self.consume_char('(') {
+                    return Err("expected `(` after `not`".to_string());
+                }
+                let inner = self.eval_predicate(facts, depth + 1)?;
+                if !self.consume_char(')') {
+                    return Err(format!(
+                        "expected `)` after `not(...)` predicate near `{}`",
+                        self.remaining()
+                    ));
+                }
+                Ok(!inner)
+            }
+            key => {
+                if self.consume_char('=') {
+                    let value = self.parse_string_literal()?;
+                    Ok(facts.matches_kv(key, &value))
+                } else {
+                    Ok(facts.has_flag(key))
+                }
+            }
+        }
+    }
+}
+
+fn is_cfg_predicate_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    trimmed
+        .strip_prefix("cfg")
+        .is_some_and(|rest| rest.trim_start().starts_with('('))
+}
+
+/// Evaluate a Cargo `cfg(...)` predicate string against [`TargetCfgFacts`].
+pub(super) fn eval_cfg_predicate(expr: &str, facts: &TargetCfgFacts) -> Result<bool, String> {
+    let mut parser = CfgParser::new(expr);
+    let head = parser.parse_ident()?;
+    if head != "cfg" {
+        return Err(format!("expected `cfg(...)`, found `{head}`"));
+    }
+    if !parser.consume_char('(') {
+        return Err("expected `(` after `cfg`".to_string());
+    }
+    let result = parser.eval_predicate(facts, 0)?;
+    if !parser.consume_char(')') {
+        return Err(format!(
+            "expected closing `)` in cfg expression near `{}`",
+            parser.remaining()
+        ));
+    }
+    if parser.peek_byte().is_some() {
+        return Err(format!(
+            "unexpected trailing tokens after cfg expression: `{}`",
+            parser.remaining()
+        ));
+    }
+    Ok(result)
+}
+
+pub(super) fn section_matches_target_with_cfg(
+    inner: &str,
+    target: &str,
+    cfg_facts: &TargetCfgFacts,
+) -> Result<bool, String> {
+    let Some(after_target) = inner.strip_prefix("target") else {
+        return Ok(false);
     };
-    if inner[..dot].trim() != "target" {
-        return false;
+    let after_target_ws = after_target.trim_start();
+    let Some(rest) = after_target_ws.strip_prefix('.').map(str::trim) else {
+        return Ok(false);
+    };
+    if rest.is_empty() {
+        return Ok(false);
     }
-    let rest = inner[dot + 1..].trim();
-    if rest == target {
-        return true;
+
+    if rest.starts_with('"') || rest.starts_with('\'') {
+        let Some((decoded_key, trailing)) = parse_toml_string_literal(rest) else {
+            let trimmed_unquoted = rest.trim_start_matches(['"', '\'']);
+            if is_cfg_predicate_key(trimmed_unquoted) {
+                return Err("unterminated quoted cfg target header".to_string());
+            }
+            return Ok(false);
+        };
+        if !trailing.trim().is_empty() {
+            // Reject subtables such as `[target.'cfg(...)'.env]` or trailing tokens.
+            return Ok(false);
+        }
+        if decoded_key == target {
+            return Ok(true);
+        }
+        if is_cfg_predicate_key(&decoded_key) {
+            return eval_cfg_predicate(&decoded_key, cfg_facts);
+        }
+        return Ok(false);
     }
-    if let Some(unquoted) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return unquoted == target;
-    }
-    if let Some(unquoted) = rest.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        return unquoted == target;
-    }
-    false
+
+    Ok(rest == target)
 }
 
 /// Match `key = <value>` on a trimmed TOML line, ensuring `key` is not merely a
@@ -1204,11 +1559,23 @@ pub fn target_rustflags_env_var(target: &str) -> String {
     format!("CARGO_TARGET_{upper}_RUSTFLAGS")
 }
 
-/// Parse `rustflags = [...]` (or `rustflags = "..."`) under `[build]` and
-/// `[target.<triple>]` (unquoted, double-quoted, or single-quoted) from a
-/// `.cargo/config.toml` string so invoking `cargo build` with `CARGO_ENCODED_RUSTFLAGS`
-/// does not discard project linker scripts or global flags.
+/// Parse `rustflags = [...]` (or `rustflags = "..."`) under `[build]`,
+/// `[target.<triple>]`, and `[target.'cfg(...)']` (unquoted, double-quoted, or
+/// single-quoted) from a `.cargo/config.toml` string so invoking `cargo build`
+/// with `CARGO_ENCODED_RUSTFLAGS` does not discard project linker scripts or
+/// global flags.
 pub fn parse_target_rustflags_from_config(config_toml: &str, target: &str) -> Vec<String> {
+    let cfg_facts = TargetCfgFacts::from_target_triple(target);
+    parse_target_rustflags_from_config_with_cfg(config_toml, target, &cfg_facts)
+}
+
+/// Like [`parse_target_rustflags_from_config`], but evaluates `[target.'cfg(...)']`
+/// headers against pre-resolved [`TargetCfgFacts`].
+pub fn parse_target_rustflags_from_config_with_cfg(
+    config_toml: &str,
+    target: &str,
+    cfg_facts: &TargetCfgFacts,
+) -> Vec<String> {
     let mut in_section = false;
     let mut in_array = false;
     let mut flags = Vec::new();
@@ -1219,7 +1586,19 @@ pub fn parse_target_rustflags_from_config(config_toml: &str, target: &str) -> Ve
             continue;
         }
         if !in_array && let Some(inner) = parse_toml_section_inner(line) {
-            in_section = inner == "build" || section_matches_target(inner, target);
+            in_section = if inner == "build" {
+                true
+            } else {
+                match section_matches_target_with_cfg(inner, target, cfg_facts) {
+                    Ok(matched) => matched,
+                    Err(err) => {
+                        eprintln!(
+                            "cargo-rustauto-cov: warning: ignoring invalid target cfg header [{inner}]: {err}"
+                        );
+                        false
+                    }
+                }
+            };
             continue;
         }
         if !in_section {
@@ -1309,17 +1688,20 @@ where
         cmd.arg("--release");
     }
 
-    // Preserve any `[build]` / `[target.<triple>]` rustflags defined across the
-    // ancestor `.cargo/config(.toml)` and `$CARGO_HOME` hierarchy because setting
-    // `CARGO_ENCODED_RUSTFLAGS` overrides Cargo config rustflags.
+    // Preserve any `[build]`, `[target.<triple>]`, and `[target.'cfg(...)']`
+    // rustflags defined across the ancestor `.cargo/config(.toml)` and
+    // `$CARGO_HOME` hierarchy because setting `CARGO_ENCODED_RUSTFLAGS`
+    // overrides Cargo config rustflags.
+    let cfg_facts = TargetCfgFacts::resolve(&effective_target, &tc.rustc, cwd);
     let start_dir = cargo_config_start_dir(cfg.manifest_path.as_deref(), cwd);
     let config_paths = discover_cargo_config_paths(&start_dir, cwd, &get_env);
     let mut flag_parts: Vec<String> = Vec::new();
     for config_path in config_paths.iter().rev() {
         if let Ok(config_txt) = fs::read_to_string(config_path) {
-            flag_parts.extend(parse_target_rustflags_from_config(
+            flag_parts.extend(parse_target_rustflags_from_config_with_cfg(
                 &config_txt,
                 &effective_target,
+                &cfg_facts,
             ));
         }
     }
