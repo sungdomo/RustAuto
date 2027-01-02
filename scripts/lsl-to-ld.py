@@ -654,15 +654,27 @@ def _parse_mem_ref(raw: str | None) -> tuple[str | None, int | None]:
     raise ValueError(f"Invalid LSL memory reference: {raw!r}")
 
 
-def _default_builtin_lsl_dir() -> Path | None:
+def _default_builtin_lsl_dir(script_root: Path | None = None) -> Path | None:
     """Locate the bundled AURIX derivative LSL library alongside this script."""
-    script_root = Path(__file__).resolve().parent.parent
-    for candidate in (
-        script_root / "bsp" / "common" / "lsl",
-        script_root / "share" / "rustauto" / "bsp" / "common" / "lsl",
+    root = (
+        script_root.resolve()
+        if script_root is not None
+        else Path(__file__).resolve().parent.parent
+    )
+    for rel_parts in (
+        ("bsp", "common", "lsl"),
+        ("share", "rustauto", "bsp", "common", "lsl"),
     ):
-        if candidate.is_dir():
-            return candidate.resolve()
+        cur = root
+        symlinked = False
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                symlinked = True
+                break
+        if symlinked or not cur.is_dir():
+            continue
+        return cur.resolve()
     return None
 
 
@@ -4301,7 +4313,7 @@ def emit_gnu_ld(
     # Emit aligned placeholder sections/symbols for LSL-declared checksums
     for cs in model.checksums:
         _validate_ident(cs.symbol, "checksum symbol")
-        cs_mem = cs.run_mem
+        cs_mem = _resolve_mem_name(cs.run_mem)
         if not cs_mem and cs.run_addr is not None:
             for m in unique_memories:
                 if m.origin <= cs.run_addr < m.origin + m.size:
@@ -4862,6 +4874,30 @@ section_layout :vtc:linear
             raise AssertionError("Expected LslParseError for path traversal")
         except LslParseError as exc:
             assert any(d.code == "disallowed-include" for d in exc.diagnostics), exc.diagnostics
+
+        # Symlinked built-in LSL directory is rejected by _default_builtin_lsl_dir
+        fake_root = Path(td) / "fake_root"
+        real_lsl = Path(td) / "real_lsl"
+        real_lsl.mkdir()
+        (fake_root / "bsp" / "common").mkdir(parents=True)
+        (fake_root / "bsp" / "common" / "lsl").symlink_to(real_lsl)
+        assert _default_builtin_lsl_dir(fake_root) is None, (
+            "_default_builtin_lsl_dir must reject symlinked lsl directory"
+        )
+
+    # Lowercase memory names in checksum blocks resolve case-insensitively (e.g. pflash1 -> PFLASH1)
+    cs_lsl = (
+        'include "tc37x.lsl";\n'
+        "section_layout :vtc:linear {\n"
+        '    group .text (ordered, run_addr=mem:pflash0, align=4) { select ".text*"; }\n'
+        "    group .crc (ordered, run_addr=mem:pflash1, align=4) {\n"
+        "        checksum (algorithm=crc32, range = 0x80000000 .. 0x80010000);\n"
+        "    }\n"
+        "}\n"
+    )
+    cs_model = parse_lsl(cs_lsl, source_name="cs_lower.lsl")
+    cs_ld = emit_gnu_ld(cs_model, "cs_lower.lsl")
+    assert ".checksum_crc_0" in cs_ld and "} > PFLASH1" in cs_ld, cs_ld
 
     # Cross-check bundled tc3xx/tc39x/tc4dx memory regions against bsp/common/ld/targets.json
     targets_json_path = builtin_dir.parent / "ld" / "targets.json"
