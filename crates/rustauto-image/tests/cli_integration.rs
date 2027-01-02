@@ -1130,7 +1130,7 @@ elif mode == "fail":
     "align": 256,
     "patches": [
       {{"symbol": "__fw_version", "bytes": "01020304"}},
-      {{"addr": "0xA0000004", "file": "{hdr}"}}
+      {{"addr": "0xA0000004", "file": "hdr.bin"}}
     ],
     "crcs": [
       {{"profile": "ieee", "range": "0xA0000000..0xA000009C", "addr": "0xA000009C", "endian": "little"}}
@@ -1151,7 +1151,6 @@ elif mode == "fail":
     ]
   }}
 }}"#,
-        hdr = hdr_file.display().to_string().replace('\\', "\\\\"),
         signer = signer_script.display().to_string().replace('\\', "\\\\")
     );
     fs::write(&manifest_path, manifest_json).unwrap();
@@ -1356,4 +1355,163 @@ fn cli_remapped_symbol_targets_validate_window_overlaps_and_chained_boundaries()
         straddle_err.contains("__straddle") && straddle_err.contains("straddles remap range"),
         "{straddle_err}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_manifest_confines_paths_to_manifest_root_and_rejects_escapes() {
+    use std::os::unix::fs::symlink;
+
+    let td = PrivateTempDir::new("rustauto-image-manifest-escape").unwrap();
+    let outside = td.path().join("outside");
+    let mdir = td.path().join("manifest_dir");
+    let other_cwd = td.path().join("other_cwd");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&mdir).unwrap();
+    fs::create_dir_all(&other_cwd).unwrap();
+
+    let firmware_bin = td.path().join("firmware.bin");
+    fs::write(&firmware_bin, [0xAAu8; 64]).unwrap();
+
+    let canary_secret = outside.join("canary_secret.txt");
+    fs::write(&canary_secret, b"CANARY_SECRET_MUST_NOT_BE_READ!").unwrap();
+    let canary_target = outside.join("canary_target.txt");
+    fs::write(&canary_target, b"ORIGINAL_CANARY_TARGET").unwrap();
+
+    // 1. Local proof check: traversal patch + absolute hash output must fail and leave files untouched.
+    let malicious_manifest = mdir.join("malicious_manifest.json");
+    let malicious_json = format!(
+        r#"{{
+  "schema_version": 1,
+  "image": {{
+    "format": "bin",
+    "patches": [{{ "addr": "0x80000020", "file": "../outside/canary_secret.txt" }}],
+    "hashes": [{{ "algo": "sha256", "range": "0x80000000..0x80000010", "out": "{}" }}]
+  }}
+}}"#,
+        canary_target.display()
+    );
+    fs::write(&malicious_manifest, malicious_json).unwrap();
+
+    let out_bin = td.path().join("out").join("firmware.bin");
+    let out = Command::new(BIN)
+        .current_dir(&other_cwd)
+        .args([
+            "--input",
+            &format!("{}@0x80000000", firmware_bin.display()),
+            "--manifest",
+            &malicious_manifest.display().to_string(),
+            "--bin",
+            &out_bin.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "malicious manifest unexpectedly succeeded: stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        !out_bin.exists(),
+        "malicious manifest must not write output"
+    );
+    assert_eq!(
+        fs::read(&canary_target).unwrap(),
+        b"ORIGINAL_CANARY_TARGET",
+        "outside target file must not be modified"
+    );
+
+    // 2. Symlink escape in patch file and hash output must be rejected.
+    symlink(&canary_secret, mdir.join("sym_patch.bin")).unwrap();
+    symlink(&canary_target, mdir.join("sym_hash.out")).unwrap();
+
+    let sym_patch_manifest = mdir.join("sym_patch.json");
+    fs::write(
+        &sym_patch_manifest,
+        r#"{"schema_version":1,"image":{"format":"bin","patches":[{"addr":"0x80000020","file":"sym_patch.bin"}]}}"#,
+    )
+    .unwrap();
+    let sym_patch_out = Command::new(BIN)
+        .current_dir(&other_cwd)
+        .args([
+            "--input",
+            &format!("{}@0x80000000", firmware_bin.display()),
+            "--manifest",
+            &sym_patch_manifest.display().to_string(),
+            "--bin",
+            &out_bin.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!sym_patch_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&sym_patch_out.stderr).contains("symbolic link"),
+        "{}",
+        String::from_utf8_lossy(&sym_patch_out.stderr)
+    );
+    assert!(!out_bin.exists());
+
+    let sym_hash_manifest = mdir.join("sym_hash.json");
+    fs::write(
+        &sym_hash_manifest,
+        r#"{"schema_version":1,"image":{"format":"bin","hashes":[{"algo":"sha256","range":"0x80000000..0x80000010","out":"sym_hash.out"}]}}"#,
+    )
+    .unwrap();
+    let sym_hash_out = Command::new(BIN)
+        .current_dir(&other_cwd)
+        .args([
+            "--input",
+            &format!("{}@0x80000000", firmware_bin.display()),
+            "--manifest",
+            &sym_hash_manifest.display().to_string(),
+            "--bin",
+            &out_bin.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!sym_hash_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&sym_hash_out.stderr).contains("symbolic link"),
+        "{}",
+        String::from_utf8_lossy(&sym_hash_out.stderr)
+    );
+    assert_eq!(fs::read(&canary_target).unwrap(), b"ORIGINAL_CANARY_TARGET");
+
+    // 3. Valid manifest-relative paths succeed even when invoked from a different CWD.
+    fs::write(mdir.join("hdr.bin"), [0x12, 0x34, 0x56, 0x78]).unwrap();
+    let good_manifest = mdir.join("good.json");
+    fs::write(
+        &good_manifest,
+        r#"{
+  "schema_version": 1,
+  "image": {
+    "format": "bin",
+    "patches": [{ "addr": "0x80000020", "file": "hdr.bin" }],
+    "hashes": [{ "algo": "sha256", "range": "0x80000000..0x80000010", "out": "sub/fw.sha256" }]
+  }
+}"#,
+    )
+    .unwrap();
+    let good_out = Command::new(BIN)
+        .current_dir(&other_cwd)
+        .args([
+            "--input",
+            &format!("{}@0x80000000", firmware_bin.display()),
+            "--manifest",
+            &good_manifest.display().to_string(),
+            "--bin",
+            &out_bin.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        good_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&good_out.stderr)
+    );
+    let written_bin = fs::read(&out_bin).unwrap();
+    assert_eq!(&written_bin[0x20..0x24], &[0x12, 0x34, 0x56, 0x78]);
+    assert!(mdir.join("sub/fw.sha256").is_file());
+    assert!(!other_cwd.join("sub/fw.sha256").exists());
 }
