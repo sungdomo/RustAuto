@@ -1810,6 +1810,198 @@ class TestRunQkit(unittest.TestCase):
                 self.assertEqual(res_rust_tgt["status"], "FAIL", msg=res_rust_tgt)
                 self.assertEqual(res_clang_tgt["status"], "FAIL", msg=res_clang_tgt)
 
+    def test_full_qualification_standalone_prefix_and_deterministic_bundle(self) -> None:
+        import hashlib
+        import shutil
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = root / "standalone_prefix"
+            self._create_mock_clang_prefix(prefix)
+
+            # Copy run-qkit.py, verify-traceability.py, and support libs into standalone prefix/scripts
+            (prefix / "scripts").mkdir(parents=True, exist_ok=True)
+            for name in (
+                "run-qkit.py",
+                "verify-traceability.py",
+                "cli_util.py",
+                "elf32_util.py",
+                "qemu_util.py",
+            ):
+                dst = prefix / "scripts" / name
+                shutil.copy2(ROOT_DIR / "scripts" / name, dst)
+                dst.chmod(0o755)
+
+            # Copy qualification and validation assets into standalone prefix/share/rustauto/
+            shutil.copytree(
+                ROOT_DIR / "qualification",
+                prefix / "share" / "rustauto" / "qualification",
+            )
+            val_dst = prefix / "share" / "rustauto" / "validation"
+            val_dst.mkdir(parents=True, exist_ok=True)
+            for val_name in (
+                "val_fls_suite.rs",
+                "val_fls_panic_abort.rs",
+                "val_fls_stack_canary.rs",
+                "val_compiler_builtins.rs",
+                "val_core_alloc_suite.rs",
+                "nostd_test_harness.rs",
+            ):
+                shutil.copy2(ROOT_DIR / "tests" / "validation" / val_name, val_dst / val_name)
+
+            # Provide stubbed helper scripts for FLS, Clause 12, and core/alloc in prefix/scripts
+            _write_exec(
+                prefix / "scripts" / "test-fls-validation.py",
+                f"#!{sys.executable}\n"
+                "import argparse, json, pathlib, sys\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--prefix')\n"
+                "p.add_argument('--json', required=True)\n"
+                "p.add_argument('--jobs', type=int)\n"
+                "a, _ = p.parse_known_args()\n"
+                "out = pathlib.Path(a.json)\n"
+                "out.parent.mkdir(parents=True, exist_ok=True)\n"
+                "clauses = [\n"
+                "  'FLS-04.02', 'FLS-04.03', 'FLS-05.03', 'FLS-06.05',\n"
+                "  'FLS-07.03', 'FLS-15.16', 'FLS-15.14', 'FLS-21.03',\n"
+                "]\n"
+                "out.write_text(json.dumps({\n"
+                "  'schema_version': '1.0', 'verdict': 'PASS', 'total': 1, 'passed': 1, 'failed': 0,\n"
+                "  'fls_clauses': [{'id': c} for c in clauses],\n"
+                "  'cases': [{'case_id': 'FLS-TC162-O2', 'passed': True}]\n"
+                "}, indent=2) + '\\n', encoding='utf-8')\n"
+                "sys.exit(0)\n",
+            )
+            _write_exec(
+                prefix / "scripts" / "audit-target-libs.py",
+                f"#!{sys.executable}\n"
+                "import argparse, json, pathlib, sys\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--prefix')\n"
+                "p.add_argument('--json', required=True)\n"
+                "p.add_argument('--md', required=True)\n"
+                "p.add_argument('--jobs', type=int)\n"
+                "a, _ = p.parse_known_args()\n"
+                "for fp, body in (\n"
+                "  (pathlib.Path(a.json), json.dumps({'schema_version': '1.0', 'verdict': 'PASS', 'checks': [{'id': 'C12-TC162-O2', 'status': 'PASS'}]}, indent=2) + '\\n'),\n"
+                "  (pathlib.Path(a.md), '# Clause 12 Audit\\nVerdict: PASS\\n'),\n"
+                "):\n"
+                "  fp.parent.mkdir(parents=True, exist_ok=True)\n"
+                "  fp.write_text(body, encoding='utf-8')\n"
+                "sys.exit(0)\n",
+            )
+            _write_exec(
+                prefix / "scripts" / "test-core-alloc.py",
+                f"#!{sys.executable}\n"
+                "import argparse, json, pathlib, sys\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--prefix')\n"
+                "p.add_argument('--json', required=True)\n"
+                "p.add_argument('--jobs', type=int)\n"
+                "a, _ = p.parse_known_args()\n"
+                "out = pathlib.Path(a.json)\n"
+                "out.parent.mkdir(parents=True, exist_ok=True)\n"
+                "out.write_text(json.dumps({'schema_version': '1.0', 'verdict': 'PASS', 'total': 1, 'passed': 1, 'failed': 0, 'cases': []}, indent=2) + '\\n', encoding='utf-8')\n"
+                "sys.exit(0)\n",
+            )
+
+            out_a = root / "out_a"
+            out_b = root / "out_b"
+            bundle_a = root / "assessor_a.tar.gz"
+            bundle_b = root / "assessor_b.tar.gz"
+
+            for out_dir, bundle_path in ((out_a, bundle_a), (out_b, bundle_b)):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(prefix / "scripts" / "run-qkit.py"),
+                        "--prefix",
+                        str(prefix),
+                        "--out-dir",
+                        str(out_dir),
+                        "--full-qualification",
+                        "--bundle-out",
+                        str(bundle_path),
+                        "--source-date-epoch",
+                        "1735689600",
+                    ],
+                    cwd=root,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+                )
+
+            # Bit-identical assessor bundles across consecutive runs
+            self.assertEqual(bundle_a.read_bytes(), bundle_b.read_bytes())
+
+            tqr = json.loads((out_a / "TQR.json").read_text(encoding="utf-8"))
+            self.assertEqual(tqr["schema_version"], "1.0")
+            self.assertEqual(tqr["verdict"], "PASS")
+            gate_ids = {g["id"] for g in tqr["gates"]}
+            for req_gate in (
+                "QKIT-FLS-VALIDATION",
+                "QKIT-CLAUSE12-AUDIT",
+                "QKIT-CORE-ALLOC",
+                "QKIT-TRACEABILITY",
+            ):
+                self.assertIn(req_gate, gate_ids)
+
+            # Verify archive contents and SHA256SUMS integrity
+            with tarfile.open(bundle_a, "r:gz") as tf:
+                names = set(tf.getnames())
+                expected_members = {
+                    "TQR.json",
+                    "TQR.md",
+                    "fls_validation_report.json",
+                    "clause12_audit.json",
+                    "clause12_audit.md",
+                    "core_alloc_report.json",
+                    "traceability.json",
+                    "TRACEABILITY_MATRIX.md",
+                    "SHA256SUMS",
+                }
+                self.assertTrue(expected_members.issubset(names), msg=f"Missing from {names}")
+                sums_f = tf.extractfile("SHA256SUMS")
+                assert sums_f is not None
+                for line in sums_f.read().decode("utf-8").splitlines():
+                    digest, rel = line.split("  ", 1)
+                    member_f = tf.extractfile(rel)
+                    assert member_f is not None
+                    actual = hashlib.sha256(member_f.read()).hexdigest()
+                    self.assertEqual(digest, actual, msg=f"Digest mismatch for {rel}")
+
+            # Fail closed when a required staged script is missing under --prefix
+            (prefix / "scripts" / "test-fls-validation.py").unlink()
+            out_fail = root / "out_fail"
+            proc_fail = subprocess.run(
+                [
+                    sys.executable,
+                    str(prefix / "scripts" / "run-qkit.py"),
+                    "--prefix",
+                    str(prefix),
+                    "--out-dir",
+                    str(out_fail),
+                    "--with-fls",
+                    "--source-date-epoch",
+                    "1735689600",
+                ],
+                cwd=root,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_fail.returncode, 0)
+            tqr_fail = json.loads((out_fail / "TQR.json").read_text(encoding="utf-8"))
+            self.assertEqual(tqr_fail["verdict"], "FAIL")
+            fls_gate = next(g for g in tqr_fail["gates"] if g["id"] == "QKIT-FLS-VALIDATION")
+            self.assertEqual(fls_gate["status"], "FAIL")
+
 
 if __name__ == "__main__":
     unittest.main()

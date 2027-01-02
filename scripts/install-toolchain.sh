@@ -62,6 +62,10 @@ HELPER_SCRIPTS=(
   clang-tidy-report.py
   clippy-report.py
   run-qkit.py
+  verify-traceability.py
+  test-fls-validation.py
+  test-core-alloc.py
+  audit-target-libs.py
 )
 
 HELPER_MODULES=(
@@ -76,6 +80,15 @@ SHARE_ASSET_DIRS=(
   bsp
   cmake
   qualification
+)
+
+VALIDATION_SOURCE_FILES=(
+  val_fls_suite.rs
+  val_fls_panic_abort.rs
+  val_fls_stack_canary.rs
+  val_compiler_builtins.rs
+  val_core_alloc_suite.rs
+  nostd_test_harness.rs
 )
 
 COMPANION_CRATES=(
@@ -874,6 +887,20 @@ stage_archive_extras() {
       find "${share_dir}/${asset_dir}" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
     fi
   done
+  local val_file val_src_dir=""
+  if [[ -d "${ROOT_DIR}/validation" ]]; then
+    val_src_dir="${ROOT_DIR}/validation"
+  elif [[ -d "${ROOT_DIR}/tests/validation" ]]; then
+    val_src_dir="${ROOT_DIR}/tests/validation"
+  fi
+  if [[ -n "${val_src_dir}" ]]; then
+    mkdir -p "${share_dir}/validation"
+    for val_file in "${VALIDATION_SOURCE_FILES[@]}"; do
+      if [[ ! -f "${share_dir}/validation/${val_file}" && -f "${val_src_dir}/${val_file}" ]]; then
+        cp -pf "${val_src_dir}/${val_file}" "${share_dir}/validation/${val_file}"
+      fi
+    done
+  fi
   for companion_crate in "${COMPANION_CRATES[@]}"; do
     if [[ ! -d "${share_dir}/crates/${companion_crate}" && -d "${ROOT_DIR}/crates/${companion_crate}" ]]; then
       cp -a "${ROOT_DIR}/crates/${companion_crate}" "${share_dir}/crates/${companion_crate}"
@@ -1507,6 +1534,15 @@ EOF
     if [[ -d "${ROOT_DIR}/${asset_dir}" ]]; then
       sync_dir_incremental "${ROOT_DIR}/${asset_dir}" "${share_dir}/${asset_dir}" 1
     fi
+  done
+  mkdir -p "${share_dir}/validation"
+  local val_file
+  for val_file in "${VALIDATION_SOURCE_FILES[@]}"; do
+    if [[ ! -f "${ROOT_DIR}/tests/validation/${val_file}" ]]; then
+      echo "ERROR: required validation source ${ROOT_DIR}/tests/validation/${val_file} not found." >&2
+      exit 1
+    fi
+    copy_if_newer "${ROOT_DIR}/tests/validation/${val_file}" "${share_dir}/validation/${val_file}"
   done
   for companion_crate in "${COMPANION_CRATES[@]}"; do
     if [[ -d "${ROOT_DIR}/crates/${companion_crate}" ]]; then

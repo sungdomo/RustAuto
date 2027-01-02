@@ -174,6 +174,7 @@ def find_rustc(
     prefix: Path | None = None,
     *,
     prefer_stage1: bool = False,
+    strict_prefix: bool = False,
     required: Literal[True] = True,
 ) -> Path: ...
 
@@ -184,6 +185,7 @@ def find_rustc(
     prefix: Path | None = None,
     *,
     prefer_stage1: bool = False,
+    strict_prefix: bool = False,
     required: Literal[False],
 ) -> Path | None: ...
 
@@ -194,6 +196,7 @@ def find_rustc(
     prefix: Path | None = None,
     *,
     prefer_stage1: bool = False,
+    strict_prefix: bool = False,
     required: bool = True,
 ) -> Path | None: ...
 
@@ -203,32 +206,35 @@ def find_rustc(
     prefix: Path | None = None,
     *,
     prefer_stage1: bool = False,
+    strict_prefix: bool = False,
     required: bool = True,
 ) -> Path | None:
     """Locate the RustAuto cross-compiling ``rustc`` binary.
 
     Checks ``prefix/bin/rustc`` first when ``prefix`` is provided, then
     ``build/toolchain/bin/rustc`` and the stage-1 compiler (or stage-1 first
-    when ``prefer_stage1=True``).
+    when ``prefer_stage1=True``). When ``strict_prefix=True`` and ``prefix`` is
+    provided, only ``prefix/bin/rustc`` is accepted.
     """
     candidates: list[Path] = []
     if prefix is not None:
         candidates.append(prefix / "bin" / "rustc")
-    toolchain_bin = root_dir / "build" / "toolchain" / "bin" / "rustc"
-    stage1_bin = (
-        root_dir
-        / "upstream"
-        / "rust"
-        / "build"
-        / "x86_64-unknown-linux-gnu"
-        / "stage1"
-        / "bin"
-        / "rustc"
-    )
-    if prefer_stage1:
-        candidates.extend([stage1_bin, toolchain_bin])
-    else:
-        candidates.extend([toolchain_bin, stage1_bin])
+    if prefix is None or not strict_prefix:
+        toolchain_bin = root_dir / "build" / "toolchain" / "bin" / "rustc"
+        stage1_bin = (
+            root_dir
+            / "upstream"
+            / "rust"
+            / "build"
+            / "x86_64-unknown-linux-gnu"
+            / "stage1"
+            / "bin"
+            / "rustc"
+        )
+        if prefer_stage1:
+            candidates.extend([stage1_bin, toolchain_bin])
+        else:
+            candidates.extend([toolchain_bin, stage1_bin])
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand
@@ -267,6 +273,7 @@ def find_sysroot(
     extra_rlibs: Sequence[str] = (),
     require_alloc: bool = False,
     prefer_build_sysroot: bool = False,
+    strict_prefix: bool = False,
     required: Literal[True] = True,
 ) -> Path: ...
 
@@ -280,6 +287,7 @@ def find_sysroot(
     extra_rlibs: Sequence[str] = (),
     require_alloc: bool = False,
     prefer_build_sysroot: bool = False,
+    strict_prefix: bool = False,
     required: Literal[False],
 ) -> Path | None: ...
 
@@ -293,6 +301,7 @@ def find_sysroot(
     extra_rlibs: Sequence[str] = (),
     require_alloc: bool = False,
     prefer_build_sysroot: bool = False,
+    strict_prefix: bool = False,
     required: bool = True,
 ) -> Path | None: ...
 
@@ -305,23 +314,26 @@ def find_sysroot(
     extra_rlibs: Sequence[str] = (),
     require_alloc: bool = False,
     prefer_build_sysroot: bool = False,
+    strict_prefix: bool = False,
     required: bool = True,
 ) -> Path | None:
     """Locate the compiled RustAuto sysroot ``lib/`` directory for ``target``.
 
     Verifies that ``libcore.rlib``, ``libcompiler_builtins.rlib``, and any
     requested extra rlibs (such as ``liballoc.rlib``) exist in the candidate
-    directory.
+    directory. When ``strict_prefix=True`` and ``prefix`` is provided, only
+    ``prefix/lib/rustlib/<target>/lib`` is accepted.
     """
     candidates: list[Path] = []
     if prefix is not None:
         candidates.append(prefix / "lib" / "rustlib" / target / "lib")
-    toolchain_sys = root_dir / "build" / "toolchain" / "lib" / "rustlib" / target / "lib"
-    build_sys = root_dir / "build" / "sysroot" / target
-    if prefer_build_sysroot:
-        candidates.extend([build_sys, toolchain_sys])
-    else:
-        candidates.extend([toolchain_sys, build_sys])
+    if prefix is None or not strict_prefix:
+        toolchain_sys = root_dir / "build" / "toolchain" / "lib" / "rustlib" / target / "lib"
+        build_sys = root_dir / "build" / "sysroot" / target
+        if prefer_build_sysroot:
+            candidates.extend([build_sys, toolchain_sys])
+        else:
+            candidates.extend([toolchain_sys, build_sys])
 
     req_rlibs: list[str] = ["libcore.rlib", "libcompiler_builtins.rlib"]
     if require_alloc and "liballoc.rlib" not in req_rlibs:
@@ -549,3 +561,106 @@ def clean_safety_env(
     if extra:
         env.update(extra)
     return env
+
+
+def detect_installed_prefix(script_dir: Path, prefix: Path | None = None) -> Path | None:
+    """Return the resolved ``prefix`` if explicitly passed, or auto-detect an installed prefix.
+
+    When a helper script runs from ``<prefix>/scripts/``, ``<prefix>/share/rustauto``
+    is present while repository ``tests/validation`` is absent; in that case this
+    returns ``<prefix>``. In a source checkout without ``--prefix``, returns ``None``.
+    """
+    if prefix is not None:
+        return prefix.resolve()
+    candidate = script_dir.parent
+    if (candidate / "share" / "rustauto").is_dir() and not (candidate / "Makefile").is_file():
+        return candidate.resolve()
+    return None
+
+
+def find_validation_file(
+    root_dir: Path,
+    filename: str,
+    prefix: Path | None = None,
+) -> Path:
+    """Locate a validation source file under ``--prefix`` or the source repository.
+
+    Fails closed when ``prefix`` is provided and ``share/rustauto/validation/<filename>``
+    is missing.
+    """
+    name = Path(filename).name
+    if prefix is not None:
+        staged = prefix / "share" / "rustauto" / "validation" / name
+        if staged.is_file():
+            return staged
+        raise RuntimeError(
+            f"Missing staged validation source under prefix: {staged}"
+        )
+    repo_path = root_dir / "tests" / "validation" / name
+    if repo_path.is_file():
+        return repo_path
+    staged_fallback = root_dir / "share" / "rustauto" / "validation" / name
+    if staged_fallback.is_file():
+        return staged_fallback
+    raise RuntimeError(f"Missing validation source file: {repo_path}")
+
+
+def find_bsp_dir(root_dir: Path, prefix: Path | None = None) -> Path:
+    """Locate the ``bsp/`` asset directory under ``--prefix`` or the source repository."""
+    if prefix is not None:
+        staged = prefix / "share" / "rustauto" / "bsp"
+        if staged.is_dir():
+            return staged
+        raise RuntimeError(f"Missing staged BSP directory under prefix: {staged}")
+    repo_bsp = root_dir / "bsp"
+    if repo_bsp.is_dir():
+        return repo_bsp
+    staged_fallback = root_dir / "share" / "rustauto" / "bsp"
+    if staged_fallback.is_dir():
+        return staged_fallback
+    raise RuntimeError(f"Missing BSP directory: {repo_bsp}")
+
+
+def find_qualification_dir(root_dir: Path, prefix: Path | None = None) -> Path:
+    """Locate the ``qualification/`` directory under ``--prefix`` or the source repository."""
+    if prefix is not None:
+        staged = prefix / "share" / "rustauto" / "qualification"
+        if staged.is_dir():
+            return staged
+        raise RuntimeError(f"Missing staged qualification directory under prefix: {staged}")
+    repo_qual = root_dir / "qualification"
+    if repo_qual.is_dir():
+        return repo_qual
+    staged_fallback = root_dir / "share" / "rustauto" / "qualification"
+    if staged_fallback.is_dir():
+        return staged_fallback
+    raise RuntimeError(f"Missing qualification directory: {repo_qual}")
+
+
+def find_start_object(
+    root_dir: Path,
+    target_sysroot: Path,
+    build_bsp_name: str,
+    prefix: Path | None = None,
+) -> Path | None:
+    """Locate a pre-assembled startup object for ``target_sysroot``.
+
+    In installed-prefix mode, checks ``<sysroot>/start.o`` and
+    ``<sysroot>/self-contained/start.o``. In repo mode, prefers
+    ``build/bsp/<build_bsp_name>`` and falls back to the sysroot startup object.
+    """
+    if prefix is not None:
+        candidates = [
+            target_sysroot / "start.o",
+            target_sysroot / "self-contained" / "start.o",
+        ]
+    else:
+        candidates = [
+            root_dir / "build" / "bsp" / build_bsp_name,
+            target_sysroot / "start.o",
+            target_sysroot / "self-contained" / "start.o",
+        ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
