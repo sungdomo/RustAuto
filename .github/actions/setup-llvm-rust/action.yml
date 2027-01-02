@@ -2,6 +2,18 @@ name: Setup LLVM 22 and Rust 1.101.0
 description: Install pinned LLVM 22 APT toolchain, optional extra APT packages, and Rust 1.101.0 via rustup.
 
 inputs:
+  llvm-mode:
+    description: LLVM 22 APT installation mode ('full', 'tools-only', or 'none').
+    required: false
+    default: "full"
+  install-rust:
+    description: Whether to install and select Rust 1.101.0 via rustup ('true' or 'false').
+    required: false
+    default: "true"
+  install-clippy:
+    description: Whether to include the clippy component when installing Rust ('true' or 'false').
+    required: false
+    default: "false"
   extra-apt-packages:
     description: Optional space-separated list of additional APT packages to install.
     required: false
@@ -13,39 +25,83 @@ runs:
     - name: Install LLVM 22 and Rust 1.101.0
       shell: bash
       env:
+        LLVM_MODE: ${{ inputs.llvm-mode }}
+        INSTALL_RUST: ${{ inputs.install-rust }}
+        INSTALL_CLIPPY: ${{ inputs.install-clippy }}
         EXTRA_APT_PACKAGES: ${{ inputs.extra-apt-packages }}
       run: |
+        case "${LLVM_MODE}" in
+          full|tools-only|none) ;;
+          *)
+            echo "ERROR: unsupported llvm-mode '${LLVM_MODE}' (expected 'full', 'tools-only', or 'none')" >&2
+            exit 1
+            ;;
+        esac
+        case "${INSTALL_RUST}" in
+          true|false) ;;
+          *)
+            echo "ERROR: unsupported install-rust '${INSTALL_RUST}' (expected 'true' or 'false')" >&2
+            exit 1
+            ;;
+        esac
+        case "${INSTALL_CLIPPY}" in
+          true|false) ;;
+          *)
+            echo "ERROR: unsupported install-clippy '${INSTALL_CLIPPY}' (expected 'true' or 'false')" >&2
+            exit 1
+            ;;
+        esac
+
         apt_opts=(
           -o Acquire::Retries=5
           -o Acquire::http::Timeout=30
           -o Acquire::https::Timeout=30
         )
-        sudo apt-get "${apt_opts[@]}" update
-        sudo apt-get "${apt_opts[@]}" install -y ca-certificates curl gnupg
-        llvm_key="$(mktemp)"
-        trap 'rm -f "$llvm_key"' EXIT
-        curl -fsSL \
-          --retry 5 \
-          --retry-delay 5 \
-          --retry-all-errors \
-          --connect-timeout 15 \
-          --max-time 60 \
-          https://apt.llvm.org/llvm-snapshot.gpg.key \
-          -o "$llvm_key"
-        echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key" | sha256sum -c -
-        sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg "$llvm_key"
-        rm -f "$llvm_key"
-        echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
-          | sudo tee /etc/apt/sources.list.d/llvm-22.list
-        sudo apt-get "${apt_opts[@]}" update
         extra_pkgs=()
         if [[ -n "${EXTRA_APT_PACKAGES:-}" ]]; then
           read -r -a extra_pkgs <<< "${EXTRA_APT_PACKAGES}"
         fi
-        sudo apt-get "${apt_opts[@]}" install -y \
-          llvm-22 llvm-22-dev llvm-22-tools lld-22 clang-22 \
-          binutils python3 \
-          "${extra_pkgs[@]}"
-        echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
-        rustup toolchain install 1.101.0 --profile minimal --component clippy
-        rustup default 1.101.0
+
+        if [[ "${LLVM_MODE}" != "none" ]]; then
+          if ! dpkg -s ca-certificates curl gnupg >/dev/null 2>&1; then
+            sudo apt-get "${apt_opts[@]}" update
+            sudo apt-get "${apt_opts[@]}" install -y ca-certificates curl gnupg
+          fi
+          llvm_key="$(mktemp)"
+          trap 'rm -f "$llvm_key"' EXIT
+          curl -fsSL \
+            --retry 5 \
+            --retry-delay 5 \
+            --retry-all-errors \
+            --connect-timeout 15 \
+            --max-time 60 \
+            https://apt.llvm.org/llvm-snapshot.gpg.key \
+            -o "$llvm_key"
+          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key" | sha256sum -c -
+          sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg "$llvm_key"
+          rm -f "$llvm_key"
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-22.list
+          sudo apt-get "${apt_opts[@]}" update
+          if [[ "${LLVM_MODE}" == "full" ]]; then
+            llvm_pkgs=(llvm-22 llvm-22-dev llvm-22-tools lld-22 clang-22 binutils python3)
+          else
+            llvm_pkgs=(llvm-22 llvm-22-tools binutils python3)
+          fi
+          sudo apt-get "${apt_opts[@]}" install -y \
+            "${llvm_pkgs[@]}" \
+            "${extra_pkgs[@]}"
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+        elif [[ ${#extra_pkgs[@]} -gt 0 ]]; then
+          sudo apt-get "${apt_opts[@]}" update
+          sudo apt-get "${apt_opts[@]}" install -y "${extra_pkgs[@]}"
+        fi
+
+        if [[ "${INSTALL_RUST}" == "true" ]]; then
+          rustup_args=(1.101.0 --profile minimal)
+          if [[ "${INSTALL_CLIPPY}" == "true" ]]; then
+            rustup_args+=(--component clippy)
+          fi
+          rustup toolchain install "${rustup_args[@]}"
+          rustup default 1.101.0
+        fi

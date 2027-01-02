@@ -2,6 +2,7 @@
 
 CMAKE_VALIDATION_SUBTARGETS := \
 	test-cmake-validation-toolchain \
+	test-cmake-validation-board \
 	test-cmake-validation-safety-check \
 	test-cmake-validation-stack-check \
 	test-cmake-validation-memory-report \
@@ -189,6 +190,117 @@ test-cmake-validation-toolchain:
 	env -u RUSTAUTO_TOOLCHAIN_DIR RUSTAUTO_HOME="$$root/home-root" cmake -S "$$root/probe-none" -B "$$root/ok-rustauto-home" \
 		-DCMAKE_TOOLCHAIN_FILE="$$root/standalone-cmake/tricore-rustauto.cmake" >/dev/null; \
 	grep -qx "RUSTAUTO_TOOLCHAIN_DIR:PATH=$$root/home-root/current" "$$root/ok-rustauto-home/CMakeCache.txt"
+
+test-cmake-validation-board:
+	@set -e; \
+	root="$(CURDIR)/build/cmake-demo/validation/board"; \
+	rm -rf "$$root"; \
+	mkdir -p "$$root/mock-tc/bin" "$$root/probe-board"; \
+	for b in clang clang++ ld.lld llvm-mc; do \
+		printf '#!/bin/sh\nexit 0\n' > "$$root/mock-tc/bin/$$b"; \
+		chmod +x "$$root/mock-tc/bin/$$b"; \
+	done; \
+	printf 'int main(void) { return 0; }\n' > "$$root/probe-board/main.c"; \
+	printf 'cmake_minimum_required(VERSION 3.21)\nproject(probe_board LANGUAGES C)\nadd_executable(probe_app.elf main.c)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_configure_board(probe_app.elf BAD_FLAG 1)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "SKIP_LD")\n  rustauto_configure_board(probe_app.elf SKIP_LINKER_SCRIPT)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "SKIP_ALL")\n  rustauto_configure_board(probe_app.elf SKIP_LINKER_SCRIPT SKIP_STARTUP SKIP_BOOT_HEADER)\nelse()\n  rustauto_configure_board(probe_app.elf)\nendif()\nget_target_property(_lopts probe_app.elf LINK_OPTIONS)\nget_target_property(_llnk probe_app.elf LINK_LIBRARIES)\nget_target_property(_ldeps probe_app.elf LINK_DEPENDS)\nfile(WRITE "$${CMAKE_CURRENT_BINARY_DIR}/board_props.txt" "BOARD=$${RUSTAUTO_BOARD}\\nTRY=$${CMAKE_TRY_COMPILE_PLATFORM_VARIABLES}\\nLOPTS=$${_lopts}\\nLLNK=$${_llnk}\\nLDEPS=$${_ldeps}\\n")\n' > "$$root/probe-board/CMakeLists.txt"; \
+	for tc in tricore-rustauto.cmake rh850-rustauto.cmake; do \
+		tag="$${tc%%-*}"; \
+		cmake -S "$$root/probe-board" -B "$$root/default-$$tag" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+			-DRUSTAUTO_SAFETY_CHECK=OFF \
+			-DCMAKE_C_COMPILER_WORKS=TRUE >/dev/null; \
+		grep -qx "BOARD=" "$$root/default-$$tag/board_props.txt"; \
+		grep -q "RUSTAUTO_BOARD" "$$root/default-$$tag/board_props.txt"; \
+		! grep -q -- "-nostartfiles" "$$root/default-$$tag/board_props.txt"; \
+		! grep -q -- "-T" "$$root/default-$$tag/board_props.txt"; \
+		test ! -d "$$root/default-$$tag/rustauto_board"; \
+	done; \
+	for spec in \
+		"tricore-rustauto.cmake:tc37x:iss" \
+		"tricore-rustauto.cmake:tc37x:bogus" \
+		"rh850-rustauto.cmake:rh850g4mh:qemu" \
+		"rh850-rustauto.cmake:rh850g4mh:bogus"; do \
+		old_ifs="$$IFS"; IFS=:; set -- $$spec; IFS="$$old_ifs"; \
+		tc="$$1"; cpu="$$2"; board="$$3"; \
+		if cmake -S "$$root/probe-board" -B "$$root/bad-$$cpu-$$board" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+			-DRUSTAUTO_SAFETY_CHECK=OFF \
+			-DCMAKE_C_COMPILER_WORKS=TRUE \
+			-DRUSTAUTO_CPU="$$cpu" \
+			-DRUSTAUTO_BOARD="$$board" >"$$root/bad-$$cpu-$$board.log" 2>&1; then \
+			echo "ERROR: expected invalid RUSTAUTO_BOARD=$$board for $$tc to fail" >&2; exit 1; \
+		fi; \
+		grep -q "RUSTAUTO_BOARD='$$board'" "$$root/bad-$$cpu-$$board.log"; \
+	done; \
+	if cmake -S "$$root/probe-board" -B "$$root/bad-kw" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+		-DRUSTAUTO_SAFETY_CHECK=OFF \
+		-DCMAKE_C_COMPILER_WORKS=TRUE \
+		-DRUSTAUTO_BOARD=qemu \
+		-DTEST_MODE=BAD_KW >"$$root/bad-kw.log" 2>&1; then \
+		echo "ERROR: expected unknown keyword BAD_FLAG to fail" >&2; exit 1; \
+	fi; \
+	grep -q "BAD_FLAG" "$$root/bad-kw.log"; \
+	for spec in \
+		"tricore-rustauto.cmake:tc37x:qemu:tricore-tc3xx/qemu-testboard.x:none" \
+		"tricore-rustauto.cmake:tc37x:silicon:tricore-tc3xx/memory.x:0x1E9D71CAu" \
+		"tricore-rustauto.cmake:tc37x:ram-hil:tricore-tc3xx/memory.x:none" \
+		"tricore-rustauto.cmake:tc49x:silicon:tricore-tc4xx/memory.x:0xEDFCDA6Cu" \
+		"tricore-rustauto.cmake:tc49x:ram-hil:tricore-tc4xx/ram-hil.x:none" \
+		"rh850-rustauto.cmake:rh850g4mh:iss:rh850-u2x/memory.x:none" \
+		"rh850-rustauto.cmake:rh850g4mh:silicon:rh850-u2x/memory.x:0xFFFFFFFFu" \
+		"rh850-rustauto.cmake:rh850g4mh:ram-hil:rh850-u2x/ram-hil-u2b.x:none"; do \
+		old_ifs="$$IFS"; IFS=:; set -- $$spec; IFS="$$old_ifs"; \
+		tc="$$1"; cpu="$$2"; board="$$3"; exp_ld="$$4"; exp_boot="$$5"; \
+		bdir="$$root/ok-$$cpu-$$board"; \
+		cmake -S "$$root/probe-board" -B "$$bdir" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+			-DRUSTAUTO_SAFETY_CHECK=OFF \
+			-DCMAKE_C_COMPILER_WORKS=TRUE \
+			-DRUSTAUTO_CPU="$$cpu" \
+			-DRUSTAUTO_BOARD="$$board" >/dev/null; \
+		grep -qx "BOARD=$$board" "$$bdir/board_props.txt"; \
+		grep -q -- "-T$(CURDIR)/bsp/$$exp_ld" "$$bdir/board_props.txt"; \
+		grep -q -- "-nostartfiles" "$$bdir/board_props.txt"; \
+		grep -q "rustauto_board_start.o" "$$bdir/board_props.txt"; \
+		test -f "$$bdir/rustauto_board/probe_app.elf/rustauto_board_entry.c"; \
+		if [ "$$exp_boot" = "none" ]; then \
+			test ! -f "$$bdir/rustauto_board/probe_app.elf/rustauto_boot_header.c"; \
+		else \
+			grep -q "$$exp_boot" "$$bdir/rustauto_board/probe_app.elf/rustauto_boot_header.c"; \
+			! grep -q "_Static_assert" "$$bdir/rustauto_board/probe_app.elf/rustauto_boot_header.c"; \
+			if command -v cc >/dev/null 2>&1; then \
+				cc -std=c99 -Wall -Wextra -Wpedantic -Werror -fsyntax-only "$$bdir/rustauto_board/probe_app.elf/rustauto_boot_header.c"; \
+			fi; \
+		fi; \
+	done; \
+	cmake -S "$$root/probe-board" -B "$$root/skip-ld" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+		-DRUSTAUTO_SAFETY_CHECK=OFF \
+		-DCMAKE_C_COMPILER_WORKS=TRUE \
+		-DRUSTAUTO_CPU=tc37x \
+		-DRUSTAUTO_BOARD=silicon \
+		-DTEST_MODE=SKIP_LD >/dev/null; \
+	! grep -q -- "-T" "$$root/skip-ld/board_props.txt"; \
+	grep -q -- "-nostartfiles" "$$root/skip-ld/board_props.txt"; \
+	grep -q "rustauto_board_start.o" "$$root/skip-ld/board_props.txt"; \
+	grep -q "0x1E9D71CAu" "$$root/skip-ld/rustauto_board/probe_app.elf/rustauto_boot_header.c"; \
+	cmake -S "$$root/probe-board" -B "$$root/skip-all" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+		-DRUSTAUTO_SAFETY_CHECK=OFF \
+		-DCMAKE_C_COMPILER_WORKS=TRUE \
+		-DRUSTAUTO_CPU=tc37x \
+		-DRUSTAUTO_BOARD=silicon \
+		-DTEST_MODE=SKIP_ALL >/dev/null; \
+	! grep -q -- "-T" "$$root/skip-all/board_props.txt"; \
+	! grep -q -- "-nostartfiles" "$$root/skip-all/board_props.txt"; \
+	! grep -q "rustauto_board_start.o" "$$root/skip-all/board_props.txt"; \
+	test ! -f "$$root/skip-all/rustauto_board/probe_app.elf/rustauto_boot_header.c"
 
 test-cmake-validation-safety-check:
 	@set -e; \
@@ -502,7 +614,51 @@ test-cmake-validation-clang-tidy:
 		-DTEST_MODE=MULTI_CACHE_JOBS \
 		-DRUSTAUTO_CLANG_TIDY_JOBS=1 >/dev/null; \
 	RUSTAUTO_TIDY_LOG="$$root/tidy-multi-cache.log" cmake --build "$$root/tidy-multi-cache" --target probe_tidy_app_clang_tidy >/dev/null; \
-	test "$$(wc -l < "$$root/tidy-multi-cache.log")" -eq 1
+	test "$$(wc -l < "$$root/tidy-multi-cache.log")" -eq 1; \
+	mkdir -p "$$root/mock-tc/bin" "$$root/mock-tc/scripts" "$$root/probe-tidy-cross"; \
+	for b in clang clang++ ld.lld; do \
+		printf '#!/bin/sh\nexit 0\n' > "$$root/mock-tc/bin/$$b"; \
+		chmod +x "$$root/mock-tc/bin/$$b"; \
+	done; \
+	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_TIDY_LOG:-}" ]; then printf "%%s\\n" "$$*" >> "$$RUSTAUTO_TIDY_LOG"; fi\nprintf "0 warnings generated.\\n"\nexit 0\n' > "$$root/mock-tc/bin/clang-tidy"; \
+	chmod +x "$$root/mock-tc/bin/clang-tidy"; \
+	cp -p "$(CURDIR)/scripts/clang-tidy-report.py" "$$root/mock-tc/scripts/clang-tidy-report.py"; \
+	cp -a "$(CURDIR)/scripts/rustauto_tools" "$$root/mock-tc/scripts/rustauto_tools"; \
+	cp -a "$(CURDIR)/scripts/rustauto_tools" "$$root/scripts/rustauto_tools"; \
+	printf 'int main(void) { return 0; }\n' > "$$root/probe-tidy-cross/main.c"; \
+	printf 'int helper(void) { return 42; }\n' > "$$root/probe-tidy-cross/helper.c"; \
+	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_tidy_cross LANGUAGES NONE)\noption(RUSTAUTO_ENABLE_CLANG_TIDY "Enable clang-tidy" OFF)\nadd_custom_target(probe_tidy_app)\nif(RUSTAUTO_ENABLE_CLANG_TIDY)\n  if(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MULTI_DIRECT")\n    rustauto_add_clang_tidy(probe_tidy_app PRESET c11 JOBS 2 SOURCES main.c helper.c)\n  else()\n    rustauto_add_clang_tidy(probe_tidy_app PRESET c11 TEXT "$${CMAKE_CURRENT_BINARY_DIR}/tidy.txt" SARIF "$${CMAKE_CURRENT_BINARY_DIR}/tidy.sarif" SOURCES main.c)\n  endif()\nendif()\n' > "$$root/probe-tidy-cross/CMakeLists.txt"; \
+	for tc in tricore-rustauto.cmake rh850-rustauto.cmake; do \
+		tag="$${tc%%-*}"; \
+		env -u RUSTAUTO_CLANG_TIDY cmake -S "$$root/probe-tidy-cross" -B "$$root/tidy-cross-$$tag" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+			-DRUSTAUTO_SAFETY_CHECK=OFF \
+			-DRUSTAUTO_ENABLE_CLANG_TIDY=ON >/dev/null; \
+		grep -qx "RUSTAUTO_CLANG_TIDY:FILEPATH=$$root/mock-tc/bin/clang-tidy" "$$root/tidy-cross-$$tag/CMakeCache.txt"; \
+		grep -qx "RUSTAUTO_CLANG_TIDY_REPORT:FILEPATH=$$root/mock-tc/scripts/clang-tidy-report.py" "$$root/tidy-cross-$$tag/CMakeCache.txt"; \
+		RUSTAUTO_TIDY_LOG="$$root/tidy-cross-$$tag.log" cmake --build "$$root/tidy-cross-$$tag" --target probe_tidy_app_clang_tidy >/dev/null; \
+		grep -q -- "c11-automotive.clang-tidy" "$$root/tidy-cross-$$tag.log"; \
+		test -s "$$root/tidy-cross-$$tag/tidy.txt"; \
+		test -s "$$root/tidy-cross-$$tag/tidy.sarif"; \
+		python3 -c 'import json; d=json.load(open("'"$$root"'/tidy-cross-'"$$tag"'/tidy.sarif")); assert d["version"]=="2.1.0" and d["runs"][0]["tool"]["driver"]["name"]=="clang-tidy"'; \
+		env -u RUSTAUTO_CLANG_TIDY cmake -S "$$root/probe-tidy-cross" -B "$$root/tidy-cross-$$tag-multi" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+			-DRUSTAUTO_SAFETY_CHECK=OFF \
+			-DRUSTAUTO_ENABLE_CLANG_TIDY=ON \
+			-DTEST_MODE=MULTI_DIRECT >/dev/null; \
+		grep -qx "RUSTAUTO_CLANG_TIDY_REPORT:FILEPATH=$$root/mock-tc/scripts/clang-tidy-report.py" "$$root/tidy-cross-$$tag-multi/CMakeCache.txt"; \
+		RUSTAUTO_TIDY_LOG="$$root/tidy-cross-$$tag-multi.log" cmake --build "$$root/tidy-cross-$$tag-multi" --target probe_tidy_app_clang_tidy >/dev/null; \
+		test "$$(wc -l < "$$root/tidy-cross-$$tag-multi.log")" -eq 2; \
+	done; \
+	env -u RUSTAUTO_CLANG_TIDY cmake -S "$$root/probe-tidy-cross" -B "$$root/tidy-cross-override" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+		-DRUSTAUTO_SAFETY_CHECK=OFF \
+		-DRUSTAUTO_ENABLE_CLANG_TIDY=ON \
+		-DRUSTAUTO_CLANG_TIDY_REPORT="$$root/scripts/clang-tidy-report.py" >/dev/null; \
+	grep -q "^RUSTAUTO_CLANG_TIDY_REPORT:.*=$$root/scripts/clang-tidy-report.py$$" "$$root/tidy-cross-override/CMakeCache.txt"
 
 test-cmake-validation-space-path:
 	@set -e; \

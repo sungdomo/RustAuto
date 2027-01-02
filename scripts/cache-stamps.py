@@ -9,7 +9,6 @@ or compiler change triggers an incremental rebuild.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -109,13 +108,12 @@ _sha256_file_uncached = cli_util.sha256_file
 
 
 def _sha256_file(path: Path, cache: dict[Path, str]) -> str:
-    resolved = path.resolve()
-    digest = cache.get(resolved)
-    if digest is not None:
-        return digest
-    digest = _sha256_file_uncached(resolved)
-    cache[resolved] = digest
-    return digest
+    return cli_util.cached_sha256_file(
+        path,
+        cache,
+        hasher=_sha256_file_uncached,
+        normalize_key=Path.resolve,
+    )
 
 
 def _prefetch_sha256(
@@ -124,29 +122,14 @@ def _prefetch_sha256(
     workers: int | None = None,
 ) -> None:
     max_workers = _default_workers() if workers is None else max(1, workers)
-    unique_resolved: list[Path] = []
-    seen: set[Path] = set()
-    for path in paths:
-        try:
-            resolved = path.resolve()
-        except OSError:
-            continue
-        if resolved not in cache and resolved not in seen and resolved.is_file():
-            seen.add(resolved)
-            unique_resolved.append(resolved)
-    if not unique_resolved:
-        return
-    if max_workers <= 1 or len(unique_resolved) == 1:
-        for resolved in unique_resolved:
-            cache[resolved] = _sha256_file_uncached(resolved)
-        return
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_resolved))) as pool:
-        futures = [
-            (resolved, pool.submit(_sha256_file_uncached, resolved))
-            for resolved in unique_resolved
-        ]
-        for resolved, fut in futures:
-            cache[resolved] = fut.result()
+    cli_util.prefetch_sha256(
+        paths,
+        cache,
+        workers=max_workers,
+        hasher=_sha256_file_uncached,
+        normalize_key=Path.resolve,
+        ignore_resolve_errors=True,
+    )
 
 
 def _collect_files(
@@ -226,6 +209,7 @@ def _group_specs() -> list[dict]:
         ("Cargo.lock", False),
         ("mk/common.mk", False),
         ("mk/build.mk", False),
+        ("bsp/common/gdb/python_loader_and_connect.gdb.in", False),
         ("bsp/common/ld/targets.json", False),
         ("bsp/rh850-u2x/memory.x", False),
     ]
@@ -324,6 +308,7 @@ def _group_specs() -> list[dict]:
             "deps": [],
             "repo_inputs": [
                 ("scripts/build-c-runtime.py", False),
+                ("scripts/cli_util.py", False),
                 ("runtime/c", False),
                 ("bsp/common", False),
                 ("mk/common.mk", False),
@@ -368,11 +353,21 @@ def _group_specs() -> list[dict]:
                 ("scripts/clang-tidy-report.py", False),
                 ("scripts/clippy-report.py", False),
                 ("scripts/run-qkit.py", False),
+                ("scripts/verify-traceability.py", False),
+                ("scripts/test-fls-validation.py", False),
+                ("scripts/test-core-alloc.py", False),
+                ("scripts/audit-target-libs.py", False),
                 ("scripts/cli_util.py", False),
                 ("scripts/qemu_util.py", False),
                 ("scripts/elf32_util.py", False),
                 ("scripts/rustauto_tools/__init__.py", False),
                 ("scripts/rustauto_tools/compliance.py", False),
+                ("tests/validation/val_fls_suite.rs", False),
+                ("tests/validation/val_fls_panic_abort.rs", False),
+                ("tests/validation/val_fls_stack_canary.rs", False),
+                ("tests/validation/val_compiler_builtins.rs", False),
+                ("tests/validation/val_core_alloc_suite.rs", False),
+                ("tests/validation/nostd_test_harness.rs", False),
                 ("mk/common.mk", False),
                 ("mk/build.mk", False),
                 ("bsp", False),

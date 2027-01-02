@@ -1425,8 +1425,15 @@ def check_safety_check_cli_examples(errors: list[str]) -> None:
                 tokens = shlex.split(line, comments=True)
             except ValueError:
                 tokens = line.split()
-            if len(tokens) >= 2 and tokens[0] == "rustauto-safety-check" and tokens[1] in ("clang", "clang++"):
-                clang_cmds.append(tokens)
+            cmd_tokens = tokens
+            while cmd_tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", cmd_tokens[0]):
+                cmd_tokens = cmd_tokens[1:]
+            if (
+                len(cmd_tokens) >= 2
+                and cmd_tokens[0] == "rustauto-safety-check"
+                and cmd_tokens[1] in ("clang", "clang++")
+            ):
+                clang_cmds.append(cmd_tokens)
 
     if not clang_cmds:
         errors.append(
@@ -1461,12 +1468,17 @@ def check_safety_check_cli_examples(errors: list[str]) -> None:
                     )
 
 
+def load_bundled_nostd_cargo_demos(errors: list[str]) -> list[str]:
+    """Parse BUNDLED_NOSTD_CARGO_DEMOS from scripts/release-common.sh."""
+    return _parse_bash_array(RELEASE_COMMON_SH, "BUNDLED_NOSTD_CARGO_DEMOS", errors)
+
+
 def check_nostd_demo_safety_flags(
     errors: list[str],
     staged_nostd: list[str],
 ) -> None:
     """Verify bundled #![no_std] Cargo demos preconfigure mandatory release safety flags."""
-    for demo in ("cargo-nostd-demo", "cargo-c-ffi-demo"):
+    for demo in load_bundled_nostd_cargo_demos(errors):
         cargo_toml = EXAMPLES_DIR / demo / "Cargo.toml"
         config_toml = EXAMPLES_DIR / demo / ".cargo" / "config.toml"
         if not cargo_toml.is_file():

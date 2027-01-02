@@ -19,6 +19,16 @@ STD_TARGETS=(
   rh850-g4mh-unknown-rustauto-eabi
 )
 
+BUNDLED_NOSTD_CARGO_DEMOS=(
+  cargo-nostd-demo
+  cargo-c-ffi-demo
+  cargo-multicore-demo
+)
+
+BUNDLED_STD_CARGO_DEMOS=(
+  cargo-std-demo
+)
+
 TOOLCHAIN_BINARIES=(
   rustc
   cargo
@@ -58,6 +68,10 @@ HELPER_SCRIPTS=(
   clang-tidy-report.py
   clippy-report.py
   run-qkit.py
+  verify-traceability.py
+  test-fls-validation.py
+  test-core-alloc.py
+  audit-target-libs.py
 )
 
 HELPER_MODULES=(
@@ -107,6 +121,31 @@ verify_helper_scripts() {
         echo "ERROR: ${context} missing helper module ${scripts_dir}/${script}" >&2
       else
         echo "ERROR: missing required helper module ${scripts_dir}/${script}." >&2
+      fi
+      return 1
+    fi
+  done
+}
+
+verify_bundled_cargo_demos() {
+  local examples_dir="$1"
+  local context="${2:-}"
+  local demo
+
+  for demo in "${BUNDLED_NOSTD_CARGO_DEMOS[@]}" "${BUNDLED_STD_CARGO_DEMOS[@]}"; do
+    if [[ ! -f "${examples_dir}/${demo}/Cargo.toml" ]]; then
+      if [[ -n "${context}" ]]; then
+        echo "ERROR: ${context} missing bundled Cargo demo ${examples_dir}/${demo}/Cargo.toml" >&2
+      else
+        echo "ERROR: missing bundled Cargo demo ${examples_dir}/${demo}/Cargo.toml." >&2
+      fi
+      return 1
+    fi
+    if [[ ! -f "${examples_dir}/${demo}/rust-toolchain.toml" ]]; then
+      if [[ -n "${context}" ]]; then
+        echo "ERROR: ${context} missing toolchain pin ${examples_dir}/${demo}/rust-toolchain.toml" >&2
+      else
+        echo "ERROR: missing toolchain pin ${examples_dir}/${demo}/rust-toolchain.toml." >&2
       fi
       return 1
     fi
@@ -198,6 +237,12 @@ verify_share_assets() {
   for req_file in \
     bsp/common/tricore_startup.inc \
     bsp/common/rh850_startup.inc \
+    bsp/common/lsl/arch_tricore.lsl \
+    bsp/common/lsl/tc27x.lsl \
+    bsp/common/lsl/tc3xx.lsl \
+    bsp/common/lsl/tc37x.lsl \
+    bsp/common/lsl/tc39x.lsl \
+    bsp/common/lsl/tc4dx.lsl \
     bsp/tricore-tc3xx/start.s \
     bsp/tricore-tc3xx/memory.x \
     bsp/tricore-tc4xx/start.s \
@@ -207,6 +252,12 @@ verify_share_assets() {
     cmake/tricore-rustauto.cmake \
     cmake/rh850-rustauto.cmake \
     qualification/SAFETY_MANUAL.md \
+    validation/val_fls_suite.rs \
+    validation/val_fls_panic_abort.rs \
+    validation/val_fls_stack_canary.rs \
+    validation/val_compiler_builtins.rs \
+    validation/val_core_alloc_suite.rs \
+    validation/nostd_test_harness.rs \
     crates/rustauto-cc/Cargo.toml \
     crates/rustauto-bmhd/Cargo.toml \
     crates/rustauto-profile/Cargo.toml \

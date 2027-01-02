@@ -71,6 +71,10 @@ HELPER_SCRIPTS = [
     "clang-tidy-report.py",
     "clippy-report.py",
     "run-qkit.py",
+    "verify-traceability.py",
+    "test-fls-validation.py",
+    "test-core-alloc.py",
+    "audit-target-libs.py",
 ]
 
 
@@ -249,7 +253,7 @@ class TestReleasePackaging(unittest.TestCase):
             root = Path(td)
             fake_repo = root / "repo"
             fake_repo.mkdir()
-            for name in ("targets", "patches", "cmake", "bsp", "qualification", "scripts", "crates", "Cargo.toml", "Cargo.lock"):
+            for name in ("targets", "patches", "cmake", "bsp", "qualification", "scripts", "tests", "crates", "Cargo.toml", "Cargo.lock"):
                 (fake_repo / name).symlink_to(ROOT_DIR / name)
 
             for tgt in NOSTD_TARGETS:
@@ -299,6 +303,21 @@ class TestReleasePackaging(unittest.TestCase):
                 check=True,
             )
 
+            # Verify bundled AURIX LSL library is packaged into the release archive
+            extracted_pkg = extract_dir / "rustauto-0.4.0-linux-x86_64"
+            for lsl_name in (
+                "arch_tricore.lsl",
+                "tc27x.lsl",
+                "tc3xx.lsl",
+                "tc37x.lsl",
+                "tc39x.lsl",
+                "tc4dx.lsl",
+            ):
+                self.assertTrue(
+                    (extracted_pkg / "bsp" / "common" / "lsl" / lsl_name).is_file(),
+                    f"release archive missing bsp/common/lsl/{lsl_name}",
+                )
+
             # 2. Run with pigz hidden from PATH (forces gzip -n fallback)
             no_pigz_path = _make_path_without_pigz(root / "no_pigz_bin")
             env_gzip = base_env.copy()
@@ -321,7 +340,7 @@ class TestReleasePackaging(unittest.TestCase):
             root = Path(td)
             fake_repo = root / "repo"
             fake_repo.mkdir()
-            for name in ("targets", "patches", "cmake", "bsp", "qualification", "scripts", "crates", "Cargo.toml", "Cargo.lock"):
+            for name in ("targets", "patches", "cmake", "bsp", "qualification", "scripts", "tests", "crates", "Cargo.toml", "Cargo.lock"):
                 (fake_repo / name).symlink_to(ROOT_DIR / name)
 
             for tgt in NOSTD_TARGETS:
@@ -838,6 +857,12 @@ class TestReleasePackaging(unittest.TestCase):
                 "cmake/tricore-rustauto.cmake",
                 "cmake/rh850-rustauto.cmake",
                 "qualification/SAFETY_MANUAL.md",
+                "validation/val_fls_suite.rs",
+                "validation/val_fls_panic_abort.rs",
+                "validation/val_fls_stack_canary.rs",
+                "validation/val_compiler_builtins.rs",
+                "validation/val_core_alloc_suite.rs",
+                "validation/nostd_test_harness.rs",
                 "crates/rustauto-cc/Cargo.toml",
                 "crates/rustauto-bmhd/Cargo.toml",
                 "crates/rustauto-profile/Cargo.toml",
@@ -847,6 +872,13 @@ class TestReleasePackaging(unittest.TestCase):
                 p = share_dir / req_share
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("# stub\n", encoding="utf-8")
+
+            shutil.copytree(ROOT_DIR / "bsp" / "common" / "lsl", pkg_dir / "bsp" / "common" / "lsl")
+            shutil.copytree(ROOT_DIR / "bsp" / "common" / "lsl", share_dir / "bsp" / "common" / "lsl")
+            shutil.copy2(ROOT_DIR / "scripts" / "lsl-to-ld.py", pkg_dir / "scripts" / "lsl-to-ld.py")
+            shutil.copy2(ROOT_DIR / "scripts" / "lsl-to-ld.py", tc_dir / "scripts" / "lsl-to-ld.py")
+            shutil.copy2(ROOT_DIR / "scripts" / "elf32_util.py", pkg_dir / "scripts" / "elf32_util.py")
+            shutil.copy2(ROOT_DIR / "scripts" / "elf32_util.py", tc_dir / "scripts" / "elf32_util.py")
 
             for tgt in NOSTD_TARGETS:
                 for base in (tc_dir / "lib" / "rustlib" / tgt / "lib", pkg_dir / "sysroot" / tgt):
@@ -866,7 +898,7 @@ class TestReleasePackaging(unittest.TestCase):
             (pkg_dir / "targets").mkdir(parents=True, exist_ok=True)
             (pkg_dir / "patches").mkdir(parents=True, exist_ok=True)
             (pkg_dir / "patches" / "rust-1.101-rustauto.patch").write_text("", encoding="utf-8")
-            for demo in ("cargo-nostd-demo", "cargo-std-demo", "cargo-c-ffi-demo"):
+            for demo in ("cargo-nostd-demo", "cargo-std-demo", "cargo-c-ffi-demo", "cargo-multicore-demo"):
                 demo_dir = pkg_dir / "examples" / demo
                 demo_dir.mkdir(parents=True, exist_ok=True)
                 (demo_dir / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "rustauto"\n', encoding="utf-8")
@@ -949,6 +981,10 @@ class TestReleasePackaging(unittest.TestCase):
                 '  printf "  [ 1] .bss NOBITS d0000000 001000\\n"\n'
                 'else\n'
                 '  printf "  [ 1] .bss NOBITS 70000000 001000\\n"\n'
+                '  if [[ "${MOCK_MISSING_MULTICORE_SECTION:-0}" != "1" ]]; then\n'
+                '    printf "  [ 2] .dlmu_bss_tc0 NOBITS 90000000 001000\\n"\n'
+                '    printf "  [ 3] .shared_bss NOBITS fe800000 001000\\n"\n'
+                '  fi\n'
                 'fi\n',
             )
             _make_executable(
@@ -998,26 +1034,36 @@ class TestReleasePackaging(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
 
-            # Verify 16 clippy + 16 build invocations with 16 distinct isolated CARGO_TARGET_DIR paths
+            # Verify 22 clippy + 22 build invocations with 22 distinct isolated CARGO_TARGET_DIR paths
             cargo_lines = cargo_log.read_text(encoding="utf-8").splitlines()
             clippy_lines = [line for line in cargo_lines if line.startswith("clippy ")]
             build_lines = [line for line in cargo_lines if line.startswith("build ")]
-            self.assertEqual(len(clippy_lines), 16)
-            self.assertEqual(len(build_lines), 16)
+            self.assertEqual(len(clippy_lines), 22)
+            self.assertEqual(len(build_lines), 22)
             target_dirs = {line.split()[3] for line in build_lines}
-            self.assertEqual(len(target_dirs), 16, "each (demo, target) build must use an isolated CARGO_TARGET_DIR")
+            self.assertEqual(len(target_dirs), 22, "each (demo, target) build must use an isolated CARGO_TARGET_DIR")
 
-            # Verify readelf -S ran for both tricore-tc18-unknown-none-eabi demos and llvm-dwarfdump --verify ran 16 times
+            # Verify readelf -S ran 8 times (3 TC18 builds + 6 cargo-multicore-demo builds with 1 overlap)
+            # and llvm-dwarfdump --verify ran 22 times
             readelf_lines = readelf_log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(readelf_lines), 2)
-            self.assertTrue(all("tricore-tc18-unknown-none-eabi" in line for line in readelf_lines))
+            self.assertEqual(len(readelf_lines), 8)
+            tc18_readelf = [line for line in readelf_lines if "tricore-tc18-unknown-none-eabi" in line]
+            multicore_readelf = [line for line in readelf_lines if "cargo-multicore-demo" in line]
+            self.assertEqual(len(tc18_readelf), 3)
+            self.assertEqual(len(multicore_readelf), 6)
+            self.assertTrue(
+                all(
+                    "tricore-tc18-unknown-none-eabi" in line or "cargo-multicore-demo" in line
+                    for line in readelf_lines
+                )
+            )
 
             dwarf_lines = dwarf_log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(dwarf_lines), 16)
+            self.assertEqual(len(dwarf_lines), 22)
             self.assertTrue(all(line.startswith("--verify ") for line in dwarf_lines))
 
             # Verify exactly 2 shell --verify runs (upgrade version, --prefix);
-            # post-rollback verification is executed via native rustauto-up verify.
+            # offline archive round-trip verification is executed via native rustauto-up verify.
             verify_lines = [
                 line for line in res.stdout.splitlines() if "Verifying installed toolchain integrity" in line
             ]
@@ -1034,6 +1080,18 @@ class TestReleasePackaging(unittest.TestCase):
                 capture_output=True,
             )
             self.assertNotEqual(res_bad_readelf.returncode, 0)
+
+            # Verify missing multicore ELF sections fail test-release-tarball.sh
+            missing_mc_env = env.copy()
+            missing_mc_env["MOCK_MISSING_MULTICORE_SECTION"] = "1"
+            res_missing_mc = subprocess.run(
+                ["bash", str(TEST_RELEASE_TARBALL), str(tarball)],
+                env=missing_mc_env,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(res_missing_mc.returncode, 0)
 
             # Verify llvm-dwarfdump --verify failure fails test-release-tarball.sh
             bad_dwarf_env = env.copy()
@@ -1058,6 +1116,7 @@ class TestReleasePackaging(unittest.TestCase):
                 "cmake",
                 "qualification",
                 "scripts",
+                "tests",
                 "crates",
                 "Cargo.toml",
                 "Cargo.lock",
@@ -1141,6 +1200,7 @@ class TestReleasePackaging(unittest.TestCase):
                 "bsp",
                 "qualification",
                 "scripts",
+                "tests",
                 "crates",
                 "Cargo.toml",
                 "Cargo.lock",
@@ -1216,6 +1276,7 @@ class TestReleasePackaging(unittest.TestCase):
                 "crates",
                 "examples",
                 "docs",
+                "tests",
                 "Cargo.toml",
                 "Cargo.lock",
             ):
@@ -1295,6 +1356,12 @@ class TestReleasePackaging(unittest.TestCase):
             for req_share in (
                 "bsp/common/tricore_startup.inc",
                 "bsp/common/rh850_startup.inc",
+                "bsp/common/lsl/arch_tricore.lsl",
+                "bsp/common/lsl/tc27x.lsl",
+                "bsp/common/lsl/tc3xx.lsl",
+                "bsp/common/lsl/tc37x.lsl",
+                "bsp/common/lsl/tc39x.lsl",
+                "bsp/common/lsl/tc4dx.lsl",
                 "bsp/tricore-tc3xx/start.s",
                 "bsp/tricore-tc3xx/memory.x",
                 "bsp/tricore-tc4xx/start.s",
@@ -1304,6 +1371,12 @@ class TestReleasePackaging(unittest.TestCase):
                 "cmake/tricore-rustauto.cmake",
                 "cmake/rh850-rustauto.cmake",
                 "qualification/SAFETY_MANUAL.md",
+                "validation/val_fls_suite.rs",
+                "validation/val_fls_panic_abort.rs",
+                "validation/val_fls_stack_canary.rs",
+                "validation/val_compiler_builtins.rs",
+                "validation/val_core_alloc_suite.rs",
+                "validation/nostd_test_harness.rs",
                 "crates/rustauto-cc/Cargo.toml",
                 "crates/rustauto-bmhd/Cargo.toml",
                 "crates/rustauto-profile/Cargo.toml",
@@ -1388,6 +1461,10 @@ class TestReleasePackaging(unittest.TestCase):
                 (pkg_root / "SBOM.spdx.json").read_bytes(),
                 (pkg_root / "toolchain/SBOM.spdx.json").read_bytes(),
             )
+            mc_toolchain = pkg_root / "examples/cargo-multicore-demo/rust-toolchain.toml"
+            self.assertTrue(mc_toolchain.is_file(), "cargo-multicore-demo must be packaged in full release archive")
+            self.assertIn('channel = "rustauto-0.5.0"', mc_toolchain.read_text(encoding="utf-8"))
+            self.assertFalse((pkg_root / "examples/cargo-multicore-demo/target").exists())
 
             # 2. Missing install-toolchain.stamp -> falls back to install-toolchain.sh --prefix.
             stamp_path.unlink()
@@ -1432,6 +1509,123 @@ class TestReleasePackaging(unittest.TestCase):
                 "install-toolchain.sh must run when a staging input is newer than the stamp",
             )
             self.assertIn("--prefix ", install_log.read_text(encoding="utf-8"))
+
+    def test_release_common_verifies_extended_helpers_and_validation_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            share_dir = root / "share" / "rustauto"
+            (share_dir / "targets").mkdir(parents=True)
+            (share_dir / "bsp" / "tricore-tc3xx").mkdir(parents=True)
+            (share_dir / "bsp" / "tricore-tc4xx").mkdir(parents=True)
+            (share_dir / "bsp" / "rh850-u2x").mkdir(parents=True)
+            (share_dir / "qualification").mkdir(parents=True)
+            (share_dir / "validation").mkdir(parents=True)
+
+            helpers = (
+                "lsl-to-ld.py",
+                "rlink-to-ld.py",
+                "cargo-stack-check.sh",
+                "verify-tricore-flash-elf.py",
+                "clang-tidy-report.py",
+                "clippy-report.py",
+                "run-qkit.py",
+                "verify-traceability.py",
+                "test-fls-validation.py",
+                "test-core-alloc.py",
+                "audit-target-libs.py",
+            )
+            for h in helpers:
+                _make_executable(bin_dir / h, "#!/usr/bin/env python3\n")
+            for mod in (
+                "cli_util.py",
+                "qemu_util.py",
+                "elf32_util.py",
+                "rustauto_tools/__init__.py",
+                "rustauto_tools/compliance.py",
+            ):
+                p = bin_dir / mod
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# helper module\n", encoding="utf-8")
+
+            for rel in (
+                "bsp/common/tricore_startup.inc",
+                "bsp/common/rh850_startup.inc",
+                "bsp/common/lsl/arch_tricore.lsl",
+                "bsp/common/lsl/tc27x.lsl",
+                "bsp/common/lsl/tc3xx.lsl",
+                "bsp/common/lsl/tc37x.lsl",
+                "bsp/common/lsl/tc39x.lsl",
+                "bsp/common/lsl/tc4dx.lsl",
+                "bsp/tricore-tc3xx/start.s",
+                "bsp/tricore-tc3xx/memory.x",
+                "bsp/tricore-tc4xx/start.s",
+                "bsp/tricore-tc4xx/memory.x",
+                "bsp/rh850-u2x/start.s",
+                "bsp/rh850-u2x/memory.x",
+                "cmake/tricore-rustauto.cmake",
+                "cmake/rh850-rustauto.cmake",
+                "qualification/SAFETY_MANUAL.md",
+                "validation/val_fls_suite.rs",
+                "validation/val_fls_panic_abort.rs",
+                "validation/val_fls_stack_canary.rs",
+                "validation/val_compiler_builtins.rs",
+                "validation/val_core_alloc_suite.rs",
+                "validation/nostd_test_harness.rs",
+                "crates/rustauto-cc/Cargo.toml",
+                "crates/rustauto-bmhd/Cargo.toml",
+                "crates/rustauto-profile/Cargo.toml",
+                "crates/rustauto-tricore/Cargo.toml",
+                "crates/rustauto-rh850/Cargo.toml",
+            ):
+                p = share_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("ok\n", encoding="utf-8")
+
+            ok = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f'source "{RELEASE_COMMON}" && verify_helper_scripts "{bin_dir}" && verify_share_assets "{root}"',
+                ],
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+
+            (share_dir / "validation" / "val_fls_suite.rs").unlink()
+            missing_val = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f'source "{RELEASE_COMMON}" && verify_share_assets "{root}"',
+                ],
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(missing_val.returncode, 0)
+
+            (bin_dir / "verify-traceability.py").unlink()
+            missing_helper = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f'source "{RELEASE_COMMON}" && verify_helper_scripts "{bin_dir}"',
+                ],
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(missing_helper.returncode, 0)
 
 
 if __name__ == "__main__":

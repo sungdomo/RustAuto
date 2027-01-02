@@ -93,7 +93,7 @@ $(STAMP_DIR)/tricore-hal.stamp: $(TRICORE_HAL_RLIBS)
 
 build-tricore-hal: $(STAMP_DIR)/tricore-hal.stamp ## Build TriCore HAL crate into sysroots
 
-$(STAMP_DIR)/c-runtime.stamp: scripts/build-c-runtime.py $(C_RUNTIME_SRCS) $(COMPILER_RT_SRCS) $(C_RUNTIME_TOOLS) $(FORCE_PREREQ)
+$(STAMP_DIR)/c-runtime.stamp: scripts/build-c-runtime.py scripts/cli_util.py $(C_RUNTIME_SRCS) $(COMPILER_RT_SRCS) $(C_RUNTIME_TOOLS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)
 	python3 scripts/build-c-runtime.py $(C_RUNTIME_BUILD_FLAGS)
 	@touch $@
@@ -120,11 +120,21 @@ INSTALL_TOOLCHAIN_ASSETS := \
 	scripts/clang-tidy-report.py \
 	scripts/clippy-report.py \
 	scripts/run-qkit.py \
+	scripts/verify-traceability.py \
+	scripts/test-fls-validation.py \
+	scripts/test-core-alloc.py \
+	scripts/audit-target-libs.py \
 	scripts/elf32_util.py \
 	scripts/cli_util.py \
 	scripts/qemu_util.py \
 	scripts/rustauto_tools/__init__.py \
 	scripts/rustauto_tools/compliance.py \
+	tests/validation/val_fls_suite.rs \
+	tests/validation/val_fls_panic_abort.rs \
+	tests/validation/val_fls_stack_canary.rs \
+	tests/validation/val_compiler_builtins.rs \
+	tests/validation/val_core_alloc_suite.rs \
+	tests/validation/nostd_test_harness.rs \
 	$(shell find bsp cmake qualification crates/rustauto-cc crates/rustauto-bmhd crates/rustauto-profile crates/rustauto-tricore crates/rustauto-rh850 -type f 2>/dev/null | LC_ALL=C sort)
 
 $(STAMP_DIR)/install-toolchain.stamp: $(STAMP_DIR)/safety-tools.stamp $(ALL_SYSROOT_RLIBS) $(STAMP_DIR)/c-runtime.stamp $(RUSTC_STAGE1) $(STD_SYSROOT_RLIBS) $(INSTALL_TOOLCHAIN_ASSETS) $(FORCE_PREREQ)

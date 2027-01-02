@@ -217,81 +217,137 @@ pub fn render_c_ffi_main_rs_for(target: &CatalogTarget, board: BoardMode) -> Str
     }
 }
 
-pub fn render_multicore_main_rs(target: &CatalogTarget) -> &'static str {
+pub fn render_multicore_main_rs(target: &CatalogTarget, cores: usize) -> String {
     match target.arch {
         Architecture::TriCore => {
-            r#"#![no_std]
+            const FULL_CORES: usize = 6;
+            const MASK_NAMES: [&str; FULL_CORES] = [
+                "MASK_CPU0",
+                "MASK_CPU1",
+                "MASK_CPU2",
+                "MASK_CPU3",
+                "MASK_CPU4",
+                "MASK_CPU5",
+            ];
+            let active_cores = cores.clamp(1, FULL_CORES);
+            let (mask_imports, expected_mask_expr) = if active_cores == FULL_CORES {
+                ("MASK_ALL_CORES".to_string(), "MASK_ALL_CORES".to_string())
+            } else {
+                let selected = &MASK_NAMES[..active_cores];
+                (selected.join(", "), selected.join(" | "))
+            };
+
+            let mut out = format!(
+                r#"#![no_std]
 #![no_main]
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU32, Ordering};
-use rustauto_tricore::smp::{BarrierError, CoreId, MASK_ALL_CORES, SyncBarrier};
+use core::sync::atomic::{{AtomicU32, Ordering}};
+use rustauto_tricore::smp::{{BarrierError, CoreId, {mask_imports}, SyncBarrier}};
 
 const BARRIER_TIMEOUT_SPINS: u32 = 1_000_000;
+const EXPECTED_CORE_MASK: u8 = {expected_mask_expr};
 
 static BOOT_BARRIER: SyncBarrier = SyncBarrier::new();
 static ACTIVE_CORES: AtomicU32 = AtomicU32::new(0);
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop {
+fn panic(_info: &PanicInfo) -> ! {{
+    loop {{
         core::hint::spin_loop();
-    }
-}
+    }}
+}}
 
-fn run_core(core: CoreId) -> u32 {
-    match BOOT_BARRIER.wait_with_timeout(core, MASK_ALL_CORES, BARRIER_TIMEOUT_SPINS) {
-        Ok(()) => {
+fn run_core(core: CoreId) -> u32 {{
+    match BOOT_BARRIER.wait_with_timeout(core, EXPECTED_CORE_MASK, BARRIER_TIMEOUT_SPINS) {{
+        Ok(()) => {{
             ACTIVE_CORES.fetch_or(u32::from(core.bit_mask()), Ordering::AcqRel);
             ACTIVE_CORES.load(Ordering::Acquire)
-        }
-        Err(BarrierError::Timeout { missing_mask }) => 0x8000_0000 | u32::from(missing_mask),
+        }}
+        Err(BarrierError::Timeout {{ missing_mask }}) => 0x8000_0000 | u32::from(missing_mask),
         Err(BarrierError::InvalidMask | BarrierError::CoreNotInMask(_)) => 0xFFFF_FFFF,
-    }
-}
+    }}
+}}
+"#
+            );
 
+            if active_cores > 1 && active_cores < FULL_CORES {
+                let release_fn = match target.cpu_profile {
+                    CpuProfile::Tc18 => "rustauto_tricore::smp::tc4xx::release_secondary_cores",
+                    _ => "rustauto_tricore::smp::tc3xx::release_secondary_cores",
+                };
+                out.push_str(&format!(
+                    r#"
+/// Release only the configured secondary TriCore CPUs into `_start`.
+///
+/// # Safety
+/// Invoked automatically by `start.s` on `CPU0` after `.data`/`.bss`
+/// initialization. Every core selected by `EXPECTED_CORE_MASK` must be
+/// physically present on the target MCU.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _rustauto_release_secondary_cores() {{
+    unsafe extern "C" {{
+        fn _start();
+    }}
+
+    let entry_ptr: *const () = _start as *const ();
+    if let Ok(entry_addr) = u32::try_from(entry_ptr.addr()) {{
+        // SAFETY: `start.s` invokes this hook once on `CPU0` after shared memory
+        // initialization, and `EXPECTED_CORE_MASK` selects only configured cores.
+        unsafe {{
+            {release_fn}(EXPECTED_CORE_MASK, entry_addr);
+        }}
+    }}
+}}
+"#
+                ));
+            }
+
+            out.push_str(
+                r#"
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_main() -> u32 {
     run_core(CoreId::Cpu0)
 }
+"#,
+            );
 
+            for idx in 1..active_cores {
+                out.push_str(&format!(
+                    r#"
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_main_core1() -> u32 {
-    run_core(CoreId::Cpu1)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_main_core2() -> u32 {
-    run_core(CoreId::Cpu2)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_main_core3() -> u32 {
-    run_core(CoreId::Cpu3)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_main_core4() -> u32 {
-    run_core(CoreId::Cpu4)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_main_core5() -> u32 {
-    run_core(CoreId::Cpu5)
-}
+pub extern "C" fn rust_main_core{idx}() -> u32 {{
+    run_core(CoreId::Cpu{idx})
+}}
 "#
+                ));
+            }
+
+            out
         }
         Architecture::Rh850 => {
-            r#"#![no_std]
+            const FULL_PES: usize = 4;
+            const MASK_NAMES: [&str; FULL_PES] = ["MASK_PE0", "MASK_PE1", "MASK_PE2", "MASK_PE3"];
+            let active_pes = cores.clamp(1, FULL_PES);
+            let (mask_imports, expected_mask_expr) = if active_pes == FULL_PES {
+                ("MASK_ALL_PES".to_string(), "MASK_ALL_PES".to_string())
+            } else {
+                let selected = &MASK_NAMES[..active_pes];
+                (selected.join(", "), selected.join(" | "))
+            };
+
+            let mut out = format!(
+                r#"#![no_std]
 #![no_main]
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU32, Ordering};
-use rustauto_rh850::smp::{BarrierError, MASK_ALL_PES, PeId, SyncBarrier};
+use core::sync::atomic::{{AtomicU32, Ordering}};
+use rustauto_rh850::smp::{{BarrierError, {mask_imports}, PeId, SyncBarrier}};
 
 const BARRIER_TIMEOUT_SPINS: u32 = 1_000_000;
+const EXPECTED_PE_MASK: u8 = {expected_mask_expr};
 
-/// Placed in `.shared_bss` (`CLUSTER_RAM`) so `PE0..PE3` observe the same
+/// Placed in `.shared_bss` (`CLUSTER_RAM`) so active PEs observe the same
 /// barrier instance (default `.bss` maps to private per-PE `LOCAL_RAM`).
 #[unsafe(link_section = ".shared_bss")]
 static BOOT_BARRIER: SyncBarrier = SyncBarrier::new();
@@ -300,52 +356,80 @@ static BOOT_BARRIER: SyncBarrier = SyncBarrier::new();
 static ACTIVE_PES: AtomicU32 = AtomicU32::new(0);
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop {
+fn panic(_info: &PanicInfo) -> ! {{
+    loop {{
         core::hint::spin_loop();
-    }
-}
+    }}
+}}
 
-fn run_pe(pe: PeId) -> u32 {
-    match BOOT_BARRIER.wait_with_timeout(pe, MASK_ALL_PES, BARRIER_TIMEOUT_SPINS) {
-        Ok(()) => {
+fn run_pe(pe: PeId) -> u32 {{
+    match BOOT_BARRIER.wait_with_timeout(pe, EXPECTED_PE_MASK, BARRIER_TIMEOUT_SPINS) {{
+        Ok(()) => {{
             ACTIVE_PES.fetch_or(u32::from(pe.bit_mask()), Ordering::AcqRel);
             ACTIVE_PES.load(Ordering::Acquire)
-        }
-        Err(BarrierError::Timeout { missing_mask }) => 0x8000_0000 | u32::from(missing_mask),
+        }}
+        Err(BarrierError::Timeout {{ missing_mask }}) => 0x8000_0000 | u32::from(missing_mask),
         Err(BarrierError::InvalidMask | BarrierError::PeNotInMask(_)) => 0xFFFF_FFFF,
+    }}
+}}
+"#
+            );
+
+            if active_pes > 1 && active_pes < FULL_PES {
+                out.push_str(
+                    r#"
+/// Release only the configured secondary RH850 PEs via `BOOTCTRL`.
+///
+/// # Safety
+/// Invoked automatically by `start.s` on `PE0` after shared memory
+/// initialization. Every PE selected by `EXPECTED_PE_MASK` must be physically
+/// present on the target MCU.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _rustauto_release_secondary_cores() {
+    // SAFETY: `start.s` invokes this hook once on `PE0` after shared memory
+    // initialization, and `EXPECTED_PE_MASK` selects only configured PEs.
+    unsafe {
+        rustauto_rh850::smp::release_secondary_pes(EXPECTED_PE_MASK);
     }
 }
+"#,
+                );
+            }
 
+            out.push_str(
+                r#"
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_main() -> u32 {
     run_pe(PeId::Pe0)
 }
+"#,
+            );
 
+            for idx in 1..active_pes {
+                out.push_str(&format!(
+                    r#"
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_main_pe1() -> u32 {
-    run_pe(PeId::Pe1)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_main_pe2() -> u32 {
-    run_pe(PeId::Pe2)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_main_pe3() -> u32 {
-    run_pe(PeId::Pe3)
-}
+pub extern "C" fn rust_main_pe{idx}() -> u32 {{
+    run_pe(PeId::Pe{idx})
+}}
 "#
+                ));
+            }
+
+            out
         }
     }
 }
 
-pub fn render_multicore_main_rs_for(target: &CatalogTarget, board: BoardMode) -> String {
-    let base = render_multicore_main_rs(target);
+pub fn render_multicore_main_rs_for(
+    target: &CatalogTarget,
+    board: BoardMode,
+    cores: usize,
+) -> String {
+    let base = render_multicore_main_rs(target, cores);
     let header = render_silicon_boot_header(target, board);
     if header.is_empty() {
-        base.to_string()
+        base
     } else {
         format!("{base}{header}")
     }
@@ -556,6 +640,7 @@ fn render_cmake_lists_with_config(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
+    board: BoardMode,
     assets: &ResolvedAssets,
     config: &CmakeListsConfig,
 ) -> String {
@@ -564,6 +649,7 @@ fn render_cmake_lists_with_config(
         .cmake_dir
         .join(cmake_toolchain_file_name(target.arch));
     let toolchain_dir = sanitize_comment(&path_str(&assets.prefix_dir));
+    let board_str = board.as_str();
     let autosar_configure_line = if config.enable_autosar_headers {
         "\n#     -DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON \\"
     } else {
@@ -624,7 +710,7 @@ endif()
     );
 
     format!(
-        r#"cmake_minimum_required(VERSION 3.20)
+        r#"cmake_minimum_required(VERSION 3.21)
 # Configure and build with CMakePresets.json{preset_comment_suffix}:
 #   cmake --preset debug && cmake --build --preset debug
 #   cmake --preset release && cmake --build --preset release
@@ -634,7 +720,8 @@ endif()
 #   cmake -S . -B build \
 #     -DCMAKE_TOOLCHAIN_FILE="{toolchain_file}" \
 #     -DRUSTAUTO_TOOLCHAIN_DIR="{toolchain_dir}" \
-#     -DRUSTAUTO_CPU={cpu} \{autosar_configure_line}
+#     -DRUSTAUTO_CPU={cpu} \
+#     -DRUSTAUTO_BOARD={board_str} \{autosar_configure_line}
 #     -DCMAKE_BUILD_TYPE=Release
 project({cmake_ident} LANGUAGES {project_languages})
 
@@ -649,6 +736,9 @@ target_compile_options({lib_name} PRIVATE -Wall -Werror -g)
 add_executable({project_name}.elf {main_source})
 target_link_libraries({project_name}.elf PRIVATE {exe_link_libs})
 target_compile_options({project_name}.elf PRIVATE {exe_compile_options})
+if(COMMAND rustauto_configure_board)
+  rustauto_configure_board({project_name}.elf)
+endif()
 
 option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] {rust_staticlib_label} into {project_name}.elf" {rust_staticlib_default})
 option(RUSTAUTO_ENABLE_THIN_LTO "{thin_lto_description}" OFF)
@@ -717,6 +807,7 @@ fn render_cmake_presets_with_config(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
+    board: BoardMode,
     assets: &ResolvedAssets,
     config: &CmakePresetsConfig,
 ) -> String {
@@ -729,6 +820,7 @@ fn render_cmake_presets_with_config(
     let project_label = escape_quoted(project_name);
     let cpu_escaped = escape_quoted(cpu);
     let abi_escaped = escape_quoted(target.abi);
+    let board_escaped = escape_quoted(board.as_str());
     let autosar_headers_var = if config.enable_autosar_headers {
         "\n        \"RUSTAUTO_ENABLE_AUTOSAR_HEADERS\": \"ON\",\n        \"RUSTAUTO_ENABLE_RUST_STATICLIB\": \"ON\","
     } else {
@@ -737,10 +829,10 @@ fn render_cmake_presets_with_config(
 
     format!(
         r#"{{
-  "version": 6,
+  "version": 3,
   "cmakeMinimumRequired": {{
     "major": 3,
-    "minor": 25,
+    "minor": 21,
     "patch": 0
   }},
   "configurePresets": [
@@ -751,7 +843,8 @@ fn render_cmake_presets_with_config(
       "cacheVariables": {{
         "RUSTAUTO_TOOLCHAIN_DIR": "{toolchain_dir}",
         "RUSTAUTO_CPU": "{cpu_escaped}",
-        "RUSTAUTO_ABI": "{abi_escaped}",{autosar_headers_var}
+        "RUSTAUTO_ABI": "{abi_escaped}",
+        "RUSTAUTO_BOARD": "{board_escaped}",{autosar_headers_var}
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }}
     }},
@@ -827,12 +920,14 @@ pub fn render_cmake_lists(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
+    board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
     render_cmake_lists_with_config(
         project_name,
         target,
         cpu,
+        board,
         assets,
         &CmakeListsConfig {
             preset_comment_suffix: "",
@@ -861,12 +956,14 @@ pub fn render_cmake_presets(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
+    board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
     render_cmake_presets_with_config(
         project_name,
         target,
         cpu,
+        board,
         assets,
         &CmakePresetsConfig {
             enable_autosar_headers: false,
@@ -887,6 +984,7 @@ pub struct ImportedCmakeParams<'a> {
     pub project_name: &'a str,
     pub target: &'static CatalogTarget,
     pub cpu: &'a str,
+    pub board: BoardMode,
     pub assets: &'a ResolvedAssets,
     pub source_files: &'a [String],
     pub include_paths: &'a [String],
@@ -908,6 +1006,7 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
     let project_name = params.project_name;
     let target = params.target;
     let cpu = params.cpu;
+    let board_str = params.board.as_str();
     let assets = params.assets;
     let source_files = params.source_files;
     let include_paths = params.include_paths;
@@ -1017,9 +1116,18 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
     };
 
     let clang_tidy_preset = if has_cxx { "cpp17" } else { "c11" };
+    let board_configure_block = if linker_script_rel.is_some() {
+        format!(
+            "if(COMMAND rustauto_configure_board)\n  rustauto_configure_board({project_name}.elf SKIP_LINKER_SCRIPT SKIP_STARTUP SKIP_BOOT_HEADER)\nendif()\n\n"
+        )
+    } else {
+        format!(
+            "if(COMMAND rustauto_configure_board)\n  rustauto_configure_board({project_name}.elf)\nendif()\n\n"
+        )
+    };
 
     format!(
-        r#"cmake_minimum_required(VERSION 3.20)
+        r#"cmake_minimum_required(VERSION 3.21)
 # Imported from {ide_comment} by cargo-rustauto-new --from-ide.
 # See IMPORT_REPORT.md for translated flags, linker script status, and manual review notes.
 #
@@ -1033,6 +1141,7 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
 #     -DCMAKE_TOOLCHAIN_FILE="{toolchain_file}" \
 #     -DRUSTAUTO_TOOLCHAIN_DIR="{toolchain_dir}" \
 #     -DRUSTAUTO_CPU={cpu} \
+#     -DRUSTAUTO_BOARD={board_str} \
 #     -DCMAKE_BUILD_TYPE=Release
 project({cmake_ident} LANGUAGES {project_languages})
 
@@ -1043,7 +1152,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 add_executable({project_name}.elf
 {sources_block})
 
-{includes_block}{macros_block}{compile_opts_block}{link_opts_block}option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust staticlib into {project_name}.elf" OFF)
+{includes_block}{macros_block}{compile_opts_block}{link_opts_block}{board_configure_block}option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust staticlib into {project_name}.elf" OFF)
 option(RUSTAUTO_ENABLE_THIN_LTO "Enable cross-language ThinLTO between C/C++ and Rust staticlib" OFF)
 if(RUSTAUTO_ENABLE_RUST_STATICLIB AND COMMAND rustauto_add_rust_staticlib)
   set(_rust_dsp_extra_args "")
@@ -1236,12 +1345,14 @@ pub fn render_autosar_cmake_lists(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
+    board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
     render_cmake_lists_with_config(
         project_name,
         target,
         cpu,
+        board,
         assets,
         &CmakeListsConfig {
             preset_comment_suffix: " (enables opt-in AUTOSAR Classic headers)",
@@ -1270,12 +1381,14 @@ pub fn render_autosar_cmake_presets(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
+    board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
     render_cmake_presets_with_config(
         project_name,
         target,
         cpu,
+        board,
         assets,
         &CmakePresetsConfig {
             enable_autosar_headers: true,

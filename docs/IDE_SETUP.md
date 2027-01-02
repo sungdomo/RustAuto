@@ -30,7 +30,8 @@ When you install RustAuto via `./scripts/install-toolchain.sh --link`, the insta
 | `clang-tidy` | `bin/clang-tidy` | LLVM 22 target-aware C11 / C++17 static analyzer (`cert-*`, `bugprone-*`, `clang-analyzer-*`, `cppcoreguidelines-*`, `hicpp-*`) |
 | Automotive `clang-tidy` presets | `share/rustauto/clang-tidy/` | Curated `c11-automotive.clang-tidy` and `cpp17-automotive.clang-tidy` presets with `WarningsAsErrors: '*'` |
 | `BUILD_METADATA.txt` & `MANIFEST.sha256` | Toolchain root | Release provenance metadata and offline SHA-256 integrity manifest (`--verify`) |
-| `run-qkit.py` | `scripts/run-qkit.py` | ISO 26262-8 Clause 11 Customer Qualification Kit (QKit) runner emitting deterministic `TQR.json` and `TQR.md` |
+| `run-qkit.py` | `scripts/run-qkit.py` | ISO 26262-8 Clause 11 & Clause 12 Customer Qualification Kit (QKit) runner emitting deterministic `TQR.json`, `TQR.md`, sub-reports, and assessor evidence bundles |
+| `verify-traceability.py`, `test-fls-validation.py`, `test-core-alloc.py`, & `audit-target-libs.py` | `scripts/verify-traceability.py`, `scripts/test-fls-validation.py`, `scripts/test-core-alloc.py`, `scripts/audit-target-libs.py` | Staged ISO 26262-8 traceability, FLS conformance, `#![no_std]` `core`/`alloc`, and Clause 12 target-library validation runners backed by `share/rustauto/validation/` |
 | `rlink-to-ld.py` & `lsl-to-ld.py` | `scripts/rlink-to-ld.py`, `scripts/lsl-to-ld.py` | Linker script translators converting Renesas CC-RH `rlink` `.sub` files and TASKING `.lsl` files to LLD GNU `.ld` scripts |
 | `clang-tidy-report.py` | `scripts/clang-tidy-report.py` | Parallel `clang-tidy` wrapper emitting SARIF 2.1.0, ISO 26262-6 compliance matrices, and deviation registers |
 | `clippy-report.py` | `scripts/clippy-report.py` | Offline `cargo clippy` compliance runner emitting SARIF 2.1.0, ISO 26262-6 / Safety-Critical Rust / FLS compliance matrices, and `#[allow]`/`#[expect]` deviation registers |

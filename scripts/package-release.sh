@@ -85,6 +85,7 @@ build_tarball() {
     "${pkg_dir}/bsp/tricore-tc4xx" \
     "${pkg_dir}/bsp/rh850-u2x" \
     "${pkg_dir}/qualification" \
+    "${pkg_dir}/validation" \
     "${pkg_dir}/sysroot"
 
   cp "${ROOT_DIR}"/targets/*.json "${pkg_dir}/targets/"
@@ -107,6 +108,19 @@ build_tarball() {
     mkdir -p "${pkg_dir}/qualification/clippy"
     cp "${ROOT_DIR}"/qualification/clippy/*.json "${pkg_dir}/qualification/clippy/"
   fi
+  for val_file in \
+    val_fls_suite.rs \
+    val_fls_panic_abort.rs \
+    val_fls_stack_canary.rs \
+    val_compiler_builtins.rs \
+    val_core_alloc_suite.rs \
+    nostd_test_harness.rs; do
+    if [[ ! -f "${ROOT_DIR}/tests/validation/${val_file}" ]]; then
+      echo "ERROR: missing required validation source ${ROOT_DIR}/tests/validation/${val_file}." >&2
+      exit 1
+    fi
+    cp -p "${ROOT_DIR}/tests/validation/${val_file}" "${pkg_dir}/validation/${val_file}"
+  done
 
   for bsp_dir in tricore-tc3xx tricore-tc4xx rh850-u2x; do
     for dbg_file in debug.cmm .gdbinit launch.json; do
@@ -200,6 +214,16 @@ build_tarball() {
           "${ROOT_DIR}/scripts/rustauto_tools/__init__.py" \
           "${ROOT_DIR}/scripts/rustauto_tools/compliance.py" \
           "${ROOT_DIR}/scripts/run-qkit.py" \
+          "${ROOT_DIR}/scripts/verify-traceability.py" \
+          "${ROOT_DIR}/scripts/test-fls-validation.py" \
+          "${ROOT_DIR}/scripts/test-core-alloc.py" \
+          "${ROOT_DIR}/scripts/audit-target-libs.py" \
+          "${ROOT_DIR}/tests/validation/val_fls_suite.rs" \
+          "${ROOT_DIR}/tests/validation/val_fls_panic_abort.rs" \
+          "${ROOT_DIR}/tests/validation/val_fls_stack_canary.rs" \
+          "${ROOT_DIR}/tests/validation/val_compiler_builtins.rs" \
+          "${ROOT_DIR}/tests/validation/val_core_alloc_suite.rs" \
+          "${ROOT_DIR}/tests/validation/nostd_test_harness.rs" \
           "${ROOT_DIR}/scripts/elf32_util.py" \
           "${ROOT_DIR}/scripts/cli_util.py" \
           "${ROOT_DIR}/scripts/qemu_util.py" \
@@ -279,20 +303,17 @@ build_tarball() {
     if [[ -f "${ROOT_DIR}/docs/IDE_SETUP.md" ]]; then
       cp "${ROOT_DIR}/docs/IDE_SETUP.md" "${pkg_dir}/docs/"
     fi
-    cp -a "${ROOT_DIR}/examples/cargo-nostd-demo" "${pkg_dir}/examples/cargo-nostd-demo"
-    cp -a "${ROOT_DIR}/examples/cmake-cpp-demo" "${pkg_dir}/examples/cmake-cpp-demo"
-    cp -a "${ROOT_DIR}/examples/cargo-c-ffi-demo" "${pkg_dir}/examples/cargo-c-ffi-demo"
-    cp -a "${ROOT_DIR}/examples/cargo-std-demo" "${pkg_dir}/examples/cargo-std-demo"
-    for demo in cargo-nostd-demo cargo-c-ffi-demo cargo-std-demo; do
+    for demo in "${BUNDLED_NOSTD_CARGO_DEMOS[@]}" "${BUNDLED_STD_CARGO_DEMOS[@]}"; do
+      cp -a "${ROOT_DIR}/examples/${demo}" "${pkg_dir}/examples/${demo}"
       if [[ -f "${pkg_dir}/examples/${demo}/rust-toolchain.toml" ]]; then
         sed -i "s|^channel = \"rustauto-[^\"]*\"|channel = \"rustauto-${VERSION}\"|" \
           "${pkg_dir}/examples/${demo}/rust-toolchain.toml"
       fi
+      rm -rf "${pkg_dir}/examples/${demo}/target"
     done
+    verify_bundled_cargo_demos "${pkg_dir}/examples" "release archive"
+    cp -a "${ROOT_DIR}/examples/cmake-cpp-demo" "${pkg_dir}/examples/cmake-cpp-demo"
     rm -rf \
-      "${pkg_dir}/examples/cargo-nostd-demo/target" \
-      "${pkg_dir}/examples/cargo-c-ffi-demo/target" \
-      "${pkg_dir}/examples/cargo-std-demo/target" \
       "${pkg_dir}/examples/cmake-cpp-demo/build" \
       "${pkg_dir}/examples/cmake-cpp-demo/rust_dsp/target"
 

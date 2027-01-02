@@ -12,6 +12,9 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from datetime import datetime, timezone
+import gzip
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -19,6 +22,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 
@@ -224,6 +228,63 @@ def _resolve_clang_multilib(target: str) -> tuple[str, str, str, str | None] | N
             else _CLANG_MULTILIB_PROFILES["rh850-g4mh-unknown-none-eabi"]
         )
     return None
+
+
+def _validate_opt_levels(opt_levels: list[str]) -> list[str]:
+    allowed_opts = ", ".join(sorted(_ALLOWED_OPT_LEVELS))
+    allowed_clang = ", ".join(sorted(_ALLOWED_CLANG_OPT_FLAGS))
+    if not opt_levels:
+        raise ValueError(
+            "opt_levels must contain at least one level; "
+            f"allowed optimization levels: {allowed_opts}"
+        )
+    validated: list[str] = []
+    seen: set[str] = set()
+    for opt in opt_levels:
+        if not opt:
+            raise ValueError(
+                "empty optimization level entry in opt_levels; "
+                f"allowed optimization levels: {allowed_opts}"
+            )
+        if opt in seen:
+            raise ValueError(
+                f"duplicate optimization level '{opt}'; each optimization level may appear "
+                f"only once (allowed optimization levels: {allowed_opts})"
+            )
+        if opt not in _ALLOWED_OPT_LEVELS:
+            raise ValueError(
+                f"unqualified optimization level '{opt}'; "
+                f"allowed optimization levels: {allowed_opts}"
+            )
+        clang_flag = f"-O{opt}"
+        if clang_flag not in _ALLOWED_CLANG_OPT_FLAGS:
+            raise ValueError(
+                f"unqualified Clang optimization flag '{clang_flag}'; "
+                f"allowed Clang flags: {allowed_clang}"
+            )
+        seen.add(opt)
+        validated.append(opt)
+    return validated
+
+
+def _validate_qkit_inputs(
+    target: str,
+    opt_levels: list[str],
+    *,
+    with_clang: bool = False,
+) -> list[str]:
+    if target not in _QUALIFIED_RUSTC_TARGETS:
+        allowed_targets = ", ".join(sorted(_QUALIFIED_RUSTC_TARGETS))
+        raise ValueError(
+            f"unqualified target '{target}'; allowed targets: {allowed_targets}"
+        )
+    if with_clang and _resolve_clang_multilib(target) is None:
+        allowed_clang_targets = ", ".join(sorted(_QUALIFIED_CLANG_TARGETS))
+        raise ValueError(
+            f"unsupported Clang multilib profile for target '{target}'; "
+            f"allowed Clang targets: {allowed_clang_targets}"
+        )
+    return _validate_opt_levels(opt_levels)
 
 
 def _is_qualified_manifest_target(compiler_kind: str, target: str) -> bool:
@@ -667,6 +728,15 @@ def _gate_repro_compile(
     sem: threading.Semaphore | None = None,
 ) -> dict:
     gate_name = "Reproducible multi-opt compile, .stack_sizes, and syntax reject"
+    try:
+        opt_levels = _validate_qkit_inputs(target, opt_levels, with_clang=False)
+    except ValueError as exc:
+        return {
+            "id": "QKIT-REPRO-COMPILE",
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": str(exc),
+        }
     rustc = prefix / "bin" / "rustc"
     sysroot = prefix / "lib" / "rustlib" / target / "lib"
     if not rustc.is_file() or not os.access(rustc, os.X_OK):
@@ -688,8 +758,7 @@ def _gate_repro_compile(
     with tempfile.TemporaryDirectory(prefix="rustauto-qkit-cmp-") as td:
         base = Path(td)
         def _compile_opt_run(opt: str, run_idx: str) -> tuple[str | None, dict | None]:
-            work = base / f"opt_{opt}_{run_idx}"
-            work.mkdir(parents=True)
+            work = Path(tempfile.mkdtemp(prefix=f"opt_{opt}_{run_idx}_", dir=base))
             src = work / "qkit_sample.rs"
             out = work / "qkit_sample.o"
             src.write_text(CANONICAL_NOSTD_SRC, encoding="utf-8")
@@ -1070,6 +1139,15 @@ def _gate_repro_compile_clang(
 ) -> dict:
     gate_id = "QKIT-REPRO-COMPILE-CLANG"
     gate_name = "Reproducible Clang C11/C++17 multi-opt compile, .stack_sizes, and syntax reject"
+    try:
+        opt_levels = _validate_qkit_inputs(target, opt_levels, with_clang=True)
+    except ValueError as exc:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": str(exc),
+        }
     clang_bin = prefix / "bin" / "clang"
     clangxx_bin = prefix / "bin" / "clang++"
     if not clang_bin.is_file() or not os.access(clang_bin, os.X_OK):
@@ -1110,8 +1188,7 @@ def _gate_repro_compile_clang(
         base = Path(td)
 
         def _compile_probe(lang: str, opt: str, run_idx: str) -> tuple[str | None, dict | None]:
-            work = base / f"{lang}_O{opt}_{run_idx}"
-            work.mkdir(parents=True)
+            work = Path(tempfile.mkdtemp(prefix=f"{lang}_O{opt}_{run_idx}_", dir=base))
             is_cxx = lang == "cxx17"
             ext = ".cpp" if is_cxx else ".c"
             src = work / f"qkit_sample{ext}"
@@ -2119,6 +2196,423 @@ def _gate_qemu_rh850(
     )
 
 
+def _find_staged_script(prefix: Path, script_name: str) -> Path | None:
+    candidate = prefix / "scripts" / script_name
+    if candidate.is_file():
+        return candidate
+    return None
+
+
+def _summarize_proc_error(proc: subprocess.CompletedProcess[str]) -> str:
+    text = (proc.stderr or proc.stdout or "").strip()
+    if not text:
+        return f"exit code {proc.returncode}"
+    first_lines = " | ".join(line.strip() for line in text.splitlines()[:3] if line.strip())
+    return f"rc={proc.returncode}: {first_lines[:220]}"
+
+
+def _gate_fls_validation(
+    prefix: Path,
+    out_dir: Path,
+    opt_levels: list[str],
+    *,
+    jobs: int = 1,
+    sem: threading.Semaphore | None = None,
+) -> dict:
+    gate_id = "QKIT-FLS-VALIDATION"
+    gate_name = "FLS-mapped #![no_std] conformance validation suite"
+    report_name = "fls_validation_report.json"
+    report_path = out_dir / report_name
+    report_path.unlink(missing_ok=True)
+    script = _find_staged_script(prefix, "test-fls-validation.py")
+    if script is None:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"missing staged script {prefix / 'scripts' / 'test-fls-validation.py'}",
+            "report": report_name,
+        }
+    proc = _run(
+        [
+            sys.executable,
+            str(script),
+            "--prefix",
+            str(prefix),
+            "--opt-levels",
+            ",".join(opt_levels),
+            "--json",
+            str(report_path),
+            "-j",
+            str(max(1, jobs)),
+        ],
+        sem=sem,
+    )
+    if proc.returncode != 0:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": _summarize_proc_error(proc),
+            "report": report_name,
+        }
+    if not report_path.is_file():
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"expected report not written: {report_path}",
+            "report": report_name,
+        }
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"invalid JSON in {report_name}: {exc}",
+            "report": report_name,
+        }
+    if report.get("verdict") != "PASS" or report.get("failed", 1) != 0:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": (
+                f"verdict={report.get('verdict')} "
+                f"passed={report.get('passed')}/{report.get('total')} "
+                f"failed={report.get('failed')}"
+            ),
+            "report": report_name,
+        }
+    return {
+        "id": gate_id,
+        "name": gate_name,
+        "status": "PASS",
+        "detail": f"{report.get('passed')}/{report.get('total')} FLS cases passed",
+        "report": report_name,
+    }
+
+
+def _gate_clause12_audit(
+    prefix: Path,
+    out_dir: Path,
+    *,
+    jobs: int = 1,
+    sem: threading.Semaphore | None = None,
+) -> dict:
+    gate_id = "QKIT-CLAUSE12-AUDIT"
+    gate_name = "ISO 26262-8 Clause 12 target-library audit"
+    json_name = "clause12_audit.json"
+    md_name = "clause12_audit.md"
+    json_path = out_dir / json_name
+    md_path = out_dir / md_name
+    json_path.unlink(missing_ok=True)
+    md_path.unlink(missing_ok=True)
+    script = _find_staged_script(prefix, "audit-target-libs.py")
+    if script is None:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"missing staged script {prefix / 'scripts' / 'audit-target-libs.py'}",
+            "report": json_name,
+        }
+    proc = _run(
+        [
+            sys.executable,
+            str(script),
+            "--prefix",
+            str(prefix),
+            "--json",
+            str(json_path),
+            "--md",
+            str(md_path),
+            "-j",
+            str(max(1, jobs)),
+        ],
+        sem=sem,
+    )
+    if proc.returncode != 0:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": _summarize_proc_error(proc),
+            "report": json_name,
+        }
+    if not json_path.is_file():
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"expected report not written: {json_path}",
+            "report": json_name,
+        }
+    try:
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"invalid JSON in {json_name}: {exc}",
+            "report": json_name,
+        }
+    checks = report.get("checks", [])
+    if report.get("verdict") != "PASS":
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"verdict={report.get('verdict')} ({len(checks)} check(s))",
+            "report": json_name,
+        }
+    return {
+        "id": gate_id,
+        "name": gate_name,
+        "status": "PASS",
+        "detail": f"{len(checks)} Clause 12 check(s) passed",
+        "report": json_name,
+    }
+
+
+def _gate_core_alloc(
+    prefix: Path,
+    out_dir: Path,
+    opt_levels: list[str],
+    *,
+    jobs: int = 1,
+    sem: threading.Semaphore | None = None,
+) -> dict:
+    gate_id = "QKIT-CORE-ALLOC"
+    gate_name = "#![no_std] core/alloc custom test harness validation"
+    report_name = "core_alloc_report.json"
+    report_path = out_dir / report_name
+    report_path.unlink(missing_ok=True)
+    script = _find_staged_script(prefix, "test-core-alloc.py")
+    if script is None:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"missing staged script {prefix / 'scripts' / 'test-core-alloc.py'}",
+            "report": report_name,
+        }
+    proc = _run(
+        [
+            sys.executable,
+            str(script),
+            "--prefix",
+            str(prefix),
+            "--opt-levels",
+            ",".join(opt_levels),
+            "--json",
+            str(report_path),
+            "-j",
+            str(max(1, jobs)),
+        ],
+        sem=sem,
+    )
+    if proc.returncode != 0:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": _summarize_proc_error(proc),
+            "report": report_name,
+        }
+    if not report_path.is_file():
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"expected report not written: {report_path}",
+            "report": report_name,
+        }
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"invalid JSON in {report_name}: {exc}",
+            "report": report_name,
+        }
+    if report.get("verdict") != "PASS" or report.get("failed", 1) != 0:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": (
+                f"verdict={report.get('verdict')} "
+                f"passed={report.get('passed')}/{report.get('total')} "
+                f"failed={report.get('failed')}"
+            ),
+            "report": report_name,
+        }
+    return {
+        "id": gate_id,
+        "name": gate_name,
+        "status": "PASS",
+        "detail": f"{report.get('passed')}/{report.get('total')} core/alloc cases passed",
+        "report": report_name,
+    }
+
+
+def _gate_traceability(
+    prefix: Path,
+    tqr_path: Path,
+    *,
+    fls_report_path: Path | None = None,
+    sem: threading.Semaphore | None = None,
+) -> dict:
+    gate_id = "QKIT-TRACEABILITY"
+    gate_name = "ISO 26262-8 bidirectional FLS/REQ/TQR traceability verification"
+    script = _find_staged_script(prefix, "verify-traceability.py")
+    if script is None:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": f"missing staged script {prefix / 'scripts' / 'verify-traceability.py'}",
+        }
+    cmd = [
+        sys.executable,
+        str(script),
+        "--prefix",
+        str(prefix),
+        "--tqr",
+        str(tqr_path),
+    ]
+    if fls_report_path is not None:
+        if not fls_report_path.is_file():
+            return {
+                "id": gate_id,
+                "name": gate_name,
+                "status": "FAIL",
+                "detail": f"missing FLS validation report for cross-check: {fls_report_path}",
+            }
+        cmd.extend(["--fls-report", str(fls_report_path)])
+    proc = _run(cmd, sem=sem)
+    if proc.returncode != 0:
+        return {
+            "id": gate_id,
+            "name": gate_name,
+            "status": "FAIL",
+            "detail": _summarize_proc_error(proc),
+        }
+    summary = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else "verified"
+    return {
+        "id": gate_id,
+        "name": gate_name,
+        "status": "PASS",
+        "detail": summary[:220],
+    }
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically write ``data`` to ``path`` via a same-directory temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(data)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _export_assessor_bundle(
+    prefix: Path,
+    out_dir: Path,
+    bundle_path: Path,
+    *,
+    source_date_epoch: int | None,
+    sub_reports: tuple[str, ...] | list[str] = (),
+) -> Path:
+    """Export a deterministic assessor evidence archive (.tar.gz) with SHA256SUMS."""
+    members: dict[str, bytes] = {}
+    for name in ("TQR.json", "TQR.md"):
+        p = out_dir / name
+        if not p.is_file():
+            raise RuntimeError(f"Cannot build assessor bundle: missing {p}")
+        members[name] = p.read_bytes()
+
+    for sub_report in sub_reports:
+        p = out_dir / sub_report
+        if p.is_file():
+            members[sub_report] = p.read_bytes()
+        elif sub_report.endswith(".json"):
+            raise RuntimeError(f"Cannot build assessor bundle: missing {p}")
+
+    qual_dir = prefix / "share" / "rustauto" / "qualification"
+    traceability_json = qual_dir / "traceability.json"
+    if not traceability_json.is_file():
+        raise RuntimeError(f"Cannot build assessor bundle: missing {traceability_json}")
+    members["traceability.json"] = traceability_json.read_bytes()
+
+    traceability_md = qual_dir / "TRACEABILITY_MATRIX.md"
+    if traceability_md.is_file():
+        members["TRACEABILITY_MATRIX.md"] = traceability_md.read_bytes()
+
+    sha_lines = [
+        f"{hashlib.sha256(members[name]).hexdigest()}  {name}\n"
+        for name in sorted(members)
+    ]
+    sha_bytes = "".join(sha_lines).encode("utf-8")
+    _atomic_write_bytes(out_dir / "SHA256SUMS", sha_bytes)
+    members["SHA256SUMS"] = sha_bytes
+
+    mtime = 0 if source_date_epoch is None else int(source_date_epoch)
+    bundle_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_bundle: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=bundle_path.parent,
+            prefix=f".{bundle_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as raw_out:
+            tmp_bundle = Path(raw_out.name)
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=mtime) as gz_out:
+                with tarfile.open(fileobj=gz_out, mode="w", format=tarfile.GNU_FORMAT) as tf:
+                    for name in sorted(members):
+                        payload = members[name]
+                        ti = tarfile.TarInfo(name=name)
+                        ti.size = len(payload)
+                        ti.mtime = mtime
+                        ti.mode = 0o644
+                        ti.uid = 0
+                        ti.gid = 0
+                        ti.uname = ""
+                        ti.gname = ""
+                        ti.type = tarfile.REGTYPE
+                        tf.addfile(ti, io.BytesIO(payload))
+            raw_out.flush()
+            os.fsync(raw_out.fileno())
+        os.replace(tmp_bundle, bundle_path)
+        tmp_bundle = None
+    finally:
+        if tmp_bundle is not None:
+            tmp_bundle.unlink(missing_ok=True)
+    return bundle_path
+
+
 def run_qkit(
     *,
     prefix: Path,
@@ -2129,6 +2623,11 @@ def run_qkit(
     qemu_tricore: bool = False,
     qemu_rh850: bool = False,
     with_clang: bool = False,
+    with_fls: bool = False,
+    with_clause12: bool = False,
+    with_core_alloc: bool = False,
+    with_traceability: bool = False,
+    bundle_out: Path | None = None,
     audit_manifests: list[Path] | None = None,
     audit_manifest_dirs: list[Path] | None = None,
     source_date_epoch: int | None,
@@ -2137,6 +2636,7 @@ def run_qkit(
     workers = _default_jobs() if jobs is None else jobs
     if workers < 1:
         raise ValueError(f"jobs must be >= 1, got {workers}")
+    opt_levels = _validate_qkit_inputs(target, opt_levels, with_clang=with_clang)
 
     manifest_files = list(audit_manifests or [])
     manifest_dirs = list(audit_manifest_dirs or [])
@@ -2147,6 +2647,10 @@ def run_qkit(
             manifest_files, manifest_dirs
         )
     effective_with_clang = with_clang or manifest_has_clang
+    if effective_with_clang and not with_clang:
+        _validate_qkit_inputs(target, opt_levels, with_clang=True)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     repro_skipped = {
         "id": "QKIT-REPRO-COMPILE",
@@ -2166,6 +2670,9 @@ def run_qkit(
     gate_project_manifest: dict | None = None
     project_qual: dict | None = None
     gate_qemu_rh850: dict | None = None
+    gate_fls: dict | None = None
+    gate_clause12: dict | None = None
+    gate_core_alloc: dict | None = None
 
     if workers == 1:
         binaries = _collect_binaries(prefix, jobs=1)
@@ -2198,6 +2705,19 @@ def run_qkit(
         gate_qemu_rh850 = (
             _gate_qemu_rh850(prefix, requested_target=target) if qemu_rh850 else None
         )
+        gate_fls = (
+            _gate_fls_validation(prefix, out_dir, opt_levels, jobs=1)
+            if with_fls
+            else None
+        )
+        gate_clause12 = (
+            _gate_clause12_audit(prefix, out_dir, jobs=1) if with_clause12 else None
+        )
+        gate_core_alloc = (
+            _gate_core_alloc(prefix, out_dir, opt_levels, jobs=1)
+            if with_core_alloc
+            else None
+        )
     else:
         sem = threading.Semaphore(workers)
         if has_manifests:
@@ -2215,6 +2735,9 @@ def run_qkit(
             + (1 if has_manifests else 0)
             + (1 if qemu_tricore else 0)
             + (1 if qemu_rh850 else 0)
+            + (1 if with_fls else 0)
+            + (1 if with_clause12 else 0)
+            + (1 if with_core_alloc else 0)
         )
         with ThreadPoolExecutor(max_workers=min(workers, top_task_count)) as pool:
             if not has_manifests:
@@ -2278,6 +2801,43 @@ def run_qkit(
                 if qemu_rh850
                 else None
             )
+            ext_parallel_gates = int(with_fls) + int(with_clause12) + int(with_core_alloc)
+            ext_child_jobs = max(1, workers // ext_parallel_gates) if ext_parallel_gates else 1
+            fls_fut = (
+                pool.submit(
+                    _gate_fls_validation,
+                    prefix,
+                    out_dir,
+                    opt_levels,
+                    jobs=ext_child_jobs,
+                    sem=sem,
+                )
+                if with_fls
+                else None
+            )
+            clause12_fut = (
+                pool.submit(
+                    _gate_clause12_audit,
+                    prefix,
+                    out_dir,
+                    jobs=ext_child_jobs,
+                    sem=sem,
+                )
+                if with_clause12
+                else None
+            )
+            core_alloc_fut = (
+                pool.submit(
+                    _gate_core_alloc,
+                    prefix,
+                    out_dir,
+                    opt_levels,
+                    jobs=ext_child_jobs,
+                    sem=sem,
+                )
+                if with_core_alloc
+                else None
+            )
 
             if bin_fut is not None:
                 binaries = bin_fut.result()
@@ -2298,6 +2858,9 @@ def run_qkit(
             gate_qemu_rh850 = (
                 None if qemu_rh850_fut is None else qemu_rh850_fut.result()
             )
+            gate_fls = None if fls_fut is None else fls_fut.result()
+            gate_clause12 = None if clause12_fut is None else clause12_fut.result()
+            gate_core_alloc = None if core_alloc_fut is None else core_alloc_fut.result()
 
     gates: list[dict] = [
         {
@@ -2324,13 +2887,21 @@ def run_qkit(
         gates.append(gate_qemu)
     if gate_qemu_rh850 is not None:
         gates.append(gate_qemu_rh850)
+    if gate_fls is not None:
+        gates.append(gate_fls)
+    if gate_clause12 is not None:
+        gates.append(gate_clause12)
+    if gate_core_alloc is not None:
+        gates.append(gate_core_alloc)
 
-    if any(g["status"] not in ("PASS", "SKIPPED") for g in gates):
-        verdict = "FAIL"
-    elif any(g["status"] == "SKIPPED" for g in gates):
-        verdict = "INCOMPLETE"
-    else:
-        verdict = "PASS"
+    def _compute_verdict(gate_list: list[dict]) -> str:
+        if any(g["status"] not in ("PASS", "SKIPPED") for g in gate_list):
+            return "FAIL"
+        if any(g["status"] == "SKIPPED" for g in gate_list):
+            return "INCOMPLETE"
+        return "PASS"
+
+    verdict = _compute_verdict(gates)
     tqr: dict = {
         "schema_version": SCHEMA_VERSION,
         "standard": STANDARD_REF,
@@ -2353,11 +2924,43 @@ def run_qkit(
     if _has_rh850_scope(tqr):
         tqr["rh850_silicon_qualified"] = False
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "TQR.json").write_text(
+    tqr_json_path = out_dir / "TQR.json"
+    tqr_json_path.write_text(
         json.dumps(tqr, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
+
+    if with_traceability:
+        fls_report_path = (
+            out_dir / "fls_validation_report.json" if with_fls else None
+        )
+        gate_traceability = _gate_traceability(
+            prefix,
+            tqr_json_path,
+            fls_report_path=fls_report_path,
+        )
+        gates.append(gate_traceability)
+        verdict = _compute_verdict(gates)
+        tqr["verdict"] = verdict
+        tqr_json_path.write_text(
+            json.dumps(tqr, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+
     (out_dir / "TQR.md").write_text(_render_markdown(tqr), encoding="utf-8")
+    if bundle_out is not None:
+        bundle_sub_reports: list[str] = []
+        if gate_fls is not None and gate_fls["status"] == "PASS":
+            bundle_sub_reports.append("fls_validation_report.json")
+        if gate_clause12 is not None and gate_clause12["status"] == "PASS":
+            bundle_sub_reports.extend(["clause12_audit.json", "clause12_audit.md"])
+        if gate_core_alloc is not None and gate_core_alloc["status"] == "PASS":
+            bundle_sub_reports.append("core_alloc_report.json")
+        _export_assessor_bundle(
+            prefix,
+            out_dir,
+            bundle_out,
+            source_date_epoch=source_date_epoch,
+            sub_reports=bundle_sub_reports,
+        )
     return (0 if verdict == "PASS" else 1), tqr
 
 
@@ -2568,6 +3171,154 @@ def run_self_test() -> int:
             print("[qkit-selftest] FAIL: missing TQR output files", file=sys.stderr)
             return 1
 
+        # 2a. Extended gates (FLS, Clause 12, core/alloc, traceability) + deterministic bundle
+        # Missing staged scripts must fail closed first
+        rc_missing_ext, tqr_missing_ext = run_qkit(
+            prefix=prefix,
+            out_dir=root / "out_missing_ext",
+            target=target,
+            opt_levels=["0", "2", "z"],
+            skip_compile=False,
+            with_fls=True,
+            source_date_epoch=1735689600,
+        )
+        if rc_missing_ext == 0 or tqr_missing_ext["verdict"] != "FAIL":
+            print(
+                "[qkit-selftest] FAIL: missing staged FLS script did not fail closed",
+                file=sys.stderr,
+            )
+            return 1
+
+        (prefix / "scripts").mkdir(parents=True, exist_ok=True)
+        qual_dir = prefix / "share" / "rustauto" / "qualification"
+        qual_dir.mkdir(parents=True, exist_ok=True)
+        (qual_dir / "traceability.json").write_text(
+            json.dumps({"schema_version": "1.0", "requirements": [], "fls_mapping": []}) + "\n",
+            encoding="utf-8",
+        )
+        _write_exec(
+            prefix / "scripts" / "test-fls-validation.py",
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "out = pathlib.Path(args[args.index('--json') + 1])\n"
+            "out.parent.mkdir(parents=True, exist_ok=True)\n"
+            "out.write_text(json.dumps({'schema_version': '1.0', 'verdict': 'PASS', 'total': 1, 'passed': 1, 'failed': 0, 'fls_clauses': []}, sort_keys=True) + '\\n', encoding='utf-8')\n"
+            "sys.exit(0)\n",
+        )
+        _write_exec(
+            prefix / "scripts" / "audit-target-libs.py",
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "jout = pathlib.Path(args[args.index('--json') + 1])\n"
+            "mout = pathlib.Path(args[args.index('--md') + 1])\n"
+            "jout.parent.mkdir(parents=True, exist_ok=True)\n"
+            "jout.write_text(json.dumps({'schema_version': '1.0', 'verdict': 'PASS', 'checks': [{'id': 'C12-MOCK', 'status': 'PASS'}]}, sort_keys=True) + '\\n', encoding='utf-8')\n"
+            "mout.write_text('# Clause 12 Mock\\n', encoding='utf-8')\n"
+            "sys.exit(0)\n",
+        )
+        _write_exec(
+            prefix / "scripts" / "test-core-alloc.py",
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "out = pathlib.Path(args[args.index('--json') + 1])\n"
+            "out.parent.mkdir(parents=True, exist_ok=True)\n"
+            "out.write_text(json.dumps({'schema_version': '1.0', 'verdict': 'PASS', 'total': 1, 'passed': 1, 'failed': 0}, sort_keys=True) + '\\n', encoding='utf-8')\n"
+            "sys.exit(0)\n",
+        )
+        _write_exec(
+            prefix / "scripts" / "verify-traceability.py",
+            f"#!{sys.executable}\n"
+            "import json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "tqr = json.loads(pathlib.Path(args[args.index('--tqr') + 1]).read_text(encoding='utf-8'))\n"
+            "fls = json.loads(pathlib.Path(args[args.index('--fls-report') + 1]).read_text(encoding='utf-8'))\n"
+            "if tqr.get('verdict') != 'PASS' or fls.get('verdict') != 'PASS':\n"
+            "    sys.exit(1)\n"
+            "print('Traceability verification passed (mock).')\n"
+            "sys.exit(0)\n",
+        )
+
+        bundle_a = root / "bundle_a.tar.gz"
+        bundle_b = root / "bundle_b.tar.gz"
+        rc_ext_a, tqr_ext_a = run_qkit(
+            prefix=prefix,
+            out_dir=root / "out_ext_a",
+            target=target,
+            opt_levels=["0", "2", "z"],
+            skip_compile=False,
+            with_fls=True,
+            with_clause12=True,
+            with_core_alloc=True,
+            with_traceability=True,
+            bundle_out=bundle_a,
+            source_date_epoch=1735689600,
+        )
+        rc_ext_b, _ = run_qkit(
+            prefix=prefix,
+            out_dir=root / "out_ext_b",
+            target=target,
+            opt_levels=["0", "2", "z"],
+            skip_compile=False,
+            with_fls=True,
+            with_clause12=True,
+            with_core_alloc=True,
+            with_traceability=True,
+            bundle_out=bundle_b,
+            source_date_epoch=1735689600,
+        )
+        if rc_ext_a != 0 or rc_ext_b != 0 or tqr_ext_a["verdict"] != "PASS":
+            print(
+                f"[qkit-selftest] FAIL: extended qualification failed: rc={rc_ext_a}, gates={tqr_ext_a['gates']}",
+                file=sys.stderr,
+            )
+            return 1
+        ext_gate_ids = {g["id"] for g in tqr_ext_a["gates"]}
+        for req_ext_id in (
+            "QKIT-FLS-VALIDATION",
+            "QKIT-CLAUSE12-AUDIT",
+            "QKIT-CORE-ALLOC",
+            "QKIT-TRACEABILITY",
+        ):
+            if req_ext_id not in ext_gate_ids:
+                print(
+                    f"[qkit-selftest] FAIL: missing extended gate {req_ext_id}",
+                    file=sys.stderr,
+                )
+                return 1
+        if bundle_a.read_bytes() != bundle_b.read_bytes():
+            print(
+                "[qkit-selftest] FAIL: deterministic assessor bundle archives diverged",
+                file=sys.stderr,
+            )
+            return 1
+        with tarfile.open(bundle_a, "r:gz") as tf:
+            names = tf.getnames()
+            if names != sorted(names) or "SHA256SUMS" not in names or "traceability.json" not in names:
+                print(
+                    f"[qkit-selftest] FAIL: unexpected bundle members: {names}",
+                    file=sys.stderr,
+                )
+                return 1
+            sums_member = tf.extractfile("SHA256SUMS")
+            if sums_member is None:
+                print(
+                    "[qkit-selftest] FAIL: could not extract SHA256SUMS from bundle",
+                    file=sys.stderr,
+                )
+                return 1
+            for line in sums_member.read().decode("utf-8").splitlines():
+                expected_hex, rel = line.split("  ", 1)
+                m = tf.extractfile(rel)
+                if m is None or hashlib.sha256(m.read()).hexdigest() != expected_hex:
+                    print(
+                        f"[qkit-selftest] FAIL: SHA256SUMS mismatch for {rel}",
+                        file=sys.stderr,
+                    )
+                    return 1
+
         # 2b. Tampered audit manifest digest must fail closed
         tampered_manifest = root / "tampered-audit.json"
         tampered_doc = json.loads(rust_manifest.read_text(encoding="utf-8"))
@@ -2654,9 +3405,121 @@ def run_self_test() -> int:
             )
             return 1
 
+        # 5. Fail-closed input validation (run_qkit API, direct gates, and CLI main)
+        for label, bad_target, bad_opts in (
+            ("unqualified opt-level", target, ["3"]),
+            ("unqualified target", "x86_64-unknown-linux-gnu", ["2"]),
+            ("duplicate opt-levels", target, ["2", "2"]),
+            ("empty opt-levels", target, []),
+        ):
+            bad_out = root / f"out_invalid_{label.replace(' ', '_')}"
+            try:
+                run_qkit(
+                    prefix=prefix,
+                    out_dir=bad_out,
+                    target=bad_target,
+                    opt_levels=bad_opts,
+                    skip_compile=True,
+                    source_date_epoch=1735689600,
+                )
+            except ValueError:
+                pass
+            else:
+                print(
+                    f"[qkit-selftest] FAIL: run_qkit() did not raise ValueError for {label}",
+                    file=sys.stderr,
+                )
+                return 1
+            if (bad_out / "TQR.json").exists() or (bad_out / "TQR.md").exists():
+                print(
+                    f"[qkit-selftest] FAIL: run_qkit() emitted TQR for {label}",
+                    file=sys.stderr,
+                )
+                return 1
+
+        # 5b. Direct internal gate calls must fail closed without invoking compilers
+        sentinel = root / "compiler_invoked.sentinel"
+        sentinel_script = (
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            f"pathlib.Path({str(sentinel)!r}).write_text('invoked', encoding='utf-8')\n"
+            "sys.exit(0)\n"
+        )
+        _write_exec(prefix / "bin" / "rustc", sentinel_script)
+        _write_exec(prefix / "bin" / "clang", sentinel_script)
+        _write_exec(prefix / "bin" / "clang++", sentinel_script)
+        for bad_opts in (["3"], ["2", "2"]):
+            g_rust = _gate_repro_compile(prefix, target, bad_opts, jobs=1)
+            g_clang = _gate_repro_compile_clang(prefix, target, bad_opts, jobs=1)
+            if g_rust["status"] != "FAIL" or g_clang["status"] != "FAIL":
+                print(
+                    f"[qkit-selftest] FAIL: direct gate did not fail for opt_levels={bad_opts}: "
+                    f"rust={g_rust}, clang={g_clang}",
+                    file=sys.stderr,
+                )
+                return 1
+        if sentinel.exists():
+            print(
+                "[qkit-selftest] FAIL: direct gate invoked compiler on invalid opt_levels",
+                file=sys.stderr,
+            )
+            return 1
+
+        # 5c. CLI main() must exit 2, print allowed values, and emit no TQR artifacts
+        cli_cases = (
+            (
+                "cli_opt3",
+                ["--opt-levels", "3"],
+                "allowed optimization levels",
+            ),
+            (
+                "cli_opt3_clang",
+                ["--opt-levels", "3", "--with-clang"],
+                "allowed optimization levels",
+            ),
+            (
+                "cli_bad_target",
+                ["--target", "x86_64-unknown-linux-gnu"],
+                "allowed targets",
+            ),
+            (
+                "cli_dup_opt",
+                ["--opt-levels", "2,2"],
+                "duplicate optimization level",
+            ),
+        )
+        for case_name, extra_args, expected_substr in cli_cases:
+            cli_out = root / f"out_{case_name}"
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                cli_rc = main(
+                    [
+                        "--prefix",
+                        str(prefix),
+                        "--out-dir",
+                        str(cli_out),
+                        *extra_args,
+                    ]
+                )
+            err_text = stderr_buf.getvalue()
+            if cli_rc != 2 or expected_substr not in err_text:
+                print(
+                    f"[qkit-selftest] FAIL: CLI {case_name} expected rc=2 with "
+                    f"{expected_substr!r}, got rc={cli_rc}, stderr={err_text!r}",
+                    file=sys.stderr,
+                )
+                return 1
+            if (cli_out / "TQR.json").exists() or (cli_out / "TQR.md").exists():
+                print(
+                    f"[qkit-selftest] FAIL: CLI {case_name} emitted TQR artifacts",
+                    file=sys.stderr,
+                )
+                return 1
+
     print(
         "[qkit-selftest] PASS (incomplete skip, mock+clang+manifest pass, "
-        "tampered manifest fail, tampered self-test fail, bad safety-check fail)"
+        "tampered manifest fail, tampered self-test fail, bad safety-check fail, "
+        "fail-closed input validation)"
     )
     return 0
 
@@ -2723,6 +3586,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run optional RH850 rh850-u2b QEMU #![no_std] execution gate (host emulation; non-silicon).",
     )
     parser.add_argument(
+        "--with-fls",
+        action="store_true",
+        help="Run staged FLS conformance validation gate (QKIT-FLS-VALIDATION).",
+    )
+    parser.add_argument(
+        "--with-clause12",
+        action="store_true",
+        help="Run staged ISO 26262-8 Clause 12 target-library audit gate (QKIT-CLAUSE12-AUDIT).",
+    )
+    parser.add_argument(
+        "--with-core-alloc",
+        action="store_true",
+        help="Run staged #![no_std] core/alloc custom test harness gate (QKIT-CORE-ALLOC).",
+    )
+    parser.add_argument(
+        "--with-traceability",
+        action="store_true",
+        help="Run staged ISO 26262-8 bidirectional traceability gate (QKIT-TRACEABILITY).",
+    )
+    parser.add_argument(
+        "--full-qualification",
+        action="store_true",
+        help="Enable all extended qualification gates (--with-fls, --with-clause12, --with-core-alloc, --with-traceability).",
+    )
+    parser.add_argument(
+        "--bundle-out",
+        type=Path,
+        default=None,
+        help="Export a deterministic assessor evidence bundle (.tar.gz with SHA256SUMS).",
+    )
+    parser.add_argument(
         "--source-date-epoch",
         type=int,
         default=None,
@@ -2748,25 +3642,53 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return run_self_test()
 
-    opt_levels = [o.strip() for o in args.opt_levels.split(",") if o.strip()]
-    if not opt_levels:
-        print("ERROR: --opt-levels must contain at least one level.", file=sys.stderr)
+    if not args.opt_levels.strip():
+        allowed_opts = ", ".join(sorted(_ALLOWED_OPT_LEVELS))
+        print(
+            "ERROR: --opt-levels must contain at least one level "
+            f"(allowed optimization levels: {allowed_opts}).",
+            file=sys.stderr,
+        )
+        return 2
+    raw_opt_levels = [o.strip() for o in args.opt_levels.split(",")]
+    try:
+        opt_levels = _validate_qkit_inputs(
+            args.target,
+            raw_opt_levels,
+            with_clang=args.with_clang,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    rc, tqr = run_qkit(
-        prefix=args.prefix.resolve(),
-        out_dir=args.out_dir.resolve(),
-        target=args.target,
-        opt_levels=opt_levels,
-        skip_compile=args.skip_compile,
-        qemu_tricore=args.qemu_tricore,
-        qemu_rh850=args.qemu_rh850,
-        with_clang=args.with_clang,
-        audit_manifests=args.audit_manifest,
-        audit_manifest_dirs=args.audit_manifest_dir,
-        source_date_epoch=args.source_date_epoch,
-        jobs=args.jobs,
-    )
+    with_fls = args.with_fls or args.full_qualification
+    with_clause12 = args.with_clause12 or args.full_qualification
+    with_core_alloc = args.with_core_alloc or args.full_qualification
+    with_traceability = args.with_traceability or args.full_qualification
+
+    try:
+        rc, tqr = run_qkit(
+            prefix=args.prefix.resolve(),
+            out_dir=args.out_dir.resolve(),
+            target=args.target,
+            opt_levels=opt_levels,
+            skip_compile=args.skip_compile,
+            qemu_tricore=args.qemu_tricore,
+            qemu_rh850=args.qemu_rh850,
+            with_clang=args.with_clang,
+            with_fls=with_fls,
+            with_clause12=with_clause12,
+            with_core_alloc=with_core_alloc,
+            with_traceability=with_traceability,
+            bundle_out=args.bundle_out.resolve() if args.bundle_out else None,
+            audit_manifests=args.audit_manifest,
+            audit_manifest_dirs=args.audit_manifest_dir,
+            source_date_epoch=args.source_date_epoch,
+            jobs=args.jobs,
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     for g in tqr["gates"]:
         print(f"[qkit] {g['status']} {g['id']}: {g['name']} ({g['detail']})")
     if tqr["verdict"] == "INCOMPLETE":

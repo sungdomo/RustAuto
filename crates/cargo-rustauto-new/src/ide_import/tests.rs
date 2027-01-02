@@ -1,7 +1,8 @@
 use super::*;
 use crate::xml::parse_xml;
 use crate::{
-    CliAction, CliConfig, DebuggerSelection, TemplateKind, parse_cli_args, scaffold_project,
+    BoardMode, CliAction, CliConfig, DebuggerSelection, TemplateKind, parse_cli_args,
+    scaffold_project,
 };
 use rustauto_targets::temp_fs::PrivateTempDir;
 use std::fs;
@@ -525,7 +526,7 @@ fn imports_e2studio_and_csplus_rh850_projects_with_sub_translation() {
     .unwrap();
     fs::write(
         cs_src.join("rlink.sub"),
-        "-start=.text,.rodata/00000000,.data,.bss/FDE00000\n-entry=_start\n",
+        "-start=.text,.rodata/00000000,.data,.bss/FEDD8000\n-entry=_start\n",
     )
     .unwrap();
     let mtpj = cs_src.join("BodyCtrl.mtpj");
@@ -583,6 +584,14 @@ fn imports_e2studio_and_csplus_rh850_projects_with_sub_translation() {
     assert!(cs_cmake.contains("-funsigned-char"));
     assert!(cs_dest.join("debug_csplus.mtpj").is_file());
     assert!(cs_dest.join("debug_csplus.py").is_file());
+    if repo_root().join("scripts/rlink-to-ld.py").is_file() {
+        let cs_ld_path = cs_dest.join("linker/rlink.ld");
+        assert!(cs_ld_path.is_file());
+        let cs_ld = fs::read_to_string(&cs_ld_path).unwrap();
+        assert!(cs_ld.contains("ORIGIN = 0xFEDD8000"));
+        assert!(cs_ld.contains("ORIGIN = 0xFEE00000"));
+        assert!(!cs_ld.contains("0xFF320080"));
+    }
     assert!(cs_summary.warnings.iter().any(|w| w.contains("-Xpack=4")));
 }
 
@@ -779,6 +788,7 @@ fn validates_control_chars_escapes_cmake_and_selects_cpp17_preset() {
             project_name: "cpp_imp",
             target,
             cpu: "tc37x",
+            board: BoardMode::Qemu,
             assets: &assets,
             source_files: &["src/app.cpp".to_string()],
             include_paths: &["inc$dir;x".to_string()],
@@ -1967,5 +1977,651 @@ fn missing_linked_resource_does_not_disclose_canonical_host_path() {
     assert!(
         !report.contains(&canon_ws_str),
         "IMPORT_REPORT.md must not disclose canonical host path: {report}"
+    );
+}
+
+#[test]
+fn flag_translator_validates_linker_map_and_prefix_flags() {
+    let valid = flags::translate_vendor_flags(
+        VendorIde::HighTec,
+        &svec(&[
+            "-O2",
+            "-std=c11",
+            "-std=gnu++17",
+            "-Wno-unused-parameter",
+            "-Wno-c++11-extensions",
+            "-Wl,-Map=app.map",
+            "-Wl,--Map=firmware.map",
+            "-Map=output/app.map",
+            "-Wl,-Map=./nested/app.map",
+        ]),
+    );
+    assert!(
+        valid.unmapped.is_empty(),
+        "unexpected unmapped: {:?}",
+        valid.unmapped
+    );
+    assert!(valid.compile_flags.contains(&"-O2".to_string()));
+    assert!(valid.compile_flags.contains(&"-std=c11".to_string()));
+    assert!(valid.compile_flags.contains(&"-std=gnu++17".to_string()));
+    assert!(
+        valid
+            .compile_flags
+            .contains(&"-Wno-unused-parameter".to_string())
+    );
+    assert!(
+        valid
+            .compile_flags
+            .contains(&"-Wno-c++11-extensions".to_string())
+    );
+    assert!(valid.link_flags.contains(&"-Wl,-Map=app.map".to_string()));
+    assert!(
+        valid
+            .link_flags
+            .contains(&"-Wl,--Map=firmware.map".to_string())
+    );
+    assert!(
+        valid
+            .link_flags
+            .contains(&"-Wl,-Map=output/app.map".to_string())
+    );
+    assert!(
+        valid
+            .link_flags
+            .contains(&"-Wl,-Map=nested/app.map".to_string())
+    );
+
+    let rejected_flags = [
+        "-Wl,-Map=out.map,--version",
+        "-Wl,-Map=out.map,",
+        "-Wl,-Map=out.map,,--gc-sections",
+        "-Map=../../canary.map,--version",
+        "-Map=../escape.map",
+        "-Wl,--Map=/tmp/out.map",
+        "-Map=@resp.txt",
+        "-Map=",
+        "-Wl,-Map=",
+        "-Wl,--Map=",
+        "-Map=C:\\out.map",
+        "-Map=C:/out.map",
+        "-Wl,-Map=-evil.map",
+        "-Wl,-Map=./-evil.map",
+        "-Wl,-Map=out//app.map",
+        "-Wl,-Map=out/",
+        "-Wl,-Map=.",
+        "-Wl,-Map=out/.",
+        "-Wl,-Map=out\x00.map",
+        "\"-Wl,-Map=out map.map\"",
+        "-std=",
+        "-Wno-",
+        "-std=c99,--version",
+        "-std=c99;id",
+        "-Wno-unused=bad",
+        "-Wno-unused$(id)",
+    ];
+    let invalid = flags::translate_vendor_flags(VendorIde::HighTec, &svec(&rejected_flags));
+    assert!(
+        invalid.compile_flags.is_empty(),
+        "unexpected compile flags: {:?}",
+        invalid.compile_flags
+    );
+    assert!(
+        invalid.link_flags.is_empty(),
+        "unexpected link flags: {:?}",
+        invalid.link_flags
+    );
+    assert_eq!(invalid.unmapped.len(), rejected_flags.len());
+    for entry in &invalid.unmapped {
+        assert!(
+            entry.remediation.contains("Rejected"),
+            "expected rejection remediation for '{}', got: {}",
+            entry.vendor_flag,
+            entry.remediation
+        );
+    }
+}
+
+#[test]
+fn hightec_import_omits_unsafe_map_and_prefix_flags_from_cmake() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "map_guard").unwrap();
+    let src = tmp.path().join("vendor_proj");
+    let dest = tmp.path().join("out_proj");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription><name>MapGuardApp</name><natures><nature>com.rt.hightec.nature</nature></natures></projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="ht.release">
+      <storageModule moduleId="cdtBuildSystem">
+        <configuration name="Release" id="ht.release">
+          <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+          <toolChain id="com.rt.hightec.toolchain">
+            <option id="cpu" superClass="com.rt.hightec.cpu" value="TC397XP"/>
+            <tool id="cc">
+              <option id="flags" superClass="com.rt.hightec.otherFlags" value="-O2 -std=c11 -std=c11,--bad -Wno-unused-parameter -Wno-bad;flag -Wl,-Map=app.map -Wl,-Map=out.map,--version -Map=../../canary.map,--version -Wl,--Map=/tmp/out.map -Map=@resp.txt"/>
+            </tool>
+          </toolChain>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>"#,
+    )
+    .unwrap();
+
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src),
+        ide: VendorIde::HighTec,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    scaffold_project(&cfg).expect("HighTec import should succeed while skipping unsafe flags");
+
+    let cmake = fs::read_to_string(dest.join("CMakeLists.txt")).unwrap();
+    assert!(cmake.contains("\"-O2\""), "{cmake}");
+    assert!(cmake.contains("\"-std=c11\""), "{cmake}");
+    assert!(cmake.contains("\"-Wno-unused-parameter\""), "{cmake}");
+    assert!(cmake.contains("\"-Wl,-Map=app.map\""), "{cmake}");
+    assert!(!cmake.contains("out.map,--version"), "{cmake}");
+    assert!(!cmake.contains("canary.map"), "{cmake}");
+    assert!(!cmake.contains("/tmp/out.map"), "{cmake}");
+    assert!(!cmake.contains("@resp.txt"), "{cmake}");
+    assert!(!cmake.contains("-std=c11,--bad"), "{cmake}");
+    assert!(!cmake.contains("-Wno-bad"), "{cmake}");
+
+    let report = fs::read_to_string(dest.join("IMPORT_REPORT.md")).unwrap();
+    assert!(report.contains("-Wl,-Map=out.map,--version"), "{report}");
+    assert!(
+        report.contains("-Map=../../canary.map,--version"),
+        "{report}"
+    );
+    assert!(report.contains("-Wl,--Map=/tmp/out.map"), "{report}");
+    assert!(report.contains("-Map=@resp.txt"), "{report}");
+    assert!(report.contains("-std=c11,--bad"), "{report}");
+    assert!(report.contains("-Wno-bad;flag"), "{report}");
+}
+
+#[test]
+fn from_ide_rejects_std_targets_before_writing_files() {
+    let tmp = PrivateTempDir::new_with_suffix("ide_import_test", "std_guard").unwrap();
+    let prefix = repo_root();
+    let src_dir = tmp.path().join("vendor_src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        src_dir.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>VendorApp</name>
+</projectDescription>
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="cfg.debug">
+      <storageModule moduleId="cdtBuildSystem" version="4.0.0">
+        <configuration name="Debug">
+          <folderInfo>
+            <toolChain name="AURIX GCC Toolchain">
+              <option id="mcu" name="Target CPU" value="TC377TP" valueType="string"/>
+            </toolChain>
+          </folderInfo>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>
+"#,
+    )
+    .unwrap();
+
+    // Direct unit check on resolve_imported_target_and_cpu (with and without explicit --cpu)
+    let err_no_cpu = mcu::resolve_imported_target_and_cpu(
+        Some("TC377TP"),
+        Some("tricore-tc162-unknown-rustauto-eabi"),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err_no_cpu.contains("requires a no_std target (*-unknown-none-*)"),
+        "{err_no_cpu}"
+    );
+    assert!(
+        err_no_cpu.contains("tricore-tc162-unknown-none-eabi"),
+        "{err_no_cpu}"
+    );
+
+    let err_with_cpu = mcu::resolve_imported_target_and_cpu(
+        Some("TC377TP"),
+        Some("tricore-tc162-unknown-rustauto-eabi"),
+        Some("tc37x"),
+    )
+    .unwrap_err();
+    assert!(
+        err_with_cpu.contains("requires a no_std target (*-unknown-none-*)"),
+        "{err_with_cpu}"
+    );
+
+    // End-to-end scaffold_project must reject before creating destination directory
+    let dest = tmp.path().join("imported-std-bad");
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: Some("imported-std-bad".to_string()),
+        target: Some("tricore-tc162-unknown-rustauto-eabi".to_string()),
+        template: TemplateKind::CmakeCpp,
+        board: Some(BoardMode::Silicon),
+        cpu: None,
+        cores: None,
+        prefix: Some(prefix),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src_dir),
+        ide: VendorIde::Ads,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    let err = scaffold_project(&cfg).unwrap_err();
+    assert!(
+        err.contains("requires a no_std target (*-unknown-none-*)"),
+        "{err}"
+    );
+    assert!(
+        !dest.exists(),
+        "must not write files when --from-ide rejects a std target"
+    );
+}
+
+#[test]
+fn from_ide_propagates_board_preserves_vendor_ld_and_aligns_cmake_3_21() {
+    let tmp = PrivateTempDir::new_with_suffix("ide_import_test", "board_and_ld").unwrap();
+    let prefix = repo_root();
+
+    // Case A: Vendor project WITHOUT a linker script -> rustauto_configure_board(<app>.elf)
+    let no_ld_src = tmp.path().join("vendor_no_ld");
+    fs::create_dir_all(&no_ld_src).unwrap();
+    fs::write(no_ld_src.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        no_ld_src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription><name>NoLdApp</name></projectDescription>
+"#,
+    )
+    .unwrap();
+    fs::write(
+        no_ld_src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="cfg.debug">
+      <storageModule moduleId="cdtBuildSystem" version="4.0.0">
+        <configuration name="Debug">
+          <folderInfo>
+            <toolChain name="HighTec TriCore GCC">
+              <option id="mcu" name="Target CPU" value="TC377TP" valueType="string"/>
+            </toolChain>
+          </folderInfo>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>
+"#,
+    )
+    .unwrap();
+
+    let no_ld_dest = tmp.path().join("out_no_ld");
+    let no_ld_cfg = CliConfig {
+        project_dir: no_ld_dest.clone(),
+        package_name: Some("no-ld-app".to_string()),
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: Some(BoardMode::Silicon),
+        cpu: None,
+        cores: None,
+        prefix: Some(prefix.clone()),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(no_ld_src),
+        ide: VendorIde::HighTec,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    scaffold_project(&no_ld_cfg).unwrap();
+
+    let no_ld_cmake = fs::read_to_string(no_ld_dest.join("CMakeLists.txt")).unwrap();
+    let no_ld_presets = fs::read_to_string(no_ld_dest.join("CMakePresets.json")).unwrap();
+    assert!(no_ld_cmake.contains("cmake_minimum_required(VERSION 3.21)"));
+    assert!(no_ld_cmake.contains("-DRUSTAUTO_BOARD=silicon"));
+    assert!(no_ld_cmake.contains("rustauto_configure_board(no-ld-app.elf)"));
+    assert!(!no_ld_cmake.contains("SKIP_LINKER_SCRIPT"));
+    assert!(!no_ld_cmake.contains("SKIP_STARTUP"));
+    assert!(!no_ld_cmake.contains("SKIP_BOOT_HEADER"));
+    assert!(no_ld_presets.contains("\"version\": 3,"));
+    assert!(no_ld_presets.contains("\"minor\": 21,"));
+    assert!(no_ld_presets.contains("\"RUSTAUTO_BOARD\": \"silicon\","));
+
+    // Case B: Vendor project WITH a GNU .ld linker script -> skip BSP linker/startup/boot header
+    let with_ld_src = tmp.path().join("vendor_with_ld");
+    fs::create_dir_all(&with_ld_src).unwrap();
+    fs::write(with_ld_src.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        with_ld_src.join("vendor.ld"),
+        "MEMORY { PFLASH (rx) : ORIGIN = 0x80000000, LENGTH = 1M }\n",
+    )
+    .unwrap();
+    fs::write(
+        with_ld_src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription><name>WithLdApp</name></projectDescription>
+"#,
+    )
+    .unwrap();
+    fs::write(
+        with_ld_src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="cfg.debug">
+      <storageModule moduleId="cdtBuildSystem" version="4.0.0">
+        <configuration name="Debug">
+          <folderInfo>
+            <toolChain name="HighTec TriCore GCC">
+              <option id="mcu" name="Target CPU" value="TC377TP" valueType="string"/>
+              <tool id="cc">
+                <option id="flags" superClass="com.rt.hightec.otherFlags" value="-T vendor.ld"/>
+              </tool>
+            </toolChain>
+          </folderInfo>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>
+"#,
+    )
+    .unwrap();
+
+    let with_ld_dest = tmp.path().join("out_with_ld");
+    let with_ld_cfg = CliConfig {
+        project_dir: with_ld_dest.clone(),
+        package_name: Some("with-ld-app".to_string()),
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: Some(BoardMode::Silicon),
+        cpu: None,
+        cores: None,
+        prefix: Some(prefix),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(with_ld_src),
+        ide: VendorIde::HighTec,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    scaffold_project(&with_ld_cfg).unwrap();
+
+    let with_ld_cmake = fs::read_to_string(with_ld_dest.join("CMakeLists.txt")).unwrap();
+    let with_ld_presets = fs::read_to_string(with_ld_dest.join("CMakePresets.json")).unwrap();
+    assert!(with_ld_cmake.contains("cmake_minimum_required(VERSION 3.21)"));
+    assert!(with_ld_cmake.contains("-DRUSTAUTO_BOARD=silicon"));
+    assert!(with_ld_cmake.contains("-T${CMAKE_CURRENT_SOURCE_DIR}/linker/vendor.ld"));
+    assert!(with_ld_cmake.contains(
+        "rustauto_configure_board(with-ld-app.elf SKIP_LINKER_SCRIPT SKIP_STARTUP SKIP_BOOT_HEADER)"
+    ));
+    assert!(with_ld_presets.contains("\"version\": 3,"));
+    assert!(with_ld_presets.contains("\"minor\": 21,"));
+    assert!(with_ld_presets.contains("\"RUSTAUTO_BOARD\": \"silicon\","));
+}
+
+#[test]
+fn imports_ads_project_with_bundled_derivative_lsl_include_and_records_search_flags() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "ads_bundled_lsl").unwrap();
+    let src = tmp.path().join("ads_bundled_src");
+    let dest = tmp.path().join("ads-bundled-migrated");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(src.join("ld")).unwrap();
+
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        src.join("ld/app.lsl"),
+        r#"include "tc3xx.lsl";
+entry "_start";
+section_layout :vtc:linear {
+    group .text (ordered, run_addr=mem:pflash0, align=4) {
+        select ".text*";
+    }
+    group .bss (ordered, run_addr=mem:dspr0, align=4) {
+        select ".bss*";
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>AdsBundledLsl</name>
+  <natures>
+    <nature>com.infineon.aurix.buildsystem.aurixnature</nature>
+  </natures>
+</projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="ads.debug">
+      <storageModule moduleId="cdtBuildSystem">
+        <configuration name="Debug" id="ads.debug">
+          <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+          <toolChain id="com.infineon.aurix.toolchain">
+            <option id="cpu" superClass="com.tasking.tricore.cpu" value="com.tasking.tricore.cpu.TC397XP"/>
+            <tool id="com.tasking.tricore.linker">
+              <option id="lsl" superClass="com.tasking.tricore.linker.lsl" value="${workspace_loc:/${ProjName}/ld/app.lsl}"/>
+            </tool>
+          </toolChain>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>"#,
+    )
+    .unwrap();
+
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: Some("rustauto-test".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src.clone()),
+        ide: VendorIde::Ads,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+
+    let summary = scaffold_project(&cfg).expect("ADS bundled LSL import should succeed");
+    assert!(
+        !summary.warnings.iter().any(|w| w.contains("linker-script")),
+        "expected zero linker-script warnings, got: {:?}",
+        summary.warnings
+    );
+
+    let ld_path = dest.join("linker/app.ld");
+    assert!(ld_path.is_file(), "expected translated linker/app.ld");
+    let ld_text = fs::read_to_string(&ld_path).unwrap();
+    assert!(
+        ld_text.contains("PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = 0x300000"),
+        "{ld_text}"
+    );
+    assert!(
+        ld_text.contains("DSPR0 (rwx) : ORIGIN = 0x70000000, LENGTH = 0x3C000"),
+        "{ld_text}"
+    );
+
+    let report = fs::read_to_string(dest.join("IMPORT_REPORT.md")).unwrap();
+    let canon_ld_dir = fs::canonicalize(src.join("ld")).unwrap();
+    let canon_src_root = fs::canonicalize(&src).unwrap();
+    let canon_bundled = fs::canonicalize(repo_root().join("bsp/common/lsl")).unwrap();
+    assert!(
+        report.contains(&format!("-I {}", canon_ld_dir.display())),
+        "IMPORT_REPORT.md missing source script dir -I flag:\n{report}"
+    );
+    assert!(
+        report.contains(&format!("-I {}", canon_src_root.display())),
+        "IMPORT_REPORT.md missing source root -I flag:\n{report}"
+    );
+    assert!(
+        report.contains(&format!("-I {}", canon_bundled.display())),
+        "IMPORT_REPORT.md missing bundled LSL dir -I flag:\n{report}"
+    );
+}
+
+#[test]
+fn imports_ads_project_prefers_local_derivative_lsl_override_over_bundled() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "ads_override_lsl").unwrap();
+    let src = tmp.path().join("ads_override_src");
+    let dest = tmp.path().join("ads-override-migrated");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(src.join("ld")).unwrap();
+
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        src.join("ld/tc3xx.lsl"),
+        r#"memory PFLASH0 { mau = 8; size = 1M; type = rom; map (dest=bus:tc0:fpi_bus, dest_offset=0x80000000, size=1M); }
+memory DSPR0 { mau = 8; size = 64K; type = ram; map (dest=bus:tc0:fpi_bus, dest_offset=0x70000000, size=64K); }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join("ld/app.lsl"),
+        r#"include "tc3xx.lsl";
+entry "_start";
+section_layout :vtc:linear {
+    group .text (ordered, run_addr=mem:PFLASH0, align=4) { select ".text*"; }
+    group .bss (ordered, run_addr=mem:DSPR0, align=4) { select ".bss*"; }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>AdsOverrideLsl</name>
+  <natures>
+    <nature>com.infineon.aurix.buildsystem.aurixnature</nature>
+  </natures>
+</projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="ads.debug">
+      <storageModule moduleId="cdtBuildSystem">
+        <configuration name="Debug" id="ads.debug">
+          <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+          <toolChain id="com.infineon.aurix.toolchain">
+            <option id="cpu" superClass="com.tasking.tricore.cpu" value="com.tasking.tricore.cpu.TC377TP"/>
+            <tool id="com.tasking.tricore.linker">
+              <option id="lsl" superClass="com.tasking.tricore.linker.lsl" value="${workspace_loc:/${ProjName}/ld/app.lsl}"/>
+            </tool>
+          </toolChain>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>"#,
+    )
+    .unwrap();
+
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: Some("rustauto-test".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src),
+        ide: VendorIde::Ads,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+
+    let summary = scaffold_project(&cfg).expect("ADS local override LSL import should succeed");
+    assert!(
+        !summary.warnings.iter().any(|w| w.contains("linker-script")),
+        "expected zero linker-script warnings, got: {:?}",
+        summary.warnings
+    );
+    let ld_text = fs::read_to_string(dest.join("linker/app.ld")).unwrap();
+    assert!(
+        ld_text.contains("PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = 0x100000"),
+        "expected local 1M override to take precedence over bundled 3M:\n{ld_text}"
+    );
+    assert!(
+        ld_text.contains("DSPR0 (rwx) : ORIGIN = 0x70000000, LENGTH = 0x10000"),
+        "expected local 64K override to take precedence over bundled 240K:\n{ld_text}"
     );
 }

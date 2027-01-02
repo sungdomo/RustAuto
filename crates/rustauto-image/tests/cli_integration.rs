@@ -21,6 +21,8 @@ fn cli_help_version_and_usage_errors() {
     assert!(stdout.contains("--bin"));
     assert!(stdout.contains("--gap-fill"));
     assert!(stdout.contains("--crc-range"));
+    assert!(stdout.contains("/include"));
+    assert!(stdout.contains("separate output directory"));
 
     let ver = Command::new(BIN).arg("--version").output().unwrap();
     assert!(ver.status.success());
@@ -33,17 +35,20 @@ fn cli_help_version_and_usage_errors() {
 #[test]
 fn cli_generates_deterministic_hex_srec_bin_with_gap_fill_and_crc() {
     let code: Vec<u8> = (0u8..32).collect();
+    let crc_slot = [0xFFu8; 4];
     let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
     b.entry(0x8000_0000)
-        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
-    let text_idx = b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_00FC, &crc_slot));
+    b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+    let crc_idx = b.add_text_section(".crc", 0x8000_00FC, SHF_ALLOC, &crc_slot);
     b.add_symbol(SymbolSpec {
         name: "__app_crc32".to_string(),
         st_value: 0x8000_00FC,
         st_size: 4,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: text_idx,
+        st_shndx: crc_idx,
     });
     let elf = b.build();
 
@@ -312,7 +317,7 @@ fn cli_merges_hex_elf_srec_and_bin_deterministically_with_crc32_and_crc16() {
     let boot_payload = [0xB0, 0x07, 0x10, 0xAD, 0x01, 0x02, 0x03, 0x04];
     let boot_hex = FlashImage::from_regions(
         0,
-        0x8000_0000,
+        Some(0x8000_0000),
         vec![Region {
             start: 0x8000_0000,
             data: boot_payload.to_vec(),
@@ -326,22 +331,25 @@ fn cli_merges_hex_elf_srec_and_bin_deterministically_with_crc32_and_crc16() {
 
     // 2. Application ELF32 at 0x8000_0100 with symbol __app_crc32 at 0x8000_01FC
     let app_payload: Vec<u8> = (0x10u8..0x30u8).collect();
+    let crc_slot = [0xFFu8; 4];
     let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
     b.entry(0x8000_0100)
-        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0100, &app_payload));
-    let text_idx = b.add_text_section(
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0100, &app_payload))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_01FC, &crc_slot));
+    b.add_text_section(
         ".text",
         0x8000_0100,
         SHF_ALLOC | SHF_EXECINSTR,
         &app_payload,
     );
+    let crc_idx = b.add_text_section(".crc", 0x8000_01FC, SHF_ALLOC, &crc_slot);
     b.add_symbol(SymbolSpec {
         name: "__app_crc32".to_string(),
         st_value: 0x8000_01FC,
         st_size: 4,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: text_idx,
+        st_shndx: crc_idx,
     });
     let app_path = td.path().join("app.elf");
     fs::write(&app_path, b.build()).unwrap();
@@ -356,7 +364,7 @@ fn cli_merges_hex_elf_srec_and_bin_deterministically_with_crc32_and_crc16() {
     let patch_payload = [0xDE, 0xAD, 0xC0, 0xDE];
     let patch_srec = FlashImage::from_regions(
         0,
-        0,
+        Some(0x8000_0300),
         vec![Region {
             start: 0x8000_0300,
             data: patch_payload.to_vec(),
@@ -454,7 +462,7 @@ fn cli_merges_hex_elf_srec_and_bin_deterministically_with_crc32_and_crc16() {
         decode_ihex(&hex_text).unwrap().regions,
         decode_srec(&srec_text).unwrap().regions,
     ] {
-        let img = FlashImage::from_regions(0, 0x8000_0000, decoded_regions).unwrap();
+        let img = FlashImage::from_regions(0, Some(0x8000_0000), decoded_regions).unwrap();
         assert_eq!(
             img.read_range(
                 rustauto_image::AddressRange::parse("0x80000000..0x80000008").unwrap(),
@@ -569,15 +577,17 @@ fn cli_rejects_ambiguous_crc_symbol_and_overlapping_crc_targets() {
     let make_elf = |base: u32, sym_addr: u32| -> Vec<u8> {
         let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
         b.entry(base)
-            .add_phdr(ProgramHeaderSpec::load_bytes(base, &[0xAA; 16]));
-        let idx = b.add_text_section(".text", base, SHF_ALLOC | SHF_EXECINSTR, &[0xAA; 16]);
+            .add_phdr(ProgramHeaderSpec::load_bytes(base, &[0xAA; 16]))
+            .add_phdr(ProgramHeaderSpec::load_bytes(sym_addr, &[0xFF; 4]));
+        b.add_text_section(".text", base, SHF_ALLOC | SHF_EXECINSTR, &[0xAA; 16]);
+        let crc_idx = b.add_text_section(".crc", sym_addr, SHF_ALLOC, &[0xFF; 4]);
         b.add_symbol(SymbolSpec {
             name: "__dup_crc".to_string(),
             st_value: sym_addr,
             st_size: 4,
             st_info: (STB_GLOBAL << 4) | 1,
             st_other: 0,
-            st_shndx: idx,
+            st_shndx: crc_idx,
         });
         b.build()
     };
@@ -968,19 +978,25 @@ fn cli_end_to_end_transforms_hash_and_external_signer_stdin_and_file() {
 
     let td = PrivateTempDir::new("rustauto-image-secure-boot").unwrap();
 
-    // Build an ELF with unaligned code at 0x8000_0010 and symbols for patch/hash/sign.
+    // Build an ELF with unaligned code at 0x8000_0010 and loadable slots for patch/hash/sign.
     let code: Vec<u8> = (0x10u8..0x30).collect();
+    let hdr_slot = [0xFFu8; 4];
+    let trailer_slot = [0xFFu8; 96];
     let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
     b.entry(0x8000_0010)
-        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0010, &code));
-    let idx = b.add_text_section(".text", 0x8000_0010, SHF_ALLOC | SHF_EXECINSTR, &code);
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &hdr_slot))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0010, &code))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_00A0, &trailer_slot));
+    let hdr_idx = b.add_text_section(".fw_hdr", 0x8000_0000, SHF_ALLOC, &hdr_slot);
+    b.add_text_section(".text", 0x8000_0010, SHF_ALLOC | SHF_EXECINSTR, &code);
+    let trailer_idx = b.add_text_section(".fw_trailer", 0x8000_00A0, SHF_ALLOC, &trailer_slot);
     b.add_symbol(SymbolSpec {
         name: "__fw_version".to_string(),
         st_value: 0x8000_0000,
         st_size: 4,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: idx,
+        st_shndx: hdr_idx,
     });
     b.add_symbol(SymbolSpec {
         name: "__fw_sha256".to_string(),
@@ -988,7 +1004,7 @@ fn cli_end_to_end_transforms_hash_and_external_signer_stdin_and_file() {
         st_size: 32,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: idx,
+        st_shndx: trailer_idx,
     });
     b.add_symbol(SymbolSpec {
         name: "__fw_sig".to_string(),
@@ -996,7 +1012,7 @@ fn cli_end_to_end_transforms_hash_and_external_signer_stdin_and_file() {
         st_size: 64,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: idx,
+        st_shndx: trailer_idx,
     });
     let elf_path = td.path().join("app.elf");
     fs::write(&elf_path, b.build()).unwrap();
@@ -1241,7 +1257,7 @@ fn cli_remapped_symbol_targets_validate_window_overlaps_and_chained_boundaries()
         ("__app_crc32", 0x8000_007C, 4),
         ("__app_sha256", 0x8000_0080, 32),
         ("__app_sig", 0x8000_00A0, 64),
-        ("__straddle", 0x8000_00FE, 4),
+        ("__straddle", 0x8000_007E, 4),
     ] {
         b.add_symbol(SymbolSpec {
             name: name.to_string(),
@@ -1356,4 +1372,594 @@ fn cli_remapped_symbol_targets_validate_window_overlaps_and_chained_boundaries()
         straddle_err.contains("__straddle") && straddle_err.contains("straddles remap range"),
         "{straddle_err}"
     );
+}
+
+fn build_a2l_dwarf_elf() -> Vec<u8> {
+    use rustauto_elf::test_support::SectionSpec;
+
+    fn push_uleb(buf: &mut Vec<u8>, mut val: u64) {
+        loop {
+            let mut b = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_abbrev(
+        buf: &mut Vec<u8>,
+        code: u64,
+        tag: u64,
+        has_children: bool,
+        attrs: &[(u64, u64)],
+    ) {
+        push_uleb(buf, code);
+        push_uleb(buf, tag);
+        buf.push(u8::from(has_children));
+        for &(name, form) in attrs {
+            push_uleb(buf, name);
+            push_uleb(buf, form);
+        }
+        buf.push(0);
+        buf.push(0);
+    }
+
+    fn push_str(strtab: &mut Vec<u8>, s: &str) -> u32 {
+        let off = strtab.len() as u32;
+        strtab.extend_from_slice(s.as_bytes());
+        strtab.push(0);
+        off
+    }
+
+    fn push_expr_addr(buf: &mut Vec<u8>, addr: u32) {
+        buf.push(5);
+        buf.push(0x03);
+        buf.extend_from_slice(&addr.to_le_bytes());
+    }
+
+    let mut abbrev = Vec::new();
+    push_abbrev(&mut abbrev, 1, 0x11, true, &[(0x03, 0x0e)]);
+    push_abbrev(
+        &mut abbrev,
+        2,
+        0x24,
+        false,
+        &[(0x03, 0x0e), (0x0b, 0x0b), (0x3e, 0x0b)],
+    );
+    push_abbrev(
+        &mut abbrev,
+        3,
+        0x34,
+        false,
+        &[(0x03, 0x0e), (0x49, 0x13), (0x02, 0x18)],
+    );
+    abbrev.push(0);
+
+    let mut strtab = vec![0u8];
+    let mut cu = Vec::new();
+    let hdr = 11u32;
+
+    let s = push_str(&mut strtab, "ecu_cal.c");
+    push_uleb(&mut cu, 1);
+    cu.extend_from_slice(&s.to_le_bytes());
+
+    let u16_off = hdr + cu.len() as u32;
+    let s = push_str(&mut strtab, "uint16_t");
+    push_uleb(&mut cu, 2);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.push(2);
+    cu.push(0x07); // DW_ATE_unsigned
+
+    let f32_off = hdr + cu.len() as u32;
+    let s = push_str(&mut strtab, "float");
+    push_uleb(&mut cu, 2);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.push(4);
+    cu.push(0x04); // DW_ATE_float
+
+    let s = push_str(&mut strtab, "g_speed");
+    push_uleb(&mut cu, 3);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.extend_from_slice(&u16_off.to_le_bytes());
+    push_expr_addr(&mut cu, 0x7000_0420);
+
+    let s = push_str(&mut strtab, "g_gain");
+    push_uleb(&mut cu, 3);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.extend_from_slice(&f32_off.to_le_bytes());
+    push_expr_addr(&mut cu, 0x7000_0424);
+
+    cu.push(0);
+
+    let mut debug_info = Vec::new();
+    let unit_len = (2 + 4 + 1 + cu.len()) as u32;
+    debug_info.extend_from_slice(&unit_len.to_le_bytes());
+    debug_info.extend_from_slice(&4u16.to_le_bytes());
+    debug_info.extend_from_slice(&0u32.to_le_bytes());
+    debug_info.push(4);
+    debug_info.extend_from_slice(&cu);
+
+    let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    let data_idx = builder.add_text_section(".data", 0x7000_0400, SHF_ALLOC, &[0u8; 64]);
+    builder
+        .entry(0x8000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(
+            0x8000_0000,
+            &[0x11, 0x22, 0x33, 0x44],
+        ))
+        .add_symbol(SymbolSpec::typed(
+            "g_flat_cal",
+            0x7000_0430,
+            4,
+            0x11,
+            data_idx,
+        ))
+        .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+        .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+        .add_section(SectionSpec::progbits(".debug_str", &strtab));
+    builder.build()
+}
+
+#[test]
+fn cli_mirrors_a2l_include_graph_shares_record_layouts_and_reports_json() {
+    use rustauto_a2l::{A2lSyncOptions, sync_a2l_file_multi_elf};
+    use rustauto_targets::json::{JsonValue, parse_json};
+
+    let td = PrivateTempDir::new("rustauto-image-a2l-graph").unwrap();
+    let elf_bytes = build_a2l_dwarf_elf();
+    let elf_path = td.path().join("ecu.elf");
+    fs::write(&elf_path, &elf_bytes).unwrap();
+
+    let cal_dir = td.path().join("cal");
+    fs::create_dir_all(cal_dir.join("common")).unwrap();
+    fs::create_dir_all(cal_dir.join("sub")).unwrap();
+    fs::create_dir_all(cal_dir.join("leaf")).unwrap();
+
+    let root_src = r#"/begin PROJECT P ""
+  /begin MODULE M ""
+    /include "common/layouts.a2l"
+    /include "sub/meas.a2l"
+  /end MODULE
+/end PROJECT
+"#;
+    let layouts_src = r#"/begin RECORD_LAYOUT RL_F32
+  FNC_VALUES 1 FLOAT32_IEEE COLUMN_DIR DIRECT
+/end RECORD_LAYOUT
+"#;
+    let meas_src = r#"/begin MEASUREMENT Speed ""
+  ULONG NO_COMPU_METHOD 1 0 0 65535
+  ECU_ADDRESS 0x00000000
+  SYMBOL_LINK "g_speed" 0
+/end MEASUREMENT
+
+/begin CHARACTERISTIC Gain ""
+  VALUE 0x00000000 RL_F32 0 NO_COMPU_METHOD -10 10
+  SYMBOL_LINK "g_gain" 0
+/end CHARACTERISTIC
+
+/include "../leaf/flat.a2l"
+"#;
+    let leaf_src = r#"/begin MEASUREMENT FlatCal ""
+  ULONG NO_COMPU_METHOD 1 0 0 1000
+  ECU_ADDRESS 0x00000000
+  SYMBOL_LINK "g_flat_cal" 0
+/end MEASUREMENT
+"#;
+
+    let a2l_in = cal_dir.join("app.a2l");
+    fs::write(&a2l_in, root_src).unwrap();
+    fs::write(cal_dir.join("common/layouts.a2l"), layouts_src).unwrap();
+    fs::write(cal_dir.join("sub/meas.a2l"), meas_src).unwrap();
+    fs::write(cal_dir.join("leaf/flat.a2l"), leaf_src).unwrap();
+
+    let dist_dir = td.path().join("dist");
+    let hex_out = dist_dir.join("app.hex");
+    let a2l_out = dist_dir.join("app.a2l");
+
+    let out = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--hex",
+            &hex_out.display().to_string(),
+            "--a2l-in",
+            &a2l_in.display().to_string(),
+            "--a2l-out",
+            &a2l_out.display().to_string(),
+            "--a2l-sync-types",
+            "--a2l-strict",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Source tree must remain completely untouched.
+    assert_eq!(fs::read_to_string(&a2l_in).unwrap(), root_src);
+    assert_eq!(
+        fs::read_to_string(cal_dir.join("common/layouts.a2l")).unwrap(),
+        layouts_src
+    );
+    assert_eq!(
+        fs::read_to_string(cal_dir.join("sub/meas.a2l")).unwrap(),
+        meas_src
+    );
+    assert_eq!(
+        fs::read_to_string(cal_dir.join("leaf/flat.a2l")).unwrap(),
+        leaf_src
+    );
+
+    // Mirrored outputs must exist and have synchronized addresses and types.
+    assert!(hex_out.is_file());
+    assert!(a2l_out.is_file());
+    let mirrored_layouts = dist_dir.join("common/layouts.a2l");
+    let mirrored_meas = dist_dir.join("sub/meas.a2l");
+    let mirrored_leaf = dist_dir.join("leaf/flat.a2l");
+    assert_eq!(fs::read_to_string(&mirrored_layouts).unwrap(), layouts_src);
+    let synced_meas = fs::read_to_string(&mirrored_meas).unwrap();
+    assert!(
+        synced_meas.contains("UWORD NO_COMPU_METHOD"),
+        "{synced_meas}"
+    );
+    assert!(
+        synced_meas.contains("ECU_ADDRESS 0x70000420"),
+        "{synced_meas}"
+    );
+    assert!(
+        synced_meas.contains("VALUE 0x70000424 RL_F32"),
+        "{synced_meas}"
+    );
+    let synced_leaf = fs::read_to_string(&mirrored_leaf).unwrap();
+    assert!(
+        synced_leaf.contains("ECU_ADDRESS 0x70000430"),
+        "{synced_leaf}"
+    );
+
+    // The mirrored output tree must itself pass rustauto-a2l check-only verification cleanly.
+    let recheck = sync_a2l_file_multi_elf(
+        &[elf_bytes.as_slice()],
+        &a2l_out,
+        &A2lSyncOptions {
+            check_only: true,
+            strict: true,
+            validate_types: true,
+            sync_types: false,
+        },
+    )
+    .unwrap();
+    assert!(
+        !recheck.report.has_errors(),
+        "{:?}",
+        recheck.report.diagnostics
+    );
+    assert_eq!(recheck.files.len(), 4);
+    assert_eq!(recheck.report.address_drifts, 0);
+    assert_eq!(recheck.report.type_mismatches, 0);
+
+    // JSON summary must report files_processed, files_written, and every written A2L output.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed = parse_json(&stdout).expect("valid JSON stdout");
+    let JsonValue::Object(root_obj) = parsed else {
+        panic!("expected JSON object: {stdout}");
+    };
+    let JsonValue::Object(a2l_obj) = root_obj.get("a2l").expect("a2l field") else {
+        panic!("expected a2l object: {stdout}");
+    };
+    assert_eq!(a2l_obj.get("files_processed"), Some(&JsonValue::Number(4)));
+    assert_eq!(a2l_obj.get("files_written"), Some(&JsonValue::Number(4)));
+    assert_eq!(a2l_obj.get("total_blocks"), Some(&JsonValue::Number(3)));
+    assert_eq!(a2l_obj.get("resolved_blocks"), Some(&JsonValue::Number(3)));
+    assert_eq!(
+        a2l_obj.get("updated_addresses"),
+        Some(&JsonValue::Number(3))
+    );
+    assert_eq!(a2l_obj.get("updated_types"), Some(&JsonValue::Number(1)));
+
+    let JsonValue::Array(outputs) = root_obj.get("outputs").expect("outputs array") else {
+        panic!("expected outputs array: {stdout}");
+    };
+    let a2l_output_paths: Vec<String> = outputs
+        .iter()
+        .filter_map(|item| {
+            let JsonValue::Object(o) = item else {
+                return None;
+            };
+            if o.get("format") == Some(&JsonValue::String("a2l".to_string()))
+                && let Some(JsonValue::String(p)) = o.get("path")
+            {
+                return Some(p.clone());
+            }
+            None
+        })
+        .collect();
+    assert_eq!(a2l_output_paths.len(), 4, "{a2l_output_paths:?}");
+    for expected in [&a2l_out, &mirrored_layouts, &mirrored_meas, &mirrored_leaf] {
+        let s = expected.display().to_string();
+        assert!(
+            a2l_output_paths.contains(&s),
+            "missing {s} in {a2l_output_paths:?}"
+        );
+    }
+}
+
+#[test]
+fn cli_a2l_include_graph_errors_and_collision_guards_write_no_outputs() {
+    let td = PrivateTempDir::new("rustauto-image-a2l-errs").unwrap();
+    let elf_path = td.path().join("ecu.elf");
+    fs::write(&elf_path, build_a2l_dwarf_elf()).unwrap();
+
+    // 1. Missing /include target inside an included file fails with file & line and writes no outputs.
+    let miss_dir = td.path().join("missing_case");
+    fs::create_dir_all(miss_dir.join("sub")).unwrap();
+    let miss_root = miss_dir.join("app.a2l");
+    let miss_sub = miss_dir.join("sub/meas.a2l");
+    fs::write(&miss_root, "/include \"sub/meas.a2l\"\n").unwrap();
+    fs::write(&miss_sub, "/* line 1 */\n/include \"does_not_exist.a2l\"\n").unwrap();
+    let miss_out_dir = td.path().join("miss_out");
+    let miss_hex = miss_out_dir.join("app.hex");
+    let miss_sha = miss_out_dir.join("app.sha256");
+    let miss_a2l = miss_out_dir.join("app.a2l");
+    let out = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--hash",
+            &format!(
+                "algo=sha256,range=0x80000000..0x80000004,out={}",
+                miss_sha.display()
+            ),
+            "--hex",
+            &miss_hex.display().to_string(),
+            "--a2l-in",
+            &miss_root.display().to_string(),
+            "--a2l-out",
+            &miss_a2l.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("meas.a2l:2") && stderr.contains("does_not_exist.a2l"),
+        "stderr: {stderr}"
+    );
+    assert!(!miss_hex.exists());
+    assert!(!miss_sha.exists());
+    assert!(!miss_a2l.exists());
+
+    // 2. Cyclic /include fails with file & line and writes no outputs.
+    let cyc_dir = td.path().join("cycle_case");
+    fs::create_dir_all(&cyc_dir).unwrap();
+    let cyc_a = cyc_dir.join("a.a2l");
+    let cyc_b = cyc_dir.join("b.a2l");
+    fs::write(&cyc_a, "/include \"b.a2l\"\n").unwrap();
+    fs::write(&cyc_b, "/* line 1 */\n/include \"a.a2l\"\n").unwrap();
+    let cyc_hex = td.path().join("cyc_out/app.hex");
+    let cyc_a2l = td.path().join("cyc_out/app.a2l");
+    let out = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--hex",
+            &cyc_hex.display().to_string(),
+            "--a2l-in",
+            &cyc_a.display().to_string(),
+            "--a2l-out",
+            &cyc_a2l.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("b.a2l:2") && stderr.contains("cyclic /include"),
+        "stderr: {stderr}"
+    );
+    assert!(!cyc_hex.exists());
+    assert!(!cyc_a2l.exists());
+
+    // 3. Strict missing symbol inside an included file reports included file path & line and writes no outputs.
+    let strict_dir = td.path().join("strict_case");
+    fs::create_dir_all(strict_dir.join("sub")).unwrap();
+    let strict_root = strict_dir.join("app.a2l");
+    let strict_sub = strict_dir.join("sub/bad.a2l");
+    fs::write(
+        &strict_root,
+        "/begin PROJECT P \"\"\n  /begin MODULE M \"\"\n    /include \"sub/bad.a2l\"\n  /end MODULE\n/end PROJECT\n",
+    )
+    .unwrap();
+    fs::write(
+        &strict_sub,
+        r#"/* line 1 */
+/begin MEASUREMENT MissingSym ""
+  ULONG NO_COMPU_METHOD 1 0 0 100
+  ECU_ADDRESS 0x00000000
+  SYMBOL_LINK "g_does_not_exist" 0
+/end MEASUREMENT
+"#,
+    )
+    .unwrap();
+    let strict_hex = td.path().join("strict_out/app.hex");
+    let strict_a2l = td.path().join("strict_out/app.a2l");
+    let out = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--hex",
+            &strict_hex.display().to_string(),
+            "--a2l-in",
+            &strict_root.display().to_string(),
+            "--a2l-out",
+            &strict_a2l.display().to_string(),
+            "--a2l-strict",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("bad.a2l:2") && stderr.contains("g_does_not_exist"),
+        "stderr: {stderr}"
+    );
+    assert!(!strict_hex.exists());
+    assert!(!strict_a2l.exists());
+
+    // 4. --a2l-out sharing parent directory with --a2l-in on a multi-file graph fails with actionable error.
+    let col_dir = td.path().join("collision_case");
+    fs::create_dir_all(col_dir.join("sub")).unwrap();
+    let col_root = col_dir.join("app.a2l");
+    let col_sub = col_dir.join("sub/meas.a2l");
+    let col_sub_orig = r#"/begin MEASUREMENT Speed ""
+  UWORD NO_COMPU_METHOD 1 0 0 65535
+  ECU_ADDRESS 0x00000000
+  SYMBOL_LINK "g_speed" 0
+/end MEASUREMENT
+"#;
+    fs::write(
+        &col_root,
+        "/begin PROJECT P \"\"\n  /begin MODULE M \"\"\n    /include \"sub/meas.a2l\"\n  /end MODULE\n/end PROJECT\n",
+    )
+    .unwrap();
+    fs::write(&col_sub, col_sub_orig).unwrap();
+    let col_hex = col_dir.join("app.hex");
+    let col_out = col_dir.join("app_synced.a2l");
+    let out = Command::new(BIN)
+        .arg(&elf_path)
+        .args([
+            "--hex",
+            &col_hex.display().to_string(),
+            "--a2l-in",
+            &col_root.display().to_string(),
+            "--a2l-out",
+            &col_out.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("separate output directory") && stderr.contains("meas.a2l"),
+        "stderr: {stderr}"
+    );
+    assert!(!col_hex.exists());
+    assert!(!col_out.exists());
+    assert_eq!(fs::read_to_string(&col_sub).unwrap(), col_sub_orig);
+
+    // 5. Refuses to overwrite symbolic links under --a2l-out directory (Unix).
+    #[cfg(unix)]
+    {
+        let sym_out_dir = td.path().join("sym_out");
+        fs::create_dir_all(sym_out_dir.join("sub")).unwrap();
+        let outside_victim = td.path().join("victim.txt");
+        fs::write(&outside_victim, "DO_NOT_TOUCH").unwrap();
+        std::os::unix::fs::symlink(&outside_victim, sym_out_dir.join("sub/meas.a2l")).unwrap();
+
+        let sym_hex = sym_out_dir.join("app.hex");
+        let sym_a2l = sym_out_dir.join("app.a2l");
+        let out = Command::new(BIN)
+            .arg(&elf_path)
+            .args([
+                "--hex",
+                &sym_hex.display().to_string(),
+                "--a2l-in",
+                &col_root.display().to_string(),
+                "--a2l-out",
+                &sym_a2l.display().to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("symbolic link"), "stderr: {stderr}");
+        assert!(!sym_hex.exists());
+        assert!(!sym_a2l.exists());
+        assert_eq!(fs::read_to_string(&outside_victim).unwrap(), "DO_NOT_TOUCH");
+    }
+}
+
+#[test]
+fn cli_json_reports_zero_entry_for_rh850_elf_and_null_for_raw_bin() {
+    let td = PrivateTempDir::new("rustauto-image-optional-entry").unwrap();
+
+    // 1. RH850 ELF32 with entry 0x0000_0000 reports "entry":"0x00000000" and emits type 05 record.
+    let rh850_code = [0x00, 0x00, 0x60, 0x00, 0x7F, 0x00, 0x01, 0x02];
+    let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+    b.entry(0x0000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &rh850_code));
+    b.add_text_section(".text", 0x0000_0000, SHF_ALLOC | SHF_EXECINSTR, &rh850_code);
+    let elf_path = td.path().join("rh850.elf");
+    fs::write(&elf_path, b.build()).unwrap();
+
+    let rh850_hex = td.path().join("rh850.hex");
+    let rh850_out = Command::new(BIN)
+        .args([
+            &elf_path.display().to_string(),
+            "--hex",
+            &rh850_hex.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rh850_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rh850_out.stderr)
+    );
+    let rh850_stdout = String::from_utf8_lossy(&rh850_out.stdout);
+    assert!(
+        rh850_stdout.contains("\"entry\":\"0x00000000\""),
+        "{rh850_stdout}"
+    );
+    let decoded_rh850 = decode_ihex(&fs::read_to_string(&rh850_hex).unwrap()).unwrap();
+    assert_eq!(decoded_rh850.start_address, Some(0x0000_0000));
+
+    // --no-start-address still suppresses the type 05 record for RH850.
+    let rh850_no_start_hex = td.path().join("rh850_no_start.hex");
+    let no_start_out = Command::new(BIN)
+        .args([
+            &elf_path.display().to_string(),
+            "--no-start-address",
+            "--hex",
+            &rh850_no_start_hex.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        no_start_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&no_start_out.stderr)
+    );
+    let decoded_no_start = decode_ihex(&fs::read_to_string(&rh850_no_start_hex).unwrap()).unwrap();
+    assert_eq!(decoded_no_start.start_address, None);
+
+    // 2. Raw binary input reports "entry":null and omits the Intel HEX type 05 record.
+    let bin_path = td.path().join("cal.bin");
+    fs::write(&bin_path, [0xCA, 0xFE, 0xBA, 0xBE]).unwrap();
+    let bin_spec = format!("{}@0x00010000", bin_path.display());
+    let bin_hex = td.path().join("cal.hex");
+    let bin_out = Command::new(BIN)
+        .args([
+            "--input",
+            &bin_spec,
+            "--hex",
+            &bin_hex.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bin_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bin_out.stderr)
+    );
+    let bin_stdout = String::from_utf8_lossy(&bin_out.stdout);
+    assert!(bin_stdout.contains("\"entry\":null"), "{bin_stdout}");
+    let decoded_bin = decode_ihex(&fs::read_to_string(&bin_hex).unwrap()).unwrap();
+    assert_eq!(decoded_bin.start_address, None);
 }

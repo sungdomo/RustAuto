@@ -307,6 +307,10 @@ def _prepare_mock_workspace(workspace: Path) -> None:
         "clang-tidy-report.py",
         "clippy-report.py",
         "run-qkit.py",
+        "verify-traceability.py",
+        "test-fls-validation.py",
+        "test-core-alloc.py",
+        "audit-target-libs.py",
         "cli_util.py",
         "qemu_util.py",
         "elf32_util.py",
@@ -316,6 +320,18 @@ def _prepare_mock_workspace(workspace: Path) -> None:
         dst = workspace / "scripts" / script_name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT_DIR / "scripts" / script_name, dst)
+
+    for val_file in (
+        "val_fls_suite.rs",
+        "val_fls_panic_abort.rs",
+        "val_fls_stack_canary.rs",
+        "val_compiler_builtins.rs",
+        "val_core_alloc_suite.rs",
+        "nostd_test_harness.rs",
+    ):
+        dst = workspace / "tests" / "validation" / val_file
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT_DIR / "tests" / "validation" / val_file, dst)
 
     for rel_dir in (
         "crates/rustauto-profiler-builtins/src",
@@ -721,13 +737,53 @@ class TestCiCacheStamps(unittest.TestCase):
         ):
             self.assertIn(needle, tc_action)
 
-        # Verify build-compiler invokes toolchain-cache restore before Make and gates Make + save on cache-hit != 'true'.
+        # Verify build-compiler checks compiler-cache and toolchain-cache before setup/disk/sccache/sync,
+        # skips setup on double cache hit, and gates Make + save on cache-hit != 'true'.
         tc_restore_idx = ci_text.index("id: toolchain-cache")
+        sccache_idx = ci_text.index("- name: Setup sccache")
+        setup_idx = ci_text.index("- name: Install Build & Verification Dependencies")
+        free_disk_idx = ci_text.index("- name: Free Runner Disk Space", cache_idx)
         make_build_idx = ci_text.index("- name: Build Shared Sysroot, C/C++ Runtime, Safety CLIs & Staged Toolchain")
         tc_save_idx = ci_text.index("- name: Save Staged Sysroot, C/C++ Runtime & Toolchain Cache")
-        self.assertLess(sync_idx, tc_restore_idx)
-        self.assertLess(tc_restore_idx, make_build_idx)
+        self.assertLess(cache_idx, tc_restore_idx)
+        self.assertLess(tc_restore_idx, sccache_idx)
+        self.assertLess(sccache_idx, setup_idx)
+        self.assertLess(setup_idx, free_disk_idx)
+        self.assertLess(free_disk_idx, sync_idx)
+        self.assertLess(sync_idx, make_build_idx)
         self.assertLess(make_build_idx, tc_save_idx)
+        self.assertIn(
+            "- name: Restore Staged Sysroot, C/C++ Runtime & Toolchain Cache\n"
+            "        id: toolchain-cache\n"
+            "        if: steps.compiler-cache.outputs.cache-hit == 'true'\n"
+            "        uses: ./.github/actions/toolchain-cache\n"
+            "        with:\n"
+            "          mode: cache",
+            ci_text,
+            msg="build-compiler toolchain-cache restore must run right after compiler-cache when compiler-cache hits",
+        )
+        miss_cond = "steps.compiler-cache.outputs.cache-hit != 'true' || steps.toolchain-cache.outputs.cache-hit != 'true'"
+        self.assertIn(
+            f"- name: Setup sccache\n        if: {miss_cond}",
+            ci_text,
+            msg="build-compiler Setup sccache must be skipped on double cache hit",
+        )
+        self.assertIn(
+            "- name: Install Build & Verification Dependencies\n"
+            f"        if: {miss_cond}\n"
+            "        uses: ./.github/actions/setup-llvm-rust\n"
+            "        with:\n"
+            "          llvm-mode: ${{ steps.compiler-cache.outputs.cache-hit == 'true' && 'none' || 'full' }}\n"
+            '          install-rust: "true"\n'
+            '          install-clippy: "false"',
+            ci_text,
+            msg="build-compiler setup-llvm-rust must be skipped on double cache hit and use llvm-mode none on compiler-cache hit",
+        )
+        self.assertIn(
+            f"- name: Free Runner Disk Space\n        if: {miss_cond}",
+            ci_text,
+            msg="build-compiler Free Runner Disk Space must be skipped on double cache hit",
+        )
         self.assertIn(
             "- name: Build Shared Sysroot, C/C++ Runtime, Safety CLIs & Staged Toolchain\n"
             "        if: steps.toolchain-cache.outputs.cache-hit != 'true'\n"
@@ -745,6 +801,44 @@ class TestCiCacheStamps(unittest.TestCase):
             ci_text,
             msg="build-compiler toolchain-cache save must be gated on exact cache miss",
         )
+
+        # Verify lint job caches Cargo lint artifacts with pinned actions/cache SHA and runs parallel make lint.
+        lint_start = ci_text.index("  lint:")
+        host_fast_start = ci_text.index("  host-fast:")
+        lint_block = ci_text[lint_start:host_fast_start]
+        self.assertIn('run: make -j"$(nproc)" lint', lint_block)
+        self.assertIn("uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0", lint_block)
+        self.assertIn("target/", lint_block)
+        self.assertIn("crates/rustauto-atomic64/target/", lint_block)
+        self.assertNotIn(
+            "~/.cargo/",
+            lint_block,
+            msg="lint cache must not include dead ~/.cargo/* paths (workspace has zero external crates)",
+        )
+        self.assertNotIn(
+            "restore-keys:",
+            lint_block,
+            msg="lint cache must use exact-key caching without restore-keys to prevent unbounded target/ growth",
+        )
+
+        # Verify per-job setup-llvm-rust parameterization across host-fast and downstream jobs.
+        build_compiler_start_idx = ci_text.index("  build-compiler:")
+        validate_rustc_start_idx = ci_text.index("  validate-rustc-isa:")
+        validate_clang_start_idx = ci_text.index("  validate-clang-runtime-and-fuzz:")
+        package_start_idx = ci_text.index("  package-artifacts:")
+        qual_suite_start_idx = ci_text.index("  qualification-suite:")
+
+        host_fast_block = ci_text[host_fast_start:build_compiler_start_idx]
+        self.assertIn('llvm-mode: full\n          install-rust: "true"\n          install-clippy: "false"', host_fast_block)
+
+        validate_rustc_block = ci_text[validate_rustc_start_idx:validate_clang_start_idx]
+        self.assertIn('llvm-mode: tools-only\n          install-rust: "true"\n          install-clippy: "false"', validate_rustc_block)
+
+        validate_clang_block = ci_text[validate_clang_start_idx:package_start_idx]
+        self.assertIn('llvm-mode: tools-only\n          install-rust: "true"\n          install-clippy: "false"', validate_clang_block)
+
+        package_block = ci_text[package_start_idx:qual_suite_start_idx]
+        self.assertIn('llvm-mode: tools-only\n          install-rust: "false"\n          install-clippy: "false"', package_block)
 
         cc_action = (ROOT_DIR / ".github/actions/compiler-cache/action.yml").read_text(encoding="utf-8")
         for needle in (
@@ -849,6 +943,214 @@ class TestCiCacheStamps(unittest.TestCase):
         self.assertLess(ffi_cache_idx, ffi_install_idx)
         self.assertLess(ffi_install_idx, make_build_idx)
 
+        step_blocks = re.findall(
+            r"(?ms)^      - name: ([^\n]+)\n(.*?)(?=^      - name:|^  \S|\Z)",
+            ci_text,
+        )
+        upload_steps: dict[str, str] = {}
+        for step_name, step_body in step_blocks:
+            if re.search(r"^\s+uses:\s+actions/upload-artifact@", step_body, re.MULTILINE):
+                upload_steps[step_name] = step_body
+                retention_match = re.search(
+                    r"^\s+retention-days:\s*(\d+)\s*(?:#.*)?$",
+                    step_body,
+                    re.MULTILINE,
+                )
+                self.assertIsNotNone(
+                    retention_match,
+                    msg=f"Upload step '{step_name}' must define an explicit integer retention-days",
+                )
+                assert retention_match is not None
+                self.assertGreater(
+                    int(retention_match.group(1)),
+                    0,
+                    msg=f"Upload step '{step_name}' retention-days must be positive",
+                )
+
+        self.assertEqual(
+            set(upload_steps),
+            {
+                "Upload Reproducibility Artifacts",
+                "Upload Qualification Artifacts",
+                "Upload Release & Toolchain Artifacts",
+            },
+            msg="Unexpected set of actions/upload-artifact steps in rustauto-ci.yml",
+        )
+        release_upload_body = upload_steps["Upload Release & Toolchain Artifacts"]
+        release_if_match = re.search(r"^\s+if:\s*(.+)$", release_upload_body, re.MULTILINE)
+        self.assertIsNotNone(
+            release_if_match,
+            msg="Upload Release & Toolchain Artifacts must define an if: gate",
+        )
+        assert release_if_match is not None
+        release_if_expr = release_if_match.group(1).strip()
+        self.assertIn(
+            "refs/tags/v",
+            release_if_expr,
+            msg="Upload Release & Toolchain Artifacts must gate on refs/tags/v",
+        )
+        self.assertIn(
+            "workflow_dispatch",
+            release_if_expr,
+            msg="Upload Release & Toolchain Artifacts must allow workflow_dispatch",
+        )
+
+        # Verify free-runner-disk action defines min-free-gb input, binds it via env:,
+        # avoids ${{ inside run:, and checks disk space before removing directories.
+        free_disk_action = (ROOT_DIR / ".github/actions/free-runner-disk/action.yml").read_text(
+            encoding="utf-8"
+        )
+        for needle in (
+            "inputs:",
+            "min-free-gb:",
+            'default: "25"',
+            "env:",
+            "MIN_FREE_GB: ${{ inputs.min-free-gb }}",
+            "/usr/share/dotnet",
+            "/usr/local/lib/android",
+            "/opt/ghc",
+            "/opt/hostedtoolcache/CodeQL",
+            "/usr/local/share/boost",
+            "/usr/share/swift",
+            "/usr/local/share/chromium",
+        ):
+            self.assertIn(needle, free_disk_action)
+        run_block_match = re.search(r"(?ms)^\s+run:\s*\|\n(.*)$", free_disk_action)
+        self.assertIsNotNone(run_block_match, msg="run: | block missing in free-runner-disk/action.yml")
+        assert run_block_match is not None
+        self.assertNotIn(
+            "${{",
+            run_block_match.group(1),
+            msg="free-runner-disk/action.yml must not interpolate ${{ inside run:",
+        )
+
+        # Verify build-compiler runs free-runner-disk after compiler-cache and toolchain-cache
+        # on either cache miss with min-free-gb 50 on compiler miss and 25 on toolchain-only miss.
+        expected_build_free_disk = (
+            "      - name: Free Runner Disk Space\n"
+            "        if: steps.compiler-cache.outputs.cache-hit != 'true' || steps.toolchain-cache.outputs.cache-hit != 'true'\n"
+            "        uses: ./.github/actions/free-runner-disk\n"
+            "        with:\n"
+            "          min-free-gb: ${{ steps.compiler-cache.outputs.cache-hit != 'true' && '50' || '25' }}"
+        )
+        self.assertIn(
+            expected_build_free_disk,
+            build_compiler_block,
+            msg="build-compiler must gate free-runner-disk on compiler-cache or toolchain-cache miss with 50/25 min-free-gb",
+        )
+        build_cache_idx = build_compiler_block.index("id: compiler-cache")
+        build_tc_cache_idx = build_compiler_block.index("id: toolchain-cache")
+        build_free_disk_idx = build_compiler_block.index("- name: Free Runner Disk Space")
+        build_sync_idx = build_compiler_block.index("bash scripts/sync-upstream.sh --confirm")
+        self.assertLess(
+            build_cache_idx,
+            build_tc_cache_idx,
+            msg="build-compiler must restore compiler-cache before toolchain-cache",
+        )
+        self.assertLess(
+            build_tc_cache_idx,
+            build_free_disk_idx,
+            msg="build-compiler must restore toolchain-cache before Free Runner Disk Space",
+        )
+        self.assertLess(
+            build_free_disk_idx,
+            build_sync_idx,
+            msg="build-compiler must run Free Runner Disk Space before sync-upstream.sh",
+        )
+
+        # Verify downstream jobs pass conservative min-free-gb thresholds.
+        validate_clang_start = ci_text.index("  validate-clang-runtime-and-fuzz:")
+        package_start = ci_text.index("  package-artifacts:")
+        qual_suite_start = ci_text.index("  qualification-suite:")
+        downstream_expectations = (
+            ("validate-rustc-isa", ci_text[validate_rustc_start:validate_clang_start], "20"),
+            (
+                "validate-clang-runtime-and-fuzz",
+                ci_text[validate_clang_start:package_start],
+                "20",
+            ),
+            ("package-artifacts", ci_text[package_start:qual_suite_start], "25"),
+        )
+        for job_name, job_block, threshold in downstream_expectations:
+            expected_step = (
+                "      - name: Free Runner Disk Space\n"
+                "        uses: ./.github/actions/free-runner-disk\n"
+                "        with:\n"
+                f'          min-free-gb: "{threshold}"'
+            )
+            self.assertIn(
+                expected_step,
+                job_block,
+                msg=f"{job_name} must pass min-free-gb: {threshold} to free-runner-disk",
+            )
+
+    def test_free_runner_disk_action_script_behavior(self) -> None:
+        free_disk_action = (ROOT_DIR / ".github/actions/free-runner-disk/action.yml").read_text(
+            encoding="utf-8"
+        )
+        run_block_match = re.search(r"(?ms)^\s+run:\s*\|\n(.*)$", free_disk_action)
+        self.assertIsNotNone(run_block_match)
+        assert run_block_match is not None
+        lines = run_block_match.group(1).splitlines()
+        indents = [len(line) - len(line.lstrip(" ")) for line in lines if line.strip()]
+        common_indent = min(indents)
+        script = "\n".join(line[common_indent:] if len(line) >= common_indent else "" for line in lines)
+
+        for bad_value in ("", "0", "-5", "abc", "05", "25.5"):
+            with self.subTest(bad_value=bad_value):
+                env = os.environ.copy()
+                env["MIN_FREE_GB"] = bad_value
+                proc = subprocess.run(
+                    ["bash", "-c", script],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("ERROR: min-free-gb must be a positive integer", proc.stderr)
+
+        # Mock df and sudo so we deterministically verify early skip and no sudo invocation.
+        with tempfile.TemporaryDirectory(prefix="rustauto-free-disk-") as td:
+            bin_dir = Path(td)
+            sudo_log = bin_dir / "sudo.log"
+            mock_df = bin_dir / "df"
+            mock_df.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "${1:-}" == "-Pk" ]]; then\n'
+                '  echo "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+                '  echo "/dev/root 152043520 41943040 104857600 28% /"\n'
+                "else\n"
+                '  echo "Filesystem      Size  Used Avail Use% Mounted on"\n'
+                '  echo "/dev/root       145G   40G  100G  28% /"\n'
+                "fi\n",
+                encoding="utf-8",
+            )
+            mock_df.chmod(0o755)
+            mock_sudo = bin_dir / "sudo"
+            mock_sudo.write_text(
+                "#!/usr/bin/env bash\n"
+                f'echo "$@" >> "{sudo_log}"\n'
+                "exit 99\n",
+                encoding="utf-8",
+            )
+            mock_sudo.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env["MIN_FREE_GB"] = "25"
+            proc = subprocess.run(
+                ["bash", "-c", script],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("Skipping runner disk cleanup: 100 GiB free >= 25 GiB threshold.", proc.stdout)
+            self.assertIn("/dev/root", proc.stdout)
+            self.assertFalse(sudo_log.exists(), msg="sudo must not be invoked when free space meets threshold")
+
     def test_restored_downstream_caches_with_bundled_upstream_slices_trigger_zero_rebuilds(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rustauto-cache-bundled-") as td:
             ws = Path(td)
@@ -923,13 +1225,24 @@ class TestCiCacheStamps(unittest.TestCase):
             "Acquire::https::Timeout=",
             "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key",
             "sha256sum -c -",
+            "llvm-mode:",
+            "install-rust:",
+            "install-clippy:",
+            "full|tools-only|none",
+            "if ! dpkg -s ca-certificates curl gnupg >/dev/null 2>&1; then",
+            "llvm_pkgs=(llvm-22 llvm-22-dev llvm-22-tools lld-22 clang-22 binutils python3)",
+            "llvm_pkgs=(llvm-22 llvm-22-tools binutils python3)",
+            'if [[ "${INSTALL_RUST}" == "true" ]]; then',
+            'if [[ "${INSTALL_CLIPPY}" == "true" ]]; then',
         ):
             self.assertIn(needle, setup_action)
-        self.assertEqual(
-            setup_action.count('sudo apt-get "${apt_opts[@]}"'),
-            4,
-            msg="All four apt-get invocations in setup-llvm-rust should pass apt_opts",
-        )
+        apt_lines = [line.strip() for line in setup_action.splitlines() if "sudo apt-get" in line]
+        self.assertGreaterEqual(len(apt_lines), 4)
+        for apt_line in apt_lines:
+            self.assertTrue(
+                apt_line.startswith('sudo apt-get "${apt_opts[@]}"'),
+                msg=f"Every apt-get invocation in setup-llvm-rust must pass apt_opts: {apt_line}",
+            )
 
     def test_safety_tools_manifest_make_cache_and_action_parity(self) -> None:
         build_mk = (ROOT_DIR / "mk/build.mk").read_text(encoding="utf-8")
@@ -1324,7 +1637,7 @@ class TestCiCacheStamps(unittest.TestCase):
             prereqs.get("build/clang-lto/ffi_c_rh850.bc.o", []),
         )
 
-        # 9. test-package-standalone: 16 per-target ELFs depending on single unpack stamp
+        # 9. test-package-standalone: 22 per-target ELFs depending on single unpack stamp
         pkg_standalone_deps = prereqs.get("test-package-standalone", [])
         self.assertIn("package-toolchain", pkg_standalone_deps)
         self.assertIn(
@@ -1341,14 +1654,37 @@ class TestCiCacheStamps(unittest.TestCase):
                 for tgt in SYSROOT_TARGETS
             ]
             + [
+                f"build/package-standalone/cargo-multicore-demo/{tgt}/release/cargo-multicore-demo"
+                for tgt in SYSROOT_TARGETS
+            ]
+            + [
                 f"build/package-standalone/cargo-std-demo/{tgt}/release/cargo-std-demo"
                 for tgt in std_targets
             ]
         )
-        self.assertEqual(len(expected_pkg_standalone_elfs), 16)
+        self.assertEqual(len(expected_pkg_standalone_elfs), 22)
         for elf in expected_pkg_standalone_elfs:
             self.assertIn(elf, pkg_standalone_deps)
             self.assertIn("build/package-standalone/.unpacked.stamp", prereqs.get(elf, []))
+
+        # 10. fmt-check and lint: parallel Make subtarget decomposition
+        fmt_check_deps = prereqs.get("fmt-check", [])
+        self.assertIn("fmt-check-workspace", fmt_check_deps)
+        self.assertIn("fmt-check-profiler-builtins", fmt_check_deps)
+        standalone_fmt_deps = [d for d in fmt_check_deps if d.startswith("fmt-check-manifest-")]
+        self.assertEqual(len(standalone_fmt_deps), 9)
+        self.assertIn("fmt-check-manifest-crates/rustauto-atomic64/Cargo.toml", standalone_fmt_deps)
+
+        lint_deps = prereqs.get("lint", [])
+        for expected_lint_dep in (
+            "fmt-check",
+            "lint-clippy-workspace",
+            "lint-clippy-atomic64",
+            "lint-ruff",
+            "lint-shellcheck",
+            "lint-hygiene",
+        ):
+            self.assertIn(expected_lint_dep, lint_deps)
 
         # Verify dry-run commands for Cargo target-dir isolation, CMake -j1, test-lto, and test-package-standalone
         with tempfile.TemporaryDirectory(prefix="rustauto-dryrun-decomp-") as td:
@@ -1376,7 +1712,7 @@ class TestCiCacheStamps(unittest.TestCase):
             self.assertNotIn("tricore_exec_smoke.elf", lto_out)
             self.assertNotIn("rh850_exec_smoke.elf", lto_out)
             pkg_out = _run_make_dry_run(ws, ["test-package-standalone"], extra_args=["-j4"])
-            for demo in ("cargo-nostd-demo", "cargo-c-ffi-demo", "cargo-std-demo"):
+            for demo in ("cargo-nostd-demo", "cargo-c-ffi-demo", "cargo-multicore-demo", "cargo-std-demo"):
                 self.assertIn(f"build/package-standalone/.target/{demo}/$t", pkg_out)
 
     def test_reproducibility_sha256_parallel_matches_serial(self) -> None:
@@ -1639,6 +1975,124 @@ class TestCiCacheStamps(unittest.TestCase):
             self.assertFalse((ws / "build/stamps/safety-tools.stamp").exists())
             self.assertFalse((ws / "build/toolchain").exists())
             self.assertTrue((ws / "build/stamps/sysroot.stamp").is_file())
+
+    def test_build_c_runtime_atomic_writes_clean_up_temp_files_on_failure(self) -> None:
+        mod = _load_module("build-c-runtime.py", "test_bcr_atomic_cleanup_mod")
+        with tempfile.TemporaryDirectory(prefix="rustauto-bcr-atomic-") as td:
+            root = Path(td)
+
+            # 1. run_atomic_tool: non-zero exit cleans up partial temp output and preserves target.
+            out_obj = root / "unit.o"
+            out_obj.write_bytes(b"ORIGINAL-OBJ")
+            fail_tool_cmd = [
+                sys.executable,
+                "-c",
+                (
+                    "import pathlib, sys; "
+                    "out = sys.argv[sys.argv.index('-o') + 1]; "
+                    "pathlib.Path(out).write_bytes(b'PARTIAL'); "
+                    "print('tool-out'); print('tool-err', file=sys.stderr); sys.exit(3)"
+                ),
+            ]
+            with self.assertRaises(RuntimeError) as ctx:
+                mod.run_atomic_tool(fail_tool_cmd, str(out_obj))
+            self.assertIn("FAILED (3):", str(ctx.exception))
+            self.assertIn("stdout:\ntool-out\n", str(ctx.exception))
+            self.assertIn("stderr:\ntool-err\n", str(ctx.exception))
+            self.assertEqual(out_obj.read_bytes(), b"ORIGINAL-OBJ")
+            self.assertEqual([p.name for p in root.iterdir()], ["unit.o"])
+
+            # 2. run_atomic_tool: empty output cleans up 0-byte temp file.
+            empty_tool_cmd = [
+                sys.executable,
+                "-c",
+                (
+                    "import pathlib, sys; "
+                    "out = sys.argv[sys.argv.index('-o') + 1]; "
+                    "pathlib.Path(out).write_bytes(b'')"
+                ),
+            ]
+            with self.assertRaises(RuntimeError) as ctx:
+                mod.run_atomic_tool(empty_tool_cmd, str(out_obj))
+            self.assertIn("Tool produced missing or empty output:", str(ctx.exception))
+            self.assertEqual(out_obj.read_bytes(), b"ORIGINAL-OBJ")
+            self.assertEqual([p.name for p in root.iterdir()], ["unit.o"])
+
+            # 3. archive_atomic: non-zero exit and empty archive clean up temp file.
+            out_ar = root / "libc.a"
+            out_ar.write_bytes(b"ORIGINAL-AR")
+            fake_ar = root / "fake-ar.py"
+            _write_file(
+                fake_ar,
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import pathlib, sys\n"
+                    "pathlib.Path(sys.argv[2]).write_bytes(b'')\n"
+                ).encode("utf-8"),
+                executable=True,
+            )
+            with mock.patch.object(mod, "LLVM_AR", str(fake_ar)):
+                with self.assertRaises(RuntimeError) as ctx:
+                    mod.archive_atomic(str(out_ar), [str(out_obj)])
+            self.assertIn("llvm-ar produced missing or empty archive:", str(ctx.exception))
+            self.assertEqual(out_ar.read_bytes(), b"ORIGINAL-AR")
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["fake-ar.py", "libc.a", "unit.o"])
+
+            # 4. save_digest_manifest, copy_file_if_newer, write_text_if_changed clean up on error.
+            manifest = root / "digests.json"
+            manifest.write_text('{"keep": "1"}\n', encoding="utf-8")
+            with mock.patch.object(mod.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    mod.save_digest_manifest(str(manifest), {"new": "2"})
+            self.assertEqual(manifest.read_text(encoding="utf-8"), '{"keep": "1"}\n')
+
+            dst_copy = root / "copied.txt"
+            dst_copy.write_text("old-copy", encoding="utf-8")
+            with mock.patch.object(mod.os, "replace", side_effect=OSError("replace failed")):
+                with self.assertRaises(OSError):
+                    mod.copy_file_if_newer(str(out_obj), str(dst_copy), force=True)
+            self.assertEqual(dst_copy.read_text(encoding="utf-8"), "old-copy")
+
+            dst_text = root / "multilib.yaml"
+            dst_text.write_text("old-yaml", encoding="utf-8")
+            with mock.patch.object(mod.os, "replace", side_effect=OSError("replace failed")):
+                with self.assertRaises(OSError):
+                    mod.write_text_if_changed(str(dst_text), "new-yaml", force=True)
+            self.assertEqual(dst_text.read_text(encoding="utf-8"), "old-yaml")
+
+            leftover_tmps = [p.name for p in root.iterdir() if ".tmp." in p.name]
+            self.assertEqual(leftover_tmps, [])
+
+    def test_cli_util_edit_invalidates_c_runtime_cache_and_make_stamp(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rustauto-cli-util-crt-") as td:
+            ws = Path(td)
+            _prepare_mock_workspace(ws)
+            _write_file(ws / "build/toolchain/bin/rustc", b"#!/bin/sh\n", executable=True)
+
+            subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "record", "--root", str(ws)],
+                check=True,
+                capture_output=True,
+            )
+
+            cli_util_path = ws / "scripts/cli_util.py"
+            cli_util_path.write_text(
+                cli_util_path.read_text(encoding="utf-8") + "\n# invalidate c-runtime\n",
+                encoding="utf-8",
+            )
+
+            rest = subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "restore", "--root", str(ws)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(rest.returncode, 0, msg=rest.stderr)
+            self.assertIn("invalidated: c-runtime, install-toolchain", rest.stdout)
+            self.assertFalse((ws / "build/stamps/c-runtime.stamp").exists())
+
+            crt_out = _run_make_dry_run(ws, ["build-c-runtime"])
+            self.assertIn("python3 scripts/build-c-runtime.py", crt_out)
 
 
 if __name__ == "__main__":

@@ -8,8 +8,10 @@
 
 define signext i8 @load_i8_sext_pos(ptr %p) {
 ; CHECK-LABEL: load_i8_sext_pos:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.b d2, [a{{[0-9]+}}]1000
+; CHECK: ld.b d2, [a4]1000
 ; CHECK: ret
 entry:
   %gep = getelementptr inbounds i8, ptr %p, i32 1000
@@ -19,8 +21,10 @@ entry:
 
 define zeroext i8 @load_i8_zext_neg(ptr %p) {
 ; CHECK-LABEL: load_i8_zext_neg:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.bu d2, [a{{[0-9]+}}]-1000
+; CHECK: ld.bu d2, [a4]-1000
 ; CHECK: ret
 entry:
   %gep = getelementptr i8, ptr %p, i32 -1000
@@ -30,8 +34,10 @@ entry:
 
 define void @store_i8_pos(ptr %p, i8 %v) {
 ; CHECK-LABEL: store_i8_pos:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: st.b [a{{[0-9]+}}]2000, d{{[0-9]+}}
+; CHECK: st.b [a4]2000, d{{[0-9]+}}
 ; CHECK: ret
 entry:
   %gep = getelementptr inbounds i8, ptr %p, i32 2000
@@ -43,8 +49,10 @@ entry:
 
 define signext i16 @load_i16_sext_pos(ptr %p) {
 ; CHECK-LABEL: load_i16_sext_pos:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.h d2, [a{{[0-9]+}}]1024
+; CHECK: ld.h d2, [a4]1024
 ; CHECK: ret
 entry:
   %gep = getelementptr inbounds i8, ptr %p, i32 1024
@@ -54,8 +62,10 @@ entry:
 
 define zeroext i16 @load_i16_zext_neg(ptr %p) {
 ; CHECK-LABEL: load_i16_zext_neg:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.hu d2, [a{{[0-9]+}}]-1024
+; CHECK: ld.hu d2, [a4]-1024
 ; CHECK: ret
 entry:
   %gep = getelementptr i8, ptr %p, i32 -1024
@@ -65,8 +75,10 @@ entry:
 
 define void @store_i16_neg(ptr %p, i16 %v) {
 ; CHECK-LABEL: store_i16_neg:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: st.h [a{{[0-9]+}}]-2048, d{{[0-9]+}}
+; CHECK: st.h [a4]-2048, d{{[0-9]+}}
 ; CHECK: ret
 entry:
   %gep = getelementptr i8, ptr %p, i32 -2048
@@ -78,8 +90,10 @@ entry:
 
 define i32 @load_i32_pos(ptr %p) {
 ; CHECK-LABEL: load_i32_pos:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.w d2, [a{{[0-9]+}}]4096
+; CHECK: ld.w d2, [a4]4096
 ; CHECK: ret
 entry:
   %gep = getelementptr inbounds i8, ptr %p, i32 4096
@@ -89,8 +103,10 @@ entry:
 
 define void @store_i32_neg(ptr %p, i32 %v) {
 ; CHECK-LABEL: store_i32_neg:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: st.w [a{{[0-9]+}}]-4096, d{{[0-9]+}}
+; CHECK: st.w [a4]-4096, d{{[0-9]+}}
 ; CHECK: ret
 entry:
   %gep = getelementptr i8, ptr %p, i32 -4096
@@ -102,8 +118,10 @@ entry:
 
 define float @load_f32_pos(ptr %p) {
 ; CHECK-LABEL: load_f32_pos:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.w d2, [a{{[0-9]+}}]1200
+; CHECK: ld.w d2, [a4]1200
 ; CHECK: ret
 entry:
   %gep = getelementptr inbounds i8, ptr %p, i32 1200
@@ -113,8 +131,10 @@ entry:
 
 define void @store_f32_neg(ptr %p, float %v) {
 ; CHECK-LABEL: store_f32_neg:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: st.w [a{{[0-9]+}}]-1200, d{{[0-9]+}}
+; CHECK: st.w [a4]-1200, d{{[0-9]+}}
 ; CHECK: ret
 entry:
   %gep = getelementptr i8, ptr %p, i32 -1200
@@ -126,8 +146,10 @@ entry:
 
 define zeroext i8 @atomic_load_i8_pos(ptr %p) {
 ; CHECK-LABEL: atomic_load_i8_pos:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.bu d2, [a{{[0-9]+}}]600
+; CHECK: ld.bu d2, [a4]600
 ; CHECK: ret
 entry:
   %gep = getelementptr inbounds i8, ptr %p, i32 600
@@ -137,8 +159,10 @@ entry:
 
 define void @atomic_store_i8_neg(ptr %p, i8 %v) {
 ; CHECK-LABEL: atomic_store_i8_neg:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: st.b [a{{[0-9]+}}]-600, d{{[0-9]+}}
+; CHECK: st.b [a4]-600, d{{[0-9]+}}
 ; CHECK: ret
 entry:
   %gep = getelementptr i8, ptr %p, i32 -600
@@ -148,8 +172,10 @@ entry:
 
 define zeroext i16 @atomic_load_i16_pos(ptr %p) {
 ; CHECK-LABEL: atomic_load_i16_pos:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.hu d2, [a{{[0-9]+}}]700
+; CHECK: ld.hu d2, [a4]700
 ; CHECK: ret
 entry:
   %gep = getelementptr inbounds i8, ptr %p, i32 700
@@ -159,8 +185,10 @@ entry:
 
 define void @atomic_store_i16_neg(ptr %p, i16 %v) {
 ; CHECK-LABEL: atomic_store_i16_neg:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: st.h [a{{[0-9]+}}]-700, d{{[0-9]+}}
+; CHECK: st.h [a4]-700, d{{[0-9]+}}
 ; CHECK: ret
 entry:
   %gep = getelementptr i8, ptr %p, i32 -700
@@ -170,8 +198,10 @@ entry:
 
 define i32 @atomic_load_i32_pos(ptr %p) {
 ; CHECK-LABEL: atomic_load_i32_pos:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.w d2, [a{{[0-9]+}}]800
+; CHECK: ld.w d2, [a4]800
 ; CHECK: ret
 entry:
   %gep = getelementptr inbounds i8, ptr %p, i32 800
@@ -181,8 +211,10 @@ entry:
 
 define void @atomic_store_i32_neg(ptr %p, i32 %v) {
 ; CHECK-LABEL: atomic_store_i32_neg:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: st.w [a{{[0-9]+}}]-800, d{{[0-9]+}}
+; CHECK: st.w [a4]-800, d{{[0-9]+}}
 ; CHECK: ret
 entry:
   %gep = getelementptr i8, ptr %p, i32 -800
@@ -194,11 +226,13 @@ entry:
 
 define i32 @boundary_neg512(ptr %p) {
 ; CHECK-LABEL: boundary_neg512:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.w d2, [a{{[0-9]+}}]-512
+; CHECK: ld.w d2, [a4]-512
 ; CHECK: ret
 ; ENC-LABEL: boundary_neg512:
-; ENC: ld.w d2, [a{{[0-9]+}}]-512 {{.*}}# encoding: [0x09,
+; ENC: ld.w d2, [a4]-512 {{.*}}# encoding: [0x09,
 entry:
   %gep = getelementptr i8, ptr %p, i32 -512
   %v = load i32, ptr %gep, align 4
@@ -207,11 +241,13 @@ entry:
 
 define zeroext i8 @boundary_pos511(ptr %p) {
 ; CHECK-LABEL: boundary_pos511:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.bu d2, [a{{[0-9]+}}]511
+; CHECK: ld.bu d2, [a4]511
 ; CHECK: ret
 ; ENC-LABEL: boundary_pos511:
-; ENC: ld.bu d2, [a{{[0-9]+}}]511 {{.*}}# encoding: [0x09,
+; ENC: ld.bu d2, [a4]511 {{.*}}# encoding: [0x09,
 entry:
   %gep = getelementptr inbounds i8, ptr %p, i32 511
   %v = load i8, ptr %gep, align 1
@@ -220,11 +256,13 @@ entry:
 
 define zeroext i8 @boundary_neg513(ptr %p) {
 ; CHECK-LABEL: boundary_neg513:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.bu d2, [a{{[0-9]+}}]-513
+; CHECK: ld.bu d2, [a4]-513
 ; CHECK: ret
 ; ENC-LABEL: boundary_neg513:
-; ENC: ld.bu d2, [a{{[0-9]+}}]-513 {{.*}}# encoding: [0x39,
+; ENC: ld.bu d2, [a4]-513 {{.*}}# encoding: [0x39,
 entry:
   %gep = getelementptr i8, ptr %p, i32 -513
   %v = load i8, ptr %gep, align 1
@@ -233,11 +271,13 @@ entry:
 
 define i32 @boundary_pos512(ptr %p) {
 ; CHECK-LABEL: boundary_pos512:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.w d2, [a{{[0-9]+}}]512
+; CHECK: ld.w d2, [a4]512
 ; CHECK: ret
 ; ENC-LABEL: boundary_pos512:
-; ENC: ld.w d2, [a{{[0-9]+}}]512 {{.*}}# encoding: [0x19,
+; ENC: ld.w d2, [a4]512 {{.*}}# encoding: [0x19,
 entry:
   %gep = getelementptr inbounds i8, ptr %p, i32 512
   %v = load i32, ptr %gep, align 4
@@ -246,11 +286,13 @@ entry:
 
 define i32 @boundary_neg32768(ptr %p) {
 ; CHECK-LABEL: boundary_neg32768:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.w d2, [a{{[0-9]+}}]-32768
+; CHECK: ld.w d2, [a4]-32768
 ; CHECK: ret
 ; ENC-LABEL: boundary_neg32768:
-; ENC: ld.w d2, [a{{[0-9]+}}]-32768 {{.*}}# encoding: [0x19,
+; ENC: ld.w d2, [a4]-32768 {{.*}}# encoding: [0x19,
 entry:
   %gep = getelementptr i8, ptr %p, i32 -32768
   %v = load i32, ptr %gep, align 4
@@ -259,11 +301,13 @@ entry:
 
 define zeroext i8 @boundary_pos32767(ptr %p) {
 ; CHECK-LABEL: boundary_pos32767:
+; CHECK-NOT: mov.d
+; CHECK-NOT: mov.a
 ; CHECK-NOT: addi
-; CHECK: ld.bu d2, [a{{[0-9]+}}]32767
+; CHECK: ld.bu d2, [a4]32767
 ; CHECK: ret
 ; ENC-LABEL: boundary_pos32767:
-; ENC: ld.bu d2, [a{{[0-9]+}}]32767 {{.*}}# encoding: [0x39,
+; ENC: ld.bu d2, [a4]32767 {{.*}}# encoding: [0x39,
 entry:
   %gep = getelementptr inbounds i8, ptr %p, i32 32767
   %v = load i8, ptr %gep, align 1

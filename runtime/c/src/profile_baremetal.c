@@ -108,36 +108,10 @@ static inline void rustauto_prof_unlock(uint32_t irq_state) {
 }
 
 #if defined(__TRICORE__) || defined(__RH850__)
-/* Weak 64-bit atomic fetch-add fallback for 32-bit targets where LLVM
- * `-C instrument-coverage` lowers 64-bit profile counter increments to
- * `__atomic_fetch_add_8`. Marked weak so `librustauto_atomic64` overrides it
- * cleanly when linked. */
-__attribute__((weak)) uint64_t
-__atomic_fetch_add_8(volatile uint64_t *ptr, uint64_t val, int memorder) {
-  (void)memorder;
-  uint32_t irq_state = rustauto_prof_lock();
-  uint64_t old = *ptr;
-  *ptr = old + val;
-  rustauto_prof_unlock(irq_state);
-  return old;
-}
-
-__attribute__((weak)) uint64_t
-__atomic_load_8(const volatile uint64_t *ptr, int memorder) {
-  (void)memorder;
-  uint32_t irq_state = rustauto_prof_lock();
-  uint64_t val = *ptr;
-  rustauto_prof_unlock(irq_state);
-  return val;
-}
-
-__attribute__((weak)) void
-__atomic_store_8(volatile uint64_t *ptr, uint64_t val, int memorder) {
-  (void)memorder;
-  uint32_t irq_state = rustauto_prof_lock();
-  *ptr = val;
-  rustauto_prof_unlock(irq_state);
-}
+/* 64-bit atomic libcalls are provided by libc.a (`atomic64.c`, weak) and may be
+ * overridden by `crates/rustauto-atomic64` when linked. */
+extern uint64_t __atomic_load_8(const volatile uint64_t *ptr, int memorder);
+extern void __atomic_store_8(volatile uint64_t *ptr, uint64_t val, int memorder);
 #endif
 
 static inline void rustauto_prof_zero_segment(uint8_t *dst, size_t len) {

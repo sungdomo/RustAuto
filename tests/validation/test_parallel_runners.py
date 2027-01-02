@@ -754,6 +754,7 @@ class TestQualificationParallelRunners(unittest.TestCase):
                 with (
                     mock.patch.object(cli_util, "require_tools", return_value=None),
                     mock.patch.object(cli_util, "resolve_dwarfdump", return_value="llvm-dwarfdump"),
+                    mock.patch.object(cli_util, "find_rustc", return_value=Path("/mock/rustc")),
                     mock.patch.object(
                         cli_util,
                         "find_binary",

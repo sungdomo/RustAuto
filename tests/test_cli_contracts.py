@@ -8,6 +8,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -414,6 +415,119 @@ class TestCliUtil(unittest.TestCase):
             large.write_bytes(payload)
             self.assertEqual(cli_util.sha256_file(large), hashlib.sha256(payload).hexdigest())
 
+    def test_cached_sha256_file_and_prefetch_deduplicate_symlinks_str_and_path(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target_a = root / "tool-a"
+            target_b = root / "tool-b"
+            payload_a = b"tool-a-payload\n"
+            payload_b = b"tool-b-payload\n"
+            target_a.write_bytes(payload_a)
+            target_b.write_bytes(payload_b)
+            expected_a = hashlib.sha256(payload_a).hexdigest()
+            expected_b = hashlib.sha256(payload_b).hexdigest()
+
+            link_a1 = root / "link-a1"
+            link_a2 = root / "link-a2"
+            link_a1.symlink_to("tool-a")
+            link_a2.symlink_to("tool-a")
+
+            # 1. Path cache keys (default normalize_key) deduplicate symlinks.
+            path_cache: dict[Path, str] = {}
+            path_calls: list[Path] = []
+
+            def path_hasher(p: Path) -> str:
+                path_calls.append(p)
+                return cli_util.sha256_file(p)
+
+            self.assertEqual(
+                cli_util.cached_sha256_file(link_a1, path_cache, hasher=path_hasher),
+                expected_a,
+            )
+            self.assertEqual(
+                cli_util.cached_sha256_file(link_a2, path_cache, hasher=path_hasher),
+                expected_a,
+            )
+            self.assertEqual(path_calls, [target_a.resolve()])
+            self.assertEqual(list(path_cache.keys()), [target_a.resolve()])
+
+            # 2. str cache keys (os.path.realpath) deduplicate symlinks.
+            str_cache: dict[str, str] = {}
+            str_calls: list[str] = []
+
+            def str_hasher(p: str) -> str:
+                str_calls.append(p)
+                return cli_util.sha256_file(p)
+
+            self.assertEqual(
+                cli_util.cached_sha256_file(
+                    str(link_a1),
+                    str_cache,
+                    hasher=str_hasher,
+                    normalize_key=os.path.realpath,
+                ),
+                expected_a,
+            )
+            self.assertEqual(
+                cli_util.cached_sha256_file(
+                    str(link_a2),
+                    str_cache,
+                    hasher=str_hasher,
+                    normalize_key=os.path.realpath,
+                ),
+                expected_a,
+            )
+            self.assertEqual(str_calls, [os.path.realpath(str(target_a))])
+            self.assertEqual(list(str_cache.keys()), [os.path.realpath(str(target_a))])
+
+            # 3. prefetch_sha256 deduplicates symlinks, skips cached/missing/dirs, and handles OSError.
+            prefetch_cache: dict[Path, str] = {}
+            prefetch_calls: list[Path] = []
+
+            def prefetch_hasher(p: Path) -> str:
+                prefetch_calls.append(p)
+                return cli_util.sha256_file(p)
+
+            def flaky_resolve(p: Path) -> Path:
+                if p.name == "unresolvable":
+                    raise OSError("simulated resolve failure")
+                return p.resolve()
+
+            cli_util.prefetch_sha256(
+                [link_a1, link_a2, target_b, root / "missing", root, root / "unresolvable"],
+                prefetch_cache,
+                workers=4,
+                hasher=prefetch_hasher,
+                normalize_key=flaky_resolve,
+                ignore_resolve_errors=True,
+            )
+            self.assertEqual(prefetch_cache[target_a.resolve()], expected_a)
+            self.assertEqual(prefetch_cache[target_b.resolve()], expected_b)
+            self.assertEqual(len(prefetch_cache), 2)
+            self.assertEqual(len(prefetch_calls), 2)
+
+            # Re-prefetching cached paths performs zero additional hashing.
+            cli_util.prefetch_sha256(
+                [link_a1, target_b],
+                prefetch_cache,
+                workers=1,
+                hasher=prefetch_hasher,
+                normalize_key=Path.resolve,
+            )
+            self.assertEqual(len(prefetch_calls), 2)
+
+            # ignore_resolve_errors=False propagates OSError from normalize_key.
+            with self.assertRaises(OSError):
+                cli_util.prefetch_sha256(
+                    [root / "unresolvable"],
+                    {},
+                    workers=1,
+                    normalize_key=flaky_resolve,
+                    ignore_resolve_errors=False,
+                )
+
     def test_run_captured_forwards_env_and_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
@@ -440,6 +554,7 @@ class TestCliUtil(unittest.TestCase):
                 "RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS",
                 "RUSTAUTO_ACK_HOST_ONLY_TARGET",
                 "RUSTAUTO_AUDIT_MANIFEST",
+                "RUSTAUTO_AUDIT_MANIFEST_DIR",
                 "RUSTAUTO_AUDIT_CACHE",
             ),
         )
@@ -449,6 +564,7 @@ class TestCliUtil(unittest.TestCase):
             "RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS": "1",
             "RUSTAUTO_ACK_HOST_ONLY_TARGET": "1",
             "RUSTAUTO_AUDIT_MANIFEST": "/tmp/m.json",
+            "RUSTAUTO_AUDIT_MANIFEST_DIR": "/tmp/audit-dir",
             "RUSTAUTO_AUDIT_CACHE": "1",
         }
         cleaned = cli_util.clean_safety_env(
@@ -912,6 +1028,10 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
         "clang-tidy-report.py",
         "clippy-report.py",
         "run-qkit.py",
+        "verify-traceability.py",
+        "test-fls-validation.py",
+        "test-core-alloc.py",
+        "audit-target-libs.py",
     )
 
     def _create_mock_archive(self, archive_dir: Path, version: str) -> None:
@@ -1165,13 +1285,148 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
                 0,
             )
 
+    @staticmethod
+    def _discover_bundled_cargo_demos(examples_dir: Path) -> list[str]:
+        return sorted(
+            manifest.parent.name
+            for manifest in examples_dir.glob("cargo-*/Cargo.toml")
+            if manifest.is_file()
+        )
+
+    @staticmethod
+    def _parse_bash_array(script_path: Path, array_name: str) -> list[str]:
+        text = script_path.read_text(encoding="utf-8")
+        match = re.search(rf"\b{re.escape(array_name)}=\((.*?)\)", text, re.DOTALL)
+        if not match:
+            raise AssertionError(f"{script_path} missing {array_name}=(...)")
+        body = re.sub(r"#.*", "", match.group(1))
+        return [tok.strip("\"'") for tok in body.split() if tok.strip("\"'")]
+
+    @staticmethod
+    def _parse_packaging_standalone_demos(packaging_mk: Path) -> set[str]:
+        text = packaging_mk.read_text(encoding="utf-8")
+        var_to_demo: dict[str, str] = {}
+        for match in re.finditer(
+            r"^(PACKAGE_STANDALONE_[A-Z0-9_]+_ELFS)\s*:=\s*.*build/package-standalone/(cargo-[a-z0-9-]+)/",
+            text,
+            re.MULTILINE,
+        ):
+            var_to_demo[match.group(1)] = match.group(2)
+        agg_match = re.search(r"^PACKAGE_STANDALONE_ELFS\s*:=\s*(.+)$", text, re.MULTILINE)
+        if not agg_match:
+            raise AssertionError(f"{packaging_mk} missing PACKAGE_STANDALONE_ELFS")
+        referenced_vars = re.findall(r"\$\((PACKAGE_STANDALONE_[A-Z0-9_]+_ELFS)\)", agg_match.group(1))
+        return {var_to_demo[v] for v in referenced_vars if v in var_to_demo}
+
+    def _assert_bundled_cargo_demo_catalog_parity(
+        self,
+        *,
+        examples_dir: Path,
+        release_common: Path,
+        packaging_mk: Path,
+        check_docs_nostd_demos: list[str],
+    ) -> None:
+        discovered = self._discover_bundled_cargo_demos(examples_dir)
+        self.assertTrue(discovered, f"no examples/cargo-*/Cargo.toml found under {examples_dir}")
+
+        nostd_demos = self._parse_bash_array(release_common, "BUNDLED_NOSTD_CARGO_DEMOS")
+        std_demos = self._parse_bash_array(release_common, "BUNDLED_STD_CARGO_DEMOS")
+        self.assertEqual(
+            set(nostd_demos) & set(std_demos),
+            set(),
+            "BUNDLED_NOSTD_CARGO_DEMOS and BUNDLED_STD_CARGO_DEMOS must be disjoint",
+        )
+        self.assertEqual(
+            set(nostd_demos) | set(std_demos),
+            set(discovered),
+            f"scripts/release-common.sh demo catalog drift vs {examples_dir}",
+        )
+
+        standalone_demos = self._parse_packaging_standalone_demos(packaging_mk)
+        self.assertEqual(
+            standalone_demos,
+            set(discovered),
+            f"mk/packaging.mk PACKAGE_STANDALONE_ELFS drift vs {examples_dir}",
+        )
+
+        self.assertEqual(
+            set(check_docs_nostd_demos),
+            set(nostd_demos),
+            "scripts/check-docs.py #![no_std] demo list drift vs scripts/release-common.sh",
+        )
+
     def test_bundled_examples_pin_rust_toolchain_toml(self) -> None:
-        for demo in ("cargo-nostd-demo", "cargo-std-demo", "cargo-c-ffi-demo"):
+        discovered = self._discover_bundled_cargo_demos(ROOT_DIR / "examples")
+        self.assertIn("cargo-multicore-demo", discovered)
+        self.assertGreaterEqual(len(discovered), 4)
+        for demo in discovered:
             manifest = ROOT_DIR / "examples" / demo / "rust-toolchain.toml"
             self.assertTrue(manifest.is_file(), msg=f"missing {manifest}")
             text = manifest.read_text(encoding="utf-8")
-            self.assertIn('[toolchain]', text)
+            self.assertIn("[toolchain]", text)
             self.assertIn('channel = "rustauto-0.4.0"', text)
+
+    def test_bundled_cargo_demo_catalog_parity(self) -> None:
+        check_docs = _load_script_module("check-docs.py", "rustauto_check_docs_demo_parity")
+        errors: list[str] = []
+        check_docs_nostd = check_docs.load_bundled_nostd_cargo_demos(errors)
+        self.assertEqual(errors, [], msg=f"unexpected check-docs errors: {errors}")
+
+        self._assert_bundled_cargo_demo_catalog_parity(
+            examples_dir=ROOT_DIR / "examples",
+            release_common=SCRIPTS_DIR / "release-common.sh",
+            packaging_mk=ROOT_DIR / "mk" / "packaging.mk",
+            check_docs_nostd_demos=check_docs_nostd,
+        )
+
+        discovered_nostd = [
+            demo
+            for demo in self._discover_bundled_cargo_demos(ROOT_DIR / "examples")
+            if "#![no_std]" in (ROOT_DIR / "examples" / demo / "src" / "main.rs").read_text(encoding="utf-8")
+        ]
+        self.assertEqual(set(check_docs_nostd), set(discovered_nostd))
+
+    def test_bundled_cargo_demo_catalog_parity_detects_uncataloged_demo(self) -> None:
+        check_docs = _load_script_module("check-docs.py", "rustauto_check_docs_demo_parity_neg")
+        errors: list[str] = []
+        check_docs_nostd = check_docs.load_bundled_nostd_cargo_demos(errors)
+        self.assertEqual(errors, [])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            examples_dir = root / "examples"
+            examples_dir.mkdir()
+            for demo in self._discover_bundled_cargo_demos(ROOT_DIR / "examples"):
+                (examples_dir / demo).symlink_to(ROOT_DIR / "examples" / demo)
+
+            synthetic = examples_dir / "cargo-uncataloged-demo"
+            synthetic.mkdir()
+            (synthetic / "Cargo.toml").write_text('[package]\nname = "cargo-uncataloged-demo"\n', encoding="utf-8")
+
+            # Missing from scripts/release-common.sh must fail.
+            with self.assertRaises(AssertionError):
+                self._assert_bundled_cargo_demo_catalog_parity(
+                    examples_dir=examples_dir,
+                    release_common=SCRIPTS_DIR / "release-common.sh",
+                    packaging_mk=ROOT_DIR / "mk" / "packaging.mk",
+                    check_docs_nostd_demos=check_docs_nostd,
+                )
+
+            # Present in release-common.sh but missing from mk/packaging.mk must also fail.
+            tmp_release_common = root / "release-common.sh"
+            rc_text = (SCRIPTS_DIR / "release-common.sh").read_text(encoding="utf-8")
+            rc_text = rc_text.replace(
+                "  cargo-multicore-demo\n)",
+                "  cargo-multicore-demo\n  cargo-uncataloged-demo\n)",
+            )
+            tmp_release_common.write_text(rc_text, encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                self._assert_bundled_cargo_demo_catalog_parity(
+                    examples_dir=examples_dir,
+                    release_common=tmp_release_common,
+                    packaging_mk=ROOT_DIR / "mk" / "packaging.mk",
+                    check_docs_nostd_demos=[*check_docs_nostd, "cargo-uncataloged-demo"],
+                )
 
 
 if __name__ == "__main__":

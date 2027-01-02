@@ -452,8 +452,8 @@ where
     }
 
     let (target, cpu) = resolve_target_and_cpu(cfg)?;
-    let board = resolve_board(target, cfg.board)?;
-    let cores = resolve_cores(target, cpu, cfg.cores)?;
+    let board = resolve_board(target, cfg.template, cfg.board)?;
+    let cores = resolve_cores(target, cpu, cfg.template, cfg.cores)?;
 
     let package_name = match &cfg.package_name {
         Some(n) => n.clone(),
@@ -629,9 +629,10 @@ where
             )?;
         }
         TemplateKind::MultiCore => {
+            let hal_feature = templates::multicore_hal_bringup_feature(target, cores);
             let hal_dep_ref = rustauto_hal_dep
                 .as_ref()
-                .map(|(name, path)| (*name, path.as_path()));
+                .map(|(name, path)| (*name, path.as_path(), hal_feature));
             let cargo_toml = templates::render_cargo_toml(
                 &package_name,
                 cfg.template,
@@ -644,7 +645,7 @@ where
             let build_rs = bsp
                 .needs_custom_link
                 .then(|| templates::render_bsp_build_rs(target, cpu, board, &assets));
-            let main_rs = templates::render_multicore_main_rs_for(target, board);
+            let main_rs = templates::render_multicore_main_rs_for(target, board, cores);
             write_cargo_project_files(
                 &cfg.project_dir,
                 &cargo_toml,
@@ -726,13 +727,13 @@ where
             write_project_file(
                 &cfg.project_dir,
                 "CMakeLists.txt",
-                &templates::render_cmake_lists(&package_name, target, cpu, &assets),
+                &templates::render_cmake_lists(&package_name, target, cpu, board, &assets),
                 &mut written,
             )?;
             write_project_file(
                 &cfg.project_dir,
                 "CMakePresets.json",
-                &templates::render_cmake_presets(&package_name, target, cpu, &assets),
+                &templates::render_cmake_presets(&package_name, target, cpu, board, &assets),
                 &mut written,
             )?;
             write_project_file(
@@ -888,13 +889,19 @@ where
             write_project_file(
                 &cfg.project_dir,
                 "CMakeLists.txt",
-                &templates::render_autosar_cmake_lists(&package_name, target, cpu, &assets),
+                &templates::render_autosar_cmake_lists(&package_name, target, cpu, board, &assets),
                 &mut written,
             )?;
             write_project_file(
                 &cfg.project_dir,
                 "CMakePresets.json",
-                &templates::render_autosar_cmake_presets(&package_name, target, cpu, &assets),
+                &templates::render_autosar_cmake_presets(
+                    &package_name,
+                    target,
+                    cpu,
+                    board,
+                    &assets,
+                ),
                 &mut written,
             )?;
             write_project_file(
@@ -1152,8 +1159,8 @@ where
     let target = prepared.target;
     let cpu = prepared.cpu;
     let template = TemplateKind::CmakeCpp;
-    let board = resolve_board(target, cfg.board)?;
-    let cores = resolve_cores(target, cpu, cfg.cores)?;
+    let board = resolve_board(target, template, cfg.board)?;
+    let cores = resolve_cores(target, cpu, template, cfg.cores)?;
 
     let package_name = match &cfg.package_name {
         Some(n) => n.clone(),
@@ -1285,6 +1292,7 @@ where
         project_name: &package_name,
         target,
         cpu,
+        board,
         assets: &assets,
         source_files: &prepared.project.source_files,
         include_paths: &prepared.project.include_paths,
@@ -1304,7 +1312,7 @@ where
     write_project_file(
         &cfg.project_dir,
         "CMakePresets.json",
-        &templates::render_cmake_presets(&package_name, target, cpu, &assets),
+        &templates::render_cmake_presets(&package_name, target, cpu, board, &assets),
         &mut written,
     )?;
     write_project_file(

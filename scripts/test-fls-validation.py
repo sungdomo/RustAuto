@@ -174,17 +174,24 @@ def _check_differential_result(
 
 
 def _ensure_start_obj(
-    out_path: Path, src_s: Path, cpu: str, prefix: Path | None
+    out_path: Path,
+    src_s: Path,
+    cpu: str,
+    prefix: Path | None,
 ) -> Path:
     if out_path.is_file():
         return out_path
     mc_candidates: list[Path] = []
     if prefix is not None:
         mc_candidates.append(prefix / "bin" / "llvm-mc")
-    mc_candidates.append(ROOT_DIR / "build" / "llvm-rustc" / "bin" / "llvm-mc")
+    else:
+        mc_candidates.append(ROOT_DIR / "build" / "llvm-rustc" / "bin" / "llvm-mc")
     llvm_mc = next((str(c) for c in mc_candidates if c.is_file() and os.access(c, os.X_OK)), None)
     if llvm_mc is None:
         raise RuntimeError(f"Missing startup object {out_path} and llvm-mc not found")
+    bsp_root = src_s.parent.parent if src_s.parent.parent.name == "bsp" else ROOT_DIR / "bsp"
+    inc_base = bsp_root.parent
+    inc_common = bsp_root / "common"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     proc = _run_cmd(
         [
@@ -192,9 +199,9 @@ def _ensure_start_obj(
             "-triple=tricore-unknown-none-eabi",
             f"-mcpu={cpu}",
             "-I",
-            str(ROOT_DIR),
+            str(inc_base),
             "-I",
-            str(ROOT_DIR / "bsp" / "common"),
+            str(inc_common),
             "-filetype=obj",
             str(src_s),
             "-o",
@@ -253,6 +260,7 @@ def _compile_tricore_elf(
 
 def _run_self_test() -> int:
     # Verify clause table invariants and referenced files/symbols exist.
+    auto_prefix = cli_util.detect_installed_prefix(SCRIPT_DIR)
     seen_ids: set[str] = set()
     for clause in FLS_CLAUSES:
         cid = clause["id"]
@@ -260,9 +268,10 @@ def _run_self_test() -> int:
             print(f"[fls-selftest] FAIL: duplicate clause {cid}", file=sys.stderr)
             return 1
         seen_ids.add(cid)
-        p = ROOT_DIR / clause["file"]
-        if not p.is_file():
-            print(f"[fls-selftest] FAIL: missing file {p}", file=sys.stderr)
+        try:
+            p = cli_util.find_validation_file(ROOT_DIR, clause["file"], auto_prefix)
+        except RuntimeError as exc:
+            print(f"[fls-selftest] FAIL: {exc}", file=sys.stderr)
             return 1
         src = p.read_text(encoding="utf-8")
         if clause["symbol"] not in src:
@@ -309,37 +318,69 @@ def run_suite(
         ],
         root=ROOT_DIR,
     )
-    rustc = cli_util.find_rustc(ROOT_DIR, prefix)
+    effective_prefix = cli_util.detect_installed_prefix(SCRIPT_DIR, prefix)
+    strict = effective_prefix is not None
+    rustc = cli_util.find_rustc(ROOT_DIR, effective_prefix, strict_prefix=strict)
     host_rustc = cli_util.find_host_rustc(purpose="for differential oracle")
-    tc162_sys = cli_util.find_sysroot(ROOT_DIR, TC162_TARGET, prefix)
-    tc18_sys = cli_util.find_sysroot(ROOT_DIR, TC18_TARGET, prefix)
+    tc162_sys = cli_util.find_sysroot(ROOT_DIR, TC162_TARGET, effective_prefix, strict_prefix=strict)
+    tc18_sys = cli_util.find_sysroot(ROOT_DIR, TC18_TARGET, effective_prefix, strict_prefix=strict)
     dwarfdump = cli_util.resolve_dwarfdump()
     nm_candidates: list[Path] = []
-    if prefix is not None:
-        nm_candidates.append(prefix / "bin" / "llvm-nm")
-    nm_candidates.append(ROOT_DIR / "build" / "llvm-rustc" / "bin" / "llvm-nm")
+    if effective_prefix is not None:
+        nm_candidates.append(effective_prefix / "bin" / "llvm-nm")
+    else:
+        nm_candidates.append(ROOT_DIR / "build" / "llvm-rustc" / "bin" / "llvm-nm")
     llvm_nm = str(cli_util.find_binary("llvm-nm", candidates=nm_candidates))
 
-    suite_rs = ROOT_DIR / "tests" / "validation" / "val_fls_suite.rs"
-    panic_rs = ROOT_DIR / "tests" / "validation" / "val_fls_panic_abort.rs"
-    canary_rs = ROOT_DIR / "tests" / "validation" / "val_fls_stack_canary.rs"
-    tc3_ld = ROOT_DIR / "bsp" / "tricore-tc3xx" / "qemu-testboard.x"
-    tc4_ld = ROOT_DIR / "bsp" / "tricore-tc4xx" / "ram-hil.x"
+    bsp_dir = cli_util.find_bsp_dir(ROOT_DIR, effective_prefix)
+    suite_rs = cli_util.find_validation_file(ROOT_DIR, "val_fls_suite.rs", effective_prefix)
+    panic_rs = cli_util.find_validation_file(ROOT_DIR, "val_fls_panic_abort.rs", effective_prefix)
+    canary_rs = cli_util.find_validation_file(ROOT_DIR, "val_fls_stack_canary.rs", effective_prefix)
+    tc3_ld = bsp_dir / "tricore-tc3xx" / "qemu-testboard.x"
+    if effective_prefix is not None and (tc18_sys / "start.o").is_file():
+        tc4_ld = (
+            tc18_sys / "default.ld"
+            if (tc18_sys / "default.ld").is_file()
+            else bsp_dir / "tricore-tc4xx" / "memory.x"
+        )
+    else:
+        tc4_ld = bsp_dir / "tricore-tc4xx" / "ram-hil.x"
+    for req_ld in (tc3_ld, tc4_ld):
+        if not req_ld.is_file():
+            raise RuntimeError(f"Missing required linker script: {req_ld}")
 
     cases: list[FlsCaseResult] = []
     with tempfile.TemporaryDirectory(prefix="rustauto-fls-") as td:
         tmp = Path(td)
-        tc3_start = _ensure_start_obj(
-            ROOT_DIR / "build" / "bsp" / "tricore_start_qemu.o",
-            ROOT_DIR / "bsp" / "tricore-tc3xx" / "start_qemu.s",
-            "tc37x",
-            prefix,
+        tc3_start_found = cli_util.find_start_object(
+            ROOT_DIR, tc162_sys, "tricore_start_qemu.o", effective_prefix
         )
-        tc4_start = _ensure_start_obj(
-            ROOT_DIR / "build" / "bsp" / "tricore_tc4xx_start_ram.o",
-            ROOT_DIR / "bsp" / "tricore-tc4xx" / "start_ram.s",
-            "tc4dx",
-            prefix,
+        tc3_start = (
+            tc3_start_found
+            if tc3_start_found is not None
+            else _ensure_start_obj(
+                tmp / "tricore_start_qemu.o"
+                if effective_prefix is not None
+                else ROOT_DIR / "build" / "bsp" / "tricore_start_qemu.o",
+                bsp_dir / "tricore-tc3xx" / "start_qemu.s",
+                "tc37x",
+                effective_prefix,
+            )
+        )
+        tc4_start_found = cli_util.find_start_object(
+            ROOT_DIR, tc18_sys, "tricore_tc4xx_start_ram.o", effective_prefix
+        )
+        tc4_start = (
+            tc4_start_found
+            if tc4_start_found is not None
+            else _ensure_start_obj(
+                tmp / "tricore_tc4xx_start_ram.o"
+                if effective_prefix is not None
+                else ROOT_DIR / "build" / "bsp" / "tricore_tc4xx_start_ram.o",
+                bsp_dir / "tricore-tc4xx" / "start_ram.s",
+                "tc4dx",
+                effective_prefix,
+            )
         )
 
         # 1. Host x86_64 oracle
@@ -513,10 +554,16 @@ def run_suite(
         )
 
         # 3b. Optional RH850 G4MH live QEMU verification across opt levels
-        rh_start = ROOT_DIR / "build" / "bsp" / "rh850_start.o"
-        rh_ld = ROOT_DIR / "bsp" / "rh850-u2x" / "memory.x"
-        if qemu_rh is not None and rh_start.is_file() and rh_ld.is_file():
-            rh_sys = cli_util.find_sysroot(ROOT_DIR, RH850_TARGET, prefix)
+        rh_sys = cli_util.find_sysroot(
+            ROOT_DIR, RH850_TARGET, effective_prefix, strict_prefix=strict, required=False
+        )
+        rh_start = (
+            cli_util.find_start_object(ROOT_DIR, rh_sys, "rh850_start.o", effective_prefix)
+            if rh_sys is not None
+            else None
+        )
+        rh_ld = bsp_dir / "rh850-u2x" / "memory.x"
+        if qemu_rh is not None and rh_sys is not None and rh_start is not None and rh_ld.is_file():
             specs.extend(
                 _FlsCaseSpec(
                     case_id=f"FLS-RH850-O{opt}",

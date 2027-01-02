@@ -6,7 +6,8 @@
 //! dimensions, and bitfield masks while ignoring `0xffffffff` dead-relocation tombstones.
 
 use crate::{
-    Elf32Header, Elf32Shdr, parse_elf32, parse_elf32_sections, read_cstr, read_u16_le, read_u32_le,
+    Elf32Header, Elf32Shdr, parse_elf32, parse_elf32_sections, read_cstr_bytes, read_u16_le,
+    read_u32_le,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -120,6 +121,32 @@ const DW_OP_ADDR: u8 = 0x03;
 const DW_OP_PLUS_UCONST: u8 = 0x23;
 
 const MAX_TYPE_DEPTH: usize = 64;
+const MAX_DIE_DEPTH: usize = 256;
+const MAX_ATTRS_PER_ABBREV: usize = 256;
+const MAX_ABBREV_DECLS_PER_TABLE: usize = 65_536;
+const MAX_TOTAL_ABBREV_DECLS: usize = 262_144;
+const MAX_TOTAL_DIES: usize = 1_000_000;
+// Bounds materialized DIE attributes retained in `raw_dies`.
+const MAX_TOTAL_DIE_ATTRS: usize = 4_000_000;
+
+#[derive(Debug, Clone, Copy)]
+struct DwarfLimits {
+    max_die_depth: usize,
+    max_attrs_per_abbrev: usize,
+    max_abbrev_decls_per_table: usize,
+    max_total_abbrev_decls: usize,
+    max_total_dies: usize,
+    max_total_die_attrs: usize,
+}
+
+const DEFAULT_DWARF_LIMITS: DwarfLimits = DwarfLimits {
+    max_die_depth: MAX_DIE_DEPTH,
+    max_attrs_per_abbrev: MAX_ATTRS_PER_ABBREV,
+    max_abbrev_decls_per_table: MAX_ABBREV_DECLS_PER_TABLE,
+    max_total_abbrev_decls: MAX_TOTAL_ABBREV_DECLS,
+    max_total_dies: MAX_TOTAL_DIES,
+    max_total_die_attrs: MAX_TOTAL_DIE_ATTRS,
+};
 
 /// Base scalar encoding decoded from `DW_AT_encoding`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,48 +318,101 @@ struct AbbrevAttr {
     name: u64,
     form: u64,
     implicit_const: i64,
+    is_consumed: bool,
 }
 
 #[derive(Debug, Clone)]
 struct AbbrevDecl {
     tag: u64,
     has_children: bool,
+    is_consumed_tag: bool,
     attrs: Vec<AbbrevAttr>,
 }
 
-#[derive(Debug, Clone)]
-enum AttrValue {
+const fn is_consumed_tag(tag: u64) -> bool {
+    matches!(
+        tag,
+        DW_TAG_ARRAY_TYPE
+            | DW_TAG_CLASS_TYPE
+            | DW_TAG_ENUMERATION_TYPE
+            | DW_TAG_MEMBER
+            | DW_TAG_POINTER_TYPE
+            | DW_TAG_STRUCTURE_TYPE
+            | DW_TAG_TYPEDEF
+            | DW_TAG_UNION_TYPE
+            | DW_TAG_SUBRANGE_TYPE
+            | DW_TAG_BASE_TYPE
+            | DW_TAG_CONST_TYPE
+            | DW_TAG_VARIABLE
+            | DW_TAG_VOLATILE_TYPE
+            | DW_TAG_RESTRICT_TYPE
+            | DW_TAG_NAMESPACE
+            | DW_TAG_MODULE
+            | DW_TAG_ATOMIC_TYPE
+    )
+}
+
+const fn is_consumed_attr(name: u64) -> bool {
+    matches!(
+        name,
+        DW_AT_LOCATION
+            | DW_AT_NAME
+            | DW_AT_BYTE_SIZE
+            | DW_AT_BIT_OFFSET
+            | DW_AT_BIT_SIZE
+            | DW_AT_LOWER_BOUND
+            | DW_AT_UPPER_BOUND
+            | DW_AT_ABSTRACT_ORIGIN
+            | DW_AT_COUNT
+            | DW_AT_DATA_MEMBER_LOCATION
+            | DW_AT_DECLARATION
+            | DW_AT_ENCODING
+            | DW_AT_SPECIFICATION
+            | DW_AT_TYPE
+            | DW_AT_DATA_BIT_OFFSET
+            | DW_AT_LINKAGE_NAME
+            | DW_AT_MIPS_LINKAGE_NAME
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AttrValue<'a> {
     Unsigned(u64),
     Signed(i64),
-    String(String),
-    Block(Vec<u8>),
+    String(&'a [u8]),
+    Block(&'a [u8]),
     DieRef(usize),
     Flag(bool),
     Skip,
 }
 
 #[derive(Debug, Clone)]
-struct RawDie {
+struct RawDie<'a> {
     offset: usize,
     tag: u64,
     address_size: u8,
-    attrs: Vec<(u64, AttrValue)>,
+    attrs: Box<[(u64, AttrValue<'a>)]>,
     children: Vec<usize>,
 }
 
-impl RawDie {
-    fn get_attr(&self, attr_name: u64) -> Option<&AttrValue> {
+impl<'a> RawDie<'a> {
+    fn get_attr(&self, attr_name: u64) -> Option<&AttrValue<'a>> {
         self.attrs
             .iter()
             .find(|(k, _)| *k == attr_name)
             .map(|(_, v)| v)
     }
 
-    fn attr_str(&self, attr_name: u64) -> Option<&str> {
+    fn attr_str_bytes(&self, attr_name: u64) -> Option<&'a [u8]> {
         match self.get_attr(attr_name) {
-            Some(AttrValue::String(s)) => Some(s.as_str()),
+            Some(AttrValue::String(s)) => Some(*s),
             _ => None,
         }
+    }
+
+    fn attr_string(&self, attr_name: u64) -> Option<String> {
+        self.attr_str_bytes(attr_name)
+            .map(|s| String::from_utf8_lossy(s).into_owned())
     }
 
     fn attr_u64(&self, attr_name: u64) -> Option<u64> {
@@ -414,6 +494,7 @@ pub struct DwarfDebugInfo {
     by_qualified: BTreeMap<String, usize>,
     by_name: BTreeMap<String, usize>,
     tombstones: BTreeSet<String>,
+    tombstone_vars: BTreeSet<String>,
 }
 
 impl DwarfDebugInfo {
@@ -483,6 +564,57 @@ impl DwarfDebugInfo {
     #[must_use]
     pub fn is_tombstone(&self, symbol: &str) -> bool {
         self.tombstones.contains(symbol) && self.lookup_variable(symbol).is_none()
+    }
+
+    /// Number of unique dead-stripped (`0xffffffff` tombstone) variables with no live definition.
+    #[must_use]
+    pub fn tombstone_count(&self) -> usize {
+        self.tombstone_vars
+            .iter()
+            .filter(|sym| self.lookup_variable(sym).is_none())
+            .count()
+    }
+
+    /// Peel `typedef`/`const`/`volatile`/`restrict`/`atomic` qualifiers from a DWARF type DIE
+    /// offset with bounded recursion depth, returning the underlying concrete type DIE offset.
+    #[must_use]
+    pub fn peel_type_qualifiers(&self, type_offset: Option<usize>) -> Option<usize> {
+        self.peel_qualifiers(type_offset, 0)
+    }
+
+    /// Resolve a DWARF type DIE offset into a [`ResolvedType`].
+    #[must_use]
+    pub fn resolve_type_at(&self, type_offset: Option<usize>) -> ResolvedType {
+        self.resolve_type(type_offset, 0)
+    }
+
+    /// Return the byte size of a DWARF type DIE offset, if known.
+    #[must_use]
+    pub fn type_byte_size_at(&self, type_offset: Option<usize>) -> Option<u32> {
+        self.type_byte_size(type_offset, 0)
+    }
+
+    /// Return the ordered members of a struct, union, or class type DIE (peeling qualifiers).
+    #[must_use]
+    pub fn composite_members(&self, type_offset: Option<usize>) -> Option<&[DwarfMember]> {
+        let off = self.peel_qualifiers(type_offset, 0)?;
+        match self.types.get(&off)? {
+            TypeNode::Composite { members, .. } => Some(members.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Return `(element_type_offset, dimensions)` for an array type DIE (peeling qualifiers).
+    #[must_use]
+    pub fn array_info(&self, type_offset: Option<usize>) -> Option<(Option<usize>, &[u32])> {
+        let off = self.peel_qualifiers(type_offset, 0)?;
+        match self.types.get(&off)? {
+            TypeNode::Array {
+                element,
+                dimensions,
+            } => Some((*element, dimensions.as_slice())),
+            _ => None,
+        }
     }
 
     /// Resolve a symbol or member/array path expression (e.g. `g_rpm`, `g_ecu.motor.rpm`,
@@ -1114,9 +1246,30 @@ impl DwarfDebugInfo {
         debug_str: &[u8],
         debug_line_str: &[u8],
     ) -> Result<(), String> {
+        self.parse_debug_info_with_limits(
+            debug_info,
+            debug_abbrev,
+            debug_str,
+            debug_line_str,
+            DEFAULT_DWARF_LIMITS,
+        )
+    }
+
+    fn parse_debug_info_with_limits(
+        &mut self,
+        debug_info: &[u8],
+        debug_abbrev: &[u8],
+        debug_str: &[u8],
+        debug_line_str: &[u8],
+        limits: DwarfLimits,
+    ) -> Result<(), String> {
         let mut abbrev_cache: BTreeMap<usize, BTreeMap<u64, AbbrevDecl>> = BTreeMap::new();
-        let mut raw_dies: BTreeMap<usize, RawDie> = BTreeMap::new();
+        let mut raw_dies: BTreeMap<usize, RawDie<'_>> = BTreeMap::new();
         let mut root_dies: Vec<usize> = Vec::new();
+        let mut scratch_attrs: Vec<(u64, AttrValue<'_>)> = Vec::new();
+        let mut total_abbrev_decls: usize = 0;
+        let mut total_dies: usize = 0;
+        let mut total_attrs: usize = 0;
 
         let mut cursor = 0usize;
         while cursor < debug_info.len() {
@@ -1205,7 +1358,12 @@ impl DwarfDebugInfo {
 
             if let std::collections::btree_map::Entry::Vacant(e) = abbrev_cache.entry(abbrev_offset)
             {
-                let table = parse_abbrev_table(debug_abbrev, abbrev_offset)?;
+                let table = parse_abbrev_table(
+                    debug_abbrev,
+                    abbrev_offset,
+                    limits,
+                    &mut total_abbrev_decls,
+                )?;
                 e.insert(table);
             }
             let abbrev_table = &abbrev_cache[&abbrev_offset];
@@ -1218,7 +1376,7 @@ impl DwarfDebugInfo {
                 debug_str,
                 debug_line_str,
             };
-            let mut parent_stack: Vec<usize> = Vec::new();
+            let mut parent_stack: Vec<Option<usize>> = Vec::new();
             while cursor < cu_end {
                 let die_offset = cursor;
                 let code = read_uleb128(debug_info, &mut cursor, cu_end)?;
@@ -1232,45 +1390,115 @@ impl DwarfDebugInfo {
                     )
                 })?;
 
-                let mut attrs = Vec::with_capacity(decl.attrs.len());
-                for attr in &decl.attrs {
-                    let val = read_attr_value(&attr_ctx, &mut cursor, attr)?;
-                    attrs.push((attr.name, val));
+                let next_total_dies = total_dies.checked_add(1).ok_or_else(|| {
+                    format!(
+                        "DWARF DIE count exceeds limit ({}) at .debug_info offset 0x{die_offset:x}",
+                        limits.max_total_dies
+                    )
+                })?;
+                if next_total_dies > limits.max_total_dies {
+                    return Err(format!(
+                        "DWARF DIE count exceeds limit ({}) at .debug_info offset 0x{die_offset:x}",
+                        limits.max_total_dies
+                    ));
                 }
+                total_dies = next_total_dies;
 
-                if let Some(&parent_off) = parent_stack.last() {
-                    if let Some(parent_die) = raw_dies.get_mut(&parent_off) {
-                        parent_die.children.push(die_offset);
+                let nearest_retained = parent_stack.last().copied().flatten();
+                let mut retained_offset = None;
+
+                if !decl.is_consumed_tag {
+                    for attr in &decl.attrs {
+                        skip_attr_value(&attr_ctx, &mut cursor, attr)?;
                     }
                 } else {
-                    root_dies.push(die_offset);
+                    scratch_attrs.clear();
+                    for attr in &decl.attrs {
+                        if attr.is_consumed {
+                            let val = read_attr_value(&attr_ctx, &mut cursor, attr)?;
+                            scratch_attrs.push((attr.name, val));
+                        } else {
+                            skip_attr_value(&attr_ctx, &mut cursor, attr)?;
+                        }
+                    }
+
+                    let skip_non_static_var = decl.tag == DW_TAG_VARIABLE && {
+                        let is_decl = scratch_attrs.iter().any(|(k, v)| {
+                            *k == DW_AT_DECLARATION && matches!(v, AttrValue::Flag(true))
+                        });
+                        if is_decl {
+                            false
+                        } else {
+                            scratch_attrs
+                                .iter()
+                                .find(|(k, _)| *k == DW_AT_LOCATION)
+                                .is_some_and(|(_, loc)| {
+                                    parse_static_location(loc, address_size).is_none()
+                                })
+                        }
+                    };
+
+                    if !skip_non_static_var {
+                        let next_total_attrs =
+                            total_attrs.checked_add(scratch_attrs.len()).ok_or_else(|| {
+                                format!(
+                                    "DWARF materialized attribute count exceeds limit ({}) at .debug_info offset 0x{die_offset:x}",
+                                    limits.max_total_die_attrs
+                                )
+                            })?;
+                        if next_total_attrs > limits.max_total_die_attrs {
+                            return Err(format!(
+                                "DWARF materialized attribute count exceeds limit ({}) at .debug_info offset 0x{die_offset:x}",
+                                limits.max_total_die_attrs
+                            ));
+                        }
+                        total_attrs = next_total_attrs;
+                        let needs_tree_link = decl.has_children
+                            || matches!(
+                                decl.tag,
+                                DW_TAG_MEMBER | DW_TAG_SUBRANGE_TYPE | DW_TAG_VARIABLE
+                            );
+                        if needs_tree_link {
+                            if let Some(parent_off) = nearest_retained {
+                                if let Some(parent_die) = raw_dies.get_mut(&parent_off) {
+                                    parent_die.children.push(die_offset);
+                                }
+                            } else {
+                                root_dies.push(die_offset);
+                            }
+                        }
+
+                        raw_dies.insert(
+                            die_offset,
+                            RawDie {
+                                offset: die_offset,
+                                tag: decl.tag,
+                                address_size,
+                                attrs: scratch_attrs.as_slice().into(),
+                                children: Vec::new(),
+                            },
+                        );
+                        retained_offset = Some(die_offset);
+                    }
                 }
 
-                raw_dies.insert(
-                    die_offset,
-                    RawDie {
-                        offset: die_offset,
-                        tag: decl.tag,
-                        address_size,
-                        attrs,
-                        children: Vec::new(),
-                    },
-                );
-
                 if decl.has_children {
-                    const MAX_DIE_DEPTH: usize = 256;
-                    if parent_stack.len() >= MAX_DIE_DEPTH {
+                    if parent_stack.len() >= limits.max_die_depth {
                         return Err(format!(
-                            "DWARF DIE nesting depth exceeds limit ({MAX_DIE_DEPTH}) at .debug_info offset 0x{die_offset:x}"
+                            "DWARF DIE nesting depth exceeds limit ({}) at .debug_info offset 0x{die_offset:x}",
+                            limits.max_die_depth
                         ));
                     }
-                    parent_stack.push(die_offset);
+                    parent_stack.push(retained_offset.or(nearest_retained));
                 }
             }
 
             self.units_parsed += 1;
             cursor = cu_end;
         }
+
+        drop(abbrev_cache);
+        drop(scratch_attrs);
 
         // First pass: materialize all type DIEs.
         for die in raw_dies.values() {
@@ -1286,10 +1514,10 @@ impl DwarfDebugInfo {
         Ok(())
     }
 
-    fn extract_type_node(&mut self, die: &RawDie, raw_dies: &BTreeMap<usize, RawDie>) {
+    fn extract_type_node(&mut self, die: &RawDie<'_>, raw_dies: &BTreeMap<usize, RawDie<'_>>) {
         match die.tag {
             DW_TAG_BASE_TYPE => {
-                let name = die.attr_str(DW_AT_NAME).unwrap_or("").to_string();
+                let name = die.attr_string(DW_AT_NAME).unwrap_or_default();
                 let byte_size = die.attr_u64(DW_AT_BYTE_SIZE).unwrap_or(0) as u32;
                 let encoding = match die.attr_u64(DW_AT_ENCODING).unwrap_or(0) {
                     DW_ATE_BOOLEAN => ScalarEncoding::Boolean,
@@ -1322,7 +1550,7 @@ impl DwarfDebugInfo {
                     .insert(die.offset, TypeNode::Qualifier { target });
             }
             DW_TAG_ENUMERATION_TYPE => {
-                let name = die.attr_str(DW_AT_NAME).unwrap_or("").to_string();
+                let name = die.attr_string(DW_AT_NAME).unwrap_or_default();
                 let byte_size = die.attr_u64(DW_AT_BYTE_SIZE).unwrap_or(0) as u32;
                 let underlying = die.attr_ref(DW_AT_TYPE);
                 self.types.insert(
@@ -1335,7 +1563,7 @@ impl DwarfDebugInfo {
                 );
             }
             DW_TAG_STRUCTURE_TYPE | DW_TAG_UNION_TYPE | DW_TAG_CLASS_TYPE => {
-                let name = die.attr_str(DW_AT_NAME).unwrap_or("").to_string();
+                let name = die.attr_string(DW_AT_NAME).unwrap_or_default();
                 let byte_size = die.attr_u64(DW_AT_BYTE_SIZE).unwrap_or(0) as u32;
                 let is_union = die.tag == DW_TAG_UNION_TYPE;
                 let mut members = Vec::new();
@@ -1396,7 +1624,7 @@ impl DwarfDebugInfo {
     fn collect_variables(
         &mut self,
         die_off: usize,
-        raw_dies: &BTreeMap<usize, RawDie>,
+        raw_dies: &BTreeMap<usize, RawDie<'_>>,
         scope_prefix: &mut Vec<String>,
     ) {
         let Some(die) = raw_dies.get(&die_off) else {
@@ -1405,10 +1633,10 @@ impl DwarfDebugInfo {
 
         let pushed_scope = match die.tag {
             DW_TAG_NAMESPACE | DW_TAG_MODULE | DW_TAG_STRUCTURE_TYPE | DW_TAG_CLASS_TYPE => {
-                if let Some(name) = die.attr_str(DW_AT_NAME)
+                if let Some(name) = die.attr_str_bytes(DW_AT_NAME)
                     && !name.is_empty()
                 {
-                    scope_prefix.push(name.to_string());
+                    scope_prefix.push(String::from_utf8_lossy(name).into_owned());
                     true
                 } else {
                     false
@@ -1432,8 +1660,8 @@ impl DwarfDebugInfo {
 
     fn record_variable_die(
         &mut self,
-        die: &RawDie,
-        raw_dies: &BTreeMap<usize, RawDie>,
+        die: &RawDie<'_>,
+        raw_dies: &BTreeMap<usize, RawDie<'_>>,
         scope_prefix: &[String],
     ) {
         let Some(loc) = die.get_attr(DW_AT_LOCATION) else {
@@ -1449,20 +1677,20 @@ impl DwarfDebugInfo {
             .and_then(|off| raw_dies.get(&off));
 
         let name = die
-            .attr_str(DW_AT_NAME)
-            .or_else(|| spec_die.and_then(|s| s.attr_str(DW_AT_NAME)))
-            .unwrap_or("")
-            .to_string();
+            .attr_str_bytes(DW_AT_NAME)
+            .or_else(|| spec_die.and_then(|s| s.attr_str_bytes(DW_AT_NAME)))
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
         let linkage_name = die
-            .attr_str(DW_AT_LINKAGE_NAME)
-            .or_else(|| die.attr_str(DW_AT_MIPS_LINKAGE_NAME))
+            .attr_str_bytes(DW_AT_LINKAGE_NAME)
+            .or_else(|| die.attr_str_bytes(DW_AT_MIPS_LINKAGE_NAME))
             .or_else(|| {
                 spec_die.and_then(|s| {
-                    s.attr_str(DW_AT_LINKAGE_NAME)
-                        .or_else(|| s.attr_str(DW_AT_MIPS_LINKAGE_NAME))
+                    s.attr_str_bytes(DW_AT_LINKAGE_NAME)
+                        .or_else(|| s.attr_str_bytes(DW_AT_MIPS_LINKAGE_NAME))
                 })
             })
-            .map(str::to_string);
+            .map(|b| String::from_utf8_lossy(b).into_owned());
         let type_offset = die
             .attr_ref(DW_AT_TYPE)
             .or_else(|| spec_die.and_then(|s| s.attr_ref(DW_AT_TYPE)));
@@ -1479,6 +1707,14 @@ impl DwarfDebugInfo {
 
         match parsed_loc {
             StaticLocation::Tombstone => {
+                let canonical = linkage_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!qualified_name.is_empty()).then_some(qualified_name.as_str()))
+                    .or_else(|| (!name.is_empty()).then_some(name.as_str()));
+                if let Some(canon) = canonical {
+                    self.tombstone_vars.insert(canon.to_string());
+                }
                 if !name.is_empty() {
                     self.tombstones.insert(name);
                 }
@@ -1597,8 +1833,8 @@ enum StaticLocation {
     Tombstone,
 }
 
-fn parse_static_location(attr: &AttrValue, address_size: u8) -> Option<StaticLocation> {
-    let AttrValue::Block(bytes) = attr else {
+fn parse_static_location(attr: &AttrValue<'_>, address_size: u8) -> Option<StaticLocation> {
+    let AttrValue::Block(bytes) = *attr else {
         return None;
     };
     let addr_len = usize::from(address_size);
@@ -1635,8 +1871,8 @@ fn parse_static_location(attr: &AttrValue, address_size: u8) -> Option<StaticLoc
     u32::try_from(final_addr).ok().map(StaticLocation::Address)
 }
 
-fn parse_member_die(child: &RawDie, raw_dies: &BTreeMap<usize, RawDie>) -> DwarfMember {
-    let name = child.attr_str(DW_AT_NAME).unwrap_or("").to_string();
+fn parse_member_die(child: &RawDie<'_>, raw_dies: &BTreeMap<usize, RawDie<'_>>) -> DwarfMember {
+    let name = child.attr_string(DW_AT_NAME).unwrap_or_default();
     let type_offset = child.attr_ref(DW_AT_TYPE);
 
     let explicit_member_loc =
@@ -1708,10 +1944,10 @@ fn compute_bit_mask(bit_size: u32, bit_shift: u32) -> u64 {
     width_mask.wrapping_shl(bit_shift)
 }
 
-fn parse_data_member_location(attr: Option<&AttrValue>) -> Option<u32> {
-    match attr? {
-        AttrValue::Unsigned(v) => u32::try_from(*v).ok(),
-        AttrValue::Signed(v) => u32::try_from(*v).ok(),
+fn parse_data_member_location(attr: Option<&AttrValue<'_>>) -> Option<u32> {
+    match *attr? {
+        AttrValue::Unsigned(v) => u32::try_from(v).ok(),
+        AttrValue::Signed(v) => u32::try_from(v).ok(),
         AttrValue::Block(bytes) => {
             if bytes.first() == Some(&DW_OP_PLUS_UCONST) {
                 let mut pos = 1usize;
@@ -1727,7 +1963,7 @@ fn parse_data_member_location(attr: Option<&AttrValue>) -> Option<u32> {
 
 fn resolve_raw_type_byte_size(
     type_off: Option<usize>,
-    raw_dies: &BTreeMap<usize, RawDie>,
+    raw_dies: &BTreeMap<usize, RawDie<'_>>,
     depth: usize,
 ) -> Option<u32> {
     if depth > MAX_TYPE_DEPTH {
@@ -1773,6 +2009,8 @@ fn find_section_data<'a>(
 fn parse_abbrev_table(
     debug_abbrev: &[u8],
     offset: usize,
+    limits: DwarfLimits,
+    total_abbrev_decls: &mut usize,
 ) -> Result<BTreeMap<u64, AbbrevDecl>, String> {
     if offset > debug_abbrev.len() {
         return Err(format!(
@@ -1783,12 +2021,35 @@ fn parse_abbrev_table(
     let mut cursor = offset;
     let end = debug_abbrev.len();
     let mut table = BTreeMap::new();
+    let mut decl_count = 0usize;
 
     while cursor < end {
+        let decl_offset = cursor;
         let code = read_uleb128(debug_abbrev, &mut cursor, end)?;
         if code == 0 {
             break;
         }
+        if decl_count >= limits.max_abbrev_decls_per_table {
+            return Err(format!(
+                "DWARF abbreviation declaration count exceeds limit ({}) at .debug_abbrev offset 0x{decl_offset:x}",
+                limits.max_abbrev_decls_per_table
+            ));
+        }
+        let next_total_abbrev_decls = total_abbrev_decls.checked_add(1).ok_or_else(|| {
+            format!(
+                "DWARF total abbreviation declaration count exceeds limit ({}) at .debug_abbrev offset 0x{decl_offset:x}",
+                limits.max_total_abbrev_decls
+            )
+        })?;
+        if next_total_abbrev_decls > limits.max_total_abbrev_decls {
+            return Err(format!(
+                "DWARF total abbreviation declaration count exceeds limit ({}) at .debug_abbrev offset 0x{decl_offset:x}",
+                limits.max_total_abbrev_decls
+            ));
+        }
+        decl_count += 1;
+        *total_abbrev_decls = next_total_abbrev_decls;
+
         let tag = read_uleb128(debug_abbrev, &mut cursor, end)?;
         if cursor >= end {
             return Err("truncated DWARF .debug_abbrev entry".to_string());
@@ -1798,10 +2059,17 @@ fn parse_abbrev_table(
 
         let mut attrs = Vec::new();
         loop {
+            let attr_offset = cursor;
             let attr_name = read_uleb128(debug_abbrev, &mut cursor, end)?;
             let attr_form = read_uleb128(debug_abbrev, &mut cursor, end)?;
             if attr_name == 0 && attr_form == 0 {
                 break;
+            }
+            if attrs.len() >= limits.max_attrs_per_abbrev {
+                return Err(format!(
+                    "DWARF abbreviation attribute count exceeds limit ({}) at .debug_abbrev offset 0x{attr_offset:x}",
+                    limits.max_attrs_per_abbrev
+                ));
             }
             let implicit_const = if attr_form == DW_FORM_IMPLICIT_CONST {
                 read_sleb128(debug_abbrev, &mut cursor, end)?
@@ -1812,6 +2080,7 @@ fn parse_abbrev_table(
                 name: attr_name,
                 form: attr_form,
                 implicit_const,
+                is_consumed: is_consumed_attr(attr_name),
             });
         }
 
@@ -1820,6 +2089,7 @@ fn parse_abbrev_table(
             AbbrevDecl {
                 tag,
                 has_children,
+                is_consumed_tag: is_consumed_tag(tag),
                 attrs,
             },
         );
@@ -1837,11 +2107,144 @@ struct AttrReadCtx<'a> {
     debug_line_str: &'a [u8],
 }
 
-fn read_attr_value(
+fn skip_attr_value(
     ctx: &AttrReadCtx<'_>,
     cursor: &mut usize,
     attr: &AbbrevAttr,
-) -> Result<AttrValue, String> {
+) -> Result<(), String> {
+    let data = ctx.data;
+    let cu_start = ctx.cu_start;
+    let cu_end = ctx.cu_end;
+    let address_size = ctx.address_size;
+    let mut form = attr.form;
+    if form == DW_FORM_INDIRECT {
+        form = read_uleb128(data, cursor, cu_end)?;
+    }
+
+    match form {
+        DW_FORM_ADDR => {
+            let _ = take_bytes(data, cursor, cu_end, usize::from(address_size))?;
+            Ok(())
+        }
+        DW_FORM_DATA1 | DW_FORM_FLAG | DW_FORM_STRX1 | DW_FORM_ADDRX1 => {
+            let _ = take_bytes(data, cursor, cu_end, 1)?;
+            Ok(())
+        }
+        DW_FORM_DATA2 | DW_FORM_STRX2 | DW_FORM_ADDRX2 => {
+            let _ = take_bytes(data, cursor, cu_end, 2)?;
+            Ok(())
+        }
+        DW_FORM_STRX3 | DW_FORM_ADDRX3 => {
+            let _ = take_bytes(data, cursor, cu_end, 3)?;
+            Ok(())
+        }
+        DW_FORM_DATA4 | DW_FORM_SEC_OFFSET | DW_FORM_STRP | DW_FORM_LINE_STRP
+        | DW_FORM_STRP_SUP | DW_FORM_REF_ADDR | DW_FORM_REF_SUP4 | DW_FORM_STRX4
+        | DW_FORM_ADDRX4 => {
+            let _ = take_bytes(data, cursor, cu_end, 4)?;
+            Ok(())
+        }
+        DW_FORM_DATA8 | DW_FORM_REF_SIG8 | DW_FORM_REF_SUP8 => {
+            let _ = take_bytes(data, cursor, cu_end, 8)?;
+            Ok(())
+        }
+        DW_FORM_DATA16 => {
+            let _ = take_bytes(data, cursor, cu_end, 16)?;
+            Ok(())
+        }
+        DW_FORM_UDATA | DW_FORM_STRX | DW_FORM_ADDRX | DW_FORM_LOCLISTX | DW_FORM_RNGLISTX => {
+            let _ = read_uleb128(data, cursor, cu_end)?;
+            Ok(())
+        }
+        DW_FORM_SDATA => {
+            let _ = read_sleb128(data, cursor, cu_end)?;
+            Ok(())
+        }
+        DW_FORM_IMPLICIT_CONST | DW_FORM_FLAG_PRESENT => Ok(()),
+        DW_FORM_STRING => {
+            let start = *cursor;
+            let tail = &data[start..cu_end];
+            let nul = tail
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or_else(|| "unterminated DW_FORM_string".to_string())?;
+            *cursor = start + nul + 1;
+            Ok(())
+        }
+        DW_FORM_BLOCK1 => {
+            let len = usize::from(take_bytes(data, cursor, cu_end, 1)?[0]);
+            let _ = take_bytes(data, cursor, cu_end, len)?;
+            Ok(())
+        }
+        DW_FORM_BLOCK2 => {
+            let s = take_bytes(data, cursor, cu_end, 2)?;
+            let len = usize::from(u16::from_le_bytes([s[0], s[1]]));
+            let _ = take_bytes(data, cursor, cu_end, len)?;
+            Ok(())
+        }
+        DW_FORM_BLOCK4 => {
+            let s = take_bytes(data, cursor, cu_end, 4)?;
+            let len = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize;
+            let _ = take_bytes(data, cursor, cu_end, len)?;
+            Ok(())
+        }
+        DW_FORM_BLOCK | DW_FORM_EXPRLOC => {
+            let len = read_uleb128(data, cursor, cu_end)? as usize;
+            let _ = take_bytes(data, cursor, cu_end, len)?;
+            Ok(())
+        }
+        DW_FORM_REF1 => {
+            let rel = usize::from(take_bytes(data, cursor, cu_end, 1)?[0]);
+            let _ = cu_start
+                .checked_add(rel)
+                .ok_or_else(|| "DWARF DW_FORM_ref1 offset overflow".to_string())?;
+            Ok(())
+        }
+        DW_FORM_REF2 => {
+            let s = take_bytes(data, cursor, cu_end, 2)?;
+            let rel = usize::from(u16::from_le_bytes([s[0], s[1]]));
+            let _ = cu_start
+                .checked_add(rel)
+                .ok_or_else(|| "DWARF DW_FORM_ref2 offset overflow".to_string())?;
+            Ok(())
+        }
+        DW_FORM_REF4 => {
+            let s = take_bytes(data, cursor, cu_end, 4)?;
+            let rel = usize::try_from(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+                .map_err(|_| "DWARF DW_FORM_ref4 offset overflow".to_string())?;
+            let _ = cu_start
+                .checked_add(rel)
+                .ok_or_else(|| "DWARF DW_FORM_ref4 offset overflow".to_string())?;
+            Ok(())
+        }
+        DW_FORM_REF8 => {
+            let s = take_bytes(data, cursor, cu_end, 8)?;
+            let rel_u64 = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            let rel = usize::try_from(rel_u64)
+                .map_err(|_| "DWARF DW_FORM_ref8 offset overflow".to_string())?;
+            let _ = cu_start
+                .checked_add(rel)
+                .ok_or_else(|| "DWARF DW_FORM_ref8 offset overflow".to_string())?;
+            Ok(())
+        }
+        DW_FORM_REF_UDATA => {
+            let rel_u64 = read_uleb128(data, cursor, cu_end)?;
+            let rel = usize::try_from(rel_u64)
+                .map_err(|_| "DWARF DW_FORM_ref_udata offset overflow".to_string())?;
+            let _ = cu_start
+                .checked_add(rel)
+                .ok_or_else(|| "DWARF DW_FORM_ref_udata offset overflow".to_string())?;
+            Ok(())
+        }
+        other => Err(format!("unsupported DWARF attribute form 0x{other:02x}")),
+    }
+}
+
+fn read_attr_value<'a>(
+    ctx: &AttrReadCtx<'a>,
+    cursor: &mut usize,
+    attr: &AbbrevAttr,
+) -> Result<AttrValue<'a>, String> {
     let data = ctx.data;
     let cu_start = ctx.cu_start;
     let cu_end = ctx.cu_end;
@@ -1908,19 +2311,18 @@ fn read_attr_value(
                 .iter()
                 .position(|&b| b == 0)
                 .ok_or_else(|| "unterminated DW_FORM_string".to_string())?;
-            let s = String::from_utf8_lossy(&tail[..nul]).into_owned();
             *cursor = start + nul + 1;
-            Ok(AttrValue::String(s))
+            Ok(AttrValue::String(&tail[..nul]))
         }
         DW_FORM_STRP => {
             let s = take_bytes(data, cursor, cu_end, 4)?;
             let off = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize;
-            Ok(AttrValue::String(read_cstr(debug_str, off)))
+            Ok(AttrValue::String(read_cstr_bytes(debug_str, off)))
         }
         DW_FORM_LINE_STRP => {
             let s = take_bytes(data, cursor, cu_end, 4)?;
             let off = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize;
-            Ok(AttrValue::String(read_cstr(debug_line_str, off)))
+            Ok(AttrValue::String(read_cstr_bytes(debug_line_str, off)))
         }
         DW_FORM_STRP_SUP => {
             let _ = take_bytes(data, cursor, cu_end, 4)?;
@@ -1929,24 +2331,24 @@ fn read_attr_value(
         DW_FORM_BLOCK1 => {
             let len = usize::from(take_bytes(data, cursor, cu_end, 1)?[0]);
             let bytes = take_bytes(data, cursor, cu_end, len)?;
-            Ok(AttrValue::Block(bytes.to_vec()))
+            Ok(AttrValue::Block(bytes))
         }
         DW_FORM_BLOCK2 => {
             let s = take_bytes(data, cursor, cu_end, 2)?;
             let len = usize::from(u16::from_le_bytes([s[0], s[1]]));
             let bytes = take_bytes(data, cursor, cu_end, len)?;
-            Ok(AttrValue::Block(bytes.to_vec()))
+            Ok(AttrValue::Block(bytes))
         }
         DW_FORM_BLOCK4 => {
             let s = take_bytes(data, cursor, cu_end, 4)?;
             let len = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize;
             let bytes = take_bytes(data, cursor, cu_end, len)?;
-            Ok(AttrValue::Block(bytes.to_vec()))
+            Ok(AttrValue::Block(bytes))
         }
         DW_FORM_BLOCK | DW_FORM_EXPRLOC => {
             let len = read_uleb128(data, cursor, cu_end)? as usize;
             let bytes = take_bytes(data, cursor, cu_end, len)?;
-            Ok(AttrValue::Block(bytes.to_vec()))
+            Ok(AttrValue::Block(bytes))
         }
         DW_FORM_REF1 => {
             let rel = usize::from(take_bytes(data, cursor, cu_end, 1)?[0]);
@@ -3198,5 +3600,929 @@ mod tests {
             db.resolve_symbol_at_offset("g_arr", 16).unwrap().1,
             OffsetResolveOutcome::Ambiguous(_)
         ));
+    }
+
+    #[test]
+    fn exposes_readonly_type_member_array_traversal_and_tombstone_count() {
+        let mut abbrev = Vec::new();
+        // 1: compile_unit
+        push_abbrev(&mut abbrev, 1, 0x11, true, &[(DW_AT_NAME, DW_FORM_STRP)]);
+        // 2: base_type
+        push_abbrev(
+            &mut abbrev,
+            2,
+            DW_TAG_BASE_TYPE,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_BYTE_SIZE, DW_FORM_DATA1),
+                (DW_AT_ENCODING, DW_FORM_DATA1),
+            ],
+        );
+        // 3: typedef (qualifier)
+        push_abbrev(
+            &mut abbrev,
+            3,
+            DW_TAG_TYPEDEF,
+            false,
+            &[(DW_AT_TYPE, DW_FORM_REF4)],
+        );
+        // 4: structure_type
+        push_abbrev(
+            &mut abbrev,
+            4,
+            DW_TAG_STRUCTURE_TYPE,
+            true,
+            &[(DW_AT_NAME, DW_FORM_STRP), (DW_AT_BYTE_SIZE, DW_FORM_DATA1)],
+        );
+        // 5: member
+        push_abbrev(
+            &mut abbrev,
+            5,
+            DW_TAG_MEMBER,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_DATA_MEMBER_LOCATION, DW_FORM_DATA1),
+            ],
+        );
+        // 6: array_type
+        push_abbrev(
+            &mut abbrev,
+            6,
+            DW_TAG_ARRAY_TYPE,
+            true,
+            &[(DW_AT_TYPE, DW_FORM_REF4)],
+        );
+        // 7: subrange_type
+        push_abbrev(
+            &mut abbrev,
+            7,
+            DW_TAG_SUBRANGE_TYPE,
+            false,
+            &[(DW_AT_COUNT, DW_FORM_DATA1)],
+        );
+        // 8: variable
+        push_abbrev(
+            &mut abbrev,
+            8,
+            DW_TAG_VARIABLE,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_LOCATION, DW_FORM_EXPRLOC),
+            ],
+        );
+        abbrev.push(0);
+
+        let mut strtab = vec![0u8];
+        let mut cu = Vec::new();
+        let hdr = 11u32;
+
+        let s = push_str_table(&mut strtab, "traverse.c");
+        push_uleb(&mut cu, 1);
+        cu.extend_from_slice(&s.to_le_bytes());
+
+        let u16_off = hdr + cu.len() as u32;
+        let s = push_str_table(&mut strtab, "uint16_t");
+        push_uleb(&mut cu, 2);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(2);
+        cu.push(DW_ATE_UNSIGNED as u8);
+
+        let struct_off = hdr + cu.len() as u32;
+        let s = push_str_table(&mut strtab, "Pair");
+        push_uleb(&mut cu, 4);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(4);
+        let s = push_str_table(&mut strtab, "a");
+        push_uleb(&mut cu, 5);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+        cu.push(0);
+        let s = push_str_table(&mut strtab, "b");
+        push_uleb(&mut cu, 5);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+        cu.push(2);
+        cu.push(0);
+
+        let typedef_off = hdr + cu.len() as u32;
+        push_uleb(&mut cu, 3);
+        cu.extend_from_slice(&struct_off.to_le_bytes());
+
+        let arr_off = hdr + cu.len() as u32;
+        push_uleb(&mut cu, 6);
+        cu.extend_from_slice(&typedef_off.to_le_bytes());
+        push_uleb(&mut cu, 7);
+        cu.push(3);
+        cu.push(0);
+
+        let s = push_str_table(&mut strtab, "g_pairs");
+        push_uleb(&mut cu, 8);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&arr_off.to_le_bytes());
+        push_expr_addr(&mut cu, 0x7000_0200);
+
+        let s = push_str_table(&mut strtab, "g_dead");
+        push_uleb(&mut cu, 8);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+        push_expr_addr(&mut cu, DWARF_TOMBSTONE_ADDR);
+
+        cu.push(0);
+
+        let mut debug_info = Vec::new();
+        let unit_len = (2 + 4 + 1 + cu.len()) as u32;
+        debug_info.extend_from_slice(&unit_len.to_le_bytes());
+        debug_info.extend_from_slice(&4u16.to_le_bytes());
+        debug_info.extend_from_slice(&0u32.to_le_bytes());
+        debug_info.push(4);
+        debug_info.extend_from_slice(&cu);
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder
+            .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+            .add_section(SectionSpec::progbits(".debug_str", &strtab));
+        let elf = builder.build();
+        let db = DwarfDebugInfo::parse_elf32(&elf).unwrap();
+
+        assert_eq!(db.tombstone_count(), 1);
+        assert!(db.is_tombstone("g_dead"));
+        assert_eq!(db.variables().len(), 1);
+
+        let var = &db.variables()[0];
+        assert_eq!(var.name, "g_pairs");
+        assert_eq!(db.type_byte_size_at(var.type_offset), Some(12));
+
+        let (elem_off, dims) = db.array_info(var.type_offset).unwrap();
+        assert_eq!(dims, &[3]);
+        assert_eq!(db.peel_type_qualifiers(elem_off), Some(struct_off as usize));
+
+        let members = db.composite_members(elem_off).unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].name, "a");
+        assert_eq!(members[0].byte_offset, 0);
+        assert_eq!(members[1].name, "b");
+        assert_eq!(members[1].byte_offset, 2);
+        assert_eq!(
+            db.resolve_type_at(members[0].type_offset),
+            ResolvedType::Scalar {
+                name: "uint16_t".to_string(),
+                byte_size: 2,
+                encoding: ScalarEncoding::Unsigned,
+            }
+        );
+    }
+
+    #[test]
+    fn resolves_function_local_statics_specifications_abstract_origins_and_bitfields_across_skipped_dies()
+     {
+        const DW_TAG_COMPILE_UNIT: u64 = 0x11;
+        const DW_TAG_FORMAL_PARAMETER: u64 = 0x05;
+        const DW_TAG_LEXICAL_BLOCK: u64 = 0x0b;
+        const DW_TAG_SUBPROGRAM: u64 = 0x2e;
+
+        const DW_AT_LOW_PC: u64 = 0x11;
+        const DW_AT_HIGH_PC: u64 = 0x12;
+        const DW_AT_PRODUCER: u64 = 0x25;
+        const DW_AT_DECL_LINE: u64 = 0x3b;
+        const DW_AT_FRAME_BASE: u64 = 0x40;
+
+        let mut abbrev = Vec::new();
+        // 1: CU with unused DW_AT_producer (inline DW_FORM_string) + DW_AT_name
+        push_abbrev(
+            &mut abbrev,
+            1,
+            DW_TAG_COMPILE_UNIT,
+            true,
+            &[
+                (DW_AT_PRODUCER, DW_FORM_STRING),
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_LOW_PC, DW_FORM_ADDR),
+            ],
+        );
+        // 2: base_type (with unused DW_AT_decl_line)
+        push_abbrev(
+            &mut abbrev,
+            2,
+            DW_TAG_BASE_TYPE,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_BYTE_SIZE, DW_FORM_DATA1),
+                (DW_AT_ENCODING, DW_FORM_DATA1),
+                (DW_AT_DECL_LINE, DW_FORM_DATA4),
+            ],
+        );
+        // 3: typedef -> type
+        push_abbrev(
+            &mut abbrev,
+            3,
+            DW_TAG_TYPEDEF,
+            false,
+            &[(DW_AT_NAME, DW_FORM_STRP), (DW_AT_TYPE, DW_FORM_REF4)],
+        );
+        // 4: const_type -> type
+        push_abbrev(
+            &mut abbrev,
+            4,
+            DW_TAG_CONST_TYPE,
+            false,
+            &[(DW_AT_TYPE, DW_FORM_REF4)],
+        );
+        // 5: structure_type
+        push_abbrev(
+            &mut abbrev,
+            5,
+            DW_TAG_STRUCTURE_TYPE,
+            true,
+            &[(DW_AT_NAME, DW_FORM_STRP), (DW_AT_BYTE_SIZE, DW_FORM_DATA1)],
+        );
+        // 6: bitfield member without DW_AT_byte_size (forces resolve_raw_type_byte_size)
+        push_abbrev(
+            &mut abbrev,
+            6,
+            DW_TAG_MEMBER,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_BIT_SIZE, DW_FORM_DATA1),
+                (DW_AT_DATA_BIT_OFFSET, DW_FORM_DATA1),
+                (DW_AT_DECL_LINE, DW_FORM_DATA4),
+            ],
+        );
+        // 7: subprogram (ignored parent with children and unused attrs)
+        push_abbrev(
+            &mut abbrev,
+            7,
+            DW_TAG_SUBPROGRAM,
+            true,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_LOW_PC, DW_FORM_ADDR),
+                (DW_AT_HIGH_PC, DW_FORM_DATA4),
+                (DW_AT_FRAME_BASE, DW_FORM_EXPRLOC),
+            ],
+        );
+        // 8: formal_parameter (ignored leaf)
+        push_abbrev(
+            &mut abbrev,
+            8,
+            DW_TAG_FORMAL_PARAMETER,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_LOCATION, DW_FORM_EXPRLOC),
+            ],
+        );
+        // 9: lexical_block (ignored parent with children)
+        push_abbrev(
+            &mut abbrev,
+            9,
+            DW_TAG_LEXICAL_BLOCK,
+            true,
+            &[(DW_AT_LOW_PC, DW_FORM_ADDR), (DW_AT_HIGH_PC, DW_FORM_DATA4)],
+        );
+        // 10: variable with location (static or stack)
+        push_abbrev(
+            &mut abbrev,
+            10,
+            DW_TAG_VARIABLE,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_LOCATION, DW_FORM_EXPRLOC),
+                (DW_AT_DECL_LINE, DW_FORM_DATA4),
+            ],
+        );
+        // 11: namespace
+        push_abbrev(
+            &mut abbrev,
+            11,
+            DW_TAG_NAMESPACE,
+            true,
+            &[(DW_AT_NAME, DW_FORM_STRP)],
+        );
+        // 12: variable declaration (target of DW_AT_specification)
+        push_abbrev(
+            &mut abbrev,
+            12,
+            DW_TAG_VARIABLE,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_LINKAGE_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_DECLARATION, DW_FORM_FLAG_PRESENT),
+            ],
+        );
+        // 13: variable definition via DW_AT_specification
+        push_abbrev(
+            &mut abbrev,
+            13,
+            DW_TAG_VARIABLE,
+            false,
+            &[
+                (DW_AT_SPECIFICATION, DW_FORM_REF4),
+                (DW_AT_LOCATION, DW_FORM_EXPRLOC),
+            ],
+        );
+        // 14: abstract variable (no declaration flag, no location; target of DW_AT_abstract_origin)
+        push_abbrev(
+            &mut abbrev,
+            14,
+            DW_TAG_VARIABLE,
+            false,
+            &[(DW_AT_NAME, DW_FORM_STRP), (DW_AT_TYPE, DW_FORM_REF4)],
+        );
+        // 15: concrete variable via DW_AT_abstract_origin
+        push_abbrev(
+            &mut abbrev,
+            15,
+            DW_TAG_VARIABLE,
+            false,
+            &[
+                (DW_AT_ABSTRACT_ORIGIN, DW_FORM_REF4),
+                (DW_AT_LOCATION, DW_FORM_EXPRLOC),
+            ],
+        );
+        abbrev.push(0);
+
+        let mut strtab = vec![0u8];
+        let mut cu = Vec::new();
+        let hdr = 11u32;
+
+        // CU DIE
+        push_uleb(&mut cu, 1);
+        cu.extend_from_slice(b"RustAuto Clang 22\0");
+        let s_cu = push_str_table(&mut strtab, "ctrl.cpp");
+        cu.extend_from_slice(&s_cu.to_le_bytes());
+        cu.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+
+        // uint16_t base type -> const_type -> typedef "u16_const_t"
+        let u16_off = hdr + cu.len() as u32;
+        let s_u16 = push_str_table(&mut strtab, "uint16_t");
+        push_uleb(&mut cu, 2);
+        cu.extend_from_slice(&s_u16.to_le_bytes());
+        cu.push(2);
+        cu.push(DW_ATE_UNSIGNED as u8);
+        cu.extend_from_slice(&1u32.to_le_bytes());
+
+        let const_u16_off = hdr + cu.len() as u32;
+        push_uleb(&mut cu, 4);
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+
+        let td_u16_off = hdr + cu.len() as u32;
+        let s_td = push_str_table(&mut strtab, "u16_const_t");
+        push_uleb(&mut cu, 3);
+        cu.extend_from_slice(&s_td.to_le_bytes());
+        cu.extend_from_slice(&const_u16_off.to_le_bytes());
+
+        // struct BfReg { u16_const_t low:4 @bit 0; u16_const_t hi:3 @bit 18 (byte 2, shift 2); }
+        let bf_struct_off = hdr + cu.len() as u32;
+        let s_bf_struct = push_str_table(&mut strtab, "BfReg");
+        push_uleb(&mut cu, 5);
+        cu.extend_from_slice(&s_bf_struct.to_le_bytes());
+        cu.push(4);
+        let s_low = push_str_table(&mut strtab, "low");
+        push_uleb(&mut cu, 6);
+        cu.extend_from_slice(&s_low.to_le_bytes());
+        cu.extend_from_slice(&td_u16_off.to_le_bytes());
+        cu.push(4);
+        cu.push(0);
+        cu.extend_from_slice(&10u32.to_le_bytes());
+        let s_hi = push_str_table(&mut strtab, "hi");
+        push_uleb(&mut cu, 6);
+        cu.extend_from_slice(&s_hi.to_le_bytes());
+        cu.extend_from_slice(&td_u16_off.to_le_bytes());
+        cu.push(3);
+        cu.push(18); // storage_bytes=2 (16 bits) => unit_index=1 (byte 2), bit_shift=2, mask=0x1C
+        cu.extend_from_slice(&11u32.to_le_bytes());
+        cu.push(0); // end BfReg
+
+        // Top-level DW_TAG_subprogram containing formal_parameter, lexical_block, stack-local var,
+        // function-local static var, and function-local tombstone static var
+        let s_fn1 = push_str_table(&mut strtab, "step_fn");
+        push_uleb(&mut cu, 7);
+        cu.extend_from_slice(&s_fn1.to_le_bytes());
+        cu.extend_from_slice(&0x8000_0100u32.to_le_bytes());
+        cu.extend_from_slice(&0x40u32.to_le_bytes());
+        cu.push(1);
+        cu.push(0x5a); // DW_OP_reg10
+
+        let s_arg = push_str_table(&mut strtab, "input");
+        push_uleb(&mut cu, 8);
+        cu.extend_from_slice(&s_arg.to_le_bytes());
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+        cu.push(1);
+        cu.push(0x50); // DW_OP_reg0
+
+        push_uleb(&mut cu, 9); // lexical_block
+        cu.extend_from_slice(&0x8000_0104u32.to_le_bytes());
+        cu.extend_from_slice(&0x20u32.to_le_bytes());
+
+        // Stack-local variable (must be skipped)
+        let s_stack = push_str_table(&mut strtab, "stack_tmp");
+        push_uleb(&mut cu, 10);
+        cu.extend_from_slice(&s_stack.to_le_bytes());
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+        cu.push(2);
+        cu.push(0x91); // DW_OP_fbreg
+        cu.push(0x7c);
+        cu.extend_from_slice(&20u32.to_le_bytes());
+
+        // Function-local static variable (must be discovered)
+        let s_local_static = push_str_table(&mut strtab, "s_fn_static");
+        push_uleb(&mut cu, 10);
+        cu.extend_from_slice(&s_local_static.to_le_bytes());
+        cu.extend_from_slice(&bf_struct_off.to_le_bytes());
+        push_expr_addr(&mut cu, 0x7000_0400);
+        cu.extend_from_slice(&21u32.to_le_bytes());
+
+        // Function-local tombstone variable (must still be recorded as tombstone)
+        let s_dead_local = push_str_table(&mut strtab, "s_dead_local");
+        push_uleb(&mut cu, 10);
+        cu.extend_from_slice(&s_dead_local.to_le_bytes());
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+        push_expr_addr(&mut cu, DWARF_TOMBSTONE_ADDR);
+        cu.extend_from_slice(&22u32.to_le_bytes());
+
+        cu.push(0); // end lexical_block
+        cu.push(0); // end step_fn
+
+        // namespace ctrl {
+        //   extern BfReg g_spec_var;
+        //   void ns_fn() { static uint16_t s_ns_fn_static; }
+        //   inline void inl_fn() { static uint16_t s_abs_static; }
+        // }
+        let s_ctrl = push_str_table(&mut strtab, "ctrl");
+        push_uleb(&mut cu, 11);
+        cu.extend_from_slice(&s_ctrl.to_le_bytes());
+
+        let spec_decl_off = hdr + cu.len() as u32;
+        let s_spec = push_str_table(&mut strtab, "g_spec_var");
+        let s_spec_mangled = push_str_table(&mut strtab, "_ZN4ctrl10g_spec_varE");
+        push_uleb(&mut cu, 12);
+        cu.extend_from_slice(&s_spec.to_le_bytes());
+        cu.extend_from_slice(&s_spec_mangled.to_le_bytes());
+        cu.extend_from_slice(&bf_struct_off.to_le_bytes());
+
+        // Subprogram inside namespace with function-local static
+        let s_ns_fn = push_str_table(&mut strtab, "ns_fn");
+        push_uleb(&mut cu, 7);
+        cu.extend_from_slice(&s_ns_fn.to_le_bytes());
+        cu.extend_from_slice(&0x8000_0200u32.to_le_bytes());
+        cu.extend_from_slice(&0x20u32.to_le_bytes());
+        cu.push(1);
+        cu.push(0x5a);
+        let s_ns_static = push_str_table(&mut strtab, "s_ns_fn_static");
+        push_uleb(&mut cu, 10);
+        cu.extend_from_slice(&s_ns_static.to_le_bytes());
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+        push_expr_addr(&mut cu, 0x7000_0404);
+        cu.extend_from_slice(&30u32.to_le_bytes());
+        cu.push(0); // end ns_fn
+
+        // Abstract subprogram containing abstract variable (target of DW_AT_abstract_origin)
+        let s_inl_fn = push_str_table(&mut strtab, "inl_fn");
+        push_uleb(&mut cu, 7);
+        cu.extend_from_slice(&s_inl_fn.to_le_bytes());
+        cu.extend_from_slice(&0u32.to_le_bytes());
+        cu.extend_from_slice(&0u32.to_le_bytes());
+        cu.push(1);
+        cu.push(0x5a);
+        let abs_var_off = hdr + cu.len() as u32;
+        let s_abs_var = push_str_table(&mut strtab, "s_abs_static");
+        push_uleb(&mut cu, 14);
+        cu.extend_from_slice(&s_abs_var.to_le_bytes());
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+        cu.push(0); // end inl_fn
+
+        // Concrete variable referencing abstract origin
+        push_uleb(&mut cu, 15);
+        cu.extend_from_slice(&abs_var_off.to_le_bytes());
+        push_expr_addr(&mut cu, 0x7000_0408);
+
+        cu.push(0); // end namespace ctrl
+
+        // Out-of-namespace definition referencing DW_AT_specification
+        push_uleb(&mut cu, 13);
+        cu.extend_from_slice(&spec_decl_off.to_le_bytes());
+        push_expr_addr(&mut cu, 0x7000_0500);
+
+        cu.push(0); // end CU
+
+        let mut debug_info = Vec::new();
+        let unit_len = (2 + 4 + 1 + cu.len()) as u32;
+        debug_info.extend_from_slice(&unit_len.to_le_bytes());
+        debug_info.extend_from_slice(&4u16.to_le_bytes());
+        debug_info.extend_from_slice(&0u32.to_le_bytes());
+        debug_info.push(4);
+        debug_info.extend_from_slice(&cu);
+
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.add_section(SectionSpec::progbits(".debug_info", &debug_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+            .add_section(SectionSpec::progbits(".debug_str", &strtab));
+        let db = DwarfDebugInfo::parse_elf32(&b.build()).unwrap();
+
+        // 1. Function-local static inside DW_TAG_subprogram -> DW_TAG_lexical_block
+        let fn_static_hi = db.resolve_symbol("s_fn_static.hi").unwrap();
+        assert_eq!(fn_static_hi.address, 0x7000_0402);
+        assert_eq!(
+            fn_static_hi.bitfield,
+            Some(BitfieldInfo {
+                bit_size: 3,
+                bit_shift: 2,
+                bit_mask: 0x1c,
+            })
+        );
+
+        // 2. Stack-local variable and formal parameter are not exposed
+        assert!(matches!(
+            db.resolve_symbol("stack_tmp"),
+            Err(DwarfResolveError::NotFound(_))
+        ));
+        assert!(matches!(
+            db.resolve_symbol("input"),
+            Err(DwarfResolveError::NotFound(_))
+        ));
+
+        // 3. Function-local tombstone is still filtered as tombstone
+        assert!(db.is_tombstone("s_dead_local"));
+
+        // 4. Function-local static inside namespace -> subprogram retains namespace prefix
+        let ns_fn_static = db.resolve_symbol("ctrl::s_ns_fn_static").unwrap();
+        assert_eq!(ns_fn_static.address, 0x7000_0404);
+
+        // 5. DW_AT_specification resolves name, linkage name, and typedef-qualified bitfield type
+        let spec_by_mangled = db.resolve_symbol("_ZN4ctrl10g_spec_varE.hi").unwrap();
+        assert_eq!(spec_by_mangled.address, 0x7000_0502);
+        assert_eq!(
+            spec_by_mangled.bitfield,
+            Some(BitfieldInfo {
+                bit_size: 3,
+                bit_shift: 2,
+                bit_mask: 0x1c,
+            })
+        );
+        let spec_by_name = db.resolve_symbol("g_spec_var.low").unwrap();
+        assert_eq!(spec_by_name.address, 0x7000_0500);
+        assert_eq!(
+            spec_by_name.bitfield,
+            Some(BitfieldInfo {
+                bit_size: 4,
+                bit_shift: 0,
+                bit_mask: 0x0f,
+            })
+        );
+
+        // 6. DW_AT_abstract_origin resolves static variable inside namespace
+        let abs_static = db.resolve_symbol("ctrl::s_abs_static").unwrap();
+        assert_eq!(abs_static.address, 0x7000_0408);
+
+        // 7. Malformed skipped DIE (unterminated DW_FORM_string on ignored DW_TAG_subprogram) fails
+        let mut bad_abbrev = Vec::new();
+        push_abbrev(
+            &mut bad_abbrev,
+            1,
+            DW_TAG_SUBPROGRAM,
+            false,
+            &[(DW_AT_PRODUCER, DW_FORM_STRING)],
+        );
+        bad_abbrev.push(0);
+        let mut bad_cu = Vec::new();
+        push_uleb(&mut bad_cu, 1);
+        bad_cu.extend_from_slice(b"no-nul-terminator");
+        let mut bad_info = Vec::new();
+        let bad_len = (2 + 4 + 1 + bad_cu.len()) as u32;
+        bad_info.extend_from_slice(&bad_len.to_le_bytes());
+        bad_info.extend_from_slice(&4u16.to_le_bytes());
+        bad_info.extend_from_slice(&0u32.to_le_bytes());
+        bad_info.push(4);
+        bad_info.extend_from_slice(&bad_cu);
+        let mut bad_b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        bad_b
+            .add_section(SectionSpec::progbits(".debug_info", &bad_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &bad_abbrev));
+        let err = DwarfDebugInfo::parse_elf32(&bad_b.build()).unwrap_err();
+        assert!(err.contains("unterminated DW_FORM_string"), "{err}");
+    }
+
+    fn build_single_abbrev_cu(
+        form: u64,
+        attr_count: usize,
+        die_count: usize,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut abbrev = Vec::new();
+        push_uleb(&mut abbrev, 1); // abbrev code
+        push_uleb(&mut abbrev, DW_TAG_BASE_TYPE);
+        abbrev.push(0); // has_children = false
+        for _ in 0..attr_count {
+            push_uleb(&mut abbrev, DW_AT_NAME);
+            push_uleb(&mut abbrev, form);
+            if form == DW_FORM_IMPLICIT_CONST {
+                abbrev.push(0); // SLEB128(0)
+            }
+        }
+        abbrev.push(0);
+        abbrev.push(0);
+        abbrev.push(0); // end of abbrev table
+
+        let cu_body = vec![1u8; die_count];
+        let mut debug_info = Vec::new();
+        let unit_len = (2 + 4 + 1 + cu_body.len()) as u32;
+        debug_info.extend_from_slice(&unit_len.to_le_bytes());
+        debug_info.extend_from_slice(&4u16.to_le_bytes());
+        debug_info.extend_from_slice(&0u32.to_le_bytes());
+        debug_info.push(4);
+        debug_info.extend_from_slice(&cu_body);
+
+        (debug_info, abbrev)
+    }
+
+    #[test]
+    fn rejects_excessive_attrs_per_abbrev_for_zero_byte_forms() {
+        for form in [DW_FORM_FLAG_PRESENT, DW_FORM_IMPLICIT_CONST] {
+            // Exactly MAX_ATTRS_PER_ABBREV succeeds.
+            let (ok_info, ok_abbrev) = build_single_abbrev_cu(form, MAX_ATTRS_PER_ABBREV, 1);
+            let mut ok_builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+            ok_builder
+                .add_section(SectionSpec::progbits(".debug_info", &ok_info))
+                .add_section(SectionSpec::progbits(".debug_abbrev", &ok_abbrev));
+            DwarfDebugInfo::parse_elf32(&ok_builder.build())
+                .expect("exactly MAX_ATTRS_PER_ABBREV should succeed");
+
+            // 5,000 attributes (amplification payload) is rejected in .debug_abbrev before DIE allocation.
+            let (bad_info, bad_abbrev) = build_single_abbrev_cu(form, 5000, 5000);
+            let mut bad_builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+            bad_builder
+                .add_section(SectionSpec::progbits(".debug_info", &bad_info))
+                .add_section(SectionSpec::progbits(".debug_abbrev", &bad_abbrev));
+            let err = DwarfDebugInfo::parse_elf32(&bad_builder.build()).unwrap_err();
+            assert!(
+                err.contains(&format!(
+                    "abbreviation attribute count exceeds limit ({MAX_ATTRS_PER_ABBREV})"
+                )),
+                "unexpected error for form 0x{form:02x}: {err}"
+            );
+            assert!(
+                err.contains(".debug_abbrev offset 0x"),
+                "missing .debug_abbrev offset for form 0x{form:02x}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_excessive_abbrev_declarations_per_table() {
+        let limits = DwarfLimits {
+            max_abbrev_decls_per_table: 4,
+            ..DEFAULT_DWARF_LIMITS
+        };
+
+        // 4 declarations succeeds.
+        let mut ok_abbrev = Vec::new();
+        for code in 1..=4u64 {
+            push_abbrev(&mut ok_abbrev, code, DW_TAG_BASE_TYPE, false, &[]);
+        }
+        ok_abbrev.push(0);
+        let mut total_decls = 0usize;
+        let ok_table = parse_abbrev_table(&ok_abbrev, 0, limits, &mut total_decls).unwrap();
+        assert_eq!(ok_table.len(), 4);
+        assert_eq!(total_decls, 4);
+
+        // 5 declarations fails with limit and offset.
+        let mut too_many = Vec::new();
+        for code in 1..=5u64 {
+            push_abbrev(&mut too_many, code, DW_TAG_BASE_TYPE, false, &[]);
+        }
+        too_many.push(0);
+        let mut total_decls = 0usize;
+        let err = parse_abbrev_table(&too_many, 0, limits, &mut total_decls).unwrap_err();
+        assert!(
+            err.contains("abbreviation declaration count exceeds limit (4)"),
+            "{err}"
+        );
+        assert!(err.contains(".debug_abbrev offset 0x"), "{err}");
+
+        // Duplicate abbrev codes also count toward the declaration cap.
+        let mut dup_codes = Vec::new();
+        for _ in 0..5 {
+            push_abbrev(&mut dup_codes, 1, DW_TAG_BASE_TYPE, false, &[]);
+        }
+        dup_codes.push(0);
+        let mut total_decls = 0usize;
+        let err = parse_abbrev_table(&dup_codes, 0, limits, &mut total_decls).unwrap_err();
+        assert!(
+            err.contains("abbreviation declaration count exceeds limit (4)"),
+            "{err}"
+        );
+        assert!(err.contains(".debug_abbrev offset 0x"), "{err}");
+    }
+
+    #[test]
+    fn rejects_excessive_total_abbrev_decls_across_overlapping_offsets() {
+        // Build a .debug_abbrev table with 4 declarations and record each declaration's offset.
+        let mut abbrev = Vec::new();
+        let mut decl_offsets = Vec::new();
+        for code in 1..=4u64 {
+            decl_offsets.push(abbrev.len() as u32);
+            push_abbrev(&mut abbrev, code, DW_TAG_BASE_TYPE, false, &[]);
+        }
+        abbrev.push(0);
+
+        let build_cus = |offsets: &[u32]| -> Vec<u8> {
+            let mut info = Vec::new();
+            for &abbrev_off in offsets {
+                let unit_len = (2 + 4 + 1) as u32;
+                info.extend_from_slice(&unit_len.to_le_bytes());
+                info.extend_from_slice(&4u16.to_le_bytes());
+                info.extend_from_slice(&abbrev_off.to_le_bytes());
+                info.push(4);
+            }
+            info
+        };
+
+        // 4 overlapping CUs parse 4 + 3 + 2 + 1 = 10 declarations total across abbrev_cache,
+        // while each individual table has at most 4 declarations.
+        let overlapping_info = build_cus(&decl_offsets);
+
+        let mut ok_db = DwarfDebugInfo::default();
+        ok_db
+            .parse_debug_info_with_limits(
+                &overlapping_info,
+                &abbrev,
+                &[],
+                &[],
+                DwarfLimits {
+                    max_abbrev_decls_per_table: 4,
+                    max_total_abbrev_decls: 10,
+                    ..DEFAULT_DWARF_LIMITS
+                },
+            )
+            .unwrap();
+
+        let mut err_db = DwarfDebugInfo::default();
+        let err = err_db
+            .parse_debug_info_with_limits(
+                &overlapping_info,
+                &abbrev,
+                &[],
+                &[],
+                DwarfLimits {
+                    max_abbrev_decls_per_table: 4,
+                    max_total_abbrev_decls: 9,
+                    ..DEFAULT_DWARF_LIMITS
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("DWARF total abbreviation declaration count exceeds limit (9)"),
+            "{err}"
+        );
+        assert!(err.contains(".debug_abbrev offset 0x"), "{err}");
+
+        // Reusing the same abbrev_offset across multiple CUs hits abbrev_cache and does not
+        // double-count declarations.
+        let shared_info = build_cus(&[0, 0, 0, 0]);
+        let mut shared_db = DwarfDebugInfo::default();
+        shared_db
+            .parse_debug_info_with_limits(
+                &shared_info,
+                &abbrev,
+                &[],
+                &[],
+                DwarfLimits {
+                    max_abbrev_decls_per_table: 4,
+                    max_total_abbrev_decls: 4,
+                    ..DEFAULT_DWARF_LIMITS
+                },
+            )
+            .unwrap();
+
+        // Default budget rejects O(N^2) overlapping-abbrev_offset amplification:
+        // 800 declarations (<< MAX_ABBREV_DECLS_PER_TABLE) referenced from 800 overlapping
+        // CU offsets would otherwise expand to 800 * 801 / 2 = 320,400 declarations.
+        let mut big_abbrev = Vec::new();
+        let mut big_offsets = Vec::new();
+        for code in 1..=800u64 {
+            big_offsets.push(big_abbrev.len() as u32);
+            push_abbrev(&mut big_abbrev, code, DW_TAG_BASE_TYPE, false, &[]);
+        }
+        big_abbrev.push(0);
+        let big_info = build_cus(&big_offsets);
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder
+            .add_section(SectionSpec::progbits(".debug_info", &big_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &big_abbrev));
+        let err = DwarfDebugInfo::parse_elf32(&builder.build()).unwrap_err();
+        assert!(
+            err.contains(&format!(
+                "DWARF total abbreviation declaration count exceeds limit ({MAX_TOTAL_ABBREV_DECLS})"
+            )),
+            "{err}"
+        );
+        assert!(err.contains(".debug_abbrev offset 0x"), "{err}");
+    }
+
+    #[test]
+    fn rejects_excessive_total_dies_and_materialized_attrs_across_cus() {
+        for form in [DW_FORM_FLAG_PRESENT, DW_FORM_IMPLICIT_CONST] {
+            // Each CU has 3 DIEs * 4 attrs = 12 attrs; 2 CUs = 6 DIEs and 24 attrs.
+            let (cu, abbrev) = build_single_abbrev_cu(form, 4, 3);
+            let mut two_cus = Vec::with_capacity(cu.len() * 2);
+            two_cus.extend_from_slice(&cu);
+            two_cus.extend_from_slice(&cu);
+
+            // Exact budget succeeds.
+            let mut ok_db = DwarfDebugInfo::default();
+            ok_db
+                .parse_debug_info_with_limits(
+                    &two_cus,
+                    &abbrev,
+                    &[],
+                    &[],
+                    DwarfLimits {
+                        max_total_dies: 6,
+                        max_total_die_attrs: 24,
+                        ..DEFAULT_DWARF_LIMITS
+                    },
+                )
+                .unwrap();
+
+            // Exceeding total DIEs across CUs fails with limit and .debug_info offset.
+            let mut die_db = DwarfDebugInfo::default();
+            let err = die_db
+                .parse_debug_info_with_limits(
+                    &two_cus,
+                    &abbrev,
+                    &[],
+                    &[],
+                    DwarfLimits {
+                        max_total_dies: 5,
+                        max_total_die_attrs: 100,
+                        ..DEFAULT_DWARF_LIMITS
+                    },
+                )
+                .unwrap_err();
+            assert!(err.contains("DWARF DIE count exceeds limit (5)"), "{err}");
+            assert!(err.contains(".debug_info offset 0x"), "{err}");
+
+            // Exceeding total materialized attributes across CUs fails before allocating.
+            let mut attr_db = DwarfDebugInfo::default();
+            let err = attr_db
+                .parse_debug_info_with_limits(
+                    &two_cus,
+                    &abbrev,
+                    &[],
+                    &[],
+                    DwarfLimits {
+                        max_total_dies: 100,
+                        max_total_die_attrs: 20,
+                        ..DEFAULT_DWARF_LIMITS
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                err.contains("DWARF materialized attribute count exceeds limit (20)"),
+                "{err}"
+            );
+            assert!(err.contains(".debug_info offset 0x"), "{err}");
+        }
+    }
+
+    #[test]
+    fn rejects_default_budget_materialized_attr_amplification() {
+        // Stay at MAX_ATTRS_PER_ABBREV (256) per abbrev, but repeat enough DIEs to exceed
+        // MAX_TOTAL_DIE_ATTRS (4_000_000) via zero-byte DW_FORM_flag_present and
+        // DW_FORM_implicit_const forms.
+        let dies_to_exceed = MAX_TOTAL_DIE_ATTRS / MAX_ATTRS_PER_ABBREV + 1;
+        for form in [DW_FORM_FLAG_PRESENT, DW_FORM_IMPLICIT_CONST] {
+            let (debug_info, abbrev) =
+                build_single_abbrev_cu(form, MAX_ATTRS_PER_ABBREV, dies_to_exceed);
+            let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+            builder
+                .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+                .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev));
+            let err = DwarfDebugInfo::parse_elf32(&builder.build()).unwrap_err();
+            assert!(
+                err.contains(&format!(
+                    "DWARF materialized attribute count exceeds limit ({MAX_TOTAL_DIE_ATTRS})"
+                )),
+                "unexpected error for form 0x{form:02x}: {err}"
+            );
+            assert!(
+                err.contains(".debug_info offset 0x"),
+                "missing .debug_info offset for form 0x{form:02x}: {err}"
+            );
+        }
     }
 }

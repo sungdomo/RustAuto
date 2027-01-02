@@ -98,6 +98,7 @@ RH850_SHARED_BSS_SYMBOLS: tuple[str, ...] = (
     "g_atexit_count",
     "g_atexit_lock",
     "g_profile_lock",
+    "g_atomic64_locks",
 )
 
 RH850_SHARED_DATA_SYMBOLS: tuple[str, ...] = (
