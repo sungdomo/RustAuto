@@ -291,6 +291,7 @@ def ADD16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
   bits<5> reg1;
   bits<5> reg2;
   let Constraints = "$reg2 = $reg2_in";
+  let isCommutable = 1;
   let Inst{15-11} = reg2;
   let Inst{10-5}  = 0b001110;
   let Inst{4-0}   = reg1;
@@ -302,6 +303,7 @@ def SUB16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
   bits<5> reg1;
   bits<5> reg2;
   let Constraints = "$reg2 = $reg2_in";
+  let isCommutable = 1;
   let Inst{15-11} = reg2;
   let Inst{10-5}  = 0b001101;
   let Inst{4-0}   = reg1;
@@ -313,6 +315,7 @@ def AND16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
   bits<5> reg1;
   bits<5> reg2;
   let Constraints = "$reg2 = $reg2_in";
+  let isCommutable = 1;
   let Inst{15-11} = reg2;
   let Inst{10-5}  = 0b001010;
   let Inst{4-0}   = reg1;
@@ -324,6 +327,7 @@ def OR16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
   bits<5> reg1;
   bits<5> reg2;
   let Constraints = "$reg2 = $reg2_in";
+  let isCommutable = 1;
   let Inst{15-11} = reg2;
   let Inst{10-5}  = 0b001000;
   let Inst{4-0}   = reg1;
@@ -335,6 +339,7 @@ def XOR16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
   bits<5> reg1;
   bits<5> reg2;
   let Constraints = "$reg2 = $reg2_in";
+  let isCommutable = 1;
   let Inst{15-11} = reg2;
   let Inst{10-5}  = 0b001001;
   let Inst{4-0}   = reg1;
@@ -385,6 +390,7 @@ def SUBR16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
   bits<5> reg1;
   bits<5> reg2;
   let Constraints = "$reg2 = $reg2_in";
+  let isCommutable = 1;
   let Inst{15-11} = reg2;
   let Inst{10-5}  = 0b001100;
   let Inst{4-0}   = reg1;
@@ -431,6 +437,7 @@ def SATADD16_rr : InstRH16<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
   bits<5> reg1;
   bits<5> reg2;
   let Constraints = "$reg2 = $reg2_in";
+  let isCommutable = 1;
   let Inst{15-11} = reg2;
   let Inst{10-5}  = 0b000110;
   let Inst{4-0}   = reg1;
@@ -731,6 +738,7 @@ def MUL32_rr : InstRH32<(outs GPR:$reg2), (ins GPR:$reg2_in, GPR:$reg1),
   bits<5> reg1;
   bits<5> reg2;
   let Constraints = "$reg2 = $reg2_in";
+  let isCommutable = 1;
   let Inst{31-27} = 0b00000; // discard high 32 bits into r0
   let Inst{26-16} = 0b01000100000;
   let Inst{15-11} = reg2;
@@ -746,6 +754,7 @@ def MUL32_rrr : InstRH32<(outs GPR:$reg2, GPR:$reg3),
   bits<5> reg2;
   bits<5> reg3;
   let Constraints = "$reg2 = $reg2_in,@earlyclobber $reg3";
+  let isCommutable = 1;
   let Inst{31-27} = reg3;
   let Inst{26-16} = 0b01000100000;
   let Inst{15-11} = reg2;
@@ -760,6 +769,7 @@ def MULU32_rrr : InstRH32<(outs GPR:$reg2, GPR:$reg3),
   bits<5> reg2;
   bits<5> reg3;
   let Constraints = "$reg2 = $reg2_in,@earlyclobber $reg3";
+  let isCommutable = 1;
   let Inst{31-27} = reg3;
   let Inst{26-16} = 0b01000100010;
   let Inst{15-11} = reg2;
