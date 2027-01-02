@@ -1,3 +1,5 @@
+use crate::demangle::{demangle_symbol, extract_crate_name};
+use crate::dwarf::DwarfDebugInfo;
 use crate::{
     Architecture, EM_TRICORE, EM_V800, ET_EXEC, ET_REL, Elf32Phdr, Elf32Shdr, PT_LOAD, SHF_ALLOC,
     SHN_LORESERVE, SHN_UNDEF, SHT_NOBITS, SHT_STRTAB, SHT_SYMTAB, STB_GLOBAL, STB_LOCAL, STB_WEAK,
@@ -126,6 +128,8 @@ impl SymbolKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymbolPlacement {
     pub name: String,
+    pub demangled_name: Option<String>,
+    pub crate_name: Option<String>,
     pub kind: SymbolKind,
     pub section: String,
     pub placement: PlacementKind,
@@ -163,6 +167,7 @@ pub struct MemoryUsageReport {
     pub arch: Architecture,
     pub entry: u32,
     pub has_symtab: bool,
+    pub has_debug_info: bool,
     pub regions: Vec<RegionUsage>,
     pub unmapped_sections: Vec<UnmappedSection>,
     pub unmapped_symbols: Vec<SymbolPlacement>,
@@ -754,6 +759,13 @@ pub fn analyze_elf32_memory(
             && sections[sh.sh_link as usize].sh_type == SHT_STRTAB
     });
 
+    // Best-effort DWARF compile-unit index; stripped or malformed DWARF sections
+    // degrade gracefully without failing memory analysis.
+    let dwarf_info = DwarfDebugInfo::parse_from_sections(bytes, &hdr, &sections)
+        .ok()
+        .filter(DwarfDebugInfo::has_debug_info);
+    let has_debug_info = dwarf_info.is_some();
+
     if has_symtab {
         struct SymCandidate {
             bind_rank: u8,
@@ -806,12 +818,20 @@ pub fn analyze_elf32_memory(
                 STB_LOCAL => 2,
                 _ => 3,
             };
-            let file = if bind == STB_LOCAL {
-                current_file.clone()
-            } else {
-                None
-            };
             let name = String::from_utf8_lossy(sym.name).into_owned();
+            let dwarf_file = || {
+                dwarf_info.as_ref().and_then(|db| {
+                    u32::try_from(sym_vma)
+                        .ok()
+                        .and_then(|addr| db.lookup_compile_unit(&name, addr))
+                        .map(str::to_string)
+                })
+            };
+            let file = if bind == STB_LOCAL {
+                current_file.clone().or_else(dwarf_file)
+            } else {
+                dwarf_file()
+            };
 
             grouped
                 .entry((sec_idx, sym_vma, sym_size))
@@ -845,11 +865,16 @@ pub fn analyze_elf32_memory(
             }
             aliases.sort();
 
+            let demangled_name = demangle_symbol(&primary.name);
+            let crate_name = extract_crate_name(&primary.name);
+
             let sh = &sections[sec_idx];
             let mapping = section_mappings[sec_idx].expect("validated above");
 
             let vma_sym = SymbolPlacement {
                 name: primary.name.clone(),
+                demangled_name: demangled_name.clone(),
+                crate_name: crate_name.clone(),
                 kind: primary.kind,
                 section: sh.name.clone(),
                 placement: PlacementKind::Vma,
@@ -870,6 +895,8 @@ pub fn analyze_elf32_memory(
                     .saturating_add(sym_vma.saturating_sub(mapping.vma));
                 let lma_sym = SymbolPlacement {
                     name: primary.name,
+                    demangled_name,
+                    crate_name,
                     kind: primary.kind,
                     section: sh.name.clone(),
                     placement: PlacementKind::Lma,
@@ -952,6 +979,7 @@ pub fn analyze_elf32_memory(
         arch: validation.arch,
         entry: validation.entry,
         has_symtab,
+        has_debug_info,
         regions: region_usages,
         unmapped_sections,
         unmapped_symbols,

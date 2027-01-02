@@ -9,10 +9,17 @@ pub enum Architecture {
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+pub mod demangle;
+pub use demangle::{
+    SymbolMangling, demangle_or_raw, demangle_symbol, demangle_with_suffix, detect_mangling,
+    extract_crate_name,
+};
+
 pub mod dwarf;
 pub use dwarf::{
-    BitfieldInfo, DWARF_TOMBSTONE_ADDR, DwarfDebugInfo, DwarfMember, DwarfResolveError,
-    DwarfVariable, OffsetResolveOutcome, ResolvedSymbol, ResolvedType, ScalarEncoding,
+    BitfieldInfo, DWARF_TOMBSTONE_ADDR, DwarfCompileUnit, DwarfDebugInfo, DwarfMember,
+    DwarfResolveError, DwarfVariable, OffsetResolveOutcome, ResolvedSymbol, ResolvedType,
+    ScalarEncoding,
 };
 
 pub mod memory;

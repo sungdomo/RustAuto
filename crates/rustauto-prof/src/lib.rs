@@ -702,8 +702,35 @@ pub fn evaluate_budget(report: &ProfileReport, budget: &BudgetConfig) -> BudgetR
     }
 }
 
+/// Formatting options for `rustauto-prof` output renderers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FormatOptions {
+    pub demangle: bool,
+}
+
+fn fmt_symbol_name(name: &str, demangle: bool) -> Cow<'_, str> {
+    if demangle {
+        rustauto_elf::demangle_with_suffix(name)
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+fn sanitize_folded_frame(name: &str) -> Cow<'_, str> {
+    if name.contains([';', '\r', '\n']) {
+        Cow::Owned(name.replace(';', ",").replace(['\r', '\n'], " "))
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
 /// Format a concise plain-text budget check summary suitable for tables or `stderr` diagnostics.
 pub fn format_budget_summary(budget: &BudgetResult) -> String {
+    format_budget_summary_with_options(budget, &FormatOptions::default())
+}
+
+/// Format a concise plain-text budget check summary with formatting options.
+pub fn format_budget_summary_with_options(budget: &BudgetResult, opts: &FormatOptions) -> String {
     let mut out = String::new();
     if budget.passed {
         if budget.missing_functions > 0 {
@@ -739,17 +766,18 @@ pub fn format_budget_summary(budget: &BudgetResult) -> String {
             );
         }
         for v in &budget.violations {
+            let target = fmt_symbol_name(&v.target, opts.demangle);
             if v.kind == "missing_symbol" {
                 let _ = writeln!(
                     out,
                     "  - {} ({}): symbol not found in trace (limit {})",
-                    v.target, v.kind, v.limit
+                    target, v.kind, v.limit
                 );
             } else {
                 let _ = writeln!(
                     out,
                     "  - {} ({}): observed {} > limit {}",
-                    v.target, v.kind, v.observed, v.limit
+                    target, v.kind, v.observed, v.limit
                 );
             }
         }
@@ -762,6 +790,11 @@ pub fn format_budget_summary(budget: &BudgetResult) -> String {
 
 /// Format a human-readable WCET summary table.
 pub fn format_table(report: &ProfileReport) -> String {
+    format_table_with_options(report, &FormatOptions::default())
+}
+
+/// Format a human-readable WCET summary table with formatting options.
+pub fn format_table_with_options(report: &ProfileReport, opts: &FormatOptions) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -784,10 +817,11 @@ pub fn format_table(report: &ProfileReport) -> String {
             Some(v) => format!("{v:.2}"),
             None => "-".to_string(),
         };
+        let display_name = fmt_symbol_name(&f.name, opts.demangle);
         let _ = writeln!(
             out,
             "{:<28} {:>6} {:>10} {:>10.1} {:>10} {:>10} {:>12} {:>6}",
-            f.name,
+            display_name,
             f.calls,
             f.min_cycles,
             f.mean_cycles,
@@ -800,7 +834,7 @@ pub fn format_table(report: &ProfileReport) -> String {
 
     if let Some(budget) = &report.budget {
         let _ = writeln!(out);
-        out.push_str(&format_budget_summary(budget));
+        out.push_str(&format_budget_summary_with_options(budget, opts));
     }
 
     out
@@ -808,6 +842,11 @@ pub fn format_table(report: &ProfileReport) -> String {
 
 /// Format a deterministic machine-readable JSON summary report.
 pub fn format_json(report: &ProfileReport) -> String {
+    format_json_with_options(report, &FormatOptions::default())
+}
+
+/// Format a deterministic machine-readable JSON summary report with formatting options.
+pub fn format_json_with_options(report: &ProfileReport, opts: &FormatOptions) -> String {
     let mut out = String::new();
     out.push_str("{\n");
     let _ = writeln!(out, "  \"arch\": \"{}\",", report.arch.as_str());
@@ -826,10 +865,11 @@ pub fn format_json(report: &ProfileReport) -> String {
             Some(v) => format!("{v:.4}"),
             None => "null".to_string(),
         };
+        let display_name = fmt_symbol_name(&f.name, opts.demangle);
         let _ = writeln!(
             out,
             "    {{\"name\": {}, \"address\": \"0x{:08x}\", \"calls\": {}, \"min_cycles\": {}, \"mean_cycles\": {:.2}, \"p99_cycles\": {}, \"max_cycles\": {}, \"total_cycles\": {}, \"total_instructions\": {}, \"ipc\": {}, \"overflow_count\": {}}}{}",
-            escape_json_string(&f.name),
+            escape_json_string(&display_name),
             f.address,
             f.calls,
             f.min_cycles,
@@ -869,10 +909,11 @@ pub fn format_json(report: &ProfileReport) -> String {
             } else {
                 ""
             };
+            let target = fmt_symbol_name(&v.target, opts.demangle);
             let _ = writeln!(
                 out,
                 "      {{\"target\": {}, \"kind\": {}, \"limit\": {}, \"observed\": {}}}{}",
-                escape_json_string(&v.target),
+                escape_json_string(&target),
                 escape_json_string(&v.kind),
                 v.limit,
                 v.observed,
@@ -893,6 +934,16 @@ pub fn format_chrome_trace(
     trace: &ParsedTrace,
     resolver: Option<&SymbolResolver>,
     cpu_hz_override: Option<u32>,
+) -> String {
+    format_chrome_trace_with_options(trace, resolver, cpu_hz_override, &FormatOptions::default())
+}
+
+/// Export spans as Chrome Trace Event JSON with formatting options.
+pub fn format_chrome_trace_with_options(
+    trace: &ParsedTrace,
+    resolver: Option<&SymbolResolver>,
+    cpu_hz_override: Option<u32>,
+    opts: &FormatOptions,
 ) -> String {
     let cpu_hz = cpu_hz_override.unwrap_or(trace.header.cpu_hz);
     let mut ordered = trace.spans.clone();
@@ -921,8 +972,9 @@ pub fn format_chrome_trace(
     for (idx, span) in ordered.iter().enumerate() {
         let comma = if idx + 1 < ordered.len() { "," } else { "" };
         let escaped_name = escaped_names.entry(span.func_addr).or_insert_with(|| {
-            let name = resolve_cow(resolver, span.func_addr);
-            escape_json_string(name.as_ref())
+            let raw = resolve_cow(resolver, span.func_addr);
+            let display = fmt_symbol_name(raw.as_ref(), opts.demangle);
+            escape_json_string(display.as_ref())
         });
         let ts_us = cycles_to_us(span.start_cycles);
         if let Some(dur_cyc) = span.checked_duration_cycles() {
@@ -962,6 +1014,15 @@ pub fn format_chrome_trace(
 
 /// Export nested call stacks in Brendan Gregg folded-stack format (`root;child;leaf <self_cycles>`).
 pub fn format_folded_stacks(trace: &ParsedTrace, resolver: Option<&SymbolResolver>) -> String {
+    format_folded_stacks_with_options(trace, resolver, &FormatOptions::default())
+}
+
+/// Export nested call stacks in Brendan Gregg folded-stack format with formatting options.
+pub fn format_folded_stacks_with_options(
+    trace: &ParsedTrace,
+    resolver: Option<&SymbolResolver>,
+    opts: &FormatOptions,
+) -> String {
     let mut by_core: BTreeMap<u16, Vec<SpanEvent>> = BTreeMap::new();
     for &span in &trace.spans {
         if span.checked_duration_cycles().is_some() {
@@ -1027,7 +1088,14 @@ pub fn format_folded_stacks(trace: &ParsedTrace, resolver: Option<&SymbolResolve
 
             let name_idx = *addr_to_idx.entry(span.func_addr).or_insert_with(|| {
                 let idx = names.len();
-                names.push(resolve_cow(resolver, span.func_addr));
+                let resolved = resolve_cow(resolver, span.func_addr);
+                let frame_name: Cow<'_, str> = if opts.demangle {
+                    let demangled = rustauto_elf::demangle_with_suffix(resolved.as_ref());
+                    Cow::Owned(sanitize_folded_frame(demangled.as_ref()).into_owned())
+                } else {
+                    resolved
+                };
+                names.push(frame_name);
                 idx
             });
             stack.push(ActiveFrame {
@@ -1735,5 +1803,76 @@ mod tests {
         assert!(!res_hex_missing.passed);
         assert_eq!(res_hex_missing.violations[0].kind, "missing_symbol");
         assert!(missing_elf_hint(&res_hex_missing, false).is_none());
+    }
+
+    #[test]
+    fn demangle_formats_all_outputs_and_preserves_raw_budget_matching() {
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        let text_idx = builder.add_text(0x8000_0000, SHF_EXECINSTR, &[0u8; 0x300]);
+        let mangled_outer = "_RNvCs4a1b_12ecu_firmware12control_loop";
+        let mangled_inner = "_ZN12ecu_firmware8pid_step17h0123456789abcdefE";
+        builder
+            .add_func_symbol(mangled_outer, 0x8000_0100, 0x80, text_idx)
+            .add_func_symbol(mangled_inner, 0x8000_0200, 0x40, text_idx);
+        let elf = builder.build();
+        let resolver = SymbolResolver::from_elf32(&elf).unwrap();
+        let trace = parse_trace(&build_sample_trace()).unwrap();
+        let mut report = analyze_trace(&trace, Some(&resolver), SortKey::Max);
+
+        // Raw mangled symbol names still match budgets even when output is demangled.
+        let budget = parse_budget_json(&format!(
+            r#"{{"{mangled_outer}": 600, "{mangled_inner}": 100}}"#
+        ))
+        .unwrap();
+        let res = evaluate_budget(&report, &budget);
+        assert!(!res.passed);
+        assert_eq!(res.matched_functions, 2);
+        assert_eq!(res.missing_functions, 0);
+        assert_eq!(res.violations.len(), 1);
+        assert_eq!(res.violations[0].target, mangled_inner);
+        report.budget = Some(res);
+
+        let opts = FormatOptions { demangle: true };
+
+        let table = format_table_with_options(&report, &opts);
+        assert!(table.contains("ecu_firmware::control_loop"), "{table}");
+        assert!(table.contains("ecu_firmware::pid_step"), "{table}");
+        assert!(!table.contains(mangled_outer), "{table}");
+        assert!(!table.contains(mangled_inner), "{table}");
+
+        let json = format_json_with_options(&report, &opts);
+        assert!(
+            json.contains("\"name\": \"ecu_firmware::control_loop\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"name\": \"ecu_firmware::pid_step\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"target\": \"ecu_firmware::pid_step\""),
+            "{json}"
+        );
+
+        let chrome = format_chrome_trace_with_options(&trace, Some(&resolver), None, &opts);
+        assert!(
+            chrome.contains("\"name\": \"ecu_firmware::control_loop\""),
+            "{chrome}"
+        );
+        assert!(
+            chrome.contains("\"name\": \"ecu_firmware::pid_step\""),
+            "{chrome}"
+        );
+
+        let folded = format_folded_stacks_with_options(&trace, Some(&resolver), &opts);
+        assert!(
+            folded.contains("ecu_firmware::control_loop;ecu_firmware::pid_step "),
+            "{folded}"
+        );
+        assert!(!folded.contains(mangled_outer), "{folded}");
+
+        // Default (demangle = false) preserves raw mangled names.
+        let raw_table = format_table(&report);
+        assert!(raw_table.contains(mangled_outer), "{raw_table}");
     }
 }

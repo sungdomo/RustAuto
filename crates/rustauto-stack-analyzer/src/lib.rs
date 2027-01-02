@@ -321,7 +321,10 @@ use decode::{
     discover_tricore_vectors, parse_vector_section_kind, section_slice,
 };
 use graph::{CallGraph, RecursionBoundsCtx, WorstScratch};
-pub use report::{render_csv, render_dot, render_json, render_sarif};
+pub use report::{
+    render_csv, render_csv_with_options, render_dot, render_dot_with_options, render_json,
+    render_json_with_options, render_sarif, render_sarif_with_options,
+};
 
 /// Parse indirect-call bounds lines of the form `<caller>: <callee1>, <callee2>`.
 /// Blank lines and `#` comments are ignored. Malformed lines return an error

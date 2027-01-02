@@ -1,6 +1,27 @@
 use crate::{AnalysisReport, CallEdgeKind, EM_TRICORE, StackSizeSource};
+use rustauto_elf::demangle_with_suffix;
 use rustauto_targets::json::escape_json_string;
+use std::borrow::Cow;
 use std::fmt::Write as _;
+
+fn fmt_sym(name: &str, demangle: bool) -> Cow<'_, str> {
+    if demangle {
+        demangle_with_suffix(name)
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+fn fmt_chain(chain: &[String], sep: &str, demangle: bool) -> String {
+    if !demangle {
+        return chain.join(sep);
+    }
+    chain
+        .iter()
+        .map(|s| demangle_with_suffix(s))
+        .collect::<Vec<_>>()
+        .join(sep)
+}
 
 pub(super) fn csv_escape(s: &str) -> String {
     let is_formula_trigger = |c: char| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r');
@@ -40,13 +61,18 @@ pub(super) fn dot_escape(s: &str) -> String {
 }
 
 pub fn render_dot(report: &AnalysisReport) -> String {
+    render_dot_with_options(report, false)
+}
+
+pub fn render_dot_with_options(report: &AnalysisReport, demangle: bool) -> String {
     let mut out = String::from("digraph callgraph {\n  node [shape=box];\n");
     for fi in report.functions.values() {
         let escaped_name = dot_escape(&fi.name);
+        let display_name = dot_escape(&fmt_sym(&fi.name, demangle));
         let label = if report.e_machine == EM_TRICORE && fi.has_svlcx {
-            format!("{escaped_name}\\n{} B (svlcx)", fi.frame_bytes)
+            format!("{display_name}\\n{} B (svlcx)", fi.frame_bytes)
         } else {
-            format!("{escaped_name}\\n{} B", fi.frame_bytes)
+            format!("{display_name}\\n{} B", fi.frame_bytes)
         };
         out.push_str(&format!("  \"{escaped_name}\" [label=\"{label}\"];\n"));
         for edge in &fi.direct_calls {
@@ -86,6 +112,10 @@ pub(super) fn fmt_opt_u64(v: Option<u64>) -> String {
 }
 
 pub fn render_json(report: &AnalysisReport) -> String {
+    render_json_with_options(report, false)
+}
+
+pub fn render_json_with_options(report: &AnalysisReport, demangle: bool) -> String {
     let mut s = String::new();
     s.push_str("{\n");
     s.push_str(&format!(
@@ -139,7 +169,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&escape_json_string(n));
+            s.push_str(&escape_json_string(&fmt_sym(n, demangle)));
         }
         s.push(']');
     }
@@ -149,7 +179,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
         if i > 0 {
             s.push_str(", ");
         }
-        s.push_str(&escape_json_string(n));
+        s.push_str(&escape_json_string(&fmt_sym(n, demangle)));
     }
     s.push_str("],\n");
     s.push_str("  \"unknown_frame_functions\": [");
@@ -157,7 +187,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
         if i > 0 {
             s.push_str(", ");
         }
-        s.push_str(&escape_json_string(n));
+        s.push_str(&escape_json_string(&fmt_sym(n, demangle)));
     }
     s.push_str("],\n");
     s.push_str("  \"dynamic_stack_functions\": [");
@@ -165,7 +195,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
         if i > 0 {
             s.push_str(", ");
         }
-        s.push_str(&escape_json_string(n));
+        s.push_str(&escape_json_string(&fmt_sym(n, demangle)));
     }
     s.push_str("],\n");
     s.push_str("  \"functions\": {\n");
@@ -173,7 +203,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
         s.push_str(&format!(
             "    {}: {{\"frame_bytes\": {}, \"stack_size_source\": \"{}\", \
              \"has_svlcx\": {}}}",
-            escape_json_string(&fi.name),
+            escape_json_string(&fmt_sym(&fi.name, demangle)),
             fi.frame_bytes,
             fi.stack_size_source.as_str(),
             fi.has_svlcx
@@ -190,7 +220,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
         s.push_str("    {\n");
         s.push_str(&format!(
             "      \"entry\": {},\n",
-            escape_json_string(&e.entry)
+            escape_json_string(&fmt_sym(&e.entry, demangle))
         ));
         s.push_str(&format!(
             "      \"worst_stack_bytes\": {},\n",
@@ -226,7 +256,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&escape_json_string(n));
+            s.push_str(&escape_json_string(&fmt_sym(n, demangle)));
         }
         s.push_str("]\n");
         s.push_str(if i + 1 < report.entries.len() {
@@ -241,7 +271,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
         s.push_str("    {\n");
         s.push_str(&format!(
             "      \"symbol\": {},\n",
-            escape_json_string(&isr.symbol)
+            escape_json_string(&fmt_sym(&isr.symbol, demangle))
         ));
         s.push_str(&format!("      \"priority\": {},\n", isr.priority));
         s.push_str(&format!(
@@ -278,7 +308,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&escape_json_string(n));
+            s.push_str(&escape_json_string(&fmt_sym(n, demangle)));
         }
         s.push_str("]\n");
         s.push_str(if i + 1 < report.isrs.len() {
@@ -296,7 +326,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             lvl.priority,
             lvl.max_stack_bytes,
             lvl.max_csa_frames,
-            escape_json_string(&lvl.worst_isr)
+            escape_json_string(&fmt_sym(&lvl.worst_isr, demangle))
         ));
         s.push_str(if i + 1 < report.isr_preemption_levels.len() {
             ",\n"
@@ -310,7 +340,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
         s.push_str("    {\n");
         s.push_str(&format!(
             "      \"symbol\": {},\n",
-            escape_json_string(&tr.symbol)
+            escape_json_string(&fmt_sym(&tr.symbol, demangle))
         ));
         s.push_str(&format!(
             "      \"table_kind\": {},\n",
@@ -338,7 +368,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&escape_json_string(n));
+            s.push_str(&escape_json_string(&fmt_sym(n, demangle)));
         }
         s.push_str("]\n");
         s.push_str(if i + 1 < report.traps.len() {
@@ -361,7 +391,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&escape_json_string(n));
+            s.push_str(&escape_json_string(&fmt_sym(n, demangle)));
         }
         s.push_str("],\n");
         s.push_str("      \"isrs\": [");
@@ -369,7 +399,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&escape_json_string(n));
+            s.push_str(&escape_json_string(&fmt_sym(n, demangle)));
         }
         s.push_str("],\n");
         s.push_str("      \"traps\": [");
@@ -377,7 +407,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             if j > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&escape_json_string(n));
+            s.push_str(&escape_json_string(&fmt_sym(n, demangle)));
         }
         s.push_str("],\n");
         s.push_str(&format!(
@@ -468,6 +498,10 @@ pub fn render_json(report: &AnalysisReport) -> String {
 /// ISR preemption levels, frame sources, unknown/dynamic flags, and budget
 /// pass/fail status.
 pub fn render_csv(report: &AnalysisReport) -> String {
+    render_csv_with_options(report, false)
+}
+
+pub fn render_csv_with_options(report: &AnalysisReport, demangle: bool) -> String {
     let mut out = String::from(
         "record_type,name,priority,frame_bytes,worst_stack_bytes,worst_csa_frames,\
          upper_csa_frames,lower_csa_frames,stack_budget_bytes,csa_budget_frames,\
@@ -488,7 +522,7 @@ pub fn render_csv(report: &AnalysisReport) -> String {
         let is_dynamic = fi.stack_size_source == StackSizeSource::Dynamic;
         out.push_str(&format!(
             "function,{},,{},,,,,,{},{},{},{},{},false,{},,\n",
-            csv_escape(&fi.name),
+            csv_escape(&fmt_sym(&fi.name, demangle)),
             fi.frame_bytes,
             stack_budget,
             csa_budget,
@@ -517,7 +551,7 @@ pub fn render_csv(report: &AnalysisReport) -> String {
             .unwrap_or(0);
         out.push_str(&format!(
             "entry,{},,{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
-            csv_escape(&e.entry),
+            csv_escape(&fmt_sym(&e.entry, demangle)),
             frame,
             e.worst_stack_bytes,
             e.worst_csa_frames,
@@ -531,7 +565,7 @@ pub fn render_csv(report: &AnalysisReport) -> String {
             e.has_cycle,
             e.unresolved_indirect,
             status,
-            csv_escape(&e.critical_chain.join(" -> ")),
+            csv_escape(&fmt_chain(&e.critical_chain, " -> ", demangle)),
         ));
     }
 
@@ -554,7 +588,7 @@ pub fn render_csv(report: &AnalysisReport) -> String {
                 .is_none_or(|l| isr.worst_csa_frames <= l);
         out.push_str(&format!(
             "isr,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
-            csv_escape(&isr.symbol),
+            csv_escape(&fmt_sym(&isr.symbol, demangle)),
             isr.priority,
             frame,
             isr.worst_stack_bytes,
@@ -569,14 +603,14 @@ pub fn render_csv(report: &AnalysisReport) -> String {
             isr.has_cycle,
             isr.unresolved_indirect,
             if isr_ok { "pass" } else { "fail" },
-            csv_escape(&isr.critical_chain.join(" -> ")),
+            csv_escape(&fmt_chain(&isr.critical_chain, " -> ", demangle)),
         ));
     }
 
     for lvl in &report.isr_preemption_levels {
         out.push_str(&format!(
             "isr_level,{},{},,{},{},,,{},{},,false,false,false,false,,\n",
-            csv_escape(&lvl.worst_isr),
+            csv_escape(&fmt_sym(&lvl.worst_isr, demangle)),
             lvl.priority,
             lvl.max_stack_bytes,
             lvl.max_csa_frames,
@@ -598,7 +632,7 @@ pub fn render_csv(report: &AnalysisReport) -> String {
             .unwrap_or(0);
         out.push_str(&format!(
             "trap,{},{},{},{},{},{},{},{},{},{},{},{},{},{},,\n",
-            csv_escape(&tr.symbol),
+            csv_escape(&fmt_sym(&tr.symbol, demangle)),
             tr.trap_class,
             frame,
             tr.worst_stack_bytes,
@@ -636,7 +670,7 @@ pub fn render_csv(report: &AnalysisReport) -> String {
             ub,
             cb,
             if c.ustack_passed() { "pass" } else { "fail" },
-            csv_escape(&c.entries.join("; ")),
+            csv_escape(&fmt_chain(&c.entries, "; ", demangle)),
         ));
         out.push_str(&format!(
             "core_istack,{},,,{},{},,,{},{},,false,false,false,false,{},{}\n",
@@ -646,7 +680,7 @@ pub fn render_csv(report: &AnalysisReport) -> String {
             ib,
             cb,
             if c.istack_passed() { "pass" } else { "fail" },
-            csv_escape(&c.isrs.join("; ")),
+            csv_escape(&fmt_chain(&c.isrs, "; ", demangle)),
         ));
         out.push_str(&format!(
             "core,{},,,{},{},,,{},{},,false,false,false,false,{},\n",
@@ -684,6 +718,14 @@ pub fn render_csv(report: &AnalysisReport) -> String {
 /// ISR preemption levels, budget limits, budget violations, and strict-mode
 /// findings.
 pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
+    render_sarif_with_options(report, elf_path, false)
+}
+
+pub fn render_sarif_with_options(
+    report: &AnalysisReport,
+    elf_path: Option<&str>,
+    demangle: bool,
+) -> String {
     let artifact_uri = elf_path.unwrap_or("firmware.elf");
 
     struct SarifResult {
@@ -698,57 +740,62 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
 
     // Strict-mode findings (sorted/deterministic).
     for sym in &report.unknown_frame_functions {
+        let dsym = fmt_sym(sym, demangle);
         results.push(SarifResult {
             rule_id: "RUSTAUTO-STACK-001",
             level: "error",
             message: format!(
-                "Reachable function '{sym}' has an unknown stack frame size; add a stack_overrides entry or emit .stack_sizes"
+                "Reachable function '{dsym}' has an unknown stack frame size; add a stack_overrides entry or emit .stack_sizes"
             ),
-            symbol: Some(sym.clone()),
+            symbol: Some(dsym.clone().into_owned()),
             props: vec![
-                ("symbol".into(), escape_json_string(sym)),
+                ("symbol".into(), escape_json_string(&dsym)),
                 ("stack_size_source".into(), "\"unknown\"".into()),
             ],
         });
     }
     for sym in &report.dynamic_stack_functions {
+        let dsym = fmt_sym(sym, demangle);
         results.push(SarifResult {
             rule_id: "RUSTAUTO-STACK-002",
             level: "error",
             message: format!(
-                "Reachable function '{sym}' performs dynamic stack allocation; bound it explicitly via stack_overrides"
+                "Reachable function '{dsym}' performs dynamic stack allocation; bound it explicitly via stack_overrides"
             ),
-            symbol: Some(sym.clone()),
+            symbol: Some(dsym.clone().into_owned()),
             props: vec![
-                ("symbol".into(), escape_json_string(sym)),
+                ("symbol".into(), escape_json_string(&dsym)),
                 ("stack_size_source".into(), "\"dynamic\"".into()),
             ],
         });
     }
     for scc in &report.recursive_sccs {
-        let joined = scc.join(", ");
+        let joined = fmt_chain(scc, ", ", demangle);
         results.push(SarifResult {
             rule_id: "RUSTAUTO-STACK-003",
             level: "error",
             message: format!("Recursive call cycle detected: [{joined}]"),
-            symbol: scc.first().cloned(),
+            symbol: scc.first().map(|s| fmt_sym(s, demangle).into_owned()),
             props: vec![("scc".into(), escape_json_string(&joined))],
         });
     }
     for caller in &report.unresolved_indirect_callers {
+        let dcaller = fmt_sym(caller, demangle);
         results.push(SarifResult {
             rule_id: "RUSTAUTO-STACK-004",
             level: "error",
             message: format!(
-                "Function '{caller}' has unresolved indirect call site(s); bind callees via indirect_calls"
+                "Function '{dcaller}' has unresolved indirect call site(s); bind callees via indirect_calls"
             ),
-            symbol: Some(caller.clone()),
-            props: vec![("symbol".into(), escape_json_string(caller))],
+            symbol: Some(dcaller.clone().into_owned()),
+            props: vec![("symbol".into(), escape_json_string(&dcaller))],
         });
     }
 
     // Budget checks and audit notes for every entry point.
     for e in &report.entries {
+        let dentry = fmt_sym(&e.entry, demangle);
+        let dchain = fmt_chain(&e.critical_chain, " -> ", demangle);
         if let Some(limit) = report.effective_max_stack_bytes
             && e.worst_stack_bytes > limit
         {
@@ -756,15 +803,12 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
                 rule_id: "RUSTAUTO-STACK-005",
                 level: "error",
                 message: format!(
-                    "Stack budget exceeded for entry '{}': {} B > {} B (chain: {})",
-                    e.entry,
-                    e.worst_stack_bytes,
-                    limit,
-                    e.critical_chain.join(" -> ")
+                    "Stack budget exceeded for entry '{dentry}': {} B > {} B (chain: {dchain})",
+                    e.worst_stack_bytes, limit
                 ),
-                symbol: Some(e.entry.clone()),
+                symbol: Some(dentry.clone().into_owned()),
                 props: vec![
-                    ("entry".into(), escape_json_string(&e.entry)),
+                    ("entry".into(), escape_json_string(&dentry)),
                     ("worst_stack_bytes".into(), e.worst_stack_bytes.to_string()),
                     ("stack_budget_bytes".into(), limit.to_string()),
                 ],
@@ -777,16 +821,15 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
                 rule_id: "RUSTAUTO-STACK-006",
                 level: "error",
                 message: format!(
-                    "CSA budget exceeded for entry '{}': {} frames > {} frames (upper={}, lower={})",
-                    e.entry,
+                    "CSA budget exceeded for entry '{dentry}': {} frames > {} frames (upper={}, lower={})",
                     e.worst_csa_frames,
                     limit,
                     e.worst_upper_csa_frames,
                     e.worst_lower_csa_frames
                 ),
-                symbol: Some(e.entry.clone()),
+                symbol: Some(dentry.clone().into_owned()),
                 props: vec![
-                    ("entry".into(), escape_json_string(&e.entry)),
+                    ("entry".into(), escape_json_string(&dentry)),
                     ("worst_csa_frames".into(), e.worst_csa_frames.to_string()),
                     ("csa_budget_frames".into(), limit.to_string()),
                 ],
@@ -796,8 +839,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             rule_id: "RUSTAUTO-STACK-007",
             level: "note",
             message: format!(
-                "Entry '{}' worst_stack={} B worst_csa={} (upper={}, lower={}) status={} chain={}",
-                e.entry,
+                "Entry '{dentry}' worst_stack={} B worst_csa={} (upper={}, lower={}) status={} chain={dchain}",
                 e.worst_stack_bytes,
                 e.worst_csa_frames,
                 e.worst_upper_csa_frames,
@@ -806,13 +848,12 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
                     "pass"
                 } else {
                     "fail"
-                },
-                e.critical_chain.join(" -> ")
+                }
             ),
-            symbol: Some(e.entry.clone()),
+            symbol: Some(dentry.clone().into_owned()),
             props: vec![
                 ("record_type".into(), "\"entry\"".into()),
-                ("entry".into(), escape_json_string(&e.entry)),
+                ("entry".into(), escape_json_string(&dentry)),
                 ("worst_stack_bytes".into(), e.worst_stack_bytes.to_string()),
                 ("worst_csa_frames".into(), e.worst_csa_frames.to_string()),
                 (
@@ -848,18 +889,19 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
 
     // ISR preemption levels audit notes.
     for lvl in &report.isr_preemption_levels {
+        let dworst = fmt_sym(&lvl.worst_isr, demangle);
         results.push(SarifResult {
             rule_id: "RUSTAUTO-STACK-007",
             level: "note",
             message: format!(
-                "ISR priority level {} worst_isr='{}' max_stack={} B max_csa={}",
-                lvl.priority, lvl.worst_isr, lvl.max_stack_bytes, lvl.max_csa_frames
+                "ISR priority level {} worst_isr='{dworst}' max_stack={} B max_csa={}",
+                lvl.priority, lvl.max_stack_bytes, lvl.max_csa_frames
             ),
-            symbol: Some(lvl.worst_isr.clone()),
+            symbol: Some(dworst.clone().into_owned()),
             props: vec![
                 ("record_type".into(), "\"isr_level\"".into()),
                 ("priority".into(), lvl.priority.to_string()),
-                ("worst_isr".into(), escape_json_string(&lvl.worst_isr)),
+                ("worst_isr".into(), escape_json_string(&dworst)),
                 ("max_stack_bytes".into(), lvl.max_stack_bytes.to_string()),
                 ("max_csa_frames".into(), lvl.max_csa_frames.to_string()),
             ],
