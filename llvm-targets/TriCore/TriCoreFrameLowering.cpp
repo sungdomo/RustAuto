@@ -131,6 +131,15 @@ bool TriCoreFrameLowering::hasReservedCallFrame(
   return !MF.getFrameInfo().hasVarSizedObjects();
 }
 
+bool TriCoreFrameLowering::enableShrinkWrapping(
+    const MachineFunction &MF) const {
+  if (getTriCoreInterruptKind(MF) != TriCoreIntKind::None)
+    return false;
+  if (ST.getRegisterInfo()->hasStackRealignment(MF))
+    return false;
+  return true;
+}
+
 void TriCoreFrameLowering::determineCalleeSaves(MachineFunction &MF,
                                                 BitVector &SavedRegs,
                                                 RegScavenger *RS) const {
@@ -275,7 +284,10 @@ void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
                             MBBI->getOpcode() == TriCore::RFH32);
   bool NeedRestoreCFIState = false;
   if (!HardwareRestoresSP && (UseFP || StackSize != 0)) {
-    if (NeedsCFI && std::next(MBB.getIterator()) != MF.end()) {
+    if (NeedsCFI && MF.size() > 1) {
+      // Check MF.size() rather than block position because
+      // MachineBlockPlacement runs after PEI and can move an epilogue block
+      // earlier in the function.
       emitCFI(MBBI, DL, MCCFIInstruction::createRememberState(nullptr));
       NeedRestoreCFIState = true;
     }

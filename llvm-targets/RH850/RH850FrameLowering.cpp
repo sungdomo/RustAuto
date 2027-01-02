@@ -201,6 +201,44 @@ bool RH850FrameLowering::hasReservedCallFrame(const MachineFunction &MF) const {
   return !MF.getFrameInfo().hasVarSizedObjects();
 }
 
+bool RH850FrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
+  if (getRH850InterruptKind(MF) != RH850IntKind::None)
+    return false;
+  if (MF.getInfo<RH850MachineFunctionInfo>()->getVarArgsSaveSize() != 0)
+    return false;
+  if (ST.getRegisterInfo()->hasStackRealignment(MF))
+    return false;
+  return true;
+}
+
+bool RH850FrameLowering::canUseAsPrologue(const MachineBasicBlock &MBB) const {
+  // Stack adjustments (ADDI32_ri / ADD16_rr) define PSW, so do not place the
+  // prologue at a block where PSW is live-in.
+  return !MBB.isLiveIn(RH850::PSW);
+}
+
+bool RH850FrameLowering::canUseAsEpilogue(const MachineBasicBlock &MBB) const {
+  // Stack adjustments (ADDI32_ri / ADD16_rr) define PSW, so do not place the
+  // epilogue before terminators if PSW is live at that insertion point.
+  for (const MachineInstr &MI : MBB.terminators()) {
+    bool DefsPSW = false;
+    for (const MachineOperand &MO : MI.operands()) {
+      if (!MO.isReg() || MO.getReg() != RH850::PSW)
+        continue;
+      if (!MO.isDef())
+        return false;
+      DefsPSW = true;
+    }
+    if (DefsPSW)
+      return true;
+  }
+  for (const MachineBasicBlock *Succ : MBB.successors()) {
+    if (Succ->isLiveIn(RH850::PSW))
+      return false;
+  }
+  return true;
+}
+
 bool RH850FrameLowering::hasFPImpl(const MachineFunction &MF) const {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   return MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken() ||
