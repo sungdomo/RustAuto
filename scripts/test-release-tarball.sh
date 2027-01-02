@@ -164,7 +164,14 @@ for manifest_entry in \
   "./scripts/verify-tricore-flash-elf.py" \
   "./scripts/clang-tidy-report.py" \
   "./scripts/clippy-report.py" \
-  "./scripts/run-qkit.py"; do
+  "./scripts/run-qkit.py" \
+  "./bsp/common/lsl/arch_tricore.lsl" \
+  "./bsp/common/lsl/tc27x.lsl" \
+  "./bsp/common/lsl/tc3xx.lsl" \
+  "./bsp/common/lsl/tc37x.lsl" \
+  "./bsp/common/lsl/tc39x.lsl" \
+  "./bsp/common/lsl/tc4dx.lsl" \
+  "./toolchain/share/rustauto/bsp/common/lsl/tc3xx.lsl"; do
   if ! grep -Fq "  ${manifest_entry}" "${PKG_DIR}/MANIFEST.sha256"; then
     echo "ERROR: MANIFEST.sha256 missing expected entry '${manifest_entry}'." >&2
     exit 1
@@ -422,6 +429,23 @@ echo "[test-release-tarball] Running clean-room CLI and helper script smoke chec
   "${INSTALL_PREFIX}/bin/llvm-cov" --version >/dev/null
   "${PKG_DIR}/scripts/lsl-to-ld.py" --self-test >/dev/null
   "${INSTALL_PREFIX}/scripts/lsl-to-ld.py" --self-test >/dev/null
+  LSL_SMOKE="${CLEAN_ROOT}/ads_tc3xx_smoke.lsl"
+  cat > "${LSL_SMOKE}" <<'LSLEOF'
+include "tc3xx.lsl";
+entry "_start";
+section_layout :vtc:linear {
+    group .text (ordered, run_addr=mem:pflash0, align=4) { select ".text*"; }
+    group .bss (ordered, run_addr=mem:dspr0, align=4) { select ".bss*"; }
+}
+LSLEOF
+  LSL_SMOKE_LD="${CLEAN_ROOT}/ads_tc3xx_smoke.ld"
+  "${INSTALL_PREFIX}/scripts/lsl-to-ld.py" "${LSL_SMOKE}" -o "${LSL_SMOKE_LD}"
+  grep -Fq "PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = 0x300000" "${LSL_SMOKE_LD}"
+  grep -Fq "DSPR0 (rwx) : ORIGIN = 0x70000000, LENGTH = 0x3C000" "${LSL_SMOKE_LD}"
+  if "${INSTALL_PREFIX}/scripts/lsl-to-ld.py" --no-builtin-lsl "${LSL_SMOKE}" -o "${LSL_SMOKE_LD}" >/dev/null 2>&1; then
+    echo "ERROR: lsl-to-ld.py --no-builtin-lsl unexpectedly succeeded without -I." >&2
+    exit 1
+  fi
   "${PKG_DIR}/scripts/rlink-to-ld.py" --self-test >/dev/null
   "${INSTALL_PREFIX}/scripts/rlink-to-ld.py" --self-test >/dev/null
   "${PKG_DIR}/scripts/verify-tricore-flash-elf.py" --self-test >/dev/null

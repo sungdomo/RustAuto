@@ -198,6 +198,12 @@ verify_share_assets() {
   for req_file in \
     bsp/common/tricore_startup.inc \
     bsp/common/rh850_startup.inc \
+    bsp/common/lsl/arch_tricore.lsl \
+    bsp/common/lsl/tc27x.lsl \
+    bsp/common/lsl/tc3xx.lsl \
+    bsp/common/lsl/tc37x.lsl \
+    bsp/common/lsl/tc39x.lsl \
+    bsp/common/lsl/tc4dx.lsl \
     bsp/tricore-tc3xx/start.s \
     bsp/tricore-tc3xx/memory.x \
     bsp/tricore-tc4xx/start.s \

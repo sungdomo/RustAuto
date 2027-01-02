@@ -1969,3 +1969,218 @@ fn missing_linked_resource_does_not_disclose_canonical_host_path() {
         "IMPORT_REPORT.md must not disclose canonical host path: {report}"
     );
 }
+
+#[test]
+fn imports_ads_project_with_bundled_derivative_lsl_include_and_records_search_flags() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "ads_bundled_lsl").unwrap();
+    let src = tmp.path().join("ads_bundled_src");
+    let dest = tmp.path().join("ads-bundled-migrated");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(src.join("ld")).unwrap();
+
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        src.join("ld/app.lsl"),
+        r#"include "tc3xx.lsl";
+entry "_start";
+section_layout :vtc:linear {
+    group .text (ordered, run_addr=mem:pflash0, align=4) {
+        select ".text*";
+    }
+    group .bss (ordered, run_addr=mem:dspr0, align=4) {
+        select ".bss*";
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>AdsBundledLsl</name>
+  <natures>
+    <nature>com.infineon.aurix.buildsystem.aurixnature</nature>
+  </natures>
+</projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="ads.debug">
+      <storageModule moduleId="cdtBuildSystem">
+        <configuration name="Debug" id="ads.debug">
+          <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+          <toolChain id="com.infineon.aurix.toolchain">
+            <option id="cpu" superClass="com.tasking.tricore.cpu" value="com.tasking.tricore.cpu.TC397XP"/>
+            <tool id="com.tasking.tricore.linker">
+              <option id="lsl" superClass="com.tasking.tricore.linker.lsl" value="${workspace_loc:/${ProjName}/ld/app.lsl}"/>
+            </tool>
+          </toolChain>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>"#,
+    )
+    .unwrap();
+
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: Some("rustauto-test".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src.clone()),
+        ide: VendorIde::Ads,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+
+    let summary = scaffold_project(&cfg).expect("ADS bundled LSL import should succeed");
+    assert!(
+        !summary.warnings.iter().any(|w| w.contains("linker-script")),
+        "expected zero linker-script warnings, got: {:?}",
+        summary.warnings
+    );
+
+    let ld_path = dest.join("linker/app.ld");
+    assert!(ld_path.is_file(), "expected translated linker/app.ld");
+    let ld_text = fs::read_to_string(&ld_path).unwrap();
+    assert!(
+        ld_text.contains("PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = 0x300000"),
+        "{ld_text}"
+    );
+    assert!(
+        ld_text.contains("DSPR0 (rwx) : ORIGIN = 0x70000000, LENGTH = 0x3C000"),
+        "{ld_text}"
+    );
+
+    let report = fs::read_to_string(dest.join("IMPORT_REPORT.md")).unwrap();
+    let canon_ld_dir = fs::canonicalize(src.join("ld")).unwrap();
+    let canon_src_root = fs::canonicalize(&src).unwrap();
+    let canon_bundled = fs::canonicalize(repo_root().join("bsp/common/lsl")).unwrap();
+    assert!(
+        report.contains(&format!("-I {}", canon_ld_dir.display())),
+        "IMPORT_REPORT.md missing source script dir -I flag:\n{report}"
+    );
+    assert!(
+        report.contains(&format!("-I {}", canon_src_root.display())),
+        "IMPORT_REPORT.md missing source root -I flag:\n{report}"
+    );
+    assert!(
+        report.contains(&format!("-I {}", canon_bundled.display())),
+        "IMPORT_REPORT.md missing bundled LSL dir -I flag:\n{report}"
+    );
+}
+
+#[test]
+fn imports_ads_project_prefers_local_derivative_lsl_override_over_bundled() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "ads_override_lsl").unwrap();
+    let src = tmp.path().join("ads_override_src");
+    let dest = tmp.path().join("ads-override-migrated");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::create_dir_all(src.join("ld")).unwrap();
+
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        src.join("ld/tc3xx.lsl"),
+        r#"memory PFLASH0 { mau = 8; size = 1M; type = rom; map (dest=bus:tc0:fpi_bus, dest_offset=0x80000000, size=1M); }
+memory DSPR0 { mau = 8; size = 64K; type = ram; map (dest=bus:tc0:fpi_bus, dest_offset=0x70000000, size=64K); }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join("ld/app.lsl"),
+        r#"include "tc3xx.lsl";
+entry "_start";
+section_layout :vtc:linear {
+    group .text (ordered, run_addr=mem:PFLASH0, align=4) { select ".text*"; }
+    group .bss (ordered, run_addr=mem:DSPR0, align=4) { select ".bss*"; }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>AdsOverrideLsl</name>
+  <natures>
+    <nature>com.infineon.aurix.buildsystem.aurixnature</nature>
+  </natures>
+</projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="ads.debug">
+      <storageModule moduleId="cdtBuildSystem">
+        <configuration name="Debug" id="ads.debug">
+          <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+          <toolChain id="com.infineon.aurix.toolchain">
+            <option id="cpu" superClass="com.tasking.tricore.cpu" value="com.tasking.tricore.cpu.TC377TP"/>
+            <tool id="com.tasking.tricore.linker">
+              <option id="lsl" superClass="com.tasking.tricore.linker.lsl" value="${workspace_loc:/${ProjName}/ld/app.lsl}"/>
+            </tool>
+          </toolChain>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>"#,
+    )
+    .unwrap();
+
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: Some("rustauto-test".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src),
+        ide: VendorIde::Ads,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+
+    let summary = scaffold_project(&cfg).expect("ADS local override LSL import should succeed");
+    assert!(
+        !summary.warnings.iter().any(|w| w.contains("linker-script")),
+        "expected zero linker-script warnings, got: {:?}",
+        summary.warnings
+    );
+    let ld_text = fs::read_to_string(dest.join("linker/app.ld")).unwrap();
+    assert!(
+        ld_text.contains("PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = 0x100000"),
+        "expected local 1M override to take precedence over bundled 3M:\n{ld_text}"
+    );
+    assert!(
+        ld_text.contains("DSPR0 (rwx) : ORIGIN = 0x70000000, LENGTH = 0x10000"),
+        "expected local 64K override to take precedence over bundled 240K:\n{ld_text}"
+    );
+}

@@ -654,6 +654,18 @@ def _parse_mem_ref(raw: str | None) -> tuple[str | None, int | None]:
     raise ValueError(f"Invalid LSL memory reference: {raw!r}")
 
 
+def _default_builtin_lsl_dir() -> Path | None:
+    """Locate the bundled AURIX derivative LSL library alongside this script."""
+    script_root = Path(__file__).resolve().parent.parent
+    for candidate in (
+        script_root / "bsp" / "common" / "lsl",
+        script_root / "share" / "rustauto" / "bsp" / "common" / "lsl",
+    ):
+        if candidate.is_dir():
+            return candidate.resolve()
+    return None
+
+
 def _resolve_include_path(
     rel_path: str,
     file_name: str,
@@ -663,6 +675,7 @@ def _resolve_include_path(
     include_dirs: Sequence[Path],
     allowed_roots: tuple[Path, ...],
     diagnostics: list[Diagnostic],
+    builtin_lsl_dir: Path | None = None,
 ) -> Path | None:
     """Resolve an LSL include or C #include path within sandboxed root directories."""
     rel = Path(rel_path)
@@ -687,6 +700,10 @@ def _resolve_include_path(
         rd = d.resolve()
         if rd not in search_dirs:
             search_dirs.append(rd)
+    if builtin_lsl_dir is not None:
+        rb = builtin_lsl_dir.resolve()
+        if rb not in search_dirs:
+            search_dirs.append(rb)
 
     if not search_dirs:
         diagnostics.append(
@@ -778,11 +795,17 @@ class _LslPreprocessor:
         allow_unsupported: bool,
         diagnostics: list[Diagnostic],
         initial_defines: Mapping[str, str] | None = None,
+        builtin_lsl_dir: Path | None = None,
     ) -> None:
         self.root_base_dir = root_base_dir.resolve() if root_base_dir is not None else None
         self.include_dirs = [Path(d).resolve() for d in include_dirs]
+        self.builtin_lsl_dir = (
+            builtin_lsl_dir.resolve() if builtin_lsl_dir is not None else None
+        )
         self.allowed_roots: tuple[Path, ...] = tuple(
-            r for r in (self.root_base_dir, *self.include_dirs) if r is not None
+            r
+            for r in (self.root_base_dir, *self.include_dirs, self.builtin_lsl_dir)
+            if r is not None
         )
         self.allow_unsupported = allow_unsupported
         self.diagnostics = diagnostics
@@ -1403,6 +1426,7 @@ class _LslPreprocessor:
                     include_dirs=self.include_dirs,
                     allowed_roots=self.allowed_roots,
                     diagnostics=self.diagnostics,
+                    builtin_lsl_dir=self.builtin_lsl_dir,
                 )
                 if target is None:
                     continue
@@ -1623,13 +1647,19 @@ class _LslParser:
         allow_unsupported: bool,
         diagnostics: list[Diagnostic],
         preprocessor: _LslPreprocessor | None = None,
+        builtin_lsl_dir: Path | None = None,
     ) -> None:
         self.tokens = tokens
         self.pos = 0
         self.root_base_dir = root_base_dir.resolve() if root_base_dir is not None else None
         self.include_dirs = [Path(d).resolve() for d in include_dirs]
+        self.builtin_lsl_dir = (
+            builtin_lsl_dir.resolve() if builtin_lsl_dir is not None else None
+        )
         self.allowed_roots: tuple[Path, ...] = tuple(
-            r for r in (self.root_base_dir, *self.include_dirs) if r is not None
+            r
+            for r in (self.root_base_dir, *self.include_dirs, self.builtin_lsl_dir)
+            if r is not None
         )
         self.allow_unsupported = allow_unsupported
         self.diagnostics = diagnostics
@@ -1638,6 +1668,7 @@ class _LslParser:
             include_dirs=include_dirs,
             allow_unsupported=allow_unsupported,
             diagnostics=diagnostics,
+            builtin_lsl_dir=self.builtin_lsl_dir,
         )
         self.seen_files: set[Path] = set()
         self.model = LslModel()
@@ -1801,6 +1832,7 @@ class _LslParser:
             include_dirs=self.include_dirs,
             allowed_roots=self.allowed_roots,
             diagnostics=self.diagnostics,
+            builtin_lsl_dir=self.builtin_lsl_dir,
         )
 
     def _parse_include(self) -> None:
@@ -3181,14 +3213,17 @@ def parse_lsl(
     source_name: str = "<input>",
     allow_unsupported: bool = False,
     defines: Mapping[str, str] | None = None,
+    use_builtin_lsl: bool = True,
 ) -> LslModel:
     diagnostics: list[Diagnostic] = []
+    builtin_dir = _default_builtin_lsl_dir() if use_builtin_lsl else None
     pp = _LslPreprocessor(
         root_base_dir=base_dir,
         include_dirs=include_dirs or (),
         allow_unsupported=allow_unsupported,
         diagnostics=diagnostics,
         initial_defines=defines,
+        builtin_lsl_dir=builtin_dir,
     )
     init_stack: tuple[Path, ...] = ()
     if source_name and source_name != "<input>":
@@ -3211,6 +3246,7 @@ def parse_lsl(
         allow_unsupported=allow_unsupported,
         diagnostics=diagnostics,
         preprocessor=pp,
+        builtin_lsl_dir=builtin_dir,
     )
     if init_stack:
         parser.seen_files.add(init_stack[0])
@@ -3927,6 +3963,14 @@ def emit_gnu_ld(
     default_rom = _find_default_mem(model, "rom")
     default_ram = _find_default_mem(model, "ram")
     mem_by_name = {m.name: m for m in unique_memories}
+    mem_by_lower = {m.name.lower(): m.name for m in unique_memories}
+
+    def _resolve_mem_name(name: str | None) -> str | None:
+        if name is None:
+            return None
+        if name in mem_by_name:
+            return name
+        return mem_by_lower.get(name.lower())
 
     # Resolve SDA section bindings ahead of emission
     sda_sections: dict[str, str] = {}
@@ -4003,7 +4047,7 @@ def emit_gnu_ld(
                 lines.append(f"{indent}{spec}")
 
     def _resolve_group_mems(grp: SectionGroup, sec_name: str) -> tuple[str | None, str | None]:
-        run_mem = grp.run_mem
+        run_mem = _resolve_mem_name(grp.run_mem)
         if not run_mem and grp.run_addr is not None:
             for m in model.memories:
                 if m.origin <= grp.run_addr < m.origin + m.size:
@@ -4012,7 +4056,7 @@ def emit_gnu_ld(
         if not run_mem and grp.run_addr is None:
             run_mem = default_rom if _is_rom_like_name(sec_name) else default_ram
 
-        load_mem = grp.load_mem
+        load_mem = _resolve_mem_name(grp.load_mem)
         if (
             load_mem is None
             and grp.copy
@@ -4027,11 +4071,11 @@ def emit_gnu_ld(
     def _emit_group(grp: SectionGroup) -> None:
         if not _SECTION_NAME_RE.fullmatch(grp.name):
             raise ValueError(f"Invalid LSL group name: {grp.name!r}")
-        if grp.run_mem is not None and grp.run_mem not in mem_by_name:
+        if grp.run_mem is not None and _resolve_mem_name(grp.run_mem) is None:
             raise ValueError(
                 f"Unknown memory region in run_addr for group {grp.name!r}: {grp.run_mem!r}"
             )
-        if grp.load_mem is not None and grp.load_mem not in mem_by_name:
+        if grp.load_mem is not None and _resolve_mem_name(grp.load_mem) is None:
             raise ValueError(
                 f"Unknown memory region in load_addr for group {grp.name!r}: {grp.load_mem!r}"
             )
@@ -4082,17 +4126,19 @@ def emit_gnu_ld(
                     copy_sections.append((sec_name, sec_space, sec_core))
 
     def _emit_overlay(ov: OverlayBlock) -> None:
-        if ov.run_mem is not None and ov.run_mem not in mem_by_name:
+        resolved_run_mem = _resolve_mem_name(ov.run_mem)
+        resolved_load_mem = _resolve_mem_name(ov.load_mem)
+        if ov.run_mem is not None and resolved_run_mem is None:
             raise ValueError(
                 f"Unknown memory region in run_addr for overlay {ov.name!r}: {ov.run_mem!r}"
             )
-        if ov.load_mem is not None and ov.load_mem not in mem_by_name:
+        if ov.load_mem is not None and resolved_load_mem is None:
             raise ValueError(
                 f"Unknown memory region in load_addr for overlay {ov.name!r}: {ov.load_mem!r}"
             )
         if not ov.groups:
             return
-        run_mem = ov.run_mem
+        run_mem = resolved_run_mem
         if not run_mem and ov.run_addr is not None:
             for m in unique_memories:
                 if m.origin <= ov.run_addr < m.origin + m.size:
@@ -4100,7 +4146,7 @@ def emit_gnu_ld(
                     break
         if not run_mem:
             run_mem = default_ram
-        load_mem = ov.load_mem
+        load_mem = resolved_load_mem
         if not load_mem:
             load_mem = default_rom
 
@@ -4155,7 +4201,7 @@ def emit_gnu_ld(
             vt_align = 8192
         else:
             vt_align = 256
-        run_mem = vt.run_mem
+        run_mem = _resolve_mem_name(vt.run_mem)
         if not run_mem and vt.run_addr is not None:
             for m in unique_memories:
                 if m.origin <= vt.run_addr < m.origin + m.size:
@@ -4201,11 +4247,12 @@ def emit_gnu_ld(
         idx_m = re.search(r"(\d+)$", sp.name)
         idx = idx_m.group(1) if idx_m else (sp.core_idx or "0")
 
-        mem = sp.mem
+        mem = _resolve_mem_name(sp.mem)
         if mem is None and sp.core_idx is not None:
             for cand in (f"DSPR{sp.core_idx}", f"dspr{sp.core_idx}", f"DSPR_CPU{sp.core_idx}"):
-                if cand in mem_by_name:
-                    mem = cand
+                resolved_cand = _resolve_mem_name(cand)
+                if resolved_cand is not None:
+                    mem = resolved_cand
                     break
         if mem is None or mem not in mem_by_name:
             mem = default_ram
@@ -4560,14 +4607,23 @@ heap heap0 (size = 4K, align = 8, mem = mem:DSPR0);
 
 def _run_extended_self_tests() -> None:
     # 1. Missing include must fail with file:line diagnostic naming the missing file
+    #    (both for nonexistent files and when built-in derivative fallback is disabled)
     missing_lsl = 'include "tc39x.lsl";\nentry "_start";\n'
     try:
-        parse_lsl(missing_lsl, source_name="app.lsl")
-        raise AssertionError("Expected LslParseError for missing include")
+        parse_lsl(missing_lsl, source_name="app.lsl", use_builtin_lsl=False)
+        raise AssertionError("Expected LslParseError for missing include with use_builtin_lsl=False")
     except LslParseError as exc:
         msg = str(exc)
         assert "app.lsl:1: error: [missing-include]" in msg, msg
         assert "tc39x.lsl" in msg, msg
+
+    try:
+        parse_lsl('include "does_not_exist_derivative.lsl";\n', source_name="app.lsl")
+        raise AssertionError("Expected LslParseError for nonexistent include")
+    except LslParseError as exc:
+        msg = str(exc)
+        assert "app.lsl:1: error: [missing-include]" in msg, msg
+        assert "does_not_exist_derivative.lsl" in msg, msg
 
     # 2. Unsupported directives/attributes/copytable options fail by default
     #    and succeed as warnings with --allow-unsupported
@@ -4715,25 +4771,122 @@ section_layout :vtc:linear
         assert "> DSPR0 AT > PFLASH0" in copy_ld, copy_ld
         assert "LONG(LOADADDR(.zdata));" in copy_ld, copy_ld
 
-        # Verify CLI exit codes and stderr for missing include vs -I include resolution
+        # Verify CLI exit codes and stderr for --no-builtin-lsl, bundled fallback, and -I override
         app_path = td_path / "cli_app.lsl"
         app_path.write_text(full_lsl, encoding="utf-8")
         proc_fail = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), str(app_path)],
+            [sys.executable, str(Path(__file__).resolve()), "--no-builtin-lsl", str(app_path)],
             text=True,
             capture_output=True,
         )
         assert proc_fail.returncode != 0, proc_fail.returncode
+        assert "missing-include" in proc_fail.stderr, proc_fail.stderr
         assert "tc39x.lsl" in proc_fail.stderr, proc_fail.stderr
 
+        # Without -I, bundled tc39x.lsl resolves offline (PFLASH0 = 3M = 0x300000)
+        proc_builtin = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), str(app_path)],
+            text=True,
+            capture_output=True,
+        )
+        assert proc_builtin.returncode == 0, proc_builtin.stderr
+        assert "PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = 0x300000" in proc_builtin.stdout, (
+            proc_builtin.stdout
+        )
+        assert ".inner_vectors : ALIGN(32)" in proc_builtin.stdout, proc_builtin.stdout
+
+        # With -I <inc_search>, user-supplied tc39x.lsl overrides bundled (PFLASH0 = 2M = 0x200000)
         proc_ok = subprocess.run(
             [sys.executable, str(Path(__file__).resolve()), "-I", str(inc_search), str(app_path)],
             text=True,
             capture_output=True,
         )
         assert proc_ok.returncode == 0, proc_ok.stderr
+        assert "PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = 0x200000" in proc_ok.stdout, (
+            proc_ok.stdout
+        )
         assert ".inner_vectors : ALIGN(32)" in proc_ok.stdout, proc_ok.stdout
         assert "FILL(0xAA);" in proc_ok.stdout, proc_ok.stdout
+
+    # 3b. Bundled AURIX derivative library: all 5 derivatives resolve offline without -I,
+    #     lowercase ADS memory names resolve cleanly, local override takes precedence,
+    #     and bundled TC3xx/TC39x/TC4Dx layouts match bsp/common/ld/targets.json.
+    builtin_dir = _default_builtin_lsl_dir()
+    assert builtin_dir is not None and builtin_dir.is_dir(), (
+        "Bundled AURIX LSL directory (bsp/common/lsl) must be discoverable"
+    )
+    for deriv_file, expected_pflash_len, expected_dspr0_len in (
+        ("tc27x.lsl", "0x200000", "0x1C000"),
+        ("tc3xx.lsl", "0x300000", "0x3C000"),
+        ("tc37x.lsl", "0x300000", "0x3C000"),
+        ("tc39x.lsl", "0x300000", "0x3C000"),
+        ("tc4dx.lsl", "0x400000", "0x3C000"),
+    ):
+        ads_script = (
+            f'include "{deriv_file}";\n'
+            'entry "_start";\n'
+            "section_layout :vtc:linear {\n"
+            '    group .text (ordered, run_addr=mem:pflash0, align=4) { select ".text*"; }\n'
+            '    group .bss (ordered, run_addr=mem:dspr0, align=4) { select ".bss*"; }\n'
+            "}\n"
+        )
+        d_model = parse_lsl(ads_script, source_name=f"ads_{deriv_file}")
+        d_ld = emit_gnu_ld(d_model, f"ads_{deriv_file}")
+        assert f"PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = {expected_pflash_len}" in d_ld, d_ld
+        assert f"DSPR0 (rwx) : ORIGIN = 0x70000000, LENGTH = {expected_dspr0_len}" in d_ld, d_ld
+        assert "> PFLASH0" in d_ld and "> DSPR0" in d_ld, d_ld
+
+    # Project-local override (base_dir) takes precedence over bundled tc3xx.lsl
+    with tempfile.TemporaryDirectory() as td:
+        local_dir = Path(td) / "proj"
+        local_dir.mkdir()
+        (local_dir / "tc3xx.lsl").write_text(
+            "memory PFLASH0 { mau = 8; size = 1M; type = rom; "
+            "map (dest=bus:tc0:fpi_bus, dest_offset=0x80000000, size=1M); }\n"
+            "memory DSPR0 { mau = 8; size = 64K; type = ram; "
+            "map (dest=bus:tc0:fpi_bus, dest_offset=0x70000000, size=64K); }\n",
+            encoding="utf-8",
+        )
+        local_model = parse_lsl(
+            'include "tc3xx.lsl";\n',
+            base_dir=local_dir,
+            source_name="local_override.lsl",
+        )
+        local_ld = emit_gnu_ld(local_model, "local_override.lsl")
+        assert "PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = 0x100000" in local_ld, local_ld
+        assert "DSPR0 (rwx) : ORIGIN = 0x70000000, LENGTH = 0x10000" in local_ld, local_ld
+
+        # Path traversal remains blocked even when bundled LSL dir is enabled
+        try:
+            parse_lsl('include "../escape.lsl";\n', base_dir=local_dir, source_name="trav.lsl")
+            raise AssertionError("Expected LslParseError for path traversal")
+        except LslParseError as exc:
+            assert any(d.code == "disallowed-include" for d in exc.diagnostics), exc.diagnostics
+
+    # Cross-check bundled tc3xx/tc39x/tc4dx memory regions against bsp/common/ld/targets.json
+    targets_json_path = builtin_dir.parent / "ld" / "targets.json"
+    if targets_json_path.is_file():
+        targets_doc = json.loads(targets_json_path.read_text(encoding="utf-8"))
+        by_output = {t["output"]: t for t in targets_doc.get("targets", [])}
+        for deriv_file, target_out in (
+            ("tc3xx.lsl", "bsp/tricore-tc3xx/aurix-tc3xx-illd.ld"),
+            ("tc39x.lsl", "bsp/tricore-tc3xx/aurix-tc3xx-illd.ld"),
+            ("tc4dx.lsl", "bsp/tricore-tc4xx/aurix-tc4dx-illd.ld"),
+        ):
+            t_spec = by_output.get(target_out)
+            assert t_spec is not None, target_out
+            d_model = parse_lsl(f'include "{deriv_file}";\n', source_name=f"xcheck_{deriv_file}")
+            mem_map = {m.name: m for m in d_model.memories}
+            for grp in t_spec.get("memory_groups", []):
+                for name, _flags, origin_s, size_s in grp:
+                    assert name in mem_map, f"{deriv_file} missing region {name}"
+                    reg = mem_map[name]
+                    assert reg.origin == int(origin_s, 0), (
+                        f"{deriv_file}:{name} origin 0x{reg.origin:X} != {origin_s}"
+                    )
+                    assert reg.size == parse_size(size_s), (
+                        f"{deriv_file}:{name} size 0x{reg.size:X} != {size_s}"
+                    )
 
     # 4. Audit iLLD fixture: #define, #ifndef, #if/#elif/#else/#endif, #undef, #include,
     #    architecture/processor/core blocks, section_setup (copytable, vector_table, reserved),
@@ -5751,6 +5904,11 @@ def main() -> int:
         help="Copytable binary ABI to emit: 'gnu' ({src,dst,len}, default) or 'tasking' (c_init {action,dest,src,len})",
     )
     ap.add_argument(
+        "--no-builtin-lsl",
+        action="store_true",
+        help="Disable built-in AURIX derivative LSL include search directory",
+    )
+    ap.add_argument(
         "--allow-unsupported",
         action="store_true",
         help="Downgrade unsupported LSL directives/attributes from errors to warnings",
@@ -5776,6 +5934,7 @@ def main() -> int:
             source_name=args.input,
             allow_unsupported=args.allow_unsupported,
             defines=defines,
+            use_builtin_lsl=not args.no_builtin_lsl,
         )
         out = emit_gnu_ld(
             model,
