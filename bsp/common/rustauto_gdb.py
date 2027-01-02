@@ -1,10 +1,11 @@
 """RustAuto GDB Python decoders for Infineon TriCore (TC1.6.2 / TC1.8) and Renesas RH850.
 
-Provides four GDB commands when sourced inside gdb-multiarch (built with Python):
+Provides five GDB commands when sourced inside gdb-multiarch (built with Python):
   - rustauto-csa   : Walk a TriCore PCXI Context Save Area (CSA) chain.
   - rustauto-trap  : Decode TriCore Trap Class (0..7), TIN, A11, and PSW.
   - rustauto-exc   : Decode RH850 FEIC, EIIC, FEPC, EIPC, and PSW.
   - rustauto-watch : Configure hardware watchpoints (write, read, or access).
+  - rustauto-svd   : Inspect CMSIS-SVD peripherals, registers, and decoded bitfields.
 
 Pure decoding helpers are importable outside GDB for offline host unit tests.
 """
@@ -14,10 +15,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import importlib
 import os
+import re
 import shlex
 import struct
 import sys
 from typing import Any, Callable, Iterator, Mapping, Sequence
+import xml.etree.ElementTree as ET
 
 try:
     import gdb  # type: ignore[import-not-found]
@@ -610,6 +613,614 @@ def resolve_rust_gdb_etc_dir(
     return None
 
 
+SVD_TARGET_MAP: dict[str, tuple[str, str]] = {
+    "tc3xx": ("tricore-tc3xx", "tricore-tc3xx.svd"),
+    "tc162": ("tricore-tc3xx", "tricore-tc3xx.svd"),
+    "tricore-tc3xx": ("tricore-tc3xx", "tricore-tc3xx.svd"),
+    "tc4xx": ("tricore-tc4xx", "tricore-tc4xx.svd"),
+    "tc18": ("tricore-tc4xx", "tricore-tc4xx.svd"),
+    "tricore-tc4xx": ("tricore-tc4xx", "tricore-tc4xx.svd"),
+    "rh850": ("rh850-u2x", "rh850-u2x.svd"),
+    "u2x": ("rh850-u2x", "rh850-u2x.svd"),
+    "rh850-u2x": ("rh850-u2x", "rh850-u2x.svd"),
+}
+
+_SVD_BIT_RANGE_RE = re.compile(r"^\s*\[\s*(\d+)\s*:\s*(\d+)\s*\]\s*$")
+
+
+@dataclass(frozen=True)
+class SvdField:
+    """Bitfield definition within a CMSIS-SVD register."""
+
+    name: str
+    bit_offset: int
+    bit_width: int
+    description: str = ""
+    access: str = ""
+    enumerated_values: tuple[tuple[int, str], ...] = ()
+
+    @property
+    def lsb(self) -> int:
+        return self.bit_offset
+
+    @property
+    def msb(self) -> int:
+        return self.bit_offset + self.bit_width - 1
+
+    @property
+    def bit_range_str(self) -> str:
+        if self.bit_width == 1:
+            return f"[{self.bit_offset}]"
+        return f"[{self.msb}:{self.lsb}]"
+
+    def enum_name(self, value: int) -> str | None:
+        for enum_val, enum_label in self.enumerated_values:
+            if enum_val == value:
+                return enum_label
+        return None
+
+
+@dataclass(frozen=True)
+class SvdRegister:
+    """Register definition within a CMSIS-SVD peripheral."""
+
+    name: str
+    address_offset: int
+    size: int = 32
+    access: str = ""
+    reset_value: int | None = None
+    description: str = ""
+    fields: tuple[SvdField, ...] = ()
+
+    @property
+    def byte_size(self) -> int:
+        return max(1, (self.size + 7) // 8)
+
+
+@dataclass(frozen=True)
+class SvdPeripheral:
+    """Peripheral definition within a CMSIS-SVD device."""
+
+    name: str
+    base_address: int
+    description: str = ""
+    group_name: str = ""
+    registers: tuple[SvdRegister, ...] = ()
+
+    def find_register(self, name: str) -> SvdRegister | None:
+        needle = name.strip().upper()
+        for reg in self.registers:
+            if reg.name.upper() == needle:
+                return reg
+        return None
+
+
+@dataclass(frozen=True)
+class SvdDevice:
+    """Parsed CMSIS-SVD device description."""
+
+    name: str
+    description: str = ""
+    width: int = 32
+    endian: str = "little"
+    source_path: str = ""
+    peripherals: tuple[SvdPeripheral, ...] = ()
+
+    def find_peripheral(self, name: str) -> SvdPeripheral | None:
+        needle = name.strip().upper()
+        for periph in self.peripherals:
+            if periph.name.upper() == needle:
+                return periph
+        return None
+
+
+def _svd_local_tag(tag: str) -> str:
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1]
+    return tag
+
+
+def _svd_child(elem: ET.Element, name: str) -> ET.Element | None:
+    for child in elem:
+        if _svd_local_tag(child.tag) == name:
+            return child
+    return None
+
+
+def _svd_children(elem: ET.Element, name: str) -> list[ET.Element]:
+    return [child for child in elem if _svd_local_tag(child.tag) == name]
+
+
+def _svd_text(elem: ET.Element, name: str, default: str = "") -> str:
+    child = _svd_child(elem, name)
+    if child is None or child.text is None:
+        return default
+    return " ".join(child.text.strip().split())
+
+
+def _parse_svd_int(raw: str, *, context: str) -> int:
+    text = raw.strip()
+    if not text:
+        raise ValueError(f"empty integer value for {context}")
+    if text.startswith("#"):
+        bits = text[1:].replace("_", "")
+        if not bits or any(ch not in "01" for ch in bits):
+            raise ValueError(f"invalid binary literal {raw!r} for {context}")
+        return int(bits, 2)
+    try:
+        return int(text, 0)
+    except ValueError as exc:
+        raise ValueError(f"invalid integer {raw!r} for {context}") from exc
+
+
+def _parse_svd_field(
+    field_elem: ET.Element,
+    *,
+    default_access: str,
+    reg_size: int,
+    reg_qual: str,
+) -> SvdField:
+    fname = _svd_text(field_elem, "name")
+    if not fname:
+        raise ValueError(f"missing <name> in field under {reg_qual}")
+    fqual = f"{reg_qual}.{fname}"
+
+    bit_offset_text = _svd_text(field_elem, "bitOffset")
+    bit_width_text = _svd_text(field_elem, "bitWidth")
+    bit_range_text = _svd_text(field_elem, "bitRange")
+    lsb_text = _svd_text(field_elem, "lsb")
+    msb_text = _svd_text(field_elem, "msb")
+
+    if bit_offset_text and bit_width_text:
+        bit_offset = _parse_svd_int(bit_offset_text, context=f"{fqual}.bitOffset")
+        bit_width = _parse_svd_int(bit_width_text, context=f"{fqual}.bitWidth")
+    elif lsb_text and msb_text:
+        lsb = _parse_svd_int(lsb_text, context=f"{fqual}.lsb")
+        msb = _parse_svd_int(msb_text, context=f"{fqual}.msb")
+        if msb < lsb:
+            raise ValueError(f"{fqual}: msb ({msb}) < lsb ({lsb})")
+        bit_offset = lsb
+        bit_width = msb - lsb + 1
+    elif bit_range_text:
+        match = _SVD_BIT_RANGE_RE.match(bit_range_text)
+        if not match:
+            raise ValueError(f"{fqual}: invalid bitRange {bit_range_text!r}")
+        msb = int(match.group(1), 10)
+        lsb = int(match.group(2), 10)
+        if msb < lsb:
+            raise ValueError(f"{fqual}: invalid bitRange {bit_range_text!r}")
+        bit_offset = lsb
+        bit_width = msb - lsb + 1
+    else:
+        raise ValueError(f"{fqual}: missing bitOffset/bitWidth, lsb/msb, or bitRange")
+
+    if bit_offset < 0 or bit_width <= 0:
+        raise ValueError(
+            f"{fqual}: invalid bit position (offset={bit_offset}, width={bit_width})"
+        )
+    if bit_offset + bit_width > reg_size:
+        raise ValueError(
+            f"{fqual}: bitfield [{bit_offset + bit_width - 1}:{bit_offset}] "
+            f"exceeds {reg_size}-bit register width"
+        )
+
+    enums: list[tuple[int, str]] = []
+    enum_container = _svd_child(field_elem, "enumeratedValues")
+    if enum_container is not None:
+        for ev_elem in _svd_children(enum_container, "enumeratedValue"):
+            ev_name = _svd_text(ev_elem, "name")
+            ev_val_text = _svd_text(ev_elem, "value")
+            if ev_name and ev_val_text:
+                try:
+                    ev_val = _parse_svd_int(ev_val_text, context=f"{fqual}.{ev_name}")
+                except ValueError:
+                    continue
+                enums.append((ev_val, ev_name))
+
+    return SvdField(
+        name=fname,
+        bit_offset=bit_offset,
+        bit_width=bit_width,
+        description=_svd_text(field_elem, "description"),
+        access=_svd_text(field_elem, "access", default_access),
+        enumerated_values=tuple(enums),
+    )
+
+
+def _parse_svd_register(
+    reg_elem: ET.Element,
+    *,
+    default_size: int,
+    default_access: str,
+    periph_name: str,
+) -> SvdRegister:
+    rname = _svd_text(reg_elem, "name")
+    if not rname:
+        raise ValueError(f"missing <name> in register under {periph_name}")
+    rqual = f"{periph_name}.{rname}"
+
+    offset_text = _svd_text(reg_elem, "addressOffset")
+    if not offset_text:
+        raise ValueError(f"missing <addressOffset> in register {rqual}")
+    address_offset = _parse_svd_int(offset_text, context=f"{rqual}.addressOffset")
+
+    size_text = _svd_text(reg_elem, "size")
+    size = (
+        _parse_svd_int(size_text, context=f"{rqual}.size")
+        if size_text
+        else default_size
+    )
+    if size <= 0 or size > 64:
+        raise ValueError(f"{rqual}: unsupported register size {size} bits")
+
+    access = _svd_text(reg_elem, "access", default_access)
+    reset_text = _svd_text(reg_elem, "resetValue")
+    reset_value = (
+        _parse_svd_int(reset_text, context=f"{rqual}.resetValue")
+        if reset_text
+        else None
+    )
+
+    fields: list[SvdField] = []
+    fields_elem = _svd_child(reg_elem, "fields")
+    if fields_elem is not None:
+        for field_elem in _svd_children(fields_elem, "field"):
+            fields.append(
+                _parse_svd_field(
+                    field_elem,
+                    default_access=access,
+                    reg_size=size,
+                    reg_qual=rqual,
+                )
+            )
+
+    return SvdRegister(
+        name=rname,
+        address_offset=address_offset,
+        size=size,
+        access=access,
+        reset_value=reset_value,
+        description=_svd_text(reg_elem, "description"),
+        fields=tuple(fields),
+    )
+
+
+def parse_svd_file(path: str | os.PathLike[str]) -> SvdDevice:
+    """Parse a CMSIS-SVD 1.3 XML file into frozen dataclasses."""
+    path_str = os.fspath(path)
+    if not os.path.isfile(path_str):
+        raise FileNotFoundError(f"SVD file not found: {path_str}")
+    try:
+        tree = ET.parse(path_str)
+    except ET.ParseError as exc:
+        raise ValueError(f"malformed SVD XML in {path_str}: {exc}") from exc
+
+    root = tree.getroot()
+    if _svd_local_tag(root.tag) != "device":
+        raise ValueError(
+            f"unexpected SVD root element <{_svd_local_tag(root.tag)}> in {path_str} "
+            "(expected <device>)"
+        )
+
+    device_name = _svd_text(root, "name")
+    if not device_name:
+        raise ValueError(f"missing <name> in SVD device {path_str}")
+
+    width_text = _svd_text(root, "width", "32")
+    width = _parse_svd_int(width_text, context=f"{device_name}.width")
+    default_size_text = _svd_text(root, "size")
+    default_size = (
+        _parse_svd_int(default_size_text, context=f"{device_name}.size")
+        if default_size_text
+        else width
+    )
+    default_access = _svd_text(root, "access", "read-write")
+
+    endian = "little"
+    cpu_elem = _svd_child(root, "cpu")
+    if cpu_elem is not None:
+        cpu_endian = _svd_text(cpu_elem, "endian", "little").lower()
+        if cpu_endian in ("little", "big"):
+            endian = cpu_endian
+
+    peripherals_by_name: dict[str, SvdPeripheral] = {}
+    peripherals: list[SvdPeripheral] = []
+    periphs_elem = _svd_child(root, "peripherals")
+    if periphs_elem is not None:
+        for p_elem in _svd_children(periphs_elem, "peripheral"):
+            pname = _svd_text(p_elem, "name")
+            if not pname:
+                raise ValueError(f"missing <name> in <peripheral> of {path_str}")
+            base_text = _svd_text(p_elem, "baseAddress")
+            if not base_text:
+                raise ValueError(f"missing <baseAddress> in peripheral {pname}")
+            base_addr = _parse_svd_int(base_text, context=f"{pname}.baseAddress")
+
+            derived_name = p_elem.attrib.get("derivedFrom", "").strip()
+            base_periph = peripherals_by_name.get(derived_name) if derived_name else None
+
+            p_size_text = _svd_text(p_elem, "size")
+            p_size = (
+                _parse_svd_int(p_size_text, context=f"{pname}.size")
+                if p_size_text
+                else default_size
+            )
+            p_access = _svd_text(p_elem, "access", default_access)
+            p_desc = _svd_text(
+                p_elem,
+                "description",
+                base_periph.description if base_periph else "",
+            )
+            p_group = _svd_text(
+                p_elem,
+                "groupName",
+                base_periph.group_name if base_periph else "",
+            )
+
+            regs_elem = _svd_child(p_elem, "registers")
+            if regs_elem is not None:
+                regs = tuple(
+                    _parse_svd_register(
+                        reg_elem,
+                        default_size=p_size,
+                        default_access=p_access,
+                        periph_name=pname,
+                    )
+                    for reg_elem in _svd_children(regs_elem, "register")
+                )
+            elif base_periph is not None:
+                regs = base_periph.registers
+            else:
+                regs = ()
+
+            periph = SvdPeripheral(
+                name=pname,
+                base_address=base_addr,
+                description=p_desc,
+                group_name=p_group,
+                registers=regs,
+            )
+            peripherals.append(periph)
+            peripherals_by_name[pname] = periph
+
+    return SvdDevice(
+        name=device_name,
+        description=_svd_text(root, "description"),
+        width=width,
+        endian=endian,
+        source_path=os.path.abspath(path_str),
+        peripherals=tuple(peripherals),
+    )
+
+
+def extract_svd_field_value(reg_value: int, field: SvdField) -> int:
+    """Extract an unsigned bitfield value from a raw register integer."""
+    mask = (1 << field.bit_width) - 1
+    return (reg_value >> field.bit_offset) & mask
+
+
+def unpack_svd_register_value(
+    raw: bytes,
+    size_bits: int,
+    *,
+    endian: str = "little",
+) -> int:
+    """Unpack raw MMIO bytes into an integer masked to ``size_bits``."""
+    if size_bits <= 0 or size_bits > 64:
+        raise ValueError(f"unsupported register size {size_bits} bits")
+    expected_bytes = max(1, (size_bits + 7) // 8)
+    if len(raw) != expected_bytes:
+        raise ValueError(
+            f"expected {expected_bytes} bytes for {size_bits}-bit register, got {len(raw)}"
+        )
+    byteorder = "big" if endian.lower() == "big" else "little"
+    val = int.from_bytes(raw, byteorder=byteorder, signed=False)
+    mask = (1 << size_bits) - 1
+    return val & mask
+
+
+def detect_svd_target_from_arch(
+    arch_name: str | None,
+    *,
+    tc18: bool | None = None,
+) -> str | None:
+    """Infer a bundled SVD target key from GDB architecture text and ``$rustauto_tc18``."""
+    arch = (arch_name or "").strip().lower()
+    if "rh850" in arch or "v850" in arch:
+        return "rh850-u2x"
+    if "tricore" in arch:
+        if tc18 is True or "tc18" in arch or "tc4" in arch:
+            return "tricore-tc4xx"
+        return "tricore-tc3xx"
+    if tc18 is True:
+        return "tricore-tc4xx"
+    if tc18 is False:
+        return "tricore-tc3xx"
+    return None
+
+
+def resolve_svd_path(
+    target: str | None = None,
+    *,
+    script_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Locate a CMSIS-SVD file via ``RUSTAUTO_SVD_FILE``, prefix env vars, or script path."""
+    environ = os.environ if env is None else env
+
+    if target is None:
+        svd_env = environ.get("RUSTAUTO_SVD_FILE", "").strip()
+        if svd_env:
+            return svd_env if os.path.isfile(svd_env) else None
+        return None
+
+    target_entry = SVD_TARGET_MAP.get(target.strip().lower())
+    if target_entry is None:
+        return None
+    bsp_subdir, svd_filename = target_entry
+
+    candidates: list[str] = []
+    for env_key in ("RUSTAUTO_PREFIX", "RUSTAUTO_TOOLCHAIN_DIR"):
+        prefix = environ.get(env_key, "").strip()
+        if prefix:
+            candidates.append(
+                os.path.join(prefix, "share", "rustauto", "bsp", bsp_subdir, svd_filename)
+            )
+            candidates.append(os.path.join(prefix, "bsp", bsp_subdir, svd_filename))
+
+    resolved_script: str | None = None
+    if script_path is not None:
+        resolved_script = os.fspath(script_path)
+    else:
+        file_hint = globals().get("__file__")
+        if isinstance(file_hint, str) and file_hint:
+            resolved_script = file_hint
+        else:
+            co_file = getattr(resolve_svd_path.__code__, "co_filename", "")
+            if isinstance(co_file, str) and co_file and not co_file.startswith("<"):
+                resolved_script = co_file
+
+    if resolved_script:
+        script_dir = os.path.dirname(os.path.abspath(resolved_script))
+        # Works for both installed (<prefix>/share/rustauto/bsp/common/rustauto_gdb.py)
+        # and source checkout (<repo>/bsp/common/rustauto_gdb.py).
+        candidates.append(
+            os.path.normpath(os.path.join(script_dir, "..", bsp_subdir, svd_filename))
+        )
+
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
+def format_svd_peripheral_list(device: SvdDevice) -> str:
+    """Format a summary table of peripherals in a CMSIS-SVD device."""
+    lines = [
+        f"=== CMSIS-SVD Peripherals: {device.name} ({len(device.peripherals)} peripherals) ==="
+    ]
+    if device.source_path:
+        lines.append(f"  Source: {device.source_path}")
+    if not device.peripherals:
+        lines.append("  (no peripherals defined)")
+        return "\n".join(lines)
+    name_w = max(len(p.name) for p in device.peripherals)
+    for periph in device.peripherals:
+        desc_suffix = f"  {periph.description}" if periph.description else ""
+        lines.append(
+            f"  {periph.name:<{name_w}}  @ 0x{periph.base_address:08x}  "
+            f"({len(periph.registers):2d} regs){desc_suffix}"
+        )
+    return "\n".join(lines)
+
+
+def format_svd_register_value(
+    periph: SvdPeripheral,
+    reg: SvdRegister,
+    value: int | None,
+    *,
+    error: str | None = None,
+    show_fields: bool = True,
+) -> str:
+    """Format a single CMSIS-SVD register value and its decoded bitfields."""
+    addr = (periph.base_address + reg.address_offset) & 0xFFFFFFFF
+    if error is not None or value is None:
+        reason = error or "memory read failed"
+        return (
+            f"  {periph.name}.{reg.name} @ 0x{addr:08x} ({reg.size}-bit): "
+            f"<unreadable: {reason}>"
+        )
+
+    mask = (1 << reg.size) - 1
+    masked = value & mask
+    hex_digits = max(2, (reg.size + 3) // 4)
+    meta_parts: list[str] = [f"{reg.size}-bit"]
+    if reg.access:
+        meta_parts.append(reg.access)
+    if reg.reset_value is not None:
+        meta_parts.append(f"reset=0x{reg.reset_value & mask:0{hex_digits}x}")
+    header = (
+        f"  {periph.name}.{reg.name} @ 0x{addr:08x} "
+        f"= 0x{masked:0{hex_digits}x} ({', '.join(meta_parts)})"
+    )
+    if reg.description:
+        header += f" — {reg.description}"
+    lines = [header]
+
+    if show_fields and reg.fields:
+        name_w = max(len(f.name) for f in reg.fields)
+        range_w = max(len(f.bit_range_str) for f in reg.fields)
+        for field in reg.fields:
+            fval = extract_svd_field_value(masked, field)
+            fhex_digits = max(1, (field.bit_width + 3) // 4)
+            enum_label = field.enum_name(fval)
+            enum_suffix = f" ({enum_label})" if enum_label else ""
+            desc_suffix = f"  # {field.description}" if field.description else ""
+            lines.append(
+                f"    {field.bit_range_str:<{range_w}} {field.name:<{name_w}} "
+                f"= 0x{fval:0{fhex_digits}x} ({fval}){enum_suffix}{desc_suffix}"
+            )
+    return "\n".join(lines)
+
+
+def format_svd_peripheral_report(
+    periph: SvdPeripheral,
+    values: Mapping[str, int | None],
+    *,
+    errors: Mapping[str, str] | None = None,
+    show_fields: bool = True,
+) -> str:
+    """Format all registers of a peripheral with decoded bitfields or read diagnostics."""
+    desc_suffix = f" — {periph.description}" if periph.description else ""
+    lines = [f"=== {periph.name} @ 0x{periph.base_address:08x}{desc_suffix} ==="]
+    if not periph.registers:
+        lines.append("  (no registers defined)")
+        return "\n".join(lines)
+    err_map = errors or {}
+    for reg in periph.registers:
+        lines.append(
+            format_svd_register_value(
+                periph,
+                reg,
+                values.get(reg.name),
+                error=err_map.get(reg.name),
+                show_fields=show_fields,
+            )
+        )
+    return "\n".join(lines)
+
+
+def _gdb_target_arch_name() -> str | None:
+    """Query the active GDB target architecture name if available."""
+    if gdb is None:
+        return None
+    try:
+        inferior = gdb.selected_inferior()
+        if inferior is not None and hasattr(inferior, "architecture"):
+            arch = inferior.architecture()
+            if arch is not None and hasattr(arch, "name"):
+                name = str(arch.name()).strip()
+                if name:
+                    return name
+    except Exception:
+        pass
+    try:
+        out = gdb.execute("show architecture", to_string=True).strip()
+        if out:
+            return out
+    except Exception:
+        pass
+    return None
+
+
+def _gdb_detect_svd_target() -> str | None:
+    """Detect bundled SVD target from GDB $rustauto_tc18 and target architecture."""
+    tc18_raw = _gdb_read_u32("rustauto_tc18", default=None)
+    tc18 = None if tc18_raw is None else bool(tc18_raw)
+    arch_name = _gdb_target_arch_name()
+    return detect_svd_target_from_arch(arch_name, tc18=tc18)
+
+
 def format_cxx_vector_summary(
     size: int,
     cap: int,
@@ -1112,13 +1723,189 @@ if gdb is not None:
             gdb.write(f"[rustauto-watch] {cmd}\n")
             gdb.execute(cmd)
 
+    class RustAutoSvdCommand(gdb.Command):
+        """Inspect CMSIS-SVD peripherals, MMIO registers, and decoded bitfields.
+
+        Usage:
+          rustauto-svd                      List peripherals in active SVD
+          rustauto-svd list                 List peripherals in active SVD
+          rustauto-svd info                 Show active SVD metadata and path
+          rustauto-svd <PERIPH>             Read and decode all registers of <PERIPH>
+          rustauto-svd <PERIPH>.<REG>       Read and decode a single register
+          rustauto-svd <PERIPH> <REG>       Read and decode a single register
+          rustauto-svd load <path>          Load a custom CMSIS-SVD XML file
+        """
+
+        def __init__(self) -> None:
+            cmd_class = getattr(gdb, "COMMAND_DATA", gdb.COMMAND_STATUS)
+            super().__init__("rustauto-svd", cmd_class)
+            self._device: SvdDevice | None = None
+
+        def _ensure_device(self) -> SvdDevice | None:
+            if self._device is not None:
+                return self._device
+
+            svd_env = os.environ.get("RUSTAUTO_SVD_FILE", "").strip()
+            if svd_env:
+                try:
+                    self._device = parse_svd_file(svd_env)
+                    return self._device
+                except (OSError, ValueError) as exc:
+                    gdb.write(
+                        f"ERROR: failed to load RUSTAUTO_SVD_FILE '{svd_env}': {exc}\n"
+                    )
+                    return None
+
+            target = _gdb_detect_svd_target()
+            if target is None:
+                gdb.write(
+                    "ERROR: could not auto-detect target SVD (set $rustauto_tc18, "
+                    "set RUSTAUTO_SVD_FILE, or run 'rustauto-svd load <path>').\n"
+                )
+                return None
+
+            svd_path = resolve_svd_path(target)
+            if svd_path is None:
+                gdb.write(
+                    f"ERROR: bundled SVD for target '{target}' not found "
+                    "(set RUSTAUTO_PREFIX, RUSTAUTO_SVD_FILE, or run 'rustauto-svd load <path>').\n"
+                )
+                return None
+
+            try:
+                self._device = parse_svd_file(svd_path)
+            except (OSError, ValueError) as exc:
+                gdb.write(f"ERROR: failed to parse SVD '{svd_path}': {exc}\n")
+                return None
+            return self._device
+
+        def _read_register(
+            self,
+            device: SvdDevice,
+            periph: SvdPeripheral,
+            reg: SvdRegister,
+        ) -> tuple[int | None, str | None]:
+            addr = (periph.base_address + reg.address_offset) & 0xFFFFFFFF
+            try:
+                inferior = gdb.selected_inferior()
+                if inferior is None:
+                    return None, "no active inferior"
+                raw = bytes(inferior.read_memory(addr, reg.byte_size))
+                val = unpack_svd_register_value(raw, reg.size, endian=device.endian)
+                return val, None
+            except Exception as exc:
+                return None, str(exc)
+
+        def invoke(self, arg: str, from_tty: bool) -> None:
+            try:
+                tokens = shlex.split(arg)
+            except ValueError as exc:
+                gdb.write(f"ERROR: invalid arguments: {exc}\n")
+                return
+
+            if not tokens or (len(tokens) == 1 and tokens[0].lower() == "list"):
+                device = self._ensure_device()
+                if device is not None:
+                    gdb.write(format_svd_peripheral_list(device) + "\n")
+                return
+
+            subcmd = tokens[0].lower()
+            if subcmd == "load":
+                if len(tokens) != 2:
+                    gdb.write("Usage: rustauto-svd load <path>\n")
+                    return
+                path = tokens[1]
+                try:
+                    device = parse_svd_file(path)
+                except (OSError, ValueError) as exc:
+                    gdb.write(f"ERROR: failed to load SVD '{path}': {exc}\n")
+                    return
+                self._device = device
+                gdb.write(
+                    f"[rustauto-svd] Loaded {device.name} "
+                    f"({len(device.peripherals)} peripherals) from {device.source_path}\n"
+                )
+                return
+
+            if subcmd == "info" and len(tokens) == 1:
+                device = self._ensure_device()
+                if device is not None:
+                    gdb.write(
+                        f"=== CMSIS-SVD Info ===\n"
+                        f"  Device      : {device.name}\n"
+                        f"  Description : {device.description or '(none)'}\n"
+                        f"  Endian/Width: {device.endian}, {device.width}-bit\n"
+                        f"  Peripherals : {len(device.peripherals)}\n"
+                        f"  Source      : {device.source_path}\n"
+                    )
+                return
+
+            if len(tokens) > 2:
+                gdb.write(
+                    "Usage: rustauto-svd [list|info|load <path>|<PERIPH>|<PERIPH>.<REG>|<PERIPH> <REG>]\n"
+                )
+                return
+
+            device = self._ensure_device()
+            if device is None:
+                return
+
+            if len(tokens) == 1 and "." in tokens[0]:
+                periph_name, reg_name = tokens[0].split(".", 1)
+            elif len(tokens) == 2:
+                periph_name, reg_name = tokens[0], tokens[1]
+            else:
+                periph_name, reg_name = tokens[0], None
+
+            periph = device.find_peripheral(periph_name)
+            if periph is None:
+                avail = ", ".join(p.name for p in device.peripherals) or "(none)"
+                gdb.write(
+                    f"ERROR: unknown peripheral '{periph_name}' in {device.name}. "
+                    f"Available: {avail}\n"
+                )
+                return
+
+            if reg_name is not None:
+                reg = periph.find_register(reg_name)
+                if reg is None:
+                    avail_regs = ", ".join(r.name for r in periph.registers) or "(none)"
+                    gdb.write(
+                        f"ERROR: unknown register '{reg_name}' in peripheral '{periph.name}'. "
+                        f"Available: {avail_regs}\n"
+                    )
+                    return
+                val, err = self._read_register(device, periph, reg)
+                gdb.write(
+                    format_svd_register_value(
+                        periph, reg, val, error=err, show_fields=True
+                    )
+                    + "\n"
+                )
+                return
+
+            values: dict[str, int | None] = {}
+            errors: dict[str, str] = {}
+            for reg in periph.registers:
+                val, err = self._read_register(device, periph, reg)
+                values[reg.name] = val
+                if err is not None:
+                    errors[reg.name] = err
+            gdb.write(
+                format_svd_peripheral_report(
+                    periph, values, errors=errors, show_fields=True
+                )
+                + "\n"
+            )
+
     RustAutoCsaCommand()
     RustAutoTrapCommand()
     RustAutoExcCommand()
     RustAutoWatchCommand()
+    RustAutoSvdCommand()
     _registered_printers = register_pretty_printers()
     _printers_desc = ", ".join(_registered_printers) if _registered_printers else "none"
     gdb.write(
         "[rustauto-gdb] Loaded decoders: rustauto-csa, rustauto-trap, "
-        f"rustauto-exc, rustauto-watch; pretty-printers: {_printers_desc}\n"
+        f"rustauto-exc, rustauto-watch, rustauto-svd; pretty-printers: {_printers_desc}\n"
     )

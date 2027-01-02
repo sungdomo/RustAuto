@@ -71,7 +71,7 @@ Connect (or reconnect) to the remote GDB server (default: localhost:1234) and se
 Usage: rustauto-connect [host:port]
 end
 
-# Load RustAuto Python GDB decoders (rustauto-csa, rustauto-trap, rustauto-exc, rustauto-watch)
+# Load RustAuto Python GDB decoders (rustauto-csa, rustauto-trap, rustauto-exc, rustauto-watch, rustauto-svd)
 # and auto-register Rust (lib/rustlib/etc/gdb_lookup.py) + C++17 (rustauto-cxx) pretty-printers.
 # To allow GDB to auto-load local scripts or toolchain printers when launching gdb-multiarch
 # directly (or use the bundled `rust-gdb` wrapper), add to ~/.gdbinit:
