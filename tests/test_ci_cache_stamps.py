@@ -995,6 +995,155 @@ class TestCiCacheStamps(unittest.TestCase):
             msg="Upload Release & Toolchain Artifacts must allow workflow_dispatch",
         )
 
+        # Verify free-runner-disk action defines min-free-gb input, binds it via env:,
+        # avoids ${{ inside run:, and checks disk space before removing directories.
+        free_disk_action = (ROOT_DIR / ".github/actions/free-runner-disk/action.yml").read_text(
+            encoding="utf-8"
+        )
+        for needle in (
+            "inputs:",
+            "min-free-gb:",
+            'default: "25"',
+            "env:",
+            "MIN_FREE_GB: ${{ inputs.min-free-gb }}",
+            "/usr/share/dotnet",
+            "/usr/local/lib/android",
+            "/opt/ghc",
+            "/opt/hostedtoolcache/CodeQL",
+            "/usr/local/share/boost",
+            "/usr/share/swift",
+            "/usr/local/share/chromium",
+        ):
+            self.assertIn(needle, free_disk_action)
+        run_block_match = re.search(r"(?ms)^\s+run:\s*\|\n(.*)$", free_disk_action)
+        self.assertIsNotNone(run_block_match, msg="run: | block missing in free-runner-disk/action.yml")
+        assert run_block_match is not None
+        self.assertNotIn(
+            "${{",
+            run_block_match.group(1),
+            msg="free-runner-disk/action.yml must not interpolate ${{ inside run:",
+        )
+
+        # Verify build-compiler runs free-runner-disk after compiler-cache on cache miss with min-free-gb: "50".
+        expected_build_free_disk = (
+            "      - name: Free Runner Disk Space\n"
+            "        if: steps.compiler-cache.outputs.cache-hit != 'true'\n"
+            "        uses: ./.github/actions/free-runner-disk\n"
+            "        with:\n"
+            '          min-free-gb: "50"'
+        )
+        self.assertIn(
+            expected_build_free_disk,
+            build_compiler_block,
+            msg="build-compiler must gate free-runner-disk on compiler-cache miss with min-free-gb: 50",
+        )
+        build_cache_idx = build_compiler_block.index("id: compiler-cache")
+        build_free_disk_idx = build_compiler_block.index("- name: Free Runner Disk Space")
+        build_sync_idx = build_compiler_block.index("bash scripts/sync-upstream.sh --confirm")
+        self.assertLess(
+            build_cache_idx,
+            build_free_disk_idx,
+            msg="build-compiler must restore compiler-cache before Free Runner Disk Space",
+        )
+        self.assertLess(
+            build_free_disk_idx,
+            build_sync_idx,
+            msg="build-compiler must run Free Runner Disk Space before sync-upstream.sh",
+        )
+
+        # Verify downstream jobs pass conservative min-free-gb thresholds.
+        validate_clang_start = ci_text.index("  validate-clang-runtime-and-fuzz:")
+        package_start = ci_text.index("  package-artifacts:")
+        qual_suite_start = ci_text.index("  qualification-suite:")
+        downstream_expectations = (
+            ("validate-rustc-isa", ci_text[validate_rustc_start:validate_clang_start], "20"),
+            (
+                "validate-clang-runtime-and-fuzz",
+                ci_text[validate_clang_start:package_start],
+                "20",
+            ),
+            ("package-artifacts", ci_text[package_start:qual_suite_start], "25"),
+        )
+        for job_name, job_block, threshold in downstream_expectations:
+            expected_step = (
+                "      - name: Free Runner Disk Space\n"
+                "        uses: ./.github/actions/free-runner-disk\n"
+                "        with:\n"
+                f'          min-free-gb: "{threshold}"'
+            )
+            self.assertIn(
+                expected_step,
+                job_block,
+                msg=f"{job_name} must pass min-free-gb: {threshold} to free-runner-disk",
+            )
+
+    def test_free_runner_disk_action_script_behavior(self) -> None:
+        free_disk_action = (ROOT_DIR / ".github/actions/free-runner-disk/action.yml").read_text(
+            encoding="utf-8"
+        )
+        run_block_match = re.search(r"(?ms)^\s+run:\s*\|\n(.*)$", free_disk_action)
+        self.assertIsNotNone(run_block_match)
+        assert run_block_match is not None
+        lines = run_block_match.group(1).splitlines()
+        indents = [len(line) - len(line.lstrip(" ")) for line in lines if line.strip()]
+        common_indent = min(indents)
+        script = "\n".join(line[common_indent:] if len(line) >= common_indent else "" for line in lines)
+
+        for bad_value in ("", "0", "-5", "abc", "05", "25.5"):
+            with self.subTest(bad_value=bad_value):
+                env = os.environ.copy()
+                env["MIN_FREE_GB"] = bad_value
+                proc = subprocess.run(
+                    ["bash", "-c", script],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("ERROR: min-free-gb must be a positive integer", proc.stderr)
+
+        # Mock df and sudo so we deterministically verify early skip and no sudo invocation.
+        with tempfile.TemporaryDirectory(prefix="rustauto-free-disk-") as td:
+            bin_dir = Path(td)
+            sudo_log = bin_dir / "sudo.log"
+            mock_df = bin_dir / "df"
+            mock_df.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "${1:-}" == "-Pk" ]]; then\n'
+                '  echo "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+                '  echo "/dev/root 152043520 41943040 104857600 28% /"\n'
+                "else\n"
+                '  echo "Filesystem      Size  Used Avail Use% Mounted on"\n'
+                '  echo "/dev/root       145G   40G  100G  28% /"\n'
+                "fi\n",
+                encoding="utf-8",
+            )
+            mock_df.chmod(0o755)
+            mock_sudo = bin_dir / "sudo"
+            mock_sudo.write_text(
+                "#!/usr/bin/env bash\n"
+                f'echo "$@" >> "{sudo_log}"\n'
+                "exit 99\n",
+                encoding="utf-8",
+            )
+            mock_sudo.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env["MIN_FREE_GB"] = "25"
+            proc = subprocess.run(
+                ["bash", "-c", script],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("Skipping runner disk cleanup: 100 GiB free >= 25 GiB threshold.", proc.stdout)
+            self.assertIn("/dev/root", proc.stdout)
+            self.assertFalse(sudo_log.exists(), msg="sudo must not be invoked when free space meets threshold")
+
     def test_restored_downstream_caches_with_bundled_upstream_slices_trigger_zero_rebuilds(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rustauto-cache-bundled-") as td:
             ws = Path(td)
