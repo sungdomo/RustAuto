@@ -1024,26 +1024,33 @@ class TestCiCacheStamps(unittest.TestCase):
             msg="free-runner-disk/action.yml must not interpolate ${{ inside run:",
         )
 
-        # Verify build-compiler runs free-runner-disk after compiler-cache on cache miss with min-free-gb: "50".
+        # Verify build-compiler runs free-runner-disk after compiler-cache and toolchain-cache
+        # on either cache miss with min-free-gb 50 on compiler miss and 25 on toolchain-only miss.
         expected_build_free_disk = (
             "      - name: Free Runner Disk Space\n"
-            "        if: steps.compiler-cache.outputs.cache-hit != 'true'\n"
+            "        if: steps.compiler-cache.outputs.cache-hit != 'true' || steps.toolchain-cache.outputs.cache-hit != 'true'\n"
             "        uses: ./.github/actions/free-runner-disk\n"
             "        with:\n"
-            '          min-free-gb: "50"'
+            "          min-free-gb: ${{ steps.compiler-cache.outputs.cache-hit != 'true' && '50' || '25' }}"
         )
         self.assertIn(
             expected_build_free_disk,
             build_compiler_block,
-            msg="build-compiler must gate free-runner-disk on compiler-cache miss with min-free-gb: 50",
+            msg="build-compiler must gate free-runner-disk on compiler-cache or toolchain-cache miss with 50/25 min-free-gb",
         )
         build_cache_idx = build_compiler_block.index("id: compiler-cache")
+        build_tc_cache_idx = build_compiler_block.index("id: toolchain-cache")
         build_free_disk_idx = build_compiler_block.index("- name: Free Runner Disk Space")
         build_sync_idx = build_compiler_block.index("bash scripts/sync-upstream.sh --confirm")
         self.assertLess(
             build_cache_idx,
+            build_tc_cache_idx,
+            msg="build-compiler must restore compiler-cache before toolchain-cache",
+        )
+        self.assertLess(
+            build_tc_cache_idx,
             build_free_disk_idx,
-            msg="build-compiler must restore compiler-cache before Free Runner Disk Space",
+            msg="build-compiler must restore toolchain-cache before Free Runner Disk Space",
         )
         self.assertLess(
             build_free_disk_idx,
