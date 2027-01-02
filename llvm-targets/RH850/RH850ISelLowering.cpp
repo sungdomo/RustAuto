@@ -27,20 +27,6 @@ using namespace llvm;
 
 #define DEBUG_TYPE "rh850-lower"
 
-static bool CC_RH850_ByVal(unsigned ValNo, MVT ValVT, MVT LocVT,
-                           CCValAssign::LocInfo LocInfo,
-                           ISD::ArgFlagsTy ArgFlags, CCState &State) {
-  if (!ArgFlags.isByVal())
-    return false;
-  uint64_t Size = std::max<uint64_t>(4, ArgFlags.getByValSize());
-  Size = alignTo(Size, 4);
-  Align Alignment =
-      Align(std::max<uint64_t>(4, ArgFlags.getNonZeroByValAlign().value()));
-  int64_t Offset = State.AllocateStack(Size, Alignment);
-  State.addLoc(CCValAssign::getMem(ValNo, ValVT, Offset, LocVT, LocInfo));
-  return true;
-}
-
 static constexpr MCPhysReg RH850ArgGPRs[] = {RH850::R6, RH850::R7, RH850::R8,
                                              RH850::R9};
 
@@ -172,7 +158,7 @@ static bool CC_RH850_F64(unsigned ValNo, MVT ValVT, MVT LocVT,
 
 RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
                                          const RH850Subtarget &STI)
-    : TargetLowering(TM, STI), Subtarget(STI) {
+    : rustauto::RustAutoTargetLoweringBase(TM, STI), Subtarget(STI) {
   addRegisterClass(MVT::i32, &RH850::GPRRegClass);
   addRegisterClass(MVT::Untyped, &RH850::GPR64RegClass);
   if (STI.hasFPU()) {
@@ -190,69 +176,7 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
   setMaxAtomicSizeInBitsSupported(32);
   setMinCmpXchgSizeInBits(STI.hasG4MH() ? 8 : 32);
 
-  for (MVT VT : MVT::integer_valuetypes()) {
-    setLoadExtAction(ISD::EXTLOAD, VT, MVT::i1, Promote);
-    setLoadExtAction(ISD::SEXTLOAD, VT, MVT::i1, Promote);
-    setLoadExtAction(ISD::ZEXTLOAD, VT, MVT::i1, Promote);
-  }
-  setLoadExtAction(ISD::EXTLOAD, MVT::i32, MVT::i8, Legal);
-  setLoadExtAction(ISD::SEXTLOAD, MVT::i32, MVT::i8, Legal);
-  setLoadExtAction(ISD::ZEXTLOAD, MVT::i32, MVT::i8, Legal);
-  setLoadExtAction(ISD::EXTLOAD, MVT::i32, MVT::i16, Legal);
-  setLoadExtAction(ISD::SEXTLOAD, MVT::i32, MVT::i16, Legal);
-  setLoadExtAction(ISD::ZEXTLOAD, MVT::i32, MVT::i16, Legal);
-
-  setTruncStoreAction(MVT::i32, MVT::i8, Legal);
-  setTruncStoreAction(MVT::i32, MVT::i16, Legal);
-  setTruncStoreAction(MVT::i32, MVT::i1, Expand);
-
-  setOperationAction(ISD::Constant, MVT::i32, Legal);
-  setOperationAction(ISD::ADD, MVT::i32, Legal);
-  setOperationAction(ISD::SUB, MVT::i32, Legal);
-  setOperationAction(ISD::MUL, MVT::i32, Legal);
-  setOperationAction(ISD::AND, MVT::i32, Legal);
-  setOperationAction(ISD::OR, MVT::i32, Legal);
-  setOperationAction(ISD::XOR, MVT::i32, Legal);
-  setOperationAction(ISD::SHL, MVT::i32, Legal);
-  setOperationAction(ISD::SRL, MVT::i32, Legal);
-  setOperationAction(ISD::SRA, MVT::i32, Legal);
-  setOperationAction(ISD::LOAD, MVT::i32, Legal);
-  setOperationAction(ISD::STORE, MVT::i32, Legal);
-  setOperationAction(ISD::BR, MVT::Other, Legal);
-  setOperationAction(ISD::BRIND, MVT::Other, Legal);
-  setOperationAction(ISD::BR_JT, MVT::Other, Expand);
-  setOperationAction(ISD::TRAP, MVT::Other, Legal);
-  setOperationAction(ISD::DEBUGTRAP, MVT::Other, Expand);
-  setOperationAction(ISD::UBSANTRAP, MVT::Other, Expand);
-  setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Legal);
-  setOperationAction(ISD::ATOMIC_LOAD, MVT::i32, Legal);
-  setOperationAction(ISD::ATOMIC_STORE, MVT::i32, Legal);
-  setOperationAction(ISD::ATOMIC_SWAP, MVT::i32, Legal);
-  setOperationAction(ISD::ATOMIC_CMP_SWAP, MVT::i32, Legal);
-  setOperationAction(ISD::ATOMIC_CMP_SWAP_WITH_SUCCESS, MVT::i32, Expand);
-
-  setOperationAction(ISD::GlobalAddress, MVT::i32, Custom);
-  setOperationAction(ISD::ConstantPool, MVT::i32, Custom);
-  setOperationAction(ISD::ExternalSymbol, MVT::i32, Custom);
-  setOperationAction(ISD::BlockAddress, MVT::i32, Custom);
-  setOperationAction(ISD::JumpTable, MVT::i32, Custom);
-
-  setOperationAction(ISD::BR_CC, MVT::i32, Custom);
-  setOperationAction(ISD::SETCC, MVT::i32, Custom);
-  setOperationAction(ISD::SELECT_CC, MVT::i32, Custom);
-  setOperationAction(ISD::BRCOND, MVT::Other, Expand);
-  setOperationAction(ISD::SELECT, MVT::i32, Legal);
-
-  setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i1, Expand);
-  setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i8, Legal);
-  setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i16, Legal);
-
-  setOperationAction(ISD::SDIV, MVT::i32, Expand);
-  setOperationAction(ISD::UDIV, MVT::i32, Expand);
-  setOperationAction(ISD::SREM, MVT::i32, Expand);
-  setOperationAction(ISD::UREM, MVT::i32, Expand);
-  setOperationAction(ISD::SDIVREM, MVT::i32, Legal);
-  setOperationAction(ISD::UDIVREM, MVT::i32, Legal);
+  configureCommonIntAndStackLegalization(Custom);
 
   for (unsigned Opc :
        {ISD::MULHS, ISD::MULHU, ISD::SMUL_LOHI, ISD::UMUL_LOHI, ISD::ADDC,
@@ -273,44 +197,8 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
   for (unsigned Opc : {ISD::SHL_PARTS, ISD::SRL_PARTS, ISD::SRA_PARTS})
     setOperationAction(Opc, MVT::i32, Custom);
 
-  setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i32, Custom);
-  setOperationAction(ISD::VASTART, MVT::Other, Custom);
-  setOperationAction(ISD::VAARG, MVT::Other, Expand);
-  setOperationAction(ISD::VACOPY, MVT::Other, Expand);
-  setOperationAction(ISD::VAEND, MVT::Other, Expand);
-  setOperationAction(ISD::STACKSAVE, MVT::Other, Expand);
-  setOperationAction(ISD::STACKRESTORE, MVT::Other, Expand);
-  setOperationAction(ISD::PREFETCH, MVT::Other, Expand);
-
   if (STI.hasFPU()) {
-    setOperationAction(ISD::ConstantFP, MVT::f32, Expand);
-    setOperationAction(ISD::FADD, MVT::f32, Legal);
-    setOperationAction(ISD::FSUB, MVT::f32, Legal);
-    setOperationAction(ISD::FMUL, MVT::f32, Legal);
-    setOperationAction(ISD::FDIV, MVT::f32, Legal);
-    setOperationAction(ISD::LOAD, MVT::f32, Legal);
-    setOperationAction(ISD::STORE, MVT::f32, Legal);
-    setOperationAction(ISD::BITCAST, MVT::f32, Legal);
-    setOperationAction(ISD::BITCAST, MVT::i32, Legal);
-    setOperationAction(ISD::SELECT, MVT::f32, Legal);
-    setOperationAction(ISD::SINT_TO_FP, MVT::i32, Legal);
-    setOperationAction(ISD::UINT_TO_FP, MVT::i32, Legal);
-    setOperationAction(ISD::FP_TO_SINT, MVT::f32, Legal);
-    setOperationAction(ISD::FP_TO_UINT, MVT::f32, Legal);
-    setOperationAction(ISD::SETCC, MVT::f32, Custom);
-    setOperationAction(ISD::BR_CC, MVT::f32, Custom);
-    setOperationAction(ISD::SELECT_CC, MVT::f32, Custom);
-
-    setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::f32, Expand);
-    setTruncStoreAction(MVT::f64, MVT::f32, Expand);
-    setLoadExtAction(ISD::EXTLOAD, MVT::f32, MVT::f16, Expand);
-    setTruncStoreAction(MVT::f32, MVT::f16, Expand);
-    setLoadExtAction(ISD::EXTLOAD, MVT::f32, MVT::bf16, Expand);
-    setTruncStoreAction(MVT::f32, MVT::bf16, Expand);
-    setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::f16, Expand);
-    setTruncStoreAction(MVT::f64, MVT::f16, Expand);
-    setLoadExtAction(ISD::EXTLOAD, MVT::f64, MVT::bf16, Expand);
-    setTruncStoreAction(MVT::f64, MVT::bf16, Expand);
+    configureCommonF32Legalization(Custom);
 
     setOperationAction(ISD::FP_TO_FP16, MVT::f32, LibCall);
     setOperationAction(ISD::FP16_TO_FP, MVT::f32, LibCall);
@@ -346,24 +234,8 @@ RH850TargetLowering::RH850TargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::BITCAST, MVT::f64, Custom);
     setOperationAction(ISD::BITCAST, MVT::i64, Custom);
 
-    static constexpr unsigned FPExpandOps[] = {
-        ISD::FCOPYSIGN,      ISD::FREM,           ISD::FSIN,
-        ISD::FCOS,           ISD::FSINCOS,        ISD::FPOW,
-        ISD::FPOWI,          ISD::FLOG,           ISD::FLOG2,
-        ISD::FLOG10,         ISD::FEXP,           ISD::FEXP2,
-        ISD::FFLOOR,         ISD::FCEIL,          ISD::FTRUNC,
-        ISD::FRINT,          ISD::FNEARBYINT,     ISD::FROUND,
-        ISD::FROUNDEVEN,     ISD::FMINIMUM,       ISD::FMAXIMUM,
-        ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT, ISD::IS_FPCLASS,
-        ISD::LRINT,          ISD::LLRINT,         ISD::LROUND,
-        ISD::LLROUND,        ISD::FCANONICALIZE,  ISD::FLDEXP,
-        ISD::FFREXP,
-    };
-
-    for (unsigned Opc : FPExpandOps) {
-      setOperationAction(Opc, MVT::f32, Expand);
-      setOperationAction(Opc, MVT::f64, Expand);
-    }
+    expandCommonFPOps(MVT::f32, /*ExpandFSqrt=*/false);
+    expandCommonFPOps(MVT::f64, /*ExpandFSqrt=*/false);
     setOperationAction(ISD::FMA, MVT::f64, Expand);
   }
 
@@ -551,73 +423,34 @@ SDValue RH850TargetLowering::LowerOperation(SDValue Op,
   case ISD::BITCAST:
     return LowerBITCAST(Op, DAG);
   case ISD::SINT_TO_FP:
-  case ISD::UINT_TO_FP: {
-    if (!Subtarget.hasFPU() || Op.getValueType() != MVT::f64 ||
-        Op.getOperand(0).getValueType() != MVT::i64)
-      return SDValue();
-    SDLoc dl(Op);
-    unsigned RHOpc = (Op.getOpcode() == ISD::SINT_TO_FP)
-                         ? RH850ISD::SINT64_TO_F64
-                         : RH850ISD::UINT64_TO_F64;
-    SDValue Zero = DAG.getIntPtrConstant(0, dl);
-    SDValue One = DAG.getIntPtrConstant(1, dl);
-    SDValue Lo =
-        DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, Op.getOperand(0), Zero);
-    SDValue Hi =
-        DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, Op.getOperand(0), One);
-    return DAG.getNode(RHOpc, dl, MVT::f64, Lo, Hi);
-  }
+  case ISD::UINT_TO_FP:
+    return rustauto::lowerI64ToF64ConversionCommon(
+        Op, DAG, Subtarget.hasFPU(), RH850ISD::SINT64_TO_F64,
+        RH850ISD::UINT64_TO_F64);
   default:
     llvm_unreachable("Unhandled custom lowering operation in RH850");
   }
 }
 
 SDValue RH850TargetLowering::LowerBITCAST(SDValue Op, SelectionDAG &DAG) const {
-  if (!Subtarget.hasFPU() || Op.getValueType() != MVT::f64 ||
-      Op.getOperand(0).getValueType() != MVT::i64)
-    return SDValue();
-
-  SDLoc dl(Op);
-  SDValue Src = Op.getOperand(0);
-  SDValue Zero = DAG.getIntPtrConstant(0, dl);
-  SDValue One = DAG.getIntPtrConstant(1, dl);
-  SDValue Lo = DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, Src, Zero);
-  SDValue Hi = DAG.getNode(ISD::EXTRACT_ELEMENT, dl, MVT::i32, Src, One);
-  return DAG.getNode(RH850ISD::BUILD_F64, dl, MVT::f64, Lo, Hi);
+  return rustauto::lowerI64ToF64BitcastCommon(
+      Op, DAG, Subtarget.hasFPU(),
+      [](SDValue Lo, SDValue Hi, const SDLoc &dl, SelectionDAG &D) {
+        return D.getNode(RH850ISD::BUILD_F64, dl, MVT::f64, Lo, Hi);
+      });
 }
 
 void RH850TargetLowering::ReplaceNodeResults(
     SDNode *N, SmallVectorImpl<SDValue> &Results, SelectionDAG &DAG) const {
-  SDLoc dl(N);
-  switch (N->getOpcode()) {
-  case ISD::BITCAST: {
-    if (!Subtarget.hasFPU() || N->getValueType(0) != MVT::i64 ||
-        N->getOperand(0).getValueType() != MVT::f64)
-      return;
-    SDValue Split = DAG.getNode(RH850ISD::SPLIT_F64, dl,
-                                DAG.getVTList(MVT::i32, MVT::i32),
-                                N->getOperand(0));
-    Results.push_back(DAG.getNode(ISD::BUILD_PAIR, dl, MVT::i64,
-                                  Split.getValue(0), Split.getValue(1)));
+  if (rustauto::replaceF64ToI64NodeResultsCommon(
+          N, Results, DAG, Subtarget.hasFPU(),
+          [](SDValue Src, const SDLoc &dl, SelectionDAG &D) {
+            return D.getNode(RH850ISD::SPLIT_F64, dl,
+                             D.getVTList(MVT::i32, MVT::i32), Src);
+          },
+          RH850ISD::F64_TO_SINT64, RH850ISD::F64_TO_UINT64))
     return;
-  }
-  case ISD::FP_TO_SINT:
-  case ISD::FP_TO_UINT: {
-    if (!Subtarget.hasFPU() || N->getValueType(0) != MVT::i64 ||
-        N->getOperand(0).getValueType() != MVT::f64)
-      return;
-    unsigned RHOpc = (N->getOpcode() == ISD::FP_TO_SINT)
-                         ? RH850ISD::F64_TO_SINT64
-                         : RH850ISD::F64_TO_UINT64;
-    SDValue Res = DAG.getNode(RHOpc, dl, DAG.getVTList(MVT::i32, MVT::i32),
-                              N->getOperand(0));
-    Results.push_back(DAG.getNode(ISD::BUILD_PAIR, dl, MVT::i64,
-                                  Res.getValue(0), Res.getValue(1)));
-    return;
-  }
-  default:
-    llvm_unreachable("Unhandled ReplaceNodeResults in RH850");
-  }
+  llvm_unreachable("Unhandled ReplaceNodeResults in RH850");
 }
 
 SDValue RH850TargetLowering::LowerBUILD_VECTOR(SDValue Op,
@@ -822,12 +655,14 @@ SDValue RH850TargetLowering::LowerDYNAMIC_STACKALLOC(SDValue Op,
   return rustauto::lowerDynamicStackAllocCommon(Op, DAG, RH850::R3);
 }
 
+static SDValue makeRH850WrapperAddress(SDValue TargetSym, const SDLoc &dl,
+                                       SelectionDAG &DAG) {
+  return DAG.getNode(RH850ISD::WRAPPER, dl, MVT::i32, TargetSym);
+}
+
 SDValue RH850TargetLowering::LowerConstantPool(SDValue Op,
                                                SelectionDAG &DAG) const {
-  return rustauto::lowerConstantPoolCommon(
-      Op, DAG, [](SDValue TargetSym, const SDLoc &dl, SelectionDAG &D) {
-        return D.getNode(RH850ISD::WRAPPER, dl, MVT::i32, TargetSym);
-      });
+  return rustauto::lowerConstantPoolCommon(Op, DAG, makeRH850WrapperAddress);
 }
 
 bool RH850TargetLowering::isFPImmLegal(const APFloat &Imm, EVT VT,
@@ -852,27 +687,17 @@ bool RH850TargetLowering::isFMAFasterThanFMulAndFAdd(const MachineFunction &MF,
 
 SDValue RH850TargetLowering::LowerExternalSymbol(SDValue Op,
                                                  SelectionDAG &DAG) const {
-  auto *N = cast<ExternalSymbolSDNode>(Op);
-  SDLoc dl(Op);
-  SDValue TargetSym = DAG.getTargetExternalSymbol(N->getSymbol(), MVT::i32);
-  return DAG.getNode(RH850ISD::WRAPPER, dl, MVT::i32, TargetSym);
+  return rustauto::lowerExternalSymbolCommon(Op, DAG, makeRH850WrapperAddress);
 }
 
 SDValue RH850TargetLowering::LowerBlockAddress(SDValue Op,
                                                SelectionDAG &DAG) const {
-  auto *N = cast<BlockAddressSDNode>(Op);
-  SDLoc dl(Op);
-  SDValue TargetSym = DAG.getTargetBlockAddress(N->getBlockAddress(), MVT::i32,
-                                                N->getOffset());
-  return DAG.getNode(RH850ISD::WRAPPER, dl, MVT::i32, TargetSym);
+  return rustauto::lowerBlockAddressCommon(Op, DAG, makeRH850WrapperAddress);
 }
 
 SDValue RH850TargetLowering::LowerJumpTable(SDValue Op,
                                             SelectionDAG &DAG) const {
-  auto *N = cast<JumpTableSDNode>(Op);
-  SDLoc dl(Op);
-  SDValue TargetSym = DAG.getTargetJumpTable(N->getIndex(), MVT::i32);
-  return DAG.getNode(RH850ISD::WRAPPER, dl, MVT::i32, TargetSym);
+  return rustauto::lowerJumpTableCommon(Op, DAG, makeRH850WrapperAddress);
 }
 
 SDValue RH850TargetLowering::LowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
