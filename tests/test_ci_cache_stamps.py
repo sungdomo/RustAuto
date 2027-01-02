@@ -792,7 +792,18 @@ class TestCiCacheStamps(unittest.TestCase):
         lint_block = ci_text[lint_start:host_fast_start]
         self.assertIn('run: make -j"$(nproc)" lint', lint_block)
         self.assertIn("uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0", lint_block)
+        self.assertIn("target/", lint_block)
         self.assertIn("crates/rustauto-atomic64/target/", lint_block)
+        self.assertNotIn(
+            "~/.cargo/",
+            lint_block,
+            msg="lint cache must not include dead ~/.cargo/* paths (workspace has zero external crates)",
+        )
+        self.assertNotIn(
+            "restore-keys:",
+            lint_block,
+            msg="lint cache must use exact-key caching without restore-keys to prevent unbounded target/ growth",
+        )
 
         # Verify per-job setup-llvm-rust parameterization across host-fast and downstream jobs.
         build_compiler_start_idx = ci_text.index("  build-compiler:")
