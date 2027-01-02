@@ -1605,6 +1605,33 @@ class TestRlinkToLd(unittest.TestCase):
             self.assertIn("CLUSTER_RAM  (rwx) : ORIGIN = 0xFE000000, LENGTH = 384K", ld_u2b)
             self.assertIn("} > OPBT_AREA", ld_u2b)
 
+    def test_cli_cpu_preset_preserves_custom_and_explicit_sub_regions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sub_path = Path(td) / "custom_f1x.sub"
+            sub_path.write_text(
+                "-cpu=CUSTOM_RAM=FED00000-FED0FFFF,OPBT_AREA=FF320080-FF32009F\n"
+                "-start=.text/00000000,.data/FEDD8000,.custom/FED00000\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [sys.executable, str(RLINK_SCRIPT), str(sub_path), "-cpu", "g3m"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            ld_out = proc.stdout
+            self.assertIn("CFLASH       (rx ) : ORIGIN = 0x00000000, LENGTH = 4M", ld_out)
+            self.assertIn("LOCAL_RAM    (rwx) : ORIGIN = 0xFEDD8000, LENGTH = 160K", ld_out)
+            self.assertIn("CLUSTER_RAM  (rwx) : ORIGIN = 0xFEE00000, LENGTH = 256K", ld_out)
+            self.assertIn("CUSTOM_RAM   (rwx) : ORIGIN = 0xFED00000, LENGTH = 64K", ld_out)
+            self.assertIn("OPBT_AREA    (rx ) : ORIGIN = 0xFF320080, LENGTH = 32", ld_out)
+            self.assertIn(".custom 0xFED00000 : ALIGN(4)", ld_out)
+            self.assertIn("} > CUSTOM_RAM", ld_out)
+            self.assertIn("} > OPBT_AREA", ld_out)
+            self.assertNotIn("PE0_LRAM", ld_out)
+            self.assertNotIn("CLUSTER1_RAM", ld_out)
+
 
 if __name__ == "__main__":
     unittest.main()

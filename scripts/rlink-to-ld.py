@@ -177,6 +177,10 @@ DEFAULT_F1X_REGIONS: tuple[tuple[str, str, int, int], ...] = (
     ("CLUSTER_RAM", "rwx", 0xFEE00000, 256 * 1024),
 )
 
+_PRESET_REGION_NAMES: frozenset[str] = frozenset(
+    name for name, _, _, _ in (*DEFAULT_U2B_REGIONS, *DEFAULT_F1X_REGIONS)
+)
+
 # Preset overrides for RH850 derivatives (base region table, CFLASH size, CLUSTER_RAM size)
 CPU_PRESETS: dict[str, tuple[tuple[tuple[str, str, int, int], ...], int, int]] = {
     "u2b6": (DEFAULT_U2B_REGIONS, 6 * 1024 * 1024, 384 * 1024),
@@ -407,6 +411,7 @@ class RlinkModel:
         "show_items",
         "diagnostics",
         "_next_group_id",
+        "_explicit_regions",
     )
 
     def __init__(self) -> None:
@@ -414,6 +419,7 @@ class RlinkModel:
             MemoryRegion(name, flags, origin, length)
             for name, flags, origin, length in DEFAULT_U2B_REGIONS
         ]
+        self._explicit_regions: set[str] = set()
         self.placements: list[StartPlacement] = []
         self.rom_mappings: list[RomMapping] = []
         self.entry: str = "_start"
@@ -718,6 +724,13 @@ def _apply_cpu_spec(
     key = spec.lower()
     if key in CPU_PRESETS:
         base_regions, cflash_len, cram_len = CPU_PRESETS[key]
+        base_names = {name for name, _, _, _ in base_regions}
+        preserved_regions = [
+            reg
+            for reg in model.regions
+            if reg.name not in base_names
+            and (reg.name not in _PRESET_REGION_NAMES or reg.name in model._explicit_regions)
+        ]
         model.regions = [
             MemoryRegion(name, flags, origin, length)
             for name, flags, origin, length in base_regions
@@ -727,6 +740,7 @@ def _apply_cpu_spec(
                 reg.length = cflash_len
             elif reg.name in ("CLUSTER_RAM", "CLUSTER1_RAM"):
                 reg.length = cram_len
+        model.regions.extend(preserved_regions)
         return
 
     # Support CC-RH memory range syntax: -cpu=ROM=00000000-005FFFFF,RAM=FDE00000-FDE0FFFF
@@ -801,6 +815,7 @@ def _apply_cpu_spec(
                     existing.length = length
                 else:
                     model.regions.append(MemoryRegion(kind_upper, "rwx", lo, length))
+                model._explicit_regions.add(kind_upper)
             else:
                 errors.append(
                     Diagnostic("error", source, line, "RLINK_BAD_CPU", f"invalid region name {kind!r} in -cpu")
