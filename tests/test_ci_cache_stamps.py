@@ -849,6 +849,58 @@ class TestCiCacheStamps(unittest.TestCase):
         self.assertLess(ffi_cache_idx, ffi_install_idx)
         self.assertLess(ffi_install_idx, make_build_idx)
 
+        step_blocks = re.findall(
+            r"(?ms)^      - name: ([^\n]+)\n(.*?)(?=^      - name:|^  \S|\Z)",
+            ci_text,
+        )
+        upload_steps: dict[str, str] = {}
+        for step_name, step_body in step_blocks:
+            if re.search(r"^\s+uses:\s+actions/upload-artifact@", step_body, re.MULTILINE):
+                upload_steps[step_name] = step_body
+                retention_match = re.search(
+                    r"^\s+retention-days:\s*(\d+)\s*(?:#.*)?$",
+                    step_body,
+                    re.MULTILINE,
+                )
+                self.assertIsNotNone(
+                    retention_match,
+                    msg=f"Upload step '{step_name}' must define an explicit integer retention-days",
+                )
+                assert retention_match is not None
+                self.assertGreater(
+                    int(retention_match.group(1)),
+                    0,
+                    msg=f"Upload step '{step_name}' retention-days must be positive",
+                )
+
+        self.assertEqual(
+            set(upload_steps),
+            {
+                "Upload Reproducibility Artifacts",
+                "Upload Qualification Artifacts",
+                "Upload Release & Toolchain Artifacts",
+            },
+            msg="Unexpected set of actions/upload-artifact steps in rustauto-ci.yml",
+        )
+        release_upload_body = upload_steps["Upload Release & Toolchain Artifacts"]
+        release_if_match = re.search(r"^\s+if:\s*(.+)$", release_upload_body, re.MULTILINE)
+        self.assertIsNotNone(
+            release_if_match,
+            msg="Upload Release & Toolchain Artifacts must define an if: gate",
+        )
+        assert release_if_match is not None
+        release_if_expr = release_if_match.group(1).strip()
+        self.assertIn(
+            "refs/tags/v",
+            release_if_expr,
+            msg="Upload Release & Toolchain Artifacts must gate on refs/tags/v",
+        )
+        self.assertIn(
+            "workflow_dispatch",
+            release_if_expr,
+            msg="Upload Release & Toolchain Artifacts must allow workflow_dispatch",
+        )
+
     def test_restored_downstream_caches_with_bundled_upstream_slices_trigger_zero_rebuilds(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rustauto-cache-bundled-") as td:
             ws = Path(td)
