@@ -596,8 +596,14 @@ pub fn render_csv(report: &AnalysisReport) -> String {
             .get(&tr.symbol)
             .map(|f| f.frame_bytes)
             .unwrap_or(0);
+        let trap_ok = report
+            .effective_max_stack_bytes
+            .is_none_or(|l| tr.worst_stack_bytes <= l)
+            && report
+                .effective_max_csa_frames
+                .is_none_or(|l| tr.worst_csa_frames <= l);
         out.push_str(&format!(
-            "trap,{},{},{},{},{},{},{},{},{},{},{},{},{},{},,\n",
+            "trap,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             csv_escape(&tr.symbol),
             tr.trap_class,
             frame,
@@ -612,6 +618,8 @@ pub fn render_csv(report: &AnalysisReport) -> String {
             tr.has_dynamic_stack,
             tr.has_cycle,
             tr.unresolved_indirect,
+            if trap_ok { "pass" } else { "fail" },
+            csv_escape(&tr.critical_chain.join(" -> ")),
         ));
     }
 
@@ -999,15 +1007,21 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
 
     // System-level budget violations (legacy single-stack mode only).
     if report.cores.is_empty() {
+        let system_scope = match (!report.isrs.is_empty(), !report.traps.is_empty()) {
+            (true, true) => Some("entries + ISR preemption + trap handlers"),
+            (true, false) => Some("entries + ISR preemption"),
+            (false, true) => Some("entries + trap handlers"),
+            (false, false) => None,
+        };
         if let Some(limit) = report.effective_max_stack_bytes
-            && !report.isrs.is_empty()
+            && let Some(scope) = system_scope
             && report.system_worst_stack_bytes > limit
         {
             results.push(SarifResult {
                 rule_id: "RUSTAUTO-STACK-005",
                 level: "error",
                 message: format!(
-                    "System stack budget exceeded (entries + ISR preemption): {} B > {} B",
+                    "System stack budget exceeded ({scope}): {} B > {} B",
                     report.system_worst_stack_bytes, limit
                 ),
                 symbol: None,
@@ -1021,14 +1035,14 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             });
         }
         if let Some(limit) = report.effective_max_csa_frames
-            && !report.isrs.is_empty()
+            && let Some(scope) = system_scope
             && report.system_worst_csa_frames > limit
         {
             results.push(SarifResult {
                 rule_id: "RUSTAUTO-STACK-006",
                 level: "error",
                 message: format!(
-                    "System CSA budget exceeded (entries + ISR preemption): {} frames > {} frames",
+                    "System CSA budget exceeded ({scope}): {} frames > {} frames",
                     report.system_worst_csa_frames, limit
                 ),
                 symbol: None,
