@@ -32,48 +32,7 @@ impl StackSizeSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum CallEdgeKind {
-    /// Standard call (`CALL32`, `CALLA32`, `CALLI` on TriCore; `jarl` on RH850).
-    /// Charges 1 upper-context CSA frame on TriCore.
-    Call,
-    /// TriCore fast call (`FCALL32`). Charges 1 lower-context CSA frame.
-    FastCall,
-    /// Cross-function tail jump (`J32`, `J16`, `JI` on TriCore; `jr`, `jmp` on RH850).
-    /// Charges 0 CSA frames.
-    TailJump,
-}
-
-impl CallEdgeKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Call => "call",
-            Self::FastCall => "fcall",
-            Self::TailJump => "tail_jump",
-        }
-    }
-
-    pub fn tricore_csa_cost(self) -> (u64, u64) {
-        match self {
-            Self::Call => (1, 0),
-            Self::FastCall => (0, 1),
-            Self::TailJump => (0, 0),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CallEdge {
-    pub target: String,
-    pub kind: CallEdgeKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndirectCallSite {
-    pub offset: u32,
-    pub kind: CallEdgeKind,
-    pub bound_callees: BTreeSet<String>,
-}
+pub use rustauto_elf::decode::{CallEdge, CallEdgeKind, IndirectCallSite};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuncInfo {
