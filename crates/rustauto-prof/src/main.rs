@@ -7,10 +7,13 @@ use rustauto_capture::{
     resolve_target_profile_from_elf, validate_capture_bounds,
 };
 use rustauto_prof::{
-    FormatOptions, SortKey, SymbolResolver, analyze_trace, evaluate_budget,
-    format_budget_summary_with_options, format_chrome_trace_with_options,
+    AnalyzeOptions, BudgetConfig, FormatOptions, FunctionBudget, SortKey, SymbolResolver,
+    TRACE_MAGIC, analyze_trace_with_options, compute_diff, evaluate_budget, evaluate_diff_budget,
+    filter_trace_by_core, format_budget_summary_with_options, format_chrome_trace_with_options,
+    format_diff_json_with_options, format_diff_table_with_options,
     format_folded_stacks_with_options, format_json_with_options, format_table_with_options,
-    missing_elf_hint, parse_budget_json, parse_trace,
+    merge_function_budget, missing_elf_hint, parse_budget_json, parse_max_delta_spec,
+    parse_profile_report_json, parse_trace,
 };
 use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error, print_version,
@@ -22,13 +25,14 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 const TOOL_NAME: &str = "rustauto-prof";
-const USAGE_LINE: &str = "rustauto-prof [report|check|capture] [TRACE] [OPTIONS]";
+const USAGE_LINE: &str = "rustauto-prof [report|check|diff|capture] [TRACE] [OPTIONS]";
 const DEFAULT_TRACE_BUF_SYMBOL: &str = "g_trace_buf";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Subcommand {
     Report,
     Check,
+    Diff,
     Capture,
 }
 
@@ -121,15 +125,20 @@ impl CaptureConfig {
 struct CliConfig {
     subcommand: Subcommand,
     trace_path: Option<PathBuf>,
+    baseline_path: Option<PathBuf>,
     reassemble_chunks: Vec<PathBuf>,
     elf_path: Option<PathBuf>,
+    baseline_elf_path: Option<PathBuf>,
     format: OutputFormat,
     chrome_trace_out: Option<PathBuf>,
     folded_out: Option<PathBuf>,
     budget_path: Option<PathBuf>,
+    max_deltas: Vec<(String, FunctionBudget)>,
     allow_missing_symbols: bool,
     cpu_hz_override: Option<u32>,
     sort: SortKey,
+    per_core: bool,
+    core_filter: Option<u16>,
     demangle: bool,
     capture: CaptureConfig,
 }
@@ -145,27 +154,36 @@ fn print_help() {
     println!(
         "\
 Usage: {USAGE_LINE}
+       rustauto-prof diff <OLD> <NEW> [OPTIONS]
 
 Live target-capture and offline execution-time profiler, WCET analyzer, Chrome Trace
 exporter, and flamegraph generator for RustAuto TriCore and RH850 binary span traces (RAPR v1).
 
 Subcommands:
   report <TRACE>            Analyze trace and print WCET summary / export traces (default).
-  check <TRACE>             Evaluate trace against a --budget JSON file and exit non-zero on violations.
+  check <TRACE>             Evaluate trace against --budget / --max-delta and exit non-zero on violations.
+  diff <OLD> <NEW>          Compare baseline <OLD> (RAPR v1 trace or unfiltered JSON snapshot) against <NEW> trace.
   capture --elf <PATH>      Capture a live RAPR v1 trace from QEMU, GDB-RSP, or winIDEA and analyze it.
 
 Input & Analysis Options:
   --trace <PATH>            Input binary RAPR v1 trace file (alternative to positional <TRACE>).
+  --baseline <PATH>         Compare against a baseline RAPR v1 trace or unfiltered --json snapshot (on report/check/capture).
+  --baseline-elf <PATH>     Optional ELF32 binary for symbol resolution of a binary RAPR v1 baseline (defaults to --elf).
   --reassemble-chunks <PATH> Combine streamed RAPR v1 chunk files or a chunk directory in lexical order (repeatable).
   --elf <PATH>              ELF32 binary for offline symbol resolution (and required for 'capture').
   --format <FMT>            Stdout format: table (default), json, chrome-trace, or folded.
   --json                    Shorthand for --format json.
   --chrome-trace <PATH>     Write Chrome Trace Event JSON (Perfetto / chrome://tracing) to <PATH>.
   --folded <PATH>           Write folded flamegraph stacks to <PATH>.
-  --budget <PATH>           Check WCET / dropped-span thresholds against JSON budget file <PATH>.
+  --budget <PATH>           Check WCET / self-time / delta / dropped-span thresholds against JSON budget file <PATH>.
+  --max-delta <FN>:<LIMIT>  Fail if function max_cycles grows more than <CYCLES> or <PCT>% vs baseline (repeatable;
+                            use <FN>:self:<LIMIT> to gate exclusive self_max_cycles).
   --allow-missing-symbols   Allow budgeted symbols absent from the trace without failing (default: strict).
   --cpu-hz <HZ>             Override CPU frequency in Hz for Chrome Trace microsecond timestamps.
-  --sort <KEY>              Sort functions by: max (default), mean, p99, total, calls, or name.
+  --per-core                Group function statistics by (core_id, function) in table and JSON outputs.
+  --core <ID>               Filter analysis and exports to a single core ID (marks JSON snapshots as partial).
+  --sort <KEY>              Sort functions by: max (default), mean, p99, total, self-max, self-mean,
+                            self-p99, self-total, calls, or name.
   --demangle                Demangle Rust (v0/legacy) and common C++ Itanium symbols in output.
 
 Live Capture Options ('capture' subcommand):
@@ -202,15 +220,21 @@ where
 {
     let mut subcommand: Option<Subcommand> = None;
     let mut trace_path: Option<PathBuf> = None;
+    let mut baseline_flag: Option<PathBuf> = None;
+    let mut positionals: Vec<PathBuf> = Vec::new();
     let mut reassemble_chunks: Vec<PathBuf> = Vec::new();
     let mut elf_path: Option<PathBuf> = None;
+    let mut baseline_elf_path: Option<PathBuf> = None;
     let mut format = OutputFormat::Table;
     let mut chrome_trace_out: Option<PathBuf> = None;
     let mut folded_out: Option<PathBuf> = None;
     let mut budget_path: Option<PathBuf> = None;
+    let mut max_deltas: Vec<(String, FunctionBudget)> = Vec::new();
     let mut allow_missing_symbols = false;
     let mut cpu_hz_override: Option<u32> = None;
     let mut sort = SortKey::Max;
+    let mut per_core = false;
+    let mut core_filter: Option<u16> = None;
     let mut demangle = false;
     let mut capture = CaptureConfig::default();
 
@@ -234,6 +258,26 @@ where
                     return Err("--trace path must not be empty".to_string());
                 }
                 trace_path = Some(PathBuf::from(val));
+            }
+            ArgToken::Flag {
+                name: "--baseline",
+                inline_value,
+            } => {
+                let val = parser.take_value("--baseline", inline_value, Some("<PATH>"))?;
+                if val.trim().is_empty() {
+                    return Err("--baseline path must not be empty".to_string());
+                }
+                baseline_flag = Some(PathBuf::from(val));
+            }
+            ArgToken::Flag {
+                name: "--baseline-elf",
+                inline_value,
+            } => {
+                let val = parser.take_value("--baseline-elf", inline_value, Some("<PATH>"))?;
+                if val.trim().is_empty() {
+                    return Err("--baseline-elf path must not be empty".to_string());
+                }
+                baseline_elf_path = Some(PathBuf::from(val));
             }
             ArgToken::Flag {
                 name: "--reassemble-chunks",
@@ -304,11 +348,35 @@ where
                 budget_path = Some(PathBuf::from(val));
             }
             ArgToken::Flag {
+                name: "--max-delta",
+                inline_value,
+            } => {
+                let spec = parser.take_value("--max-delta", inline_value, Some("<FN>:<LIMIT>"))?;
+                max_deltas.push(parse_max_delta_spec(spec)?);
+            }
+            ArgToken::Flag {
                 name: "--allow-missing-symbols",
                 inline_value,
             } => {
                 ArgParser::reject_value("--allow-missing-symbols", inline_value)?;
                 allow_missing_symbols = true;
+            }
+            ArgToken::Flag {
+                name: "--per-core",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--per-core", inline_value)?;
+                per_core = true;
+            }
+            ArgToken::Flag {
+                name: "--core",
+                inline_value,
+            } => {
+                let val = parser.take_value("--core", inline_value, Some("<ID>"))?;
+                let cid = val.parse::<u16>().map_err(|_| {
+                    format!("invalid --core '{val}' (expected non-negative core ID 0..=65535)")
+                })?;
+                core_filter = Some(cid);
             }
             ArgToken::Flag {
                 name: "--demangle",
@@ -533,16 +601,36 @@ where
                 return Err(format!("unknown option '{name}'"));
             }
             ArgToken::Positional(val) => {
-                if subcommand.is_none() && trace_path.is_none() && val == "report" {
+                if subcommand.is_none()
+                    && positionals.is_empty()
+                    && trace_path.is_none()
+                    && !parser.is_positional_only()
+                    && val == "report"
+                {
                     subcommand = Some(Subcommand::Report);
-                } else if subcommand.is_none() && trace_path.is_none() && val == "check" {
+                } else if subcommand.is_none()
+                    && positionals.is_empty()
+                    && trace_path.is_none()
+                    && !parser.is_positional_only()
+                    && val == "check"
+                {
                     subcommand = Some(Subcommand::Check);
-                } else if subcommand.is_none() && trace_path.is_none() && val == "capture" {
+                } else if subcommand.is_none()
+                    && positionals.is_empty()
+                    && trace_path.is_none()
+                    && !parser.is_positional_only()
+                    && val == "diff"
+                {
+                    subcommand = Some(Subcommand::Diff);
+                } else if subcommand.is_none()
+                    && positionals.is_empty()
+                    && trace_path.is_none()
+                    && !parser.is_positional_only()
+                    && val == "capture"
+                {
                     subcommand = Some(Subcommand::Capture);
-                } else if trace_path.is_none() {
-                    trace_path = Some(PathBuf::from(val));
                 } else {
-                    return Err(format!("unexpected positional argument '{val}'"));
+                    positionals.push(PathBuf::from(val));
                 }
             }
         }
@@ -558,15 +646,49 @@ where
     }
 
     let sub = subcommand.unwrap_or(Subcommand::Report);
-    match sub {
-        Subcommand::Capture => {
-            if elf_path.is_none() {
-                return Err("'capture' subcommand requires --elf <PATH>".to_string());
+    let baseline_path = match sub {
+        Subcommand::Diff => {
+            if baseline_flag.is_some() {
+                return Err("cannot combine 'diff <old> <new>' with --baseline".to_string());
             }
             if trace_path.is_some() {
                 return Err(
+                    "'diff' subcommand takes positional <old> <new> paths instead of --trace"
+                        .to_string(),
+                );
+            }
+            if !reassemble_chunks.is_empty() {
+                return Err(
+                    "'diff' subcommand cannot be combined with --reassemble-chunks".to_string(),
+                );
+            }
+            match positionals.len() {
+                0 => return Err("'diff' subcommand requires <old> and <new> arguments".to_string()),
+                1 => {
+                    return Err(
+                        "'diff' subcommand requires a second <new> trace argument".to_string()
+                    );
+                }
+                2 => {
+                    trace_path = Some(positionals[1].clone());
+                    Some(positionals[0].clone())
+                }
+                _ => {
+                    return Err(format!(
+                        "unexpected positional argument '{}' in diff mode",
+                        positionals[2].display()
+                    ));
+                }
+            }
+        }
+        Subcommand::Capture => {
+            if !positionals.is_empty() || trace_path.is_some() {
+                return Err(
                     "'capture' subcommand does not accept an input <TRACE> path".to_string()
                 );
+            }
+            if elf_path.is_none() {
+                return Err("'capture' subcommand requires --elf <PATH>".to_string());
             }
             if !reassemble_chunks.is_empty() {
                 return Err(
@@ -579,8 +701,26 @@ where
                         .to_string(),
                 );
             }
+            baseline_flag
         }
         Subcommand::Report | Subcommand::Check => {
+            if trace_path.is_none() {
+                match positionals.len() {
+                    0 => {}
+                    1 => trace_path = Some(positionals[0].clone()),
+                    _ => {
+                        return Err(format!(
+                            "unexpected positional argument '{}'",
+                            positionals[1].display()
+                        ));
+                    }
+                }
+            } else if !positionals.is_empty() {
+                return Err(format!(
+                    "unexpected positional argument '{}'",
+                    positionals[0].display()
+                ));
+            }
             if trace_path.is_none() && reassemble_chunks.is_empty() {
                 return Err(
                     "missing required <TRACE> path (or pass --reassemble-chunks <PATH>)"
@@ -592,24 +732,33 @@ where
                     "cannot specify both <TRACE>/--trace and --reassemble-chunks".to_string(),
                 );
             }
-            if sub == Subcommand::Check && budget_path.is_none() {
-                return Err("'check' subcommand requires --budget <PATH>".to_string());
+            if sub == Subcommand::Check && budget_path.is_none() && max_deltas.is_empty() {
+                return Err(
+                    "'check' subcommand requires --budget <PATH> or --max-delta <FN>:<LIMIT>"
+                        .to_string(),
+                );
             }
+            baseline_flag
         }
-    }
+    };
 
     Ok(ParseOutcome::Run(Box::new(CliConfig {
         subcommand: sub,
         trace_path,
+        baseline_path,
         reassemble_chunks,
         elf_path,
+        baseline_elf_path,
         format,
         chrome_trace_out,
         folded_out,
         budget_path,
+        max_deltas,
         allow_missing_symbols,
         cpu_hz_override,
         sort,
+        per_core,
+        core_filter,
         demangle,
         capture,
     })))
@@ -730,7 +879,7 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
             cached_elf_bytes = Some(elf_bytes);
             captured
         }
-        Subcommand::Report | Subcommand::Check => {
+        Subcommand::Report | Subcommand::Check | Subcommand::Diff => {
             if !cfg.reassemble_chunks.is_empty() {
                 read_reassembled_chunks(&cfg.reassemble_chunks)?
             } else {
@@ -760,33 +909,109 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
         (None, None) => None,
     };
 
-    let needs_report =
-        matches!(cfg.format, OutputFormat::Table | OutputFormat::Json) || cfg.budget_path.is_some();
-    let mut report = needs_report.then(|| analyze_trace(&parsed, resolver.as_ref(), cfg.sort));
+    let analyze_opts = AnalyzeOptions {
+        sort: cfg.sort,
+        per_core: cfg.per_core,
+        core_filter: cfg.core_filter,
+    };
 
-    let mut budget_failed = false;
-    if let Some(budget_path) = &cfg.budget_path {
+    let has_budget = cfg.budget_path.is_some() || !cfg.max_deltas.is_empty();
+    let needs_report = matches!(cfg.format, OutputFormat::Table | OutputFormat::Json)
+        || has_budget
+        || cfg.baseline_path.is_some();
+    let mut report =
+        needs_report.then(|| analyze_trace_with_options(&parsed, resolver.as_ref(), &analyze_opts));
+
+    let mut budget_cfg = if let Some(budget_path) = &cfg.budget_path {
         let budget_text = fs::read_to_string(budget_path)
             .map_err(|e| format!("failed to read budget '{}': {e}", budget_path.display()))?;
-        let mut budget_cfg = parse_budget_json(&budget_text)?;
-        budget_cfg.allow_missing |= cfg.allow_missing_symbols;
-        let report_mut = report
+        Some(parse_budget_json(&budget_text)?)
+    } else if !cfg.max_deltas.is_empty() {
+        Some(BudgetConfig::default())
+    } else {
+        None
+    };
+
+    if let Some(bcfg) = budget_cfg.as_mut() {
+        bcfg.allow_missing |= cfg.allow_missing_symbols;
+        for (fn_name, incoming) in &cfg.max_deltas {
+            merge_function_budget(bcfg, fn_name.clone(), incoming.clone());
+        }
+    }
+
+    let mut diff_report = if let Some(baseline_path) = &cfg.baseline_path {
+        let baseline_bytes = fs::read(baseline_path)
+            .map_err(|e| format!("failed to read baseline '{}': {e}", baseline_path.display()))?;
+        let baseline_report = if baseline_bytes.starts_with(&TRACE_MAGIC) {
+            let baseline_trace = parse_trace(&baseline_bytes).map_err(|e| {
+                format!(
+                    "failed to parse baseline RAPR trace '{}': {e}",
+                    baseline_path.display()
+                )
+            })?;
+            let baseline_resolver = if let Some(b_elf) = &cfg.baseline_elf_path {
+                let bytes = fs::read(b_elf).map_err(|e| {
+                    format!("failed to read baseline ELF '{}': {e}", b_elf.display())
+                })?;
+                Some(SymbolResolver::from_elf32(&bytes)?)
+            } else {
+                None
+            };
+            let effective_resolver = baseline_resolver.as_ref().or(resolver.as_ref());
+            analyze_trace_with_options(&baseline_trace, effective_resolver, &analyze_opts)
+        } else {
+            let raw_json = std::str::from_utf8(&baseline_bytes).map_err(|e| {
+                format!(
+                    "baseline '{}' is neither a RAPR v1 trace nor valid UTF-8 JSON: {e}",
+                    baseline_path.display()
+                )
+            })?;
+            parse_profile_report_json(raw_json).map_err(|e| {
+                format!(
+                    "invalid baseline JSON snapshot '{}': {e}",
+                    baseline_path.display()
+                )
+            })?
+        };
+        let current_report = report
+            .as_ref()
+            .expect("report must be computed when baseline is set");
+        Some(compute_diff(&baseline_report, current_report, cfg.sort)?)
+    } else {
+        None
+    };
+
+    let mut budget_failed = false;
+    if let Some(bcfg) = &budget_cfg {
+        let current_report = report
             .as_mut()
-            .expect("report must be computed when --budget is set");
-        let mut budget_res = evaluate_budget(report_mut, &budget_cfg);
-        budget_res.hint = missing_elf_hint(&budget_res, resolver.is_some());
-        budget_failed = !budget_res.passed;
-        report_mut.budget = Some(budget_res);
+            .expect("report must be computed when budget/max-delta is set");
+        if let Some(diff_mut) = diff_report.as_mut() {
+            let mut budget_res = evaluate_diff_budget(current_report, diff_mut, bcfg);
+            budget_res.hint = missing_elf_hint(&budget_res, resolver.is_some());
+            budget_failed = !budget_res.passed;
+            diff_mut.budget = Some(budget_res);
+        } else {
+            let mut budget_res = evaluate_budget(current_report, bcfg);
+            budget_res.hint = missing_elf_hint(&budget_res, resolver.is_some());
+            budget_failed = !budget_res.passed;
+            current_report.budget = Some(budget_res);
+        }
     }
 
     let fmt_opts = FormatOptions {
         demangle: cfg.demangle,
     };
 
+    let export_trace = cfg
+        .core_filter
+        .map(|cid| filter_trace_by_core(&parsed, cid));
+    let trace_for_export = export_trace.as_ref().unwrap_or(&parsed);
+
     let mut cached_chrome = None;
     if let Some(out_path) = &cfg.chrome_trace_out {
         let chrome = format_chrome_trace_with_options(
-            &parsed,
+            trace_for_export,
             resolver.as_ref(),
             cfg.cpu_hz_override,
             &fmt_opts,
@@ -804,7 +1029,8 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
 
     let mut cached_folded = None;
     if let Some(out_path) = &cfg.folded_out {
-        let folded = format_folded_stacks_with_options(&parsed, resolver.as_ref(), &fmt_opts);
+        let folded =
+            format_folded_stacks_with_options(trace_for_export, resolver.as_ref(), &fmt_opts);
         fs::write(out_path, &folded).map_err(|e| {
             format!(
                 "failed to write folded stacks '{}': {e}",
@@ -817,30 +1043,46 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
     }
 
     let stdout_payload = match cfg.format {
-        OutputFormat::Table => format_table_with_options(
-            report.as_ref().expect("report computed for Table"),
-            &fmt_opts,
-        ),
-        OutputFormat::Json => format_json_with_options(
-            report.as_ref().expect("report computed for Json"),
-            &fmt_opts,
-        ),
+        OutputFormat::Table => {
+            if let Some(diff) = &diff_report {
+                format_diff_table_with_options(diff, &fmt_opts)
+            } else {
+                format_table_with_options(
+                    report.as_ref().expect("report computed for Table"),
+                    &fmt_opts,
+                )
+            }
+        }
+        OutputFormat::Json => {
+            if let Some(diff) = &diff_report {
+                format_diff_json_with_options(diff, &fmt_opts)
+            } else {
+                format_json_with_options(
+                    report.as_ref().expect("report computed for Json"),
+                    &fmt_opts,
+                )
+            }
+        }
         OutputFormat::ChromeTrace => cached_chrome.unwrap_or_else(|| {
             format_chrome_trace_with_options(
-                &parsed,
+                trace_for_export,
                 resolver.as_ref(),
                 cfg.cpu_hz_override,
                 &fmt_opts,
             )
         }),
         OutputFormat::Folded => cached_folded.unwrap_or_else(|| {
-            format_folded_stacks_with_options(&parsed, resolver.as_ref(), &fmt_opts)
+            format_folded_stacks_with_options(trace_for_export, resolver.as_ref(), &fmt_opts)
         }),
     };
     print!("{stdout_payload}");
 
     if budget_failed {
-        if let Some(budget) = report.as_ref().and_then(|r| r.budget.as_ref()) {
+        let active_budget = diff_report
+            .as_ref()
+            .and_then(|d| d.budget.as_ref())
+            .or_else(|| report.as_ref().and_then(|r| r.budget.as_ref()));
+        if let Some(budget) = active_budget {
             match cfg.format {
                 OutputFormat::ChromeTrace | OutputFormat::Folded => {
                     eprint!("{}", format_budget_summary_with_options(budget, &fmt_opts));
@@ -1035,5 +1277,79 @@ mod tests {
         )
         .unwrap_err();
         assert!(err2.contains("--gdb-target"), "{err2}");
+    }
+
+    #[test]
+    fn parses_diff_baseline_per_core_core_and_max_delta_flags() {
+        let r = parse_args(&svec(&[
+            "diff",
+            "old.json",
+            "new.rapr",
+            "--elf",
+            "app.elf",
+            "--per-core",
+            "--sort",
+            "self-max",
+            "--max-delta",
+            "control_loop:50",
+            "--max-delta",
+            "ecu::pid:self:5%",
+            "--json",
+        ]))
+        .unwrap();
+        let ParseOutcome::Run(cfg) = r else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.subcommand, Subcommand::Diff);
+        assert_eq!(cfg.baseline_path, Some(PathBuf::from("old.json")));
+        assert_eq!(cfg.trace_path, Some(PathBuf::from("new.rapr")));
+        assert!(cfg.per_core);
+        assert_eq!(cfg.sort, SortKey::SelfMax);
+        assert_eq!(cfg.max_deltas.len(), 2);
+        assert_eq!(cfg.format, OutputFormat::Json);
+
+        // diff + --baseline is rejected.
+        let err = parse_args(&svec(&[
+            "diff",
+            "old.rapr",
+            "new.rapr",
+            "--baseline",
+            "other.rapr",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("--baseline"), "{err}");
+
+        // report + --baseline + --core parses cleanly.
+        let r2 = parse_args(&svec(&[
+            "report",
+            "new.rapr",
+            "--baseline",
+            "old.rapr",
+            "--core",
+            "1",
+        ]))
+        .unwrap();
+        let ParseOutcome::Run(cfg2) = r2 else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg2.subcommand, Subcommand::Report);
+        assert_eq!(cfg2.baseline_path, Some(PathBuf::from("old.rapr")));
+        assert_eq!(cfg2.core_filter, Some(1));
+
+        // check accepts --max-delta without --budget.
+        let r3 = parse_args(&svec(&[
+            "check",
+            "new.rapr",
+            "--baseline",
+            "old.rapr",
+            "--max-delta",
+            "control_loop:10%",
+        ]))
+        .unwrap();
+        let ParseOutcome::Run(cfg3) = r3 else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg3.subcommand, Subcommand::Check);
+        assert_eq!(cfg3.max_deltas.len(), 1);
     }
 }
