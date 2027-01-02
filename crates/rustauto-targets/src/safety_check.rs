@@ -45,6 +45,7 @@ pub struct SafetyCheckConfig {
     pub allow_no_overflow_checks: bool,
     pub ack_host_only_target: bool,
     pub audit_manifest: Option<PathBuf>,
+    pub audit_manifest_dir: Option<PathBuf>,
     pub audit_cache: bool,
 }
 
@@ -55,6 +56,7 @@ impl Default for SafetyCheckConfig {
             allow_no_overflow_checks: false,
             ack_host_only_target: false,
             audit_manifest: None,
+            audit_manifest_dir: None,
             audit_cache: true,
         }
     }
@@ -118,11 +120,34 @@ impl SafetyCheckConfig {
             }
         };
 
+        let audit_manifest_dir = match env::var("RUSTAUTO_AUDIT_MANIFEST_DIR") {
+            Ok(val) => {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                }
+            }
+            Err(env::VarError::NotPresent) => None,
+            Err(env::VarError::NotUnicode(_)) => {
+                return Err("RUSTAUTO_AUDIT_MANIFEST_DIR contains invalid UTF-8".to_string());
+            }
+        };
+
+        if audit_manifest.is_some() && audit_manifest_dir.is_some() {
+            return Err(
+                "RUSTAUTO_AUDIT_MANIFEST and RUSTAUTO_AUDIT_MANIFEST_DIR cannot both be set"
+                    .to_string(),
+            );
+        }
+
         Ok(Self {
             profile,
             allow_no_overflow_checks,
             ack_host_only_target,
             audit_manifest,
+            audit_manifest_dir,
             audit_cache,
         })
     }
