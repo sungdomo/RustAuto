@@ -788,3 +788,257 @@ fn cmd_archive_ignores_preexisting_predictable_temp_symlinks() {
         "victim canary file must remain untouched"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn resolve_compressor_selects_pigz_only_when_enabled_and_available() {
+    let base = PrivateTempDir::new("rustauto-up-compressor-sel").unwrap();
+    let bin_dir = base.path().join("bin");
+    let fake_pigz = bin_dir.join("pigz");
+    write_exec(&fake_pigz, "#!/bin/sh\nexec gzip \"$@\"\n");
+
+    let empty_dir = base.path().join("empty");
+    fs::create_dir_all(&empty_dir).unwrap();
+
+    // Enabled + pigz in PATH -> Pigz
+    assert_eq!(
+        resolve_compressor(Some(OsStr::new("1")), Some(bin_dir.as_os_str()), 4),
+        ArchiveCompressor::Pigz {
+            bin: fake_pigz.clone(),
+            threads: 4,
+        }
+    );
+
+    // Zero threads clamps to 1
+    assert_eq!(
+        resolve_compressor(Some(OsStr::new("1")), Some(bin_dir.as_os_str()), 0),
+        ArchiveCompressor::Pigz {
+            bin: fake_pigz,
+            threads: 1,
+        }
+    );
+
+    // Unset or "0" -> Gzip even when pigz is in PATH
+    assert_eq!(
+        resolve_compressor(None, Some(bin_dir.as_os_str()), 4),
+        ArchiveCompressor::Gzip
+    );
+    assert_eq!(
+        resolve_compressor(Some(OsStr::new("0")), Some(bin_dir.as_os_str()), 4),
+        ArchiveCompressor::Gzip
+    );
+
+    // Enabled but pigz absent from PATH -> Gzip
+    assert_eq!(
+        resolve_compressor(Some(OsStr::new("1")), Some(empty_dir.as_os_str()), 4),
+        ArchiveCompressor::Gzip
+    );
+    assert_eq!(
+        resolve_compressor(Some(OsStr::new("1")), None, 4),
+        ArchiveCompressor::Gzip
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_decompressor_uses_pigz_for_gzip_archives_and_falls_back() {
+    let base = PrivateTempDir::new("rustauto-up-decomp-sel").unwrap();
+    let bin_dir = base.path().join("bin");
+    let fake_pigz = bin_dir.join("pigz");
+    write_exec(&fake_pigz, "#!/bin/sh\nexec gzip \"$@\"\n");
+
+    let empty_dir = base.path().join("empty");
+    fs::create_dir_all(&empty_dir).unwrap();
+
+    let gz_file = base.path().join("bundle.tar.gz");
+    fs::write(&gz_file, [0x1f, 0x8b, 0x08, 0x00]).unwrap();
+
+    let plain_tar = base.path().join("bundle.tar");
+    fs::write(&plain_tar, b"not-gzip-header").unwrap();
+
+    // Default (unset) and "1" use pigz for gzip archives when in PATH
+    assert_eq!(
+        resolve_decompressor(&gz_file, None, Some(bin_dir.as_os_str())),
+        Some(fake_pigz.clone())
+    );
+    assert_eq!(
+        resolve_decompressor(&gz_file, Some(OsStr::new("1")), Some(bin_dir.as_os_str())),
+        Some(fake_pigz)
+    );
+
+    // Explicit RUSTAUTO_USE_PIGZ=0 falls back to tar -xf
+    assert_eq!(
+        resolve_decompressor(&gz_file, Some(OsStr::new("0")), Some(bin_dir.as_os_str())),
+        None
+    );
+
+    // Missing pigz in PATH falls back to tar -xf
+    assert_eq!(
+        resolve_decompressor(&gz_file, Some(OsStr::new("1")), Some(empty_dir.as_os_str())),
+        None
+    );
+
+    // Non-gzip file falls back to tar -xf
+    assert_eq!(
+        resolve_decompressor(&plain_tar, None, Some(bin_dir.as_os_str())),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pack_and_extract_invoke_pigz_when_selected_and_fallback_to_gzip_tar() {
+    let base = PrivateTempDir::new("rustauto-up-pigz-roundtrip").unwrap();
+    let stage_root = base.path().join("stage");
+    let pkg_dir = stage_root.join("pkg");
+    create_minimal_pkg_dir(&pkg_dir, "0.4.0");
+    write_manifest_for_regular_files(&pkg_dir);
+
+    let bin_dir = base.path().join("bin");
+    let log_file = base.path().join("pigz.log");
+    let fake_pigz = bin_dir.join("pigz");
+    write_exec(
+        &fake_pigz,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"-d\" ]; then\n  exec gzip -d\nfi\nexec gzip -n\n",
+            log_file.display()
+        ),
+    );
+
+    let empty_dir = base.path().join("empty");
+    fs::create_dir_all(&empty_dir).unwrap();
+
+    // 1. Pack with RUSTAUTO_USE_PIGZ=1 + fake pigz on PATH
+    let pigz_archive = base.path().join("with-pigz.tar.gz");
+    let out_file = File::create(&pigz_archive).unwrap();
+    pack_deterministic_tar_gz_with(
+        &stage_root,
+        "pkg",
+        "1700000000",
+        out_file,
+        Some(OsStr::new("1")),
+        Some(bin_dir.as_os_str()),
+        3,
+    )
+    .expect("pack with pigz should succeed");
+
+    // 2. Pack with RUSTAUTO_USE_PIGZ unset -> must use gzip -n and be deterministic
+    let gzip_archive_a = base.path().join("with-gzip-a.tar.gz");
+    pack_deterministic_tar_gz_with(
+        &stage_root,
+        "pkg",
+        "1700000000",
+        File::create(&gzip_archive_a).unwrap(),
+        None,
+        Some(bin_dir.as_os_str()),
+        3,
+    )
+    .expect("pack with default gzip should succeed");
+
+    let gzip_archive_b = base.path().join("with-gzip-b.tar.gz");
+    pack_deterministic_tar_gz_with(
+        &stage_root,
+        "pkg",
+        "1700000000",
+        File::create(&gzip_archive_b).unwrap(),
+        Some(OsStr::new("1")),
+        Some(empty_dir.as_os_str()),
+        3,
+    )
+    .expect("pack with gzip fallback should succeed");
+
+    assert_eq!(
+        fs::read(&gzip_archive_a).unwrap(),
+        fs::read(&gzip_archive_b).unwrap(),
+        "default pack and pigz-missing fallback must match gzip -n byte-for-byte"
+    );
+
+    // 3. Extract with fake pigz on PATH (via tar -I <pigz>)
+    let extract_pigz = base.path().join("extract-pigz");
+    fs::create_dir_all(&extract_pigz).unwrap();
+    extract_archive_with(
+        &pigz_archive,
+        &extract_pigz,
+        None,
+        Some(bin_dir.as_os_str()),
+    )
+    .expect("extract with pigz should succeed");
+    assert!(
+        extract_pigz
+            .join("pkg")
+            .join("BUILD_METADATA.txt")
+            .is_file()
+    );
+
+    // 4. Extract with empty PATH (fallback to tar -xf)
+    let extract_tar = base.path().join("extract-tar");
+    fs::create_dir_all(&extract_tar).unwrap();
+    extract_archive_with(
+        &gzip_archive_a,
+        &extract_tar,
+        None,
+        Some(empty_dir.as_os_str()),
+    )
+    .expect("extract with tar fallback should succeed");
+    assert!(extract_tar.join("pkg").join("BUILD_METADATA.txt").is_file());
+
+    let log = fs::read_to_string(&log_file).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected exactly 2 pigz invocations (pack + extract), got: {lines:?}"
+    );
+    assert_eq!(lines[0], "-n -p 3");
+    assert_eq!(lines[1], "-d");
+}
+
+#[cfg(unix)]
+#[test]
+fn extract_archive_handles_multiblock_trailing_zero_padding_without_sigpipe() {
+    let base = PrivateTempDir::new("rustauto-up-multiblock-tar").unwrap();
+    let stage_root = base.path().join("stage");
+    let pkg_dir = stage_root.join("pkg");
+    create_minimal_pkg_dir(&pkg_dir, "0.4.0");
+
+    // Create a tar stream with substantial trailing zero padding after EOF blocks,
+    // which causes GNU tar to close stdin early and triggers SIGPIPE in `pigz -dc | tar -xf -`.
+    let raw_tar = base.path().join("padded.tar");
+    let status = Command::new("tar")
+        .arg("-cf")
+        .arg(&raw_tar)
+        .arg("-C")
+        .arg(&stage_root)
+        .arg("pkg")
+        .status()
+        .expect("tar -cf should run");
+    assert!(status.success(), "tar -cf failed");
+
+    let mut tar_bytes = fs::read(&raw_tar).unwrap();
+    tar_bytes.extend(vec![0u8; 512 * 1024]);
+    fs::write(&raw_tar, &tar_bytes).unwrap();
+
+    let gz_archive = base.path().join("padded.tar.gz");
+    let gz_out = Command::new("gzip")
+        .arg("-c")
+        .arg(&raw_tar)
+        .output()
+        .expect("gzip -c should run");
+    assert!(gz_out.status.success(), "gzip -c failed");
+    fs::write(&gz_archive, &gz_out.stdout).unwrap();
+
+    let bin_dir = base.path().join("bin");
+    let fake_pigz = bin_dir.join("pigz");
+    write_exec(&fake_pigz, "#!/bin/sh\nexec gzip \"$@\"\n");
+
+    let extract_dir = base.path().join("out");
+    fs::create_dir_all(&extract_dir).unwrap();
+    extract_archive_with(
+        &gz_archive,
+        &extract_dir,
+        Some(OsStr::new("1")),
+        Some(bin_dir.as_os_str()),
+    )
+    .expect("tar -I <pigz> must not fail with SIGPIPE on trailing zero blocks");
+    assert!(extract_dir.join("pkg").join("BUILD_METADATA.txt").is_file());
+}

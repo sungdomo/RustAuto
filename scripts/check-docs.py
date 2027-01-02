@@ -1425,8 +1425,15 @@ def check_safety_check_cli_examples(errors: list[str]) -> None:
                 tokens = shlex.split(line, comments=True)
             except ValueError:
                 tokens = line.split()
-            if len(tokens) >= 2 and tokens[0] == "rustauto-safety-check" and tokens[1] in ("clang", "clang++"):
-                clang_cmds.append(tokens)
+            cmd_tokens = tokens
+            while cmd_tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", cmd_tokens[0]):
+                cmd_tokens = cmd_tokens[1:]
+            if (
+                len(cmd_tokens) >= 2
+                and cmd_tokens[0] == "rustauto-safety-check"
+                and cmd_tokens[1] in ("clang", "clang++")
+            ):
+                clang_cmds.append(cmd_tokens)
 
     if not clang_cmds:
         errors.append(

@@ -1327,13 +1327,13 @@ impl<'a> ItaniumParser<'a> {
                 }
                 continue;
             }
-            let comp = if let Some((b'C', b'1' | b'2' | b'3')) = self.peek2() {
+            let comp = if let Some((b'C', b'1'..=b'3')) = self.peek2() {
                 self.pos += 2;
                 if last_class_name.is_empty() {
                     return None;
                 }
                 last_class_name.clone()
-            } else if let Some((b'D', b'0' | b'1' | b'2')) = self.peek2() {
+            } else if let Some((b'D', b'0'..=b'2')) = self.peek2() {
                 self.pos += 2;
                 if last_class_name.is_empty() {
                     return None;

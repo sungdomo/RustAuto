@@ -66,6 +66,7 @@ pub const STB_WEAK: u8 = 2;
 
 pub const SHN_UNDEF: u16 = 0;
 pub const SHN_LORESERVE: u16 = 0xff00;
+pub const SHN_ABS: u16 = 0xfff1;
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
@@ -616,10 +617,11 @@ pub fn extract_text_section_from_rel_elf32(bytes: &[u8]) -> Result<Vec<u8>, Stri
         .ok_or_else(|| "no non-empty .text section found in ELF32 object".to_string())
 }
 
-/// Resolve multiple symbol names in a single zero-allocation pass over `.symtab`.
+/// Resolve multiple defined symbol names in a single zero-allocation pass over `.symtab`.
 ///
-/// Preserves first-match semantics when `.symtab` contains duplicate symbol names
-/// and stops scanning as soon as all requested names have been matched.
+/// Skips undefined (`SHN_UNDEF`) entries, preserves first-match semantics when
+/// `.symtab` contains duplicate symbol names, and stops scanning as soon as all
+/// requested names have been matched.
 pub fn find_symbol_values_elf32(
     bytes: &[u8],
     sym_names: &[&str],
@@ -632,6 +634,9 @@ pub fn find_symbol_values_elf32(
     visit_elf32_symbols(bytes, &sections, |sym| {
         if remaining == 0 {
             return ControlFlow::Break(());
+        }
+        if sym.st_shndx == SHN_UNDEF {
+            return ControlFlow::Continue(());
         }
         for (slot, target) in results.iter_mut().zip(sym_names.iter()) {
             if slot.is_none() && sym.name == target.as_bytes() {
@@ -649,12 +654,17 @@ pub fn find_symbol_values_elf32(
     Ok(results)
 }
 
+/// Resolve a single defined symbol name to its runtime VMA (`st_value`), skipping
+/// undefined (`SHN_UNDEF`) entries.
 pub fn find_symbol_value_elf32(bytes: &[u8], sym_name: &str) -> Result<Option<u32>, String> {
     let (hdr, _) = parse_elf32(bytes)?;
     let sections = parse_elf32_sections(bytes, &hdr)?;
     let target = sym_name.as_bytes();
     let mut found = None;
     visit_elf32_symbols(bytes, &sections, |sym| {
+        if sym.st_shndx == SHN_UNDEF {
+            return ControlFlow::Continue(());
+        }
         if sym.name == target {
             found = Some(sym.st_value);
             ControlFlow::Break(())
@@ -663,6 +673,331 @@ pub fn find_symbol_value_elf32(bytes: &[u8], sym_name: &str) -> Result<Option<u3
         }
     })?;
     Ok(found)
+}
+
+/// Find the owning `PT_LOAD` program header for a non-`SHT_NOBITS` section using
+/// the canonical two-pass matching rules (file offset + VMA range first, then
+/// VMA range within `p_filesz` for synthetic ELFs).
+///
+/// Returns `None` if no loadable `PT_LOAD` segment backs the section.
+pub(crate) fn find_section_pt_load<'a>(
+    sh: &Elf32Shdr,
+    phdrs: &'a [Elf32Phdr],
+) -> Option<&'a Elf32Phdr> {
+    if sh.sh_type == SHT_NOBITS {
+        return None;
+    }
+
+    let vma = u64::from(sh.sh_addr);
+    let size = u64::from(sh.sh_size);
+    let off = u64::from(sh.sh_offset);
+
+    // First pass: match by both file offset range and virtual address range.
+    for ph in phdrs {
+        if ph.p_type != PT_LOAD || ph.p_filesz == 0 || ph.p_memsz < ph.p_filesz {
+            continue;
+        }
+        let ph_off = u64::from(ph.p_offset);
+        let ph_filesz = u64::from(ph.p_filesz);
+        let ph_vaddr = u64::from(ph.p_vaddr);
+        let ph_memsz = u64::from(ph.p_memsz);
+
+        let in_file = off >= ph_off
+            && off
+                .checked_add(size)
+                .is_some_and(|end| end <= ph_off.saturating_add(ph_filesz));
+        let in_vaddr = vma >= ph_vaddr
+            && vma
+                .checked_add(size)
+                .is_some_and(|end| end <= ph_vaddr.saturating_add(ph_memsz));
+
+        if in_file && in_vaddr {
+            return Some(ph);
+        }
+    }
+
+    // Fallback pass: match by virtual address range within `p_filesz` (for synthetic
+    // ELFs where section file offsets are laid out separately from phdr payloads).
+    for ph in phdrs {
+        if ph.p_type != PT_LOAD || ph.p_filesz == 0 || ph.p_memsz < ph.p_filesz {
+            continue;
+        }
+        let ph_vaddr = u64::from(ph.p_vaddr);
+        let ph_filesz = u64::from(ph.p_filesz);
+
+        let in_vaddr = vma >= ph_vaddr
+            && vma
+                .checked_add(size)
+                .is_some_and(|end| end <= ph_vaddr.saturating_add(ph_filesz));
+        if in_vaddr {
+            return Some(ph);
+        }
+    }
+
+    None
+}
+
+/// A defined ELF32 symbol resolved to its physical Load Memory Address (LMA)
+/// within a file-backed `PT_LOAD` segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLoadableSymbol {
+    /// Runtime virtual address (`st_value`).
+    pub vma: u32,
+    /// Physical load address (`p_paddr + (st_value - p_vaddr)`).
+    pub lma: u32,
+    /// Declared ELF symbol size (`st_size`).
+    pub size: u32,
+    /// Exclusive upper bound of the owning `PT_LOAD` segment's file-backed LMA range
+    /// (`p_paddr + p_filesz`).
+    pub segment_lma_end: u64,
+    /// Owning section name (empty if `SHN_ABS` or `.shstrtab` is absent).
+    pub section_name: String,
+}
+
+impl ResolvedLoadableSymbol {
+    /// Number of loadable flash bytes remaining from `self.lma` to the end of
+    /// the owning `PT_LOAD` segment's `p_filesz`.
+    #[must_use]
+    pub fn available_loadable_bytes(&self) -> u64 {
+        self.segment_lma_end.saturating_sub(u64::from(self.lma))
+    }
+
+    /// Validate that a write span of `width` bytes starting at `self.lma` stays
+    /// inside the owning `PT_LOAD` segment's `p_filesz` bounds.
+    pub fn validate_span(&self, sym_name: &str, width: u64) -> Result<(), String> {
+        if width == 0 {
+            return Err(format!("symbol '{sym_name}' write width must be > 0"));
+        }
+        let end = u64::from(self.lma).checked_add(width).ok_or_else(|| {
+            format!(
+                "symbol '{sym_name}' (VMA 0x{:08x}, LMA 0x{:08x}, {width} bytes) overflows address calculation",
+                self.vma, self.lma
+            )
+        })?;
+        if end > 0x1_0000_0000 {
+            return Err(format!(
+                "symbol '{sym_name}' (VMA 0x{:08x}, LMA 0x{:08x}, {width} bytes) overflows 32-bit address space",
+                self.vma, self.lma
+            ));
+        }
+        if end > self.segment_lma_end {
+            return Err(format!(
+                "symbol '{sym_name}' (VMA 0x{:08x}, LMA 0x{:08x}) write span 0x{:08x}..0x{end:08x} ({width} bytes) extends past PT_LOAD p_filesz end 0x{:08x}",
+                self.vma, self.lma, self.lma, self.segment_lma_end
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn format_section_label(sh: &Elf32Shdr, shndx: u16) -> String {
+    if sh.name.is_empty() {
+        format!("<section #{shndx}>")
+    } else {
+        sh.name.clone()
+    }
+}
+
+fn translate_symbol_in_pt_load(
+    sym_name: &str,
+    st_value: u32,
+    st_size: u32,
+    ph: &Elf32Phdr,
+    section_name: String,
+    section_desc: &str,
+) -> Result<ResolvedLoadableSymbol, String> {
+    let vma = u64::from(st_value);
+    let ph_vaddr = u64::from(ph.p_vaddr);
+    let ph_filesz = u64::from(ph.p_filesz);
+    let ph_paddr = u64::from(ph.p_paddr);
+
+    let ph_vaddr_file_end = ph_vaddr.checked_add(ph_filesz).ok_or_else(|| {
+        format!(
+            "symbol '{sym_name}' at VMA 0x{st_value:08x} in {section_desc} has overflowing PT_LOAD VMA range"
+        )
+    })?;
+    if vma < ph_vaddr || vma >= ph_vaddr_file_end {
+        return Err(format!(
+            "symbol '{sym_name}' at VMA 0x{st_value:08x} in {section_desc} falls outside owning PT_LOAD file-backed range 0x{ph_vaddr:08x}..0x{ph_vaddr_file_end:08x}"
+        ));
+    }
+
+    if st_size > 0 {
+        let sym_end = vma.checked_add(u64::from(st_size)).ok_or_else(|| {
+            format!(
+                "symbol '{sym_name}' at VMA 0x{st_value:08x} (size {st_size} bytes) overflows address calculation"
+            )
+        })?;
+        if sym_end > ph_vaddr_file_end {
+            return Err(format!(
+                "symbol '{sym_name}' at VMA 0x{st_value:08x}..0x{sym_end:08x} ({st_size} bytes) in {section_desc} extends past PT_LOAD p_vaddr + p_filesz (0x{ph_vaddr_file_end:08x})"
+            ));
+        }
+    }
+
+    let offset_in_seg = vma - ph_vaddr;
+    let lma_u64 = ph_paddr.checked_add(offset_in_seg).ok_or_else(|| {
+        format!("symbol '{sym_name}' at VMA 0x{st_value:08x} overflows physical LMA calculation")
+    })?;
+    let segment_lma_end = ph_paddr.checked_add(ph_filesz).ok_or_else(|| {
+        format!("symbol '{sym_name}' at VMA 0x{st_value:08x} has overflowing PT_LOAD LMA range")
+    })?;
+    if lma_u64 > u64::from(u32::MAX) || segment_lma_end > 0x1_0000_0000 {
+        return Err(format!(
+            "symbol '{sym_name}' at VMA 0x{st_value:08x} translates to out-of-range 32-bit LMA 0x{lma_u64:08x}"
+        ));
+    }
+
+    Ok(ResolvedLoadableSymbol {
+        vma: st_value,
+        lma: lma_u64 as u32,
+        size: st_size,
+        segment_lma_end,
+        section_name,
+    })
+}
+
+/// Resolve multiple defined ELF32 symbols to their validated physical LMAs
+/// within owning `PT_LOAD` segments in a single pass over `.symtab`.
+///
+/// - Skips undefined (`SHN_UNDEF`) symbols, returning `None` if no defined entry exists.
+/// - Rejects symbols in `SHT_NOBITS` sections, non-`SHF_ALLOC` sections, sections not
+///   backed by a file-backed `PT_LOAD` segment, reserved non-loadable section indices,
+///   or symbols whose VMA/span extends past `p_vaddr + p_filesz`.
+pub fn resolve_loadable_symbols_elf32(
+    bytes: &[u8],
+    sym_names: &[&str],
+) -> Result<Vec<Option<ResolvedLoadableSymbol>>, String> {
+    let (hdr, phdrs) = parse_elf32(bytes)?;
+    let sections = parse_elf32_sections(bytes, &hdr)?;
+
+    #[derive(Clone, Copy)]
+    struct RawMatch {
+        st_value: u32,
+        st_size: u32,
+        st_shndx: u16,
+    }
+
+    let mut raw_matches: Vec<Option<RawMatch>> = vec![None; sym_names.len()];
+    let mut remaining = sym_names.len();
+
+    visit_elf32_symbols(bytes, &sections, |sym| {
+        if remaining == 0 {
+            return ControlFlow::Break(());
+        }
+        if sym.st_shndx == SHN_UNDEF {
+            return ControlFlow::Continue(());
+        }
+        for (slot, target) in raw_matches.iter_mut().zip(sym_names.iter()) {
+            if slot.is_none() && sym.name == target.as_bytes() {
+                *slot = Some(RawMatch {
+                    st_value: sym.st_value,
+                    st_size: sym.st_size,
+                    st_shndx: sym.st_shndx,
+                });
+                remaining -= 1;
+            }
+        }
+        if remaining == 0 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })?;
+
+    let mut resolved = Vec::with_capacity(sym_names.len());
+    for (&name, raw) in sym_names.iter().zip(raw_matches) {
+        let Some(m) = raw else {
+            resolved.push(None);
+            continue;
+        };
+
+        if m.st_shndx == SHN_ABS {
+            let vma = u64::from(m.st_value);
+            let owning_ph = phdrs.iter().find(|ph| {
+                if ph.p_type != PT_LOAD || ph.p_filesz == 0 || ph.p_memsz < ph.p_filesz {
+                    return false;
+                }
+                let ph_vaddr = u64::from(ph.p_vaddr);
+                let ph_filesz = u64::from(ph.p_filesz);
+                vma >= ph_vaddr && vma < ph_vaddr.saturating_add(ph_filesz)
+            });
+            let ph = owning_ph.ok_or_else(|| {
+                format!(
+                    "symbol '{name}' at VMA 0x{:08x} (SHN_ABS) is not backed by any loadable PT_LOAD segment",
+                    m.st_value
+                )
+            })?;
+            let sym_lma = translate_symbol_in_pt_load(
+                name,
+                m.st_value,
+                m.st_size,
+                ph,
+                String::new(),
+                "SHN_ABS",
+            )?;
+            resolved.push(Some(sym_lma));
+            continue;
+        }
+
+        if m.st_shndx >= SHN_LORESERVE {
+            return Err(format!(
+                "symbol '{name}' at VMA 0x{:08x} has non-loadable reserved section index 0x{:04x}",
+                m.st_value, m.st_shndx
+            ));
+        }
+
+        let sh = sections.get(m.st_shndx as usize).ok_or_else(|| {
+            format!(
+                "symbol '{name}' at VMA 0x{:08x} references out-of-range section index {}",
+                m.st_value, m.st_shndx
+            )
+        })?;
+        let sec_label = format_section_label(sh, m.st_shndx);
+
+        if sh.sh_type == SHT_NOBITS {
+            return Err(format!(
+                "symbol '{name}' at VMA 0x{:08x} is in SHT_NOBITS section '{sec_label}' and has no loadable flash address",
+                m.st_value
+            ));
+        }
+        if (sh.sh_flags & SHF_ALLOC) == 0 {
+            return Err(format!(
+                "symbol '{name}' at VMA 0x{:08x} is in non-SHF_ALLOC section '{sec_label}' and has no loadable flash address",
+                m.st_value
+            ));
+        }
+
+        let ph = find_section_pt_load(sh, &phdrs).ok_or_else(|| {
+            format!(
+                "symbol '{name}' at VMA 0x{:08x} in section '{sec_label}' is not backed by any loadable PT_LOAD segment",
+                m.st_value
+            )
+        })?;
+
+        let section_desc = format!("section '{sec_label}'");
+        let sym_lma = translate_symbol_in_pt_load(
+            name,
+            m.st_value,
+            m.st_size,
+            ph,
+            sh.name.clone(),
+            &section_desc,
+        )?;
+        resolved.push(Some(sym_lma));
+    }
+
+    Ok(resolved)
+}
+
+/// Resolve a single defined ELF32 symbol to its validated physical LMA within
+/// its owning `PT_LOAD` segment.
+pub fn resolve_loadable_symbol_elf32(
+    bytes: &[u8],
+    sym_name: &str,
+) -> Result<Option<ResolvedLoadableSymbol>, String> {
+    let mut results = resolve_loadable_symbols_elf32(bytes, &[sym_name])?;
+    Ok(results.pop().flatten())
 }
 
 pub fn build_minimal_exec_elf32(
@@ -1376,5 +1711,218 @@ mod tests {
             .add_phdr(ProgramHeaderSpec::raw(PT_LOAD, 0x1000, 0x8000_0000, 16, 16));
         let err = extract_elf32_load_segments(&eof_builder.build()).unwrap_err();
         assert_eq!(err, "PT_LOAD segment 0 extends past EOF");
+    }
+
+    #[test]
+    fn find_symbol_skips_shn_undef_and_preserves_defined_vmas() {
+        use test_support::{Elf32Builder, ProgramHeaderSpec, STB_GLOBAL, SymbolSpec};
+
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        let code = [0x00u8; 16];
+        b.entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
+        let text_idx = b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+        // Purely undefined external symbol (st_shndx == SHN_UNDEF).
+        b.add_symbol(SymbolSpec {
+            name: "ext_undef".to_string(),
+            st_value: 0,
+            st_size: 0,
+            st_info: (STB_GLOBAL << 4) | STT_OBJECT,
+            st_other: 0,
+            st_shndx: SHN_UNDEF,
+        });
+        // Undefined entry preceding a defined entry of the same name.
+        b.add_symbol(SymbolSpec {
+            name: "shadowed_sym".to_string(),
+            st_value: 0,
+            st_size: 0,
+            st_info: (STB_GLOBAL << 4) | STT_FUNC,
+            st_other: 0,
+            st_shndx: SHN_UNDEF,
+        });
+        b.add_func_symbol("shadowed_sym", 0x8000_0008, 4, text_idx);
+        b.add_abs_symbol("__stack_top", 0x7002_0000);
+        let elf = b.build();
+
+        assert_eq!(find_symbol_value_elf32(&elf, "ext_undef").unwrap(), None);
+        assert_eq!(
+            find_symbol_value_elf32(&elf, "shadowed_sym").unwrap(),
+            Some(0x8000_0008)
+        );
+        assert_eq!(
+            find_symbol_value_elf32(&elf, "__stack_top").unwrap(),
+            Some(0x7002_0000)
+        );
+        assert_eq!(
+            find_symbol_values_elf32(&elf, &["ext_undef", "shadowed_sym", "__stack_top"]).unwrap(),
+            vec![None, Some(0x8000_0008), Some(0x7002_0000)]
+        );
+    }
+
+    #[test]
+    fn resolve_loadable_symbols_translates_relocated_lma_and_rejects_non_loadable() {
+        use test_support::{
+            Elf32Builder, ProgramHeaderSpec, STB_GLOBAL, SectionSpec, SegmentPayload, SymbolSpec,
+        };
+
+        let code = [0x11u8; 32];
+        let data = [0x22u8; 32];
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code))
+            .add_phdr(ProgramHeaderSpec {
+                p_type: PT_LOAD,
+                p_offset: None,
+                p_vaddr: 0x7000_0000,
+                p_paddr: 0x8000_1000,
+                p_filesz: data.len() as u32,
+                p_memsz: 0x80, // 32B .data + 96B .bss tail
+                p_flags: PF_R | PF_W,
+                p_align: 4,
+                payload: SegmentPayload::Bytes(data.to_vec()),
+            });
+
+        let text_idx = b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+        let data_idx = b.add_text_section(".data", 0x7000_0000, SHF_ALLOC | SHF_WRITE, &data);
+        // Elf32Builder emits: [0: NULL, 1: .text, 2: .data, 3: .symtab, 4: .strtab, 5: .shstrtab, 6..: extra sections]
+        b.add_section(SectionSpec::nobits(
+            ".bss",
+            SHF_ALLOC | SHF_WRITE,
+            0x7000_0020,
+            0x60,
+        ));
+        let bss_idx: u16 = 6;
+        b.add_section(SectionSpec::progbits(".comment", b"RustAuto"));
+        let comment_idx: u16 = 7;
+        let mut unmapped_sec = SectionSpec::progbits(".unmapped", &[0x33; 8]);
+        unmapped_sec.sh_addr = 0x9000_0000;
+        unmapped_sec.sh_flags = SHF_ALLOC;
+        b.add_section(unmapped_sec);
+        let unmapped_idx: u16 = 8;
+
+        b.add_symbol(SymbolSpec::typed(
+            "g_cal",
+            0x7000_000C,
+            4,
+            (STB_GLOBAL << 4) | STT_OBJECT,
+            data_idx,
+        ));
+        b.add_symbol(SymbolSpec::typed(
+            "g_edge_unsized",
+            0x7000_001E,
+            0,
+            (STB_GLOBAL << 4) | STT_OBJECT,
+            data_idx,
+        ));
+        b.add_symbol(SymbolSpec::typed(
+            "g_straddle_sized",
+            0x7000_001E,
+            4,
+            (STB_GLOBAL << 4) | STT_OBJECT,
+            data_idx,
+        ));
+        b.add_symbol(SymbolSpec::typed(
+            "g_past_filesz",
+            0x7000_0024,
+            4,
+            (STB_GLOBAL << 4) | STT_OBJECT,
+            data_idx,
+        ));
+        b.add_symbol(SymbolSpec::typed(
+            "g_bss",
+            0x7000_0020,
+            4,
+            (STB_GLOBAL << 4) | STT_OBJECT,
+            bss_idx,
+        ));
+        b.add_symbol(SymbolSpec::typed(
+            "g_comment",
+            0,
+            4,
+            (STB_GLOBAL << 4) | STT_OBJECT,
+            comment_idx,
+        ));
+        b.add_symbol(SymbolSpec::typed(
+            "g_unmapped",
+            0x9000_0000,
+            4,
+            (STB_GLOBAL << 4) | STT_OBJECT,
+            unmapped_idx,
+        ));
+        b.add_symbol(SymbolSpec::typed(
+            "g_undef",
+            0,
+            0,
+            (STB_GLOBAL << 4) | STT_OBJECT,
+            SHN_UNDEF,
+        ));
+        b.add_abs_symbol("abs_in_data", 0x7000_0004);
+        b.add_abs_symbol("abs_out_of_load", 0x7002_0000);
+        b.add_func_symbol("fn_in_text", 0x8000_0004, 4, text_idx);
+        let elf = b.build();
+
+        // Relocated .data symbol translates VMA -> LMA.
+        let cal = resolve_loadable_symbol_elf32(&elf, "g_cal")
+            .unwrap()
+            .expect("g_cal should resolve");
+        assert_eq!(cal.vma, 0x7000_000C);
+        assert_eq!(cal.lma, 0x8000_100C);
+        assert_eq!(cal.size, 4);
+        assert_eq!(cal.segment_lma_end, 0x8000_1020);
+        assert_eq!(cal.available_loadable_bytes(), 20);
+        assert_eq!(cal.section_name, ".data");
+        assert!(cal.validate_span("g_cal", 4).is_ok());
+
+        // SHN_ABS inside PT_LOAD translates VMA -> LMA; outside PT_LOAD is rejected.
+        let abs_ok = resolve_loadable_symbol_elf32(&elf, "abs_in_data")
+            .unwrap()
+            .expect("abs_in_data should resolve");
+        assert_eq!(abs_ok.lma, 0x8000_1004);
+        let abs_err = resolve_loadable_symbol_elf32(&elf, "abs_out_of_load").unwrap_err();
+        assert!(abs_err.contains("abs_out_of_load"), "{abs_err}");
+        assert!(abs_err.contains("PT_LOAD"), "{abs_err}");
+
+        // SHN_UNDEF returns None.
+        assert_eq!(
+            resolve_loadable_symbol_elf32(&elf, "g_undef").unwrap(),
+            None
+        );
+
+        // Unsized symbol near end of p_filesz resolves, then validate_span catches straddling write.
+        let edge = resolve_loadable_symbol_elf32(&elf, "g_edge_unsized")
+            .unwrap()
+            .expect("g_edge_unsized should resolve");
+        assert_eq!(edge.lma, 0x8000_101E);
+        assert_eq!(edge.available_loadable_bytes(), 2);
+        assert!(edge.validate_span("g_edge_unsized", 2).is_ok());
+        let span_err = edge.validate_span("g_edge_unsized", 4).unwrap_err();
+        assert!(span_err.contains("g_edge_unsized"), "{span_err}");
+        assert!(span_err.contains("p_filesz"), "{span_err}");
+
+        // Sized symbol straddling p_vaddr + p_filesz is rejected immediately.
+        let straddle_err = resolve_loadable_symbol_elf32(&elf, "g_straddle_sized").unwrap_err();
+        assert!(straddle_err.contains("g_straddle_sized"), "{straddle_err}");
+        assert!(straddle_err.contains("p_filesz"), "{straddle_err}");
+
+        // Symbol past p_vaddr + p_filesz is rejected.
+        let past_err = resolve_loadable_symbol_elf32(&elf, "g_past_filesz").unwrap_err();
+        assert!(past_err.contains("g_past_filesz"), "{past_err}");
+        assert!(past_err.contains("PT_LOAD"), "{past_err}");
+
+        // SHT_NOBITS (.bss) is rejected.
+        let bss_err = resolve_loadable_symbol_elf32(&elf, "g_bss").unwrap_err();
+        assert!(bss_err.contains("g_bss"), "{bss_err}");
+        assert!(bss_err.contains("SHT_NOBITS"), "{bss_err}");
+        assert!(bss_err.contains(".bss"), "{bss_err}");
+
+        // Non-SHF_ALLOC (.comment) is rejected.
+        let comment_err = resolve_loadable_symbol_elf32(&elf, "g_comment").unwrap_err();
+        assert!(comment_err.contains("g_comment"), "{comment_err}");
+        assert!(comment_err.contains("non-SHF_ALLOC"), "{comment_err}");
+
+        // SHF_ALLOC without backing PT_LOAD is rejected.
+        let unmapped_err = resolve_loadable_symbol_elf32(&elf, "g_unmapped").unwrap_err();
+        assert!(unmapped_err.contains("g_unmapped"), "{unmapped_err}");
+        assert!(unmapped_err.contains("PT_LOAD"), "{unmapped_err}");
     }
 }

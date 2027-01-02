@@ -572,6 +572,15 @@ pub fn resolve_target_and_cpu(
         )
     })?;
 
+    let nostd_targets = || -> String {
+        TARGET_CATALOG
+            .iter()
+            .filter(|t| t.os == "none")
+            .map(|t| t.triple)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
     match cfg.template {
         TemplateKind::NoStd if target.os != "none" => {
             return Err(format!(
@@ -589,6 +598,20 @@ pub fn resolve_target_and_cpu(
             return Err(format!(
                 "template 'workspace' requires a no_std target (*-unknown-none-*), got '{}'",
                 target.triple
+            ));
+        }
+        TemplateKind::CmakeCpp if target.os != "none" => {
+            return Err(format!(
+                "template 'cmake-cpp' requires a no_std target (*-unknown-none-*), got '{}' (valid targets: {})",
+                target.triple,
+                nostd_targets()
+            ));
+        }
+        TemplateKind::AutosarSwc if target.os != "none" => {
+            return Err(format!(
+                "template 'autosar-swc' requires a no_std target (*-unknown-none-*), got '{}' (valid targets: {})",
+                target.triple,
+                nostd_targets()
             ));
         }
         TemplateKind::Std if target.os != "rustauto" => {

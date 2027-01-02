@@ -38,6 +38,97 @@ SECTIONS
     . = ALIGN(4);
   } > PFLASH0
 
+  .cal_overlay : ALIGN(4)
+  {
+    __CAL_OVERLAY_BEGIN = .;
+    *(.cal_overlay .cal_overlay.*)
+    . = ALIGN(4);
+    __CAL_OVERLAY_END = .;
+  } > PFLASH0
+  __CAL_OVERLAY_LMA = LOADADDR(.cal_overlay);
+
+  /* AUTOSAR MPU safety partition code & const sections (8-byte aligned) */
+
+  .autosar_code_qm : ALIGN(8)
+  {
+    __AUTOSAR_CODE_QM_BEGIN = .;
+    *(.autosar_code_qm .autosar_code_qm.*)
+    . = ALIGN(8);
+    __AUTOSAR_CODE_QM_END = .;
+  } > PFLASH0
+
+  .autosar_const_qm : ALIGN(8)
+  {
+    __AUTOSAR_CONST_QM_BEGIN = .;
+    *(.autosar_const_qm .autosar_const_qm.*)
+    . = ALIGN(8);
+    __AUTOSAR_CONST_QM_END = .;
+  } > PFLASH0
+
+  .autosar_code_asil_a : ALIGN(8)
+  {
+    __AUTOSAR_CODE_ASIL_A_BEGIN = .;
+    *(.autosar_code_asil_a .autosar_code_asil_a.*)
+    . = ALIGN(8);
+    __AUTOSAR_CODE_ASIL_A_END = .;
+  } > PFLASH0
+
+  .autosar_const_asil_a : ALIGN(8)
+  {
+    __AUTOSAR_CONST_ASIL_A_BEGIN = .;
+    *(.autosar_const_asil_a .autosar_const_asil_a.*)
+    . = ALIGN(8);
+    __AUTOSAR_CONST_ASIL_A_END = .;
+  } > PFLASH0
+
+  .autosar_code_asil_b : ALIGN(8)
+  {
+    __AUTOSAR_CODE_ASIL_B_BEGIN = .;
+    *(.autosar_code_asil_b .autosar_code_asil_b.*)
+    . = ALIGN(8);
+    __AUTOSAR_CODE_ASIL_B_END = .;
+  } > PFLASH0
+
+  .autosar_const_asil_b : ALIGN(8)
+  {
+    __AUTOSAR_CONST_ASIL_B_BEGIN = .;
+    *(.autosar_const_asil_b .autosar_const_asil_b.*)
+    . = ALIGN(8);
+    __AUTOSAR_CONST_ASIL_B_END = .;
+  } > PFLASH0
+
+  .autosar_code_asil_c : ALIGN(8)
+  {
+    __AUTOSAR_CODE_ASIL_C_BEGIN = .;
+    *(.autosar_code_asil_c .autosar_code_asil_c.*)
+    . = ALIGN(8);
+    __AUTOSAR_CODE_ASIL_C_END = .;
+  } > PFLASH0
+
+  .autosar_const_asil_c : ALIGN(8)
+  {
+    __AUTOSAR_CONST_ASIL_C_BEGIN = .;
+    *(.autosar_const_asil_c .autosar_const_asil_c.*)
+    . = ALIGN(8);
+    __AUTOSAR_CONST_ASIL_C_END = .;
+  } > PFLASH0
+
+  .autosar_code_asil_d : ALIGN(8)
+  {
+    __AUTOSAR_CODE_ASIL_D_BEGIN = .;
+    *(.autosar_code_asil_d .autosar_code_asil_d.*)
+    . = ALIGN(8);
+    __AUTOSAR_CODE_ASIL_D_END = .;
+  } > PFLASH0
+
+  .autosar_const_asil_d : ALIGN(8)
+  {
+    __AUTOSAR_CONST_ASIL_D_BEGIN = .;
+    *(.autosar_const_asil_d .autosar_const_asil_d.*)
+    . = ALIGN(8);
+    __AUTOSAR_CONST_ASIL_D_END = .;
+  } > PFLASH0
+
   .sdata2 : ALIGN(4)
   {
     _SMALL_DATA2_ = .;
@@ -90,6 +181,11 @@ SECTIONS
     LONG(0 + ADDR(.zbss));            LONG(SIZEOF(.zbss));
     LONG(0 + ADDR(.sbss3));           LONG(SIZEOF(.sbss3));
     LONG(0 + ADDR(.sbss4));           LONG(SIZEOF(.sbss4));
+    LONG(0 + ADDR(.autosar_bss_qm));        LONG(SIZEOF(.autosar_bss_qm));
+    LONG(0 + ADDR(.autosar_bss_asil_a));    LONG(SIZEOF(.autosar_bss_asil_a));
+    LONG(0 + ADDR(.autosar_bss_asil_b));    LONG(SIZEOF(.autosar_bss_asil_b));
+    LONG(0 + ADDR(.autosar_bss_asil_c));    LONG(SIZEOF(.autosar_bss_asil_c));
+    LONG(0 + ADDR(.autosar_bss_asil_d));    LONG(SIZEOF(.autosar_bss_asil_d));
     LONG(0 + ADDR(__llvm_prf_cnts));  LONG(SIZEOF(__llvm_prf_cnts));
     LONG(0 + ADDR(__llvm_prf_bits));  LONG(SIZEOF(__llvm_prf_bits));
     LONG(-1); LONG(-1);
@@ -104,13 +200,18 @@ SECTIONS
     LONG(LOADADDR(.zdata));     LONG(0 + ADDR(.zdata));     LONG(SIZEOF(.zdata));
     LONG(LOADADDR(.sdata3));    LONG(0 + ADDR(.sdata3));    LONG(SIZEOF(.sdata3));
     LONG(LOADADDR(.sdata4));    LONG(0 + ADDR(.sdata4));    LONG(SIZEOF(.sdata4));
+    LONG(LOADADDR(.autosar_data_qm));       LONG(0 + ADDR(.autosar_data_qm));       LONG(SIZEOF(.autosar_data_qm));
+    LONG(LOADADDR(.autosar_data_asil_a));   LONG(0 + ADDR(.autosar_data_asil_a));   LONG(SIZEOF(.autosar_data_asil_a));
+    LONG(LOADADDR(.autosar_data_asil_b));   LONG(0 + ADDR(.autosar_data_asil_b));   LONG(SIZEOF(.autosar_data_asil_b));
+    LONG(LOADADDR(.autosar_data_asil_c));   LONG(0 + ADDR(.autosar_data_asil_c));   LONG(SIZEOF(.autosar_data_asil_c));
+    LONG(LOADADDR(.autosar_data_asil_d));   LONG(0 + ADDR(.autosar_data_asil_d));   LONG(SIZEOF(.autosar_data_asil_d));
     LONG(-1); LONG(-1); LONG(-1);
   } > PFLASH0
 
   .pspr_code : ALIGN(4)
   {
     __PSPR_BEGIN = .;
-    *(.pspr .pspr.*)
+    *(.pspr .pspr.* .pspr_code_tc0 .pspr_code_tc0.* .text_fast .text_fast.*)
     . = ALIGN(4);
     __PSPR_END = .;
   } > PSPR0 AT > PFLASH0
@@ -246,6 +347,133 @@ SECTIONS
     *(.noinit .noinit.*)
     . = ALIGN(4);
     __NOINIT_END = .;
+  } > DSPR0
+
+  /* AUTOSAR MPU safety partition RAM sections (8-byte aligned) */
+
+  .autosar_data_qm : ALIGN(8)
+  {
+    __AUTOSAR_DATA_QM_BEGIN = .;
+    *(.autosar_data_qm .autosar_data_qm.*)
+    . = ALIGN(8);
+    __AUTOSAR_DATA_QM_END = .;
+  } > DSPR0 AT > PFLASH0
+  __AUTOSAR_DATA_QM_LMA = LOADADDR(.autosar_data_qm);
+
+  .autosar_bss_qm (NOLOAD) : ALIGN(8)
+  {
+    __AUTOSAR_BSS_QM_BEGIN = .;
+    *(.autosar_bss_qm .autosar_bss_qm.*)
+    . = ALIGN(8);
+    __AUTOSAR_BSS_QM_END = .;
+  } > DSPR0
+
+  .autosar_noinit_qm (NOLOAD) : ALIGN(8)
+  {
+    __AUTOSAR_NOINIT_QM_BEGIN = .;
+    *(.autosar_noinit_qm .autosar_noinit_qm.*)
+    . = ALIGN(8);
+    __AUTOSAR_NOINIT_QM_END = .;
+  } > DSPR0
+
+  .autosar_data_asil_a : ALIGN(8)
+  {
+    __AUTOSAR_DATA_ASIL_A_BEGIN = .;
+    *(.autosar_data_asil_a .autosar_data_asil_a.*)
+    . = ALIGN(8);
+    __AUTOSAR_DATA_ASIL_A_END = .;
+  } > DSPR0 AT > PFLASH0
+  __AUTOSAR_DATA_ASIL_A_LMA = LOADADDR(.autosar_data_asil_a);
+
+  .autosar_bss_asil_a (NOLOAD) : ALIGN(8)
+  {
+    __AUTOSAR_BSS_ASIL_A_BEGIN = .;
+    *(.autosar_bss_asil_a .autosar_bss_asil_a.*)
+    . = ALIGN(8);
+    __AUTOSAR_BSS_ASIL_A_END = .;
+  } > DSPR0
+
+  .autosar_noinit_asil_a (NOLOAD) : ALIGN(8)
+  {
+    __AUTOSAR_NOINIT_ASIL_A_BEGIN = .;
+    *(.autosar_noinit_asil_a .autosar_noinit_asil_a.*)
+    . = ALIGN(8);
+    __AUTOSAR_NOINIT_ASIL_A_END = .;
+  } > DSPR0
+
+  .autosar_data_asil_b : ALIGN(8)
+  {
+    __AUTOSAR_DATA_ASIL_B_BEGIN = .;
+    *(.autosar_data_asil_b .autosar_data_asil_b.*)
+    . = ALIGN(8);
+    __AUTOSAR_DATA_ASIL_B_END = .;
+  } > DSPR0 AT > PFLASH0
+  __AUTOSAR_DATA_ASIL_B_LMA = LOADADDR(.autosar_data_asil_b);
+
+  .autosar_bss_asil_b (NOLOAD) : ALIGN(8)
+  {
+    __AUTOSAR_BSS_ASIL_B_BEGIN = .;
+    *(.autosar_bss_asil_b .autosar_bss_asil_b.*)
+    . = ALIGN(8);
+    __AUTOSAR_BSS_ASIL_B_END = .;
+  } > DSPR0
+
+  .autosar_noinit_asil_b (NOLOAD) : ALIGN(8)
+  {
+    __AUTOSAR_NOINIT_ASIL_B_BEGIN = .;
+    *(.autosar_noinit_asil_b .autosar_noinit_asil_b.*)
+    . = ALIGN(8);
+    __AUTOSAR_NOINIT_ASIL_B_END = .;
+  } > DSPR0
+
+  .autosar_data_asil_c : ALIGN(8)
+  {
+    __AUTOSAR_DATA_ASIL_C_BEGIN = .;
+    *(.autosar_data_asil_c .autosar_data_asil_c.*)
+    . = ALIGN(8);
+    __AUTOSAR_DATA_ASIL_C_END = .;
+  } > DSPR0 AT > PFLASH0
+  __AUTOSAR_DATA_ASIL_C_LMA = LOADADDR(.autosar_data_asil_c);
+
+  .autosar_bss_asil_c (NOLOAD) : ALIGN(8)
+  {
+    __AUTOSAR_BSS_ASIL_C_BEGIN = .;
+    *(.autosar_bss_asil_c .autosar_bss_asil_c.*)
+    . = ALIGN(8);
+    __AUTOSAR_BSS_ASIL_C_END = .;
+  } > DSPR0
+
+  .autosar_noinit_asil_c (NOLOAD) : ALIGN(8)
+  {
+    __AUTOSAR_NOINIT_ASIL_C_BEGIN = .;
+    *(.autosar_noinit_asil_c .autosar_noinit_asil_c.*)
+    . = ALIGN(8);
+    __AUTOSAR_NOINIT_ASIL_C_END = .;
+  } > DSPR0
+
+  .autosar_data_asil_d : ALIGN(8)
+  {
+    __AUTOSAR_DATA_ASIL_D_BEGIN = .;
+    *(.autosar_data_asil_d .autosar_data_asil_d.*)
+    . = ALIGN(8);
+    __AUTOSAR_DATA_ASIL_D_END = .;
+  } > DSPR0 AT > PFLASH0
+  __AUTOSAR_DATA_ASIL_D_LMA = LOADADDR(.autosar_data_asil_d);
+
+  .autosar_bss_asil_d (NOLOAD) : ALIGN(8)
+  {
+    __AUTOSAR_BSS_ASIL_D_BEGIN = .;
+    *(.autosar_bss_asil_d .autosar_bss_asil_d.*)
+    . = ALIGN(8);
+    __AUTOSAR_BSS_ASIL_D_END = .;
+  } > DSPR0
+
+  .autosar_noinit_asil_d (NOLOAD) : ALIGN(8)
+  {
+    __AUTOSAR_NOINIT_ASIL_D_BEGIN = .;
+    *(.autosar_noinit_asil_d .autosar_noinit_asil_d.*)
+    . = ALIGN(8);
+    __AUTOSAR_NOINIT_ASIL_D_END = .;
   } > DSPR0
 
   .heap (NOLOAD) : ALIGN(8)
