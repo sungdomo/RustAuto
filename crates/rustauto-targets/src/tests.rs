@@ -2941,3 +2941,323 @@ fn write_audit_manifest_to_dir_replaces_symlink_with_regular_file() {
     assert_eq!(fs::read(&manifest_path).unwrap(), expected_bytes);
     assert_eq!(fs::read(&external_target).unwrap(), expected_bytes);
 }
+
+#[test]
+fn rustc_safety_check_rejects_lto_and_linker_plugin_lto_with_last_flag_wins() {
+    let cfg = SafetyCheckConfig::default();
+
+    // Disqualified LTO and linker-plugin-lto forms must fail with TOOL_CLASSIFICATION / UP-LLVM-003 citations.
+    for (extra_args, expected_fragment) in [
+        (vec!["-C", "lto"], "-C lto"),
+        (vec!["-Clto"], "-C lto"),
+        (vec!["--codegen=lto"], "-C lto"),
+        (vec!["-C", "lto=thin"], "-C lto=thin"),
+        (vec!["-C", "lto=fat"], "-C lto=fat"),
+        (vec!["-C", "lto=yes"], "-C lto=yes"),
+        (vec!["-C", "linker-plugin-lto"], "-C linker-plugin-lto"),
+        (vec!["-C", "linker_plugin_lto"], "-C linker-plugin-lto"),
+        (
+            vec!["-C", "linker-plugin-lto=yes"],
+            "-C linker-plugin-lto=yes",
+        ),
+        (vec!["-C", "lto=no", "-C", "lto=thin"], "-C lto=thin"),
+        (
+            vec!["-C", "linker-plugin-lto=no", "-C", "linker-plugin-lto"],
+            "-C linker-plugin-lto",
+        ),
+    ] {
+        let mut args = vec![
+            "--target",
+            "tricore-tc18-unknown-none-eabi",
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "overflow-checks=yes",
+            "--remap-path-prefix=/work=/src",
+            "-Z",
+            "emit-stack-sizes",
+        ];
+        args.extend(extra_args.iter().copied());
+        args.push("src/lib.rs");
+
+        let report = validate_rustc_args_detailed(&args, &cfg);
+        assert!(
+            !report.is_passed(),
+            "expected failure for {extra_args:?}, got pass"
+        );
+        assert!(
+            report.errors.iter().any(|e| {
+                e.contains(expected_fragment)
+                    && e.contains("qualification/TOOL_CLASSIFICATION.md")
+                    && e.contains("UP-LLVM-003")
+            }),
+            "expected LTO error citing TOOL_CLASSIFICATION.md and UP-LLVM-003 for {extra_args:?}, got: {:?}",
+            report.errors
+        );
+    }
+
+    // Explicit negation overrides (last-flag-wins) must pass validation.
+    for extra_args in [
+        vec!["-C", "lto=thin", "-C", "lto=no"],
+        vec!["-C", "lto=fat", "-C", "lto=off"],
+        vec!["-C", "lto", "-C", "lto=false"],
+        vec!["-C", "linker-plugin-lto", "-C", "linker-plugin-lto=no"],
+        vec!["-C", "linker_plugin_lto=yes", "-C", "linker-plugin-lto=off"],
+    ] {
+        let mut args = vec![
+            "--target",
+            "tricore-tc18-unknown-none-eabi",
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "overflow-checks=yes",
+            "--remap-path-prefix=/work=/src",
+            "-Z",
+            "emit-stack-sizes",
+        ];
+        args.extend(extra_args.iter().copied());
+        args.push("src/lib.rs");
+
+        let report = validate_rustc_args_detailed(&args, &cfg);
+        assert!(
+            report.is_passed(),
+            "expected pass for explicit disable {extra_args:?}, got errors: {:?}",
+            report.errors
+        );
+    }
+
+    // Response-file (@file) expansion must still reject LTO flags.
+    let td =
+        PrivateTempDir::new("rustauto-targets-test-rustc-lto-rsp").expect("create test temp dir");
+    let rsp_path = write_temp_str(
+        &td,
+        "lto.rsp",
+        "--target\ntricore-tc18-unknown-none-eabi\n-C\npanic=abort\n-C\nopt-level=2\n-C\noverflow-checks=yes\n--remap-path-prefix=/work=/src\n-Z\nemit-stack-sizes\n-C\nlto=thin\nsrc/lib.rs\n",
+    );
+    let rsp_arg = format!("@{}", rsp_path.display());
+    let rsp_report = validate_rustc_args_detailed(&[rsp_arg.as_str()], &cfg);
+    assert!(
+        rsp_report
+            .errors
+            .iter()
+            .any(|e| e.contains("-C lto=thin") && e.contains("UP-LLVM-003")),
+        "expected response-file LTO rejection, got: {:?}",
+        rsp_report.errors
+    );
+
+    // Non-safety targets must remain bypassed.
+    let host_report = validate_rustc_args_detailed(
+        &[
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-C",
+            "lto=fat",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+        ],
+        &cfg,
+    );
+    assert_eq!(host_report.outcome, ValidationOutcome::Bypassed);
+
+    // Audit manifest for rejected rustc LTO build must record verdict "fail".
+    let manifest_json = build_audit_manifest_json_with_metadata(
+        "/opt/rustauto/bin/rustc",
+        &rsp_report,
+        "deadbeef".to_string(),
+        "cafebabe".to_string(),
+        "rustc 1.101.0".to_string(),
+    );
+    assert_eq!(
+        manifest_json
+            .as_object()
+            .and_then(|o| o.get("verdict"))
+            .and_then(JsonValue::as_str),
+        Some("fail")
+    );
+}
+
+#[test]
+fn clang_safety_check_rejects_lto_and_fast_math_with_last_flag_wins() {
+    let cfg = SafetyCheckConfig::default();
+
+    // Disqualified Clang LTO flags must fail with TOOL_CLASSIFICATION / UP-LLVM-003 citations.
+    for (extra_args, expected_flag) in [
+        (vec!["-flto"], "-flto"),
+        (vec!["-flto=thin"], "-flto=thin"),
+        (vec!["-flto=full"], "-flto=full"),
+        (vec!["-fno-lto", "-flto=thin"], "-flto=thin"),
+    ] {
+        let mut args = vec![
+            "--target=tricore-unknown-none-eabi",
+            "-O2",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/work=/src",
+        ];
+        args.extend(extra_args.iter().copied());
+        args.extend(["-c", "main.c"]);
+
+        let report = validate_clang_args_detailed(CompilerKind::ClangC, &args, &cfg);
+        assert!(
+            !report.is_passed(),
+            "expected failure for {extra_args:?}, got pass"
+        );
+        assert!(
+            report.errors.iter().any(|e| {
+                e.contains(expected_flag)
+                    && e.contains("qualification/TOOL_CLASSIFICATION.md")
+                    && e.contains("UP-LLVM-003")
+            }),
+            "expected Clang LTO error for {extra_args:?}, got: {:?}",
+            report.errors
+        );
+    }
+
+    // Disqualified Clang fast-math flags must fail with SAFETY_MANUAL citations.
+    for (extra_args, expected_flag) in [
+        (vec!["-ffast-math"], "-ffast-math"),
+        (
+            vec!["-funsafe-math-optimizations"],
+            "-funsafe-math-optimizations",
+        ),
+        (vec!["-ffinite-math-only"], "-ffinite-math-only"),
+        (vec!["-freciprocal-math"], "-freciprocal-math"),
+        (vec!["-ffp-contract=fast"], "-ffp-contract=fast"),
+        (
+            vec!["-ffp-contract=fast-honor-pragmas"],
+            "-ffp-contract=fast-honor-pragmas",
+        ),
+        (vec!["-fno-fast-math", "-ffast-math"], "-ffast-math"),
+        (
+            vec!["-ffast-math", "-fno-unsafe-math-optimizations"],
+            "-ffast-math",
+        ),
+    ] {
+        let mut args = vec![
+            "--target=tricore-unknown-none-eabi",
+            "-O2",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/work=/src",
+        ];
+        args.extend(extra_args.iter().copied());
+        args.extend(["-c", "math.c"]);
+
+        let report = validate_clang_args_detailed(CompilerKind::ClangC, &args, &cfg);
+        assert!(
+            !report.is_passed(),
+            "expected failure for {extra_args:?}, got pass"
+        );
+        assert!(
+            report.errors.iter().any(|e| {
+                e.contains(expected_flag) && e.contains("qualification/SAFETY_MANUAL.md")
+            }),
+            "expected Clang fast-math error for {extra_args:?}, got: {:?}",
+            report.errors
+        );
+    }
+
+    // Explicit negation overrides (last-flag-wins) must pass validation.
+    for extra_args in [
+        vec!["-flto=thin", "-fno-lto"],
+        vec!["-ffast-math", "-fno-fast-math"],
+        vec![
+            "-funsafe-math-optimizations",
+            "-fno-unsafe-math-optimizations",
+        ],
+        vec!["-ffinite-math-only", "-fno-finite-math-only"],
+        vec!["-freciprocal-math", "-fno-reciprocal-math"],
+        vec!["-ffp-contract=fast", "-ffp-contract=off"],
+        vec!["-ffp-contract=fast", "-ffp-contract=on"],
+    ] {
+        let mut args = vec![
+            "--target=tricore-unknown-none-eabi",
+            "-O2",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/work=/src",
+        ];
+        args.extend(extra_args.iter().copied());
+        args.extend(["-c", "math.c"]);
+
+        let report = validate_clang_args_detailed(CompilerKind::ClangC, &args, &cfg);
+        assert!(
+            report.is_passed(),
+            "expected pass for explicit disable {extra_args:?}, got errors: {:?}",
+            report.errors
+        );
+    }
+
+    // Response-file (@file) expansion must reject both LTO and fast-math flags.
+    let td = PrivateTempDir::new("rustauto-targets-test-clang-lto-fastmath-rsp")
+        .expect("create test temp dir");
+    let rsp_path = write_temp_str(
+        &td,
+        "clang.rsp",
+        "--target=tricore-unknown-none-eabi -O2 -fstack-size-section -ffile-prefix-map=/work=/src -flto=thin -ffast-math -c math.c\n",
+    );
+    let rsp_arg = format!("@{}", rsp_path.display());
+    let rsp_report = validate_clang_args_detailed(CompilerKind::ClangC, &[rsp_arg.as_str()], &cfg);
+    assert!(
+        rsp_report.errors.iter().any(|e| e.contains("-flto=thin")),
+        "expected -flto=thin rejection from response file, got: {:?}",
+        rsp_report.errors
+    );
+    assert!(
+        rsp_report.errors.iter().any(|e| e.contains("-ffast-math")),
+        "expected -ffast-math rejection from response file, got: {:?}",
+        rsp_report.errors
+    );
+
+    // Non-safety targets, pure assembly, and link-only invocations must remain bypassed.
+    for bypass_args in [
+        vec![
+            "--target=x86_64-unknown-linux-gnu",
+            "-O2",
+            "-flto",
+            "-ffast-math",
+            "-c",
+            "main.c",
+        ],
+        vec![
+            "--target=tricore-unknown-none-eabi",
+            "-flto=thin",
+            "-ffast-math",
+            "-c",
+            "startup.s",
+        ],
+        vec![
+            "--target=tricore-unknown-none-eabi",
+            "-flto",
+            "-o",
+            "out.elf",
+            "a.o",
+            "b.o",
+        ],
+    ] {
+        let report = validate_clang_args_detailed(CompilerKind::ClangC, &bypass_args, &cfg);
+        assert_eq!(
+            report.outcome,
+            ValidationOutcome::Bypassed,
+            "expected bypass for {bypass_args:?}"
+        );
+    }
+
+    // Audit manifest for rejected Clang LTO / fast-math build must record verdict "fail".
+    let manifest_json = build_audit_manifest_json_with_metadata(
+        "/opt/rustauto/bin/clang",
+        &rsp_report,
+        "deadbeef".to_string(),
+        "cafebabe".to_string(),
+        "clang version 22.1.8".to_string(),
+    );
+    assert_eq!(
+        manifest_json
+            .as_object()
+            .and_then(|o| o.get("verdict"))
+            .and_then(JsonValue::as_str),
+        Some("fail")
+    );
+}
