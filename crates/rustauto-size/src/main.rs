@@ -1,9 +1,9 @@
 use rustauto_elf::{
-    Architecture, EM_TRICORE, EM_V800, analyze_elf32_memory, parse_elf32_header,
-    parse_linker_script_memory,
+    Architecture, EM_TRICORE, EM_V800, MemoryAnalysisOptions, analyze_elf32_memory_with_options,
+    parse_elf32_header, parse_linker_script_memory,
 };
 use rustauto_size::{
-    BudgetConfig, RegionBudget, RenderOptions, compute_diff, evaluate_budgets,
+    BudgetConfig, RegionBudget, RenderOptions, compute_diff_with_options, evaluate_budgets,
     evaluate_diff_budgets, load_profile_regions, merge_region_budget, parse_budget_json,
     parse_max_delta_spec, parse_max_usage_spec, parse_size_report_json, render_csv_with_options,
     render_diff_csv, render_diff_json, render_diff_table, render_json_with_options,
@@ -429,22 +429,6 @@ fn main() {
         process::exit(EXIT_ERROR);
     });
 
-    let hdr = parse_elf32_header(&bytes).unwrap_or_else(|e| {
-        eprintln!("{TOOL_NAME}: ELF32 error in '{}': {e}", cli.elf_path);
-        process::exit(EXIT_ERROR);
-    });
-    let arch = match hdr.e_machine {
-        EM_TRICORE => Architecture::TriCore,
-        EM_V800 => Architecture::Rh850,
-        other => {
-            eprintln!(
-                "{TOOL_NAME}: unsupported ELF32 e_machine {other} in '{}' (expected EM_TRICORE={EM_TRICORE} or EM_V800={EM_V800})",
-                cli.elf_path
-            );
-            process::exit(EXIT_ERROR);
-        }
-    };
-
     let (source_label, regions) = if let Some(script_path) = &cli.script_path {
         let raw_script = fs::read_to_string(script_path).unwrap_or_else(|e| {
             eprintln!("{TOOL_NAME}: error reading linker script '{script_path}': {e}");
@@ -456,6 +440,21 @@ fn main() {
         });
         (script_path.clone(), parsed)
     } else {
+        let hdr = parse_elf32_header(&bytes).unwrap_or_else(|e| {
+            eprintln!("{TOOL_NAME}: ELF32 error in '{}': {e}", cli.elf_path);
+            process::exit(EXIT_ERROR);
+        });
+        let arch = match hdr.e_machine {
+            EM_TRICORE => Architecture::TriCore,
+            EM_V800 => Architecture::Rh850,
+            other => {
+                eprintln!(
+                    "{TOOL_NAME}: unsupported ELF32 e_machine {other} in '{}' (expected EM_TRICORE={EM_TRICORE} or EM_V800={EM_V800})",
+                    cli.elf_path
+                );
+                process::exit(EXIT_ERROR);
+            }
+        };
         let targets_json_raw = if let Some(p) = &cli.targets_json_path {
             Some(fs::read_to_string(p).unwrap_or_else(|e| {
                 eprintln!("{TOOL_NAME}: error reading targets.json '{p}': {e}");
@@ -493,10 +492,15 @@ fn main() {
         merge_region_budget(&mut budget_cfg, region, limit);
     }
 
-    let report = analyze_elf32_memory(&bytes, &regions).unwrap_or_else(|e| {
-        eprintln!("{TOOL_NAME}: analysis error: {e}");
-        process::exit(EXIT_ERROR);
-    });
+    let analysis_opts = MemoryAnalysisOptions {
+        include_symbols: cli.symbols,
+    };
+
+    let report =
+        analyze_elf32_memory_with_options(&bytes, &regions, analysis_opts).unwrap_or_else(|e| {
+            eprintln!("{TOOL_NAME}: analysis error: {e}");
+            process::exit(EXIT_ERROR);
+        });
 
     let has_budgets = !budget_cfg.regions.is_empty() || budget_cfg.fail_on_unmapped;
 
@@ -506,10 +510,11 @@ fn main() {
             process::exit(EXIT_ERROR);
         });
         let baseline_report = if baseline_bytes.starts_with(&[0x7F, b'E', b'L', b'F']) {
-            analyze_elf32_memory(&baseline_bytes, &regions).unwrap_or_else(|e| {
-                eprintln!("{TOOL_NAME}: baseline ELF32 error in '{baseline_path}': {e}");
-                process::exit(EXIT_ERROR);
-            })
+            analyze_elf32_memory_with_options(&baseline_bytes, &regions, analysis_opts)
+                .unwrap_or_else(|e| {
+                    eprintln!("{TOOL_NAME}: baseline ELF32 error in '{baseline_path}': {e}");
+                    process::exit(EXIT_ERROR);
+                })
         } else {
             let raw_json = std::str::from_utf8(&baseline_bytes).unwrap_or_else(|e| {
                 eprintln!("{TOOL_NAME}: baseline '{baseline_path}' is neither ELF32 nor valid UTF-8 JSON: {e}");
@@ -549,7 +554,7 @@ fn main() {
             }
         }
 
-        let diff = compute_diff(&baseline_report, &report);
+        let diff = compute_diff_with_options(&baseline_report, &report, cli.symbols);
         let available_regions: Vec<&str> = diff.regions.iter().map(|r| r.name.as_str()).collect();
         if let Err(e) = validate_region_filters(&cli.regions, &available_regions) {
             eprintln!("{TOOL_NAME}: {e}");
