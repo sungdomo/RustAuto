@@ -701,6 +701,62 @@ shared_noinit!(/// probe
     #[unsafe(no_mangle)] pub static SHARED_N: u32 = 0;);
 cal_overlay!(/// probe
     #[unsafe(no_mangle)] pub static CAL_TABLE: [u32; 4] = [1, 2, 3, 4];);
+sda_a0_data!(/// probe
+    #[unsafe(no_mangle)] pub static SDA_A0_D: u32 = 10;);
+sda_a0_bss!(/// probe
+    #[unsafe(no_mangle)] pub static SDA_A0_B: u32 = 0;);
+sda_a1_rodata!(/// probe
+    #[unsafe(no_mangle)] pub static SDA_A1_R: u32 = 11;);
+sda_a8_data!(/// probe
+    #[unsafe(no_mangle)] pub static SDA_A8_D: u32 = 12;);
+sda_a8_bss!(/// probe
+    #[unsafe(no_mangle)] pub static SDA_A8_B: u32 = 0;);
+sda_a9_data!(/// probe
+    #[unsafe(no_mangle)] pub static SDA_A9_D: u32 = 13;);
+sda_a9_bss!(/// probe
+    #[unsafe(no_mangle)] pub static SDA_A9_B: u32 = 0;);
+autosar_code!(/// probe
+    #[unsafe(no_mangle)] pub extern "C" fn ar_code() -> u32 { 1 });
+autosar_code!(qm, /// probe
+    #[unsafe(no_mangle)] pub extern "C" fn ar_code_qm() -> u32 { 2 });
+autosar_code!(asil_a, /// probe
+    #[unsafe(no_mangle)] pub extern "C" fn ar_code_a() -> u32 { 3 });
+autosar_code!(asil_b, /// probe
+    #[unsafe(no_mangle)] pub extern "C" fn ar_code_b() -> u32 { 4 });
+autosar_code!(asil_c, /// probe
+    #[unsafe(no_mangle)] pub extern "C" fn ar_code_c() -> u32 { 5 });
+autosar_code!(asil_d, /// probe
+    #[unsafe(no_mangle)] pub extern "C" fn ar_code_d() -> u32 { 6 });
+autosar_code_fast!(/// probe
+    #[unsafe(no_mangle)] pub extern "C" fn ar_code_fast() -> u32 { 7 });
+autosar_const!(/// probe
+    #[unsafe(no_mangle)] pub static AR_CONST: u32 = 20;);
+autosar_const!(asil_d, /// probe
+    #[unsafe(no_mangle)] pub static AR_CONST_D: u32 = 21;);
+autosar_const_fast!(/// probe
+    #[unsafe(no_mangle)] pub static AR_CONST_FAST: u32 = 22;);
+autosar_calib!(/// probe
+    #[unsafe(no_mangle)] pub static AR_CALIB: u32 = 23;);
+autosar_var_init!(/// probe
+    #[unsafe(no_mangle)] pub static AR_INIT: u32 = 24;);
+autosar_var_init!(qm, /// probe
+    #[unsafe(no_mangle)] pub static AR_INIT_QM: u32 = 25;);
+autosar_var_init!(asil_d, /// probe
+    #[unsafe(no_mangle)] pub static AR_INIT_D: u32 = 26;);
+autosar_var_cleared!(/// probe
+    #[unsafe(no_mangle)] pub static AR_BSS: u32 = 0;);
+autosar_var_cleared!(asil_b, /// probe
+    #[unsafe(no_mangle)] pub static AR_BSS_B: u32 = 0;);
+autosar_var_no_init!(/// probe
+    #[unsafe(no_mangle)] pub static AR_NOINIT: u32 = 0;);
+autosar_var_no_init!(asil_c, /// probe
+    #[unsafe(no_mangle)] pub static AR_NOINIT_C: u32 = 0;);
+autosar_var_fast_init!(/// probe
+    #[unsafe(no_mangle)] pub static AR_FAST_INIT: u32 = 27;);
+autosar_var_fast_cleared!(/// probe
+    #[unsafe(no_mangle)] pub static AR_FAST_BSS: u32 = 0;);
+autosar_var_fast_no_init!(/// probe
+    #[unsafe(no_mangle)] pub static AR_FAST_NOINIT: u32 = 0;);
 """
             )
             tc_rs = td_path / "tc_probe.rs"
@@ -726,6 +782,33 @@ cal_overlay!(/// probe
                 b".shared_bss\x00",
                 b".shared_noinit\x00",
                 b".cal_overlay\x00",
+                b".sdata\x00",
+                b".sbss\x00",
+                b".sdata2\x00",
+                b".sdata3\x00",
+                b".sbss3\x00",
+                b".sdata4\x00",
+                b".sbss4\x00",
+                b".text.autosar_code\x00",
+                b".autosar_code_qm\x00",
+                b".autosar_code_asil_a\x00",
+                b".autosar_code_asil_b\x00",
+                b".autosar_code_asil_c\x00",
+                b".autosar_code_asil_d\x00",
+                b".text_fast.autosar_code_fast\x00",
+                b".rodata.autosar_const\x00",
+                b".autosar_const_asil_d\x00",
+                b".srodata.autosar_const_fast\x00",
+                b".data.autosar_data\x00",
+                b".autosar_data_qm\x00",
+                b".autosar_data_asil_d\x00",
+                b".bss.autosar_bss\x00",
+                b".autosar_bss_asil_b\x00",
+                b".noinit.autosar_noinit\x00",
+                b".autosar_noinit_asil_c\x00",
+                b".sdata.autosar_var_fast\x00",
+                b".sbss.autosar_var_fast\x00",
+                b".noinit.autosar_var_fast\x00",
             ):
                 self.assertIn(expected_sec, obj_bytes, msg=f"Missing section {expected_sec!r} in TriCore object")
 
@@ -750,6 +833,46 @@ cluster1_bss!(/// probe
     #[unsafe(no_mangle)] pub static C1_B: u32 = 0;);
 cluster1_noinit!(/// probe
     #[unsafe(no_mangle)] pub static C1_N: u32 = 0;);
+gp_sdata!(/// probe
+    #[unsafe(no_mangle)] pub static GP_D: u32 = 4;);
+gp_sbss!(/// probe
+    #[unsafe(no_mangle)] pub static GP_B: u32 = 0;);
+ep_tdata!(/// probe
+    #[unsafe(no_mangle)] pub static EP_T: u32 = 5;);
+autosar_code!(/// probe
+    #[unsafe(no_mangle)] pub extern "C" fn rh_ar_code() -> u32 { 1 });
+autosar_code!(qm, /// probe
+    #[unsafe(no_mangle)] pub extern "C" fn rh_ar_code_qm() -> u32 { 2 });
+autosar_code!(asil_d, /// probe
+    #[unsafe(no_mangle)] pub extern "C" fn rh_ar_code_d() -> u32 { 3 });
+autosar_code_fast!(/// probe
+    #[unsafe(no_mangle)] pub extern "C" fn rh_ar_code_fast() -> u32 { 4 });
+autosar_const!(/// probe
+    #[unsafe(no_mangle)] pub static RH_AR_CONST: u32 = 10;);
+autosar_const!(asil_a, /// probe
+    #[unsafe(no_mangle)] pub static RH_AR_CONST_A: u32 = 11;);
+autosar_const_fast!(/// probe
+    #[unsafe(no_mangle)] pub static RH_AR_CONST_FAST: u32 = 12;);
+autosar_calib!(/// probe
+    #[unsafe(no_mangle)] pub static RH_AR_CALIB: u32 = 13;);
+autosar_var_init!(/// probe
+    #[unsafe(no_mangle)] pub static RH_AR_INIT: u32 = 14;);
+autosar_var_init!(asil_d, /// probe
+    #[unsafe(no_mangle)] pub static RH_AR_INIT_D: u32 = 15;);
+autosar_var_cleared!(/// probe
+    #[unsafe(no_mangle)] pub static RH_AR_BSS: u32 = 0;);
+autosar_var_cleared!(asil_c, /// probe
+    #[unsafe(no_mangle)] pub static RH_AR_BSS_C: u32 = 0;);
+autosar_var_no_init!(/// probe
+    #[unsafe(no_mangle)] pub static RH_AR_NOINIT: u32 = 0;);
+autosar_var_no_init!(asil_b, /// probe
+    #[unsafe(no_mangle)] pub static RH_AR_NOINIT_B: u32 = 0;);
+autosar_var_fast_init!(/// probe
+    #[unsafe(no_mangle)] pub static RH_AR_FAST_INIT: u32 = 16;);
+autosar_var_fast_cleared!(/// probe
+    #[unsafe(no_mangle)] pub static RH_AR_FAST_BSS: u32 = 0;);
+autosar_var_fast_no_init!(/// probe
+    #[unsafe(no_mangle)] pub static RH_AR_FAST_NOINIT: u32 = 0;);
 """
             )
             rh_rs = td_path / "rh_probe.rs"
@@ -772,8 +895,98 @@ cluster1_noinit!(/// probe
                 b".cluster1_data\x00",
                 b".cluster1_bss\x00",
                 b".cluster1_noinit\x00",
+                b".sdata\x00",
+                b".sbss\x00",
+                b".tdata\x00",
+                b".text.autosar_code\x00",
+                b".autosar_code_qm\x00",
+                b".autosar_code_asil_d\x00",
+                b".text_fast.autosar_code_fast\x00",
+                b".rodata.autosar_const\x00",
+                b".autosar_const_asil_a\x00",
+                b".srodata.autosar_const_fast\x00",
+                b".cal_overlay\x00",
+                b".data.autosar_data\x00",
+                b".autosar_data_asil_d\x00",
+                b".bss.autosar_bss\x00",
+                b".autosar_bss_asil_c\x00",
+                b".noinit.autosar_noinit\x00",
+                b".autosar_noinit_asil_b\x00",
+                b".sdata.autosar_var_fast\x00",
+                b".sbss.autosar_var_fast\x00",
+                b".noinit.autosar_var_fast\x00",
             ):
                 self.assertIn(expected_sec, rh_bytes, msg=f"Missing section {expected_sec!r} in RH850 object")
+
+    def test_bsp_linker_scripts_define_mpu_partitions_and_rh850_calibration(self) -> None:
+        tricore_scripts = (
+            "bsp/tricore-tc3xx/memory.x",
+            "bsp/tricore-tc4xx/memory.x",
+            "bsp/tricore-tc3xx/aurix-tc3xx-illd.ld",
+            "bsp/tricore-tc4xx/aurix-tc4dx-illd.ld",
+            "bsp/tricore-tc3xx/qemu-testboard.x",
+            "runtime/c/ld/tricore_default.ld",
+            "bsp/tricore-tc4xx/ram-hil.x",
+            "bsp/tricore-tc4xx/ram-hil-std.x",
+        )
+        rh850_scripts = (
+            "bsp/rh850-u2x/memory.x",
+            "runtime/c/ld/rh850_default.ld",
+            "bsp/rh850-u2x/ram-hil-u2b.x",
+            "bsp/rh850-u2x/ram-hil-u2b-std.x",
+        )
+        partitions = (("QM", "qm"), ("ASIL_A", "asil_a"), ("ASIL_B", "asil_b"), ("ASIL_C", "asil_c"), ("ASIL_D", "asil_d"))
+
+        for rel in tricore_scripts:
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn(".text_fast .text_fast.*", text, msg=f"{rel} missing .text_fast mapping")
+            self.assertIn("__CAL_OVERLAY_BEGIN = .;", text, msg=f"{rel} missing __CAL_OVERLAY_BEGIN")
+            self.assertIn("__CAL_OVERLAY_END = .;", text, msg=f"{rel} missing __CAL_OVERLAY_END")
+            for p_u, p_l in partitions:
+                for kind_l, kind_u in (
+                    ("code", "CODE"),
+                    ("const", "CONST"),
+                    ("data", "DATA"),
+                    ("bss", "BSS"),
+                    ("noinit", "NOINIT"),
+                ):
+                    noload = " (NOLOAD)" if kind_l in ("bss", "noinit") else ""
+                    self.assertIn(
+                        f".autosar_{kind_l}_{p_l}{noload} : ALIGN(8)",
+                        text,
+                        msg=f"{rel} missing 8-byte aligned .autosar_{kind_l}_{p_l}",
+                    )
+                    self.assertIn(f"__AUTOSAR_{kind_u}_{p_u}_BEGIN = .;", text, msg=f"{rel} missing BEGIN")
+                    self.assertIn(f"__AUTOSAR_{kind_u}_{p_u}_END = .;", text, msg=f"{rel} missing END")
+                self.assertIn(f"__AUTOSAR_DATA_{p_u}_LMA = LOADADDR(.autosar_data_{p_l});", text)
+                self.assertIn(f"ADDR(.autosar_bss_{p_l})", text, msg=f"{rel} missing clear table entry for .autosar_bss_{p_l}")
+                self.assertNotIn(f"ADDR(.autosar_noinit_{p_l})", text, msg=f"{rel} must not clear .autosar_noinit_{p_l}")
+
+        for rel in rh850_scripts:
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn(".text_fast .text_fast.*", text, msg=f"{rel} missing .text_fast mapping")
+            self.assertIn(".srodata .srodata.*", text, msg=f"{rel} missing .srodata mapping")
+            self.assertIn(".cal_overlay : ALIGN(4)", text, msg=f"{rel} missing .cal_overlay")
+            self.assertIn("__CAL_OVERLAY_BEGIN = .;", text, msg=f"{rel} missing __CAL_OVERLAY_BEGIN")
+            self.assertIn("__CAL_OVERLAY_END = .;", text, msg=f"{rel} missing __CAL_OVERLAY_END")
+            self.assertIn("__CAL_OVERLAY_LMA = LOADADDR(.cal_overlay);", text, msg=f"{rel} missing __CAL_OVERLAY_LMA")
+            for p_u, p_l in partitions:
+                for kind_l, kind_u in (
+                    ("code", "CODE"),
+                    ("const", "CONST"),
+                    ("data", "DATA"),
+                    ("bss", "BSS"),
+                    ("noinit", "NOINIT"),
+                ):
+                    noload = " (NOLOAD)" if kind_l in ("bss", "noinit") else ""
+                    self.assertIn(
+                        f".autosar_{kind_l}_{p_l}{noload} : ALIGN(4)",
+                        text,
+                        msg=f"{rel} missing 4-byte aligned .autosar_{kind_l}_{p_l}",
+                    )
+                    self.assertIn(f"__AUTOSAR_{kind_u}_{p_u}_BEGIN = .;", text, msg=f"{rel} missing BEGIN")
+                    self.assertIn(f"__AUTOSAR_{kind_u}_{p_u}_END = .;", text, msg=f"{rel} missing END")
+                self.assertIn(f"__AUTOSAR_DATA_{p_u}_LMA = LOADADDR(.autosar_data_{p_l});", text)
 
     def test_multicore_demo_uses_hal_macros_without_manual_link_section(self) -> None:
         demo = (ROOT / "examples/cargo-multicore-demo/src/main.rs").read_text(encoding="utf-8")
