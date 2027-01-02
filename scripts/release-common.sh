@@ -68,6 +68,10 @@ HELPER_SCRIPTS=(
   clang-tidy-report.py
   clippy-report.py
   run-qkit.py
+  verify-traceability.py
+  test-fls-validation.py
+  test-core-alloc.py
+  audit-target-libs.py
 )
 
 HELPER_MODULES=(
@@ -248,6 +252,12 @@ verify_share_assets() {
     cmake/tricore-rustauto.cmake \
     cmake/rh850-rustauto.cmake \
     qualification/SAFETY_MANUAL.md \
+    validation/val_fls_suite.rs \
+    validation/val_fls_panic_abort.rs \
+    validation/val_fls_stack_canary.rs \
+    validation/val_compiler_builtins.rs \
+    validation/val_core_alloc_suite.rs \
+    validation/nostd_test_harness.rs \
     crates/rustauto-cc/Cargo.toml \
     crates/rustauto-bmhd/Cargo.toml \
     crates/rustauto-profile/Cargo.toml \

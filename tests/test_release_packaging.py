@@ -71,6 +71,10 @@ HELPER_SCRIPTS = [
     "clang-tidy-report.py",
     "clippy-report.py",
     "run-qkit.py",
+    "verify-traceability.py",
+    "test-fls-validation.py",
+    "test-core-alloc.py",
+    "audit-target-libs.py",
 ]
 
 
@@ -249,7 +253,7 @@ class TestReleasePackaging(unittest.TestCase):
             root = Path(td)
             fake_repo = root / "repo"
             fake_repo.mkdir()
-            for name in ("targets", "patches", "cmake", "bsp", "qualification", "scripts", "crates", "Cargo.toml", "Cargo.lock"):
+            for name in ("targets", "patches", "cmake", "bsp", "qualification", "scripts", "tests", "crates", "Cargo.toml", "Cargo.lock"):
                 (fake_repo / name).symlink_to(ROOT_DIR / name)
 
             for tgt in NOSTD_TARGETS:
@@ -336,7 +340,7 @@ class TestReleasePackaging(unittest.TestCase):
             root = Path(td)
             fake_repo = root / "repo"
             fake_repo.mkdir()
-            for name in ("targets", "patches", "cmake", "bsp", "qualification", "scripts", "crates", "Cargo.toml", "Cargo.lock"):
+            for name in ("targets", "patches", "cmake", "bsp", "qualification", "scripts", "tests", "crates", "Cargo.toml", "Cargo.lock"):
                 (fake_repo / name).symlink_to(ROOT_DIR / name)
 
             for tgt in NOSTD_TARGETS:
@@ -853,6 +857,12 @@ class TestReleasePackaging(unittest.TestCase):
                 "cmake/tricore-rustauto.cmake",
                 "cmake/rh850-rustauto.cmake",
                 "qualification/SAFETY_MANUAL.md",
+                "validation/val_fls_suite.rs",
+                "validation/val_fls_panic_abort.rs",
+                "validation/val_fls_stack_canary.rs",
+                "validation/val_compiler_builtins.rs",
+                "validation/val_core_alloc_suite.rs",
+                "validation/nostd_test_harness.rs",
                 "crates/rustauto-cc/Cargo.toml",
                 "crates/rustauto-bmhd/Cargo.toml",
                 "crates/rustauto-profile/Cargo.toml",
@@ -1106,6 +1116,7 @@ class TestReleasePackaging(unittest.TestCase):
                 "cmake",
                 "qualification",
                 "scripts",
+                "tests",
                 "crates",
                 "Cargo.toml",
                 "Cargo.lock",
@@ -1189,6 +1200,7 @@ class TestReleasePackaging(unittest.TestCase):
                 "bsp",
                 "qualification",
                 "scripts",
+                "tests",
                 "crates",
                 "Cargo.toml",
                 "Cargo.lock",
@@ -1264,6 +1276,7 @@ class TestReleasePackaging(unittest.TestCase):
                 "crates",
                 "examples",
                 "docs",
+                "tests",
                 "Cargo.toml",
                 "Cargo.lock",
             ):
@@ -1358,6 +1371,12 @@ class TestReleasePackaging(unittest.TestCase):
                 "cmake/tricore-rustauto.cmake",
                 "cmake/rh850-rustauto.cmake",
                 "qualification/SAFETY_MANUAL.md",
+                "validation/val_fls_suite.rs",
+                "validation/val_fls_panic_abort.rs",
+                "validation/val_fls_stack_canary.rs",
+                "validation/val_compiler_builtins.rs",
+                "validation/val_core_alloc_suite.rs",
+                "validation/nostd_test_harness.rs",
                 "crates/rustauto-cc/Cargo.toml",
                 "crates/rustauto-bmhd/Cargo.toml",
                 "crates/rustauto-profile/Cargo.toml",
@@ -1490,6 +1509,123 @@ class TestReleasePackaging(unittest.TestCase):
                 "install-toolchain.sh must run when a staging input is newer than the stamp",
             )
             self.assertIn("--prefix ", install_log.read_text(encoding="utf-8"))
+
+    def test_release_common_verifies_extended_helpers_and_validation_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            share_dir = root / "share" / "rustauto"
+            (share_dir / "targets").mkdir(parents=True)
+            (share_dir / "bsp" / "tricore-tc3xx").mkdir(parents=True)
+            (share_dir / "bsp" / "tricore-tc4xx").mkdir(parents=True)
+            (share_dir / "bsp" / "rh850-u2x").mkdir(parents=True)
+            (share_dir / "qualification").mkdir(parents=True)
+            (share_dir / "validation").mkdir(parents=True)
+
+            helpers = (
+                "lsl-to-ld.py",
+                "rlink-to-ld.py",
+                "cargo-stack-check.sh",
+                "verify-tricore-flash-elf.py",
+                "clang-tidy-report.py",
+                "clippy-report.py",
+                "run-qkit.py",
+                "verify-traceability.py",
+                "test-fls-validation.py",
+                "test-core-alloc.py",
+                "audit-target-libs.py",
+            )
+            for h in helpers:
+                _make_executable(bin_dir / h, "#!/usr/bin/env python3\n")
+            for mod in (
+                "cli_util.py",
+                "qemu_util.py",
+                "elf32_util.py",
+                "rustauto_tools/__init__.py",
+                "rustauto_tools/compliance.py",
+            ):
+                p = bin_dir / mod
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("# helper module\n", encoding="utf-8")
+
+            for rel in (
+                "bsp/common/tricore_startup.inc",
+                "bsp/common/rh850_startup.inc",
+                "bsp/common/lsl/arch_tricore.lsl",
+                "bsp/common/lsl/tc27x.lsl",
+                "bsp/common/lsl/tc3xx.lsl",
+                "bsp/common/lsl/tc37x.lsl",
+                "bsp/common/lsl/tc39x.lsl",
+                "bsp/common/lsl/tc4dx.lsl",
+                "bsp/tricore-tc3xx/start.s",
+                "bsp/tricore-tc3xx/memory.x",
+                "bsp/tricore-tc4xx/start.s",
+                "bsp/tricore-tc4xx/memory.x",
+                "bsp/rh850-u2x/start.s",
+                "bsp/rh850-u2x/memory.x",
+                "cmake/tricore-rustauto.cmake",
+                "cmake/rh850-rustauto.cmake",
+                "qualification/SAFETY_MANUAL.md",
+                "validation/val_fls_suite.rs",
+                "validation/val_fls_panic_abort.rs",
+                "validation/val_fls_stack_canary.rs",
+                "validation/val_compiler_builtins.rs",
+                "validation/val_core_alloc_suite.rs",
+                "validation/nostd_test_harness.rs",
+                "crates/rustauto-cc/Cargo.toml",
+                "crates/rustauto-bmhd/Cargo.toml",
+                "crates/rustauto-profile/Cargo.toml",
+                "crates/rustauto-tricore/Cargo.toml",
+                "crates/rustauto-rh850/Cargo.toml",
+            ):
+                p = share_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("ok\n", encoding="utf-8")
+
+            ok = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f'source "{RELEASE_COMMON}" && verify_helper_scripts "{bin_dir}" && verify_share_assets "{root}"',
+                ],
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+
+            (share_dir / "validation" / "val_fls_suite.rs").unlink()
+            missing_val = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f'source "{RELEASE_COMMON}" && verify_share_assets "{root}"',
+                ],
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(missing_val.returncode, 0)
+
+            (bin_dir / "verify-traceability.py").unlink()
+            missing_helper = subprocess.run(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f'source "{RELEASE_COMMON}" && verify_helper_scripts "{bin_dir}"',
+                ],
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(missing_helper.returncode, 0)
 
 
 if __name__ == "__main__":

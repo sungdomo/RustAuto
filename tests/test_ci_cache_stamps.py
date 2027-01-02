@@ -307,6 +307,10 @@ def _prepare_mock_workspace(workspace: Path) -> None:
         "clang-tidy-report.py",
         "clippy-report.py",
         "run-qkit.py",
+        "verify-traceability.py",
+        "test-fls-validation.py",
+        "test-core-alloc.py",
+        "audit-target-libs.py",
         "cli_util.py",
         "qemu_util.py",
         "elf32_util.py",
@@ -316,6 +320,18 @@ def _prepare_mock_workspace(workspace: Path) -> None:
         dst = workspace / "scripts" / script_name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT_DIR / "scripts" / script_name, dst)
+
+    for val_file in (
+        "val_fls_suite.rs",
+        "val_fls_panic_abort.rs",
+        "val_fls_stack_canary.rs",
+        "val_compiler_builtins.rs",
+        "val_core_alloc_suite.rs",
+        "nostd_test_harness.rs",
+    ):
+        dst = workspace / "tests" / "validation" / val_file
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT_DIR / "tests" / "validation" / val_file, dst)
 
     for rel_dir in (
         "crates/rustauto-profiler-builtins/src",

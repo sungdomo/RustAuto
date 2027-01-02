@@ -1028,6 +1028,10 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
         "clang-tidy-report.py",
         "clippy-report.py",
         "run-qkit.py",
+        "verify-traceability.py",
+        "test-fls-validation.py",
+        "test-core-alloc.py",
+        "audit-target-libs.py",
     )
 
     def _create_mock_archive(self, archive_dir: Path, version: str) -> None:
