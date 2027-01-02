@@ -70,6 +70,9 @@ fi
 # Never set both [build] ccache and outer RUSTC_WRAPPER (that double-wraps
 # sccache), and never set ccache = "ccache" (bootstrap passes it to Cargo as
 # RUSTC_WRAPPER=ccache, which fails on rustc).
+# Also explicitly set [rust] incremental = false: profile = "compiler" defaults
+# to incremental = true, which suppresses RUSTC_WRAPPER=sccache in bootstrap
+# and overrides CARGO_INCREMENTAL=0 with 1.
 {
   cat <<EOF
 change-id = "ignore"
@@ -93,6 +96,7 @@ EOF
 
 [rust]
 channel = "dev"
+incremental = false
 debug-assertions = false
 debuginfo-level = 0
 lld = false

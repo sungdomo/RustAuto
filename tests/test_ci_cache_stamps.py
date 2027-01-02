@@ -1810,6 +1810,11 @@ class TestCiCacheStamps(unittest.TestCase):
                 cfg["build"],
                 msg="Rust 1.101.0 bootstrap denies unknown [build] keys; rustc-wrapper must not be emitted",
             )
+            self.assertIs(
+                cfg["rust"].get("incremental"),
+                False,
+                msg="profile = 'compiler' defaults to incremental = true, which disables sccache in Rust 1.101.0 bootstrap",
+            )
             records = json.loads(log_path.read_text(encoding="utf-8"))
             self.assertEqual(len(records), 2)
             for rec in records:
@@ -1927,6 +1932,7 @@ class TestCiCacheStamps(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             cfg = tomllib.loads((ws / "upstream/rust/bootstrap.toml").read_text(encoding="utf-8"))
             self.assertNotIn("ccache", cfg["build"])
+            self.assertIs(cfg["rust"].get("incremental"), False)
             records = json.loads(log_path.read_text(encoding="utf-8"))
             self.assertEqual(len(records), 2)
             for rec in records:
