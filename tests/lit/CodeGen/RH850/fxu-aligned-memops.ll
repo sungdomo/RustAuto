@@ -319,3 +319,140 @@ define <4 x float> @splat_unaligned_load_f32(ptr %p) {
   %v1 = shufflevector <4 x float> %v0, <4 x float> poison, <4 x i32> zeroinitializer
   ret <4 x float> %v1
 }
+
+; ---------------------------------------------------------------------------
+; 5. Regression tests: R29/R28 reservation under GPR pressure, no-realign-stack,
+;    dynamically indexed byval args, and phi/select-merged allocas/byval args
+; ---------------------------------------------------------------------------
+declare void @use_i32_many(i32, i32, i32, i32)
+
+; High GPR pressure with WR spill: r29 must be reserved before RA so it is
+; never allocated as a GPR, while WR spill still uses 16-byte realigned stv.qw.
+; CHECK-LABEL: wr_spill_high_gpr_pressure:
+; CHECK: mov r3, r29
+; CHECK-NOT: r29
+; CHECK: shr 4, r3
+; CHECK-NOT: r29
+; CHECK: shl 4, r3
+; CHECK-NOT: r29
+; CHECK: stv.qw wr{{[0-9]+}}, {{[0-9]+}}[r3]
+; CHECK-NOT: stv.w
+; CHECK-NOT: r29
+; CHECK: ldv.qw {{[0-9]+}}[r3], wr{{[0-9]+}}
+; CHECK-NOT: ldv.w
+; CHECK-NOT: r29
+; CHECK: mov r29, r3
+define <4 x float> @wr_spill_high_gpr_pressure(<4 x float> %a, <4 x float> %b, ptr %p) {
+  %v0 = load volatile i32, ptr %p, align 4
+  %v1 = add i32 %v0, 1
+  %v2 = add i32 %v1, 2
+  %v3 = add i32 %v2, 3
+  %v4 = add i32 %v3, 4
+  %v5 = add i32 %v4, 5
+  %v6 = add i32 %v5, 6
+  %v7 = add i32 %v6, 7
+  %v8 = add i32 %v7, 8
+  %v9 = add i32 %v8, 9
+  %v10 = add i32 %v9, 10
+  %v11 = add i32 %v10, 11
+  %v12 = add i32 %v11, 12
+  %v13 = add i32 %v12, 13
+  call void @use_i32_many(i32 %v0, i32 %v1, i32 %v2, i32 %v3)
+  %s0 = xor i32 %v4, %v5
+  %s1 = xor i32 %v6, %v7
+  %s2 = xor i32 %v8, %v9
+  %s3 = xor i32 %v10, %v11
+  %s4 = xor i32 %v12, %v13
+  %t0 = add i32 %s0, %s1
+  %t1 = add i32 %s2, %s3
+  %t2 = add i32 %t0, %t1
+  %t3 = add i32 %t2, %s4
+  store volatile i32 %t3, ptr %p, align 4
+  %sum = fadd <4 x float> %a, %b
+  ret <4 x float> %sum
+}
+
+; WR spill under "no-realign-stack" must NOT realign and must fall back to stv.w/ldv.w.
+; CHECK-LABEL: wr_spill_no_realign:
+; CHECK-NOT: shr 4, r3
+; CHECK-NOT: shl 4, r3
+; CHECK-NOT: stv.qw
+; CHECK-NOT: ldv.qw
+; CHECK: stv.w
+; CHECK: ldv.w
+define <4 x float> @wr_spill_no_realign(<4 x float> %a, <4 x float> %b) "no-realign-stack" {
+  call void @clobber_all()
+  %sum = fadd <4 x float> %a, %b
+  ret <4 x float> %sum
+}
+
+; Dynamically indexed byval arg is only 4-byte aligned on RH850 ABI (fixed stack),
+; so it must NOT emit ldv.qw or ldv.dw even when stack realignment is enabled.
+; CHECK-LABEL: byval_dyn_idx_align16:
+; CHECK-NOT: ldv.qw
+; CHECK-NOT: ldv.dw
+; CHECK: ldv.w 1,
+; CHECK: ldv.w 2,
+; CHECK: ldv.w 4,
+; CHECK: ldv.w 8,
+define <4 x float> @byval_dyn_idx_align16(ptr byval([4 x <4 x float>]) align 16 %arg, i32 %idx) {
+  %p = getelementptr inbounds <4 x float>, ptr %arg, i32 %idx
+  %v = load <4 x float>, ptr %p, align 16
+  ret <4 x float> %v
+}
+
+; Select-merged byval arg must also fall back to ldv.w.
+; CHECK-LABEL: select_byval_align16:
+; CHECK-NOT: ldv.qw
+; CHECK-NOT: ldv.dw
+; CHECK: ldv.w 1,
+; CHECK: ldv.w 2,
+; CHECK: ldv.w 4,
+; CHECK: ldv.w 8,
+define <4 x float> @select_byval_align16(i1 %c, ptr byval(<4 x float>) align 16 %arg, ptr align 16 %ext) {
+  %p = select i1 %c, ptr %arg, ptr %ext
+  %v = load <4 x float>, ptr %p, align 16
+  ret <4 x float> %v
+}
+
+; Select-merged alloca under "no-realign-stack" must NOT emit ldv.qw or ldv.dw.
+; CHECK-LABEL: select_alloca_no_realign:
+; CHECK-NOT: ldv.qw
+; CHECK-NOT: ldv.dw
+; CHECK: ldv.w 1,
+; CHECK: ldv.w 2,
+; CHECK: ldv.w 4,
+; CHECK: ldv.w 8,
+define <4 x float> @select_alloca_no_realign(i1 %c, ptr align 16 %ext) "no-realign-stack" {
+  %a = alloca <4 x float>, align 16
+  call void @use_ptr(ptr %a)
+  %p = select i1 %c, ptr %a, ptr %ext
+  %v = load <4 x float>, ptr %p, align 16
+  ret <4 x float> %v
+}
+
+; PHI-merged alloca under "no-realign-stack" must NOT emit ldv.qw or ldv.dw.
+; CHECK-LABEL: phi_alloca_no_realign:
+; CHECK-NOT: ldv.qw
+; CHECK-NOT: ldv.dw
+; CHECK: ldv.w 1,
+; CHECK: ldv.w 2,
+; CHECK: ldv.w 4,
+; CHECK: ldv.w 8,
+define <4 x float> @phi_alloca_no_realign(i1 %c, ptr align 16 %ext) "no-realign-stack" {
+entry:
+  %a = alloca <4 x float>, align 16
+  call void @use_ptr(ptr %a)
+  br i1 %c, label %use_a, label %use_ext
+
+use_a:
+  br label %merge
+
+use_ext:
+  br label %merge
+
+merge:
+  %p = phi ptr [ %a, %use_a ], [ %ext, %use_ext ]
+  %v = load <4 x float>, ptr %p, align 16
+  ret <4 x float> %v
+}

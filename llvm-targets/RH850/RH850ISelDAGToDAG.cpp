@@ -12,6 +12,7 @@
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/CodeGen/SelectionDAGISel.h"
+#include "llvm/IR/Argument.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
@@ -191,27 +192,56 @@ class RH850DAGToDAGISel : public SelectionDAGISel {
     const bool CanRealign = Subtarget->getRegisterInfo()->canRealignStack(MF);
     Align EffAlign = MN->getAlign();
 
-    if (auto *FIN = dyn_cast<FrameIndexSDNode>(Base)) {
-      int FI = FIN->getIndex();
+    auto capFromFI = [&](int FI) {
       if (MFI.isFixedObjectIndex(FI) || !CanRealign)
         EffAlign = std::min(EffAlign, Align(4));
       else
         EffAlign = std::min(EffAlign, MFI.getObjectAlign(FI));
-      Base = CurDAG->getTargetFrameIndex(FI, MVT::i32);
-    } else if (const auto *PSV = MMO->getPseudoValue()) {
-      if (const auto *FSPSV = dyn_cast<FixedStackPseudoSourceValue>(PSV)) {
-        int FI = FSPSV->getFrameIndex();
-        if (MFI.isFixedObjectIndex(FI) || !CanRealign)
-          EffAlign = std::min(EffAlign, Align(4));
-        else
-          EffAlign = std::min(EffAlign, MFI.getObjectAlign(FI));
-      } else if (PSV->isStack() && !CanRealign) {
-        EffAlign = std::min(EffAlign, Align(4));
+    };
+
+    if (auto *FIN = dyn_cast<FrameIndexSDNode>(Base)) {
+      capFromFI(FIN->getIndex());
+      Base = CurDAG->getTargetFrameIndex(FIN->getIndex(), MVT::i32);
+    } else {
+      SmallVector<SDValue, 8> Worklist;
+      Worklist.push_back(Base);
+      unsigned Visited = 0;
+      while (!Worklist.empty() && Visited < 16) {
+        SDValue Cur = Worklist.pop_back_val();
+        ++Visited;
+        if (auto *FIN = dyn_cast<FrameIndexSDNode>(Cur)) {
+          capFromFI(FIN->getIndex());
+          if (EffAlign <= Align(4))
+            break;
+        } else if (Cur.getOpcode() == ISD::ADD || Cur.getOpcode() == ISD::OR) {
+          Worklist.push_back(Cur.getOperand(0));
+          Worklist.push_back(Cur.getOperand(1));
+        }
       }
-    } else if (!CanRealign) {
-      if (const Value *V = MMO->getValue()) {
-        if (isa<AllocaInst>(getUnderlyingObject(V)))
+
+      if (const auto *PSV = MMO->getPseudoValue()) {
+        if (const auto *FSPSV = dyn_cast<FixedStackPseudoSourceValue>(PSV)) {
+          capFromFI(FSPSV->getFrameIndex());
+        } else if (PSV->isStack()) {
           EffAlign = std::min(EffAlign, Align(4));
+        }
+      } else if (const Value *V = MMO->getValue()) {
+        SmallVector<const Value *, 8> Objs;
+        getUnderlyingObjects(V, Objs, /*LI=*/nullptr, /*MaxLookup=*/0);
+        for (const Value *Obj : Objs) {
+          if (const auto *Arg = dyn_cast<Argument>(Obj)) {
+            if (Arg->hasByValAttr() || Arg->hasInAllocaAttr()) {
+              EffAlign = std::min(EffAlign, Align(4));
+              break;
+            }
+          } else if (const auto *AI = dyn_cast<AllocaInst>(Obj)) {
+            if (!CanRealign) {
+              EffAlign = std::min(EffAlign, Align(4));
+              break;
+            }
+            EffAlign = std::min(EffAlign, AI->getAlign());
+          }
+        }
       }
     }
 

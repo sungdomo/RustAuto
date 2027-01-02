@@ -47,6 +47,27 @@ RH850RegisterInfo::getCallPreservedMask(const MachineFunction &MF,
   return CSR_RH850_CCRH_RegMask;
 }
 
+static bool mayNeedWRStackRealignment(const MachineFunction &MF,
+                                      const RH850Subtarget &ST) {
+  if (!ST.hasSIMD() || !MF.getFrameInfo().isStackRealignable())
+    return false;
+  if (MF.getFunction().hasFnAttribute("interrupt") &&
+      MF.getFrameInfo().hasCalls())
+    return true;
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  for (unsigned I = 0, E = MRI.getNumVirtRegs(); I != E; ++I) {
+    Register VReg = Register::index2VirtReg(I);
+    if (MRI.getRegClassOrNull(VReg) == &RH850::WRRegClass &&
+        !MRI.reg_nodbg_empty(VReg))
+      return true;
+  }
+  for (MCRegister Reg : RH850::WRRegClass) {
+    if (!MRI.reg_nodbg_empty(Reg))
+      return true;
+  }
+  return false;
+}
+
 BitVector RH850RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   BitVector Reserved(getNumRegs());
   // Zero (r0), SP (r3), GP (r4), TP (r5), LP (r31), PSW, FPSR,
@@ -61,15 +82,28 @@ BitVector RH850RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   Reserved.set(RH850::R31);
   Reserved.set(RH850::PSW);
   Reserved.set(RH850::FPSR);
-  if (MF.getSubtarget().getFrameLowering()->hasFP(MF)) {
+  const bool MayRealignWR = mayNeedWRStackRealignment(MF, ST);
+  if (MF.getSubtarget().getFrameLowering()->hasFP(MF) || MayRealignWR) {
     Reserved.set(RH850::R29);
     markSuperRegs(Reserved, RH850::R29);
   }
-  if (hasBasePointer(MF)) {
+  if (hasBasePointer(MF) ||
+      (MayRealignWR && MF.getFrameInfo().hasVarSizedObjects())) {
     Reserved.set(RH850::R28);
     markSuperRegs(Reserved, RH850::R28);
   }
   return Reserved;
+}
+
+bool RH850RegisterInfo::canRealignStack(const MachineFunction &MF) const {
+  if (!TargetRegisterInfo::canRealignStack(MF))
+    return false;
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  if (!MRI.canReserveReg(RH850::R29))
+    return false;
+  if (MF.getFrameInfo().hasVarSizedObjects())
+    return MRI.canReserveReg(RH850::R28);
+  return true;
 }
 
 bool RH850RegisterInfo::hasBasePointer(const MachineFunction &MF) const {
