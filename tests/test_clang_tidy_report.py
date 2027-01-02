@@ -918,6 +918,7 @@ class TestClangTidyReportFailClosed(unittest.TestCase):
     def test_classify_analysis_outcome_shared_helper(self) -> None:
         comp = CTR._compliance
         lint_rec = {"level": "error", "rule_id": "cert-err33-c"}
+        warn_rec = {"level": "warning", "rule_id": "cert-err33-c"}
         parse_rec = {"level": "error", "rule_id": "clang-diagnostic-error"}
 
         clean = comp.classify_analysis_outcome([(0, [])])
@@ -926,12 +927,26 @@ class TestClangTidyReportFailClosed(unittest.TestCase):
         self.assertEqual(clean.resolve_exit_code(), 0)
         self.assertEqual(clean.resolve_exit_code(strict_deviations=True, has_missing_rationale=True), 1)
 
+        warn_clean = comp.classify_analysis_outcome([(0, [warn_rec])])
+        self.assertFalse(warn_clean.hard_analysis_error)
+        self.assertFalse(warn_clean.has_silent_worker_failure)
+        self.assertTrue(warn_clean.allow_compliance_artifacts)
+        self.assertEqual(warn_clean.resolve_exit_code(), 0)
+
         lint_only = comp.classify_analysis_outcome([(2, [lint_rec])])
         self.assertFalse(lint_only.hard_analysis_error)
         self.assertTrue(lint_only.allow_compliance_artifacts)
         self.assertEqual(lint_only.first_nonzero_rc, 2)
         self.assertEqual(lint_only.resolve_exit_code(), 2)
         self.assertEqual(lint_only.resolve_exit_code(strict_deviations=True, has_missing_rationale=True), 2)
+
+        warn_nonzero = comp.classify_analysis_outcome([(2, [warn_rec])])
+        self.assertTrue(warn_nonzero.hard_analysis_error)
+        self.assertTrue(warn_nonzero.has_silent_worker_failure)
+        self.assertFalse(warn_nonzero.has_parse_error)
+        self.assertFalse(warn_nonzero.allow_compliance_artifacts)
+        self.assertEqual(warn_nonzero.first_nonzero_rc, 2)
+        self.assertEqual(warn_nonzero.resolve_exit_code(), 2)
 
         parse_err = comp.classify_analysis_outcome([(1, [parse_rec])])
         self.assertTrue(parse_err.hard_analysis_error)
@@ -945,6 +960,13 @@ class TestClangTidyReportFailClosed(unittest.TestCase):
         self.assertFalse(mixed_crash.allow_compliance_artifacts)
         self.assertEqual(mixed_crash.first_nonzero_rc, 2)
         self.assertEqual(mixed_crash.resolve_exit_code(), 2)
+
+        mixed_warn_crash = comp.classify_analysis_outcome([(2, [lint_rec]), (139, [warn_rec])])
+        self.assertTrue(mixed_warn_crash.hard_analysis_error)
+        self.assertTrue(mixed_warn_crash.has_silent_worker_failure)
+        self.assertFalse(mixed_warn_crash.allow_compliance_artifacts)
+        self.assertEqual(mixed_warn_crash.first_nonzero_rc, 2)
+        self.assertEqual(mixed_warn_crash.resolve_exit_code(), 2)
 
         scan_err_clean = comp.classify_analysis_outcome([(0, [])], suppression_scan_error=True)
         self.assertTrue(scan_err_clean.hard_analysis_error)

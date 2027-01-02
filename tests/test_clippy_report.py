@@ -94,6 +94,20 @@ if mode == "warning":
     }))
     sys.exit(0)
 
+if mode == "warning-crash":
+    print(json.dumps({
+        "reason": "compiler-message",
+        "message": {
+            "rendered": "warning: casting `f32` to `u32` may truncate\\n",
+            "message": "casting `f32` to `u32` may truncate",
+            "code": {"code": "clippy::cast_possible_truncation"},
+            "level": "warning",
+            "spans": [{"file_name": "src/main.rs", "line_start": 45, "column_start": 14, "is_primary": True}],
+        },
+    }))
+    print("error: internal compiler crash after warning", file=sys.stderr)
+    sys.exit(101)
+
 print(json.dumps({"reason": "build-finished", "success": True}))
 sys.exit(0)
 """
@@ -1127,6 +1141,10 @@ class TestClippyReport(unittest.TestCase):
                 "if mode == 'compile-error':\n"
                 f"    print('{src_c}:1:5: error: expected expression [clang-diagnostic-error]')\n"
                 "    sys.exit(1)\n"
+                "if mode == 'warning-crash':\n"
+                f"    print('{src_c}:1:5: warning: ignoring return value [cert-err33-c]')\n"
+                "    print('clang-tidy: fatal crash after warning', file=sys.stderr)\n"
+                "    sys.exit(1)\n"
                 "print('clang-tidy: fatal crash', file=sys.stderr)\n"
                 "sys.exit(1)\n",
                 encoding="utf-8",
@@ -1136,6 +1154,7 @@ class TestClippyReport(unittest.TestCase):
             for mode, expect_artifacts in (
                 ("lint-fail", True),
                 ("compile-error", False),
+                ("warning-crash", False),
                 ("tool-crash", False),
             ):
                 clippy_mat = tmp / f"clippy-{mode}.mat.json"

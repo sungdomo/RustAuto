@@ -369,7 +369,7 @@ def classify_analysis_outcome(
     A run is classified as a hard analysis error (blocking compliance matrix and
     deviation register emission) when any of the following holds:
     - Any worker emitted a compiler/parse error diagnostic.
-    - Any worker exited non-zero with zero parsed diagnostics (tool crash/misconfiguration).
+    - Any worker exited non-zero without any "error"-level diagnostics (tool crash/misconfiguration).
     - Inline suppression scanning failed.
     """
     first_nonzero_rc = 0
@@ -385,7 +385,7 @@ def classify_analysis_outcome(
             error_rule_patterns=error_rule_patterns,
         ):
             has_parse_error = True
-        if rc != 0 and not records:
+        if rc != 0 and not any(str(rec.get("level", "")) == "error" for rec in records):
             has_silent_worker_failure = True
 
     hard_analysis_error = bool(
