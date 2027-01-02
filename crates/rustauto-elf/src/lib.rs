@@ -9,10 +9,23 @@ pub enum Architecture {
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+pub mod decode;
+pub use decode::{
+    CallEdge, CallEdgeKind, IndirectCallSite, decode_rh850_calls_and_dynamic_with_rodata,
+    decode_tricore_bol_off, decode_tricore_calls_and_dynamic_with_rodata, rh850_insn_len, sext,
+};
+
 pub mod demangle;
 pub use demangle::{
     SymbolMangling, demangle_or_raw, demangle_symbol, demangle_with_suffix, detect_mangling,
     extract_crate_name,
+};
+
+pub mod partition;
+pub use partition::{
+    BoundaryEdge, PartitionClass, PartitionRange, PartitionRangeSource, PartitionSectionKind,
+    SafetyLevel, classify_address_partition, classify_autosar_section, classify_symbol_partition,
+    extract_autosar_partition_ranges, parse_autosar_boundary_symbol,
 };
 
 pub mod dwarf;
