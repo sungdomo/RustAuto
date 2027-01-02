@@ -409,6 +409,22 @@ class TestHilU2b24eRamValidation(unittest.TestCase):
         dc.writeRegister.assert_called_once_with(
             ic.IConnectDebug.fRealTime, "PC", 0xFE000000
         )
+        # All RAM writes (mailbox zero + segment load) and PC setup must happen
+        # before arming the _halt breakpoint so writeMemory cannot clobber a
+        # RAM software breakpoint.
+        self.assertEqual(
+            [call[0] for call in dc.mock_calls],
+            [
+                "resetAndStop",
+                "writeMemory",
+                "writeMemory",
+                "writeRegister",
+                "setBP",
+                "runUntilFunction",
+                "deleteBP",
+                "readMemory",
+            ],
+        )
 
     def test_run_serial_protocol_happy_path_and_errors(self) -> None:
         import zlib

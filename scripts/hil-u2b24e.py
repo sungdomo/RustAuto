@@ -218,13 +218,13 @@ def _run_winidea_mailbox(
     halt_addr: int,
     before_run=None,
 ) -> bool:
-    """Zero mailbox, arm _halt BP, run optional pre-run hook, execute, and decode mailbox."""
+    """Zero mailbox, run optional pre-run hook, arm _halt BP, execute, and decode mailbox."""
     dc.writeMemory(
         ic.IConnectDebug.fRealTime, 0, mb_addr, MAILBOX_SIZE, [0] * MAILBOX_SIZE
     )
-    dc.setBP(halt_addr)
     if before_run is not None:
         before_run()
+    dc.setBP(halt_addr)
     dc.runUntilFunction("_halt")
     dc.deleteBP(halt_addr)
     raw = bytes(dc.readMemory(ic.IConnectDebug.fRealTime, 0, mb_addr, MAILBOX_SIZE))
