@@ -34,6 +34,7 @@ struct CliConfig {
     symbol_prefixes: Vec<String>,
     project_name: Option<String>,
     module_name: Option<String>,
+    no_enum_vtabs: bool,
     json: bool,
     json_out: Option<PathBuf>,
 }
@@ -88,6 +89,8 @@ Generate Options (--generate mode only):
                           <PFX> (may be repeated).
   --project <NAME>        ASAP2 PROJECT identifier (default: RUSTAUTO_PROJECT).
   --module <NAME>         ASAP2 MODULE identifier (default: RUSTAUTO_ECU).
+  --no-enum-vtabs         Omit generated COMPU_VTAB and TAB_VERB COMPU_METHOD
+                          blocks for DWARF enums (emit NO_COMPU_METHOD instead).
 
 Sync / Check Options:
   --strict                Exit 1 if any referenced symbol is missing or invalid
@@ -123,6 +126,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut symbol_prefixes: Vec<String> = Vec::new();
     let mut project_name: Option<String> = None;
     let mut module_name: Option<String> = None;
+    let mut no_enum_vtabs = false;
     let mut json = false;
     let mut json_out: Option<PathBuf> = None;
 
@@ -280,6 +284,13 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 module_name = Some(val.to_string());
             }
             ArgToken::Flag {
+                name: "--no-enum-vtabs",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--no-enum-vtabs", inline_value)?;
+                no_enum_vtabs = true;
+            }
+            ArgToken::Flag {
                 name: "--json",
                 inline_value,
             } => {
@@ -317,7 +328,8 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         || !include_sections.is_empty()
         || !symbol_prefixes.is_empty()
         || project_name.is_some()
-        || module_name.is_some();
+        || module_name.is_some()
+        || no_enum_vtabs;
 
     if generate {
         if a2l_path.is_some() {
@@ -341,7 +353,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     } else {
         if has_generate_only_flag {
             return Err(
-                "--linker-script, --cal-section, --axis-section, --section, --symbol-prefix, --project, and --module require --generate"
+                "--linker-script, --cal-section, --axis-section, --section, --symbol-prefix, --project, --module, and --no-enum-vtabs require --generate"
                     .to_string(),
             );
         }
@@ -382,6 +394,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         symbol_prefixes,
         project_name,
         module_name,
+        no_enum_vtabs,
         json,
         json_out,
     })))
@@ -471,6 +484,7 @@ fn run(cfg: &CliConfig) -> Result<bool, String> {
             include_sections: cfg.include_sections.clone(),
             symbol_prefixes: cfg.symbol_prefixes.clone(),
             memory_regions,
+            emit_enum_vtabs: !cfg.no_enum_vtabs,
             ..A2lGenerateOptions::default()
         };
         if let Some(ref project) = cfg.project_name {
@@ -505,12 +519,14 @@ fn run(cfg: &CliConfig) -> Result<bool, String> {
             }
         } else {
             println!(
-                "{TOOL_NAME}: generated {} ({} MEASUREMENT, {} CHARACTERISTIC, {} AXIS_PTS, {} RECORD_LAYOUT, {} MEMORY_SEGMENT, {} dead-stripped skipped)",
+                "{TOOL_NAME}: generated {} ({} MEASUREMENT, {} CHARACTERISTIC, {} AXIS_PTS, {} RECORD_LAYOUT, {} COMPU_VTAB, {} COMPU_METHOD, {} MEMORY_SEGMENT, {} dead-stripped skipped)",
                 dest.display(),
                 output.report.measurements,
                 output.report.characteristics,
                 output.report.axis_pts,
                 output.report.record_layouts,
+                output.report.compu_vtabs,
+                output.report.compu_methods,
                 output.report.memory_segments,
                 output.report.dead_stripped_symbols
             );
@@ -713,6 +729,7 @@ mod tests {
             "MY_ECU",
             "--module",
             "CORE0",
+            "--no-enum-vtabs",
             "--json",
         ]))
         .unwrap() else {
@@ -728,6 +745,7 @@ mod tests {
         assert_eq!(cfg.symbol_prefixes, vec!["k_"]);
         assert_eq!(cfg.project_name.as_deref(), Some("MY_ECU"));
         assert_eq!(cfg.module_name.as_deref(), Some("CORE0"));
+        assert!(cfg.no_enum_vtabs);
         assert!(cfg.json);
     }
 
@@ -808,6 +826,17 @@ mod tests {
                 "--check",
                 "--linker-script",
                 "memory.x"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_args(&svec(&[
+                "--elf",
+                "a.elf",
+                "--a2l",
+                "b.a2l",
+                "--check",
+                "--no-enum-vtabs"
             ]))
             .is_err()
         );

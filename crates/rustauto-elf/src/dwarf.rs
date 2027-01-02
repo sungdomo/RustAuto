@@ -36,6 +36,7 @@ const DW_TAG_UNION_TYPE: u64 = 0x17;
 const DW_TAG_SUBRANGE_TYPE: u64 = 0x21;
 const DW_TAG_BASE_TYPE: u64 = 0x24;
 const DW_TAG_CONST_TYPE: u64 = 0x26;
+const DW_TAG_ENUMERATOR: u64 = 0x28;
 const DW_TAG_SUBPROGRAM: u64 = 0x2e;
 const DW_TAG_VARIABLE: u64 = 0x34;
 const DW_TAG_VOLATILE_TYPE: u64 = 0x35;
@@ -54,6 +55,7 @@ const DW_AT_BIT_SIZE: u64 = 0x0d;
 const DW_AT_LOW_PC: u64 = 0x11;
 const DW_AT_HIGH_PC: u64 = 0x12;
 const DW_AT_COMP_DIR: u64 = 0x1b;
+const DW_AT_CONST_VALUE: u64 = 0x1c;
 const DW_AT_LOWER_BOUND: u64 = 0x22;
 const DW_AT_UPPER_BOUND: u64 = 0x2f;
 const DW_AT_ABSTRACT_ORIGIN: u64 = 0x31;
@@ -191,6 +193,22 @@ pub struct DwarfMember {
     pub byte_offset: u32,
     pub type_offset: Option<usize>,
     pub bitfield: Option<BitfieldInfo>,
+}
+
+/// Single enumerator entry parsed from a `DW_TAG_enumerator` child DIE.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DwarfEnumerator {
+    pub name: String,
+    pub value: i128,
+}
+
+/// Enum type metadata parsed from a `DW_TAG_enumeration_type` DIE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DwarfEnumInfo {
+    pub name: String,
+    pub byte_size: u32,
+    pub encoding: ScalarEncoding,
+    pub enumerators: Vec<DwarfEnumerator>,
 }
 
 /// Resolved DWARF type representation for a variable, member, or array element.
@@ -359,6 +377,7 @@ const fn is_consumed_tag(tag: u64) -> bool {
             | DW_TAG_CLASS_TYPE
             | DW_TAG_COMPILE_UNIT
             | DW_TAG_ENUMERATION_TYPE
+            | DW_TAG_ENUMERATOR
             | DW_TAG_MEMBER
             | DW_TAG_POINTER_TYPE
             | DW_TAG_STRUCTURE_TYPE
@@ -389,6 +408,7 @@ const fn is_consumed_attr(name: u64) -> bool {
             | DW_AT_LOW_PC
             | DW_AT_HIGH_PC
             | DW_AT_COMP_DIR
+            | DW_AT_CONST_VALUE
             | DW_AT_LOWER_BOUND
             | DW_AT_UPPER_BOUND
             | DW_AT_ABSTRACT_ORIGIN
@@ -505,11 +525,14 @@ enum TypeNode {
     },
     Qualifier {
         target: Option<usize>,
+        typedef_name: Option<String>,
     },
     Enum {
         name: String,
         byte_size: u32,
+        encoding: Option<ScalarEncoding>,
         underlying: Option<usize>,
+        enumerators: Vec<DwarfEnumerator>,
     },
     Composite {
         name: String,
@@ -730,6 +753,66 @@ impl DwarfDebugInfo {
                 element,
                 dimensions,
             } => Some((*element, dimensions.as_slice())),
+            _ => None,
+        }
+    }
+
+    /// Return enum metadata (name, storage size, encoding, and ordered enumerators)
+    /// for a `DW_TAG_enumeration_type` DIE (peeling `typedef`/`const`/`volatile`/`restrict`/`atomic`
+    /// qualifiers). If the enumeration DIE itself is anonymous, falls back to the nearest
+    /// enclosing `DW_TAG_typedef` name when present.
+    #[must_use]
+    pub fn enum_info(&self, type_offset: Option<usize>) -> Option<DwarfEnumInfo> {
+        let mut cur = type_offset;
+        let mut depth = 0usize;
+        let mut typedef_name: Option<&str> = None;
+        let off = loop {
+            let candidate = cur?;
+            if depth > MAX_TYPE_DEPTH {
+                return None;
+            }
+            match self.types.get(&candidate) {
+                Some(TypeNode::Qualifier {
+                    target,
+                    typedef_name: td_name,
+                }) => {
+                    if let Some(name) = td_name.as_deref()
+                        && !name.is_empty()
+                    {
+                        typedef_name = Some(name);
+                    }
+                    cur = *target;
+                    depth += 1;
+                }
+                Some(_) => break candidate,
+                None => return None,
+            }
+        };
+
+        match self.types.get(&off)? {
+            TypeNode::Enum {
+                name, enumerators, ..
+            } => {
+                let (byte_size, encoding) = match self.resolve_type(Some(off), 0) {
+                    ResolvedType::Scalar {
+                        byte_size,
+                        encoding,
+                        ..
+                    } => (byte_size, encoding),
+                    _ => (4, ScalarEncoding::Unsigned),
+                };
+                let effective_name = if !name.is_empty() {
+                    name.clone()
+                } else {
+                    typedef_name.unwrap_or_default().to_string()
+                };
+                Some(DwarfEnumInfo {
+                    name: effective_name,
+                    byte_size,
+                    encoding,
+                    enumerators: enumerators.clone(),
+                })
+            }
             _ => None,
         }
     }
@@ -1116,7 +1199,7 @@ impl DwarfDebugInfo {
                     ))
                 }
             }
-            TypeNode::Qualifier { target } => {
+            TypeNode::Qualifier { target, .. } => {
                 self.resolve_type_at_offset(*target, None, remaining, depth + 1, expr)
             }
         }
@@ -1237,7 +1320,7 @@ impl DwarfDebugInfo {
                 return None;
             }
             match self.types.get(&off) {
-                Some(TypeNode::Qualifier { target }) => {
+                Some(TypeNode::Qualifier { target, .. }) => {
                     type_off = *target;
                     depth += 1;
                 }
@@ -1279,7 +1362,7 @@ impl DwarfDebugInfo {
                 }
                 u32::try_from(total).ok()
             }
-            TypeNode::Qualifier { target } => self.type_byte_size(*target, depth + 1),
+            TypeNode::Qualifier { target, .. } => self.type_byte_size(*target, depth + 1),
         }
     }
 
@@ -1309,24 +1392,26 @@ impl DwarfDebugInfo {
             TypeNode::Enum {
                 name,
                 byte_size,
+                encoding,
                 underlying,
+                ..
             } => {
                 if let ResolvedType::Scalar {
                     byte_size: u_sz,
-                    encoding,
+                    encoding: u_enc,
                     ..
                 } = self.resolve_type(*underlying, depth + 1)
                 {
                     ResolvedType::Scalar {
                         name: name.clone(),
                         byte_size: if *byte_size > 0 { *byte_size } else { u_sz },
-                        encoding,
+                        encoding: u_enc,
                     }
                 } else {
                     ResolvedType::Scalar {
                         name: name.clone(),
                         byte_size: if *byte_size > 0 { *byte_size } else { 4 },
-                        encoding: ScalarEncoding::Unsigned,
+                        encoding: encoding.unwrap_or(ScalarEncoding::Unsigned),
                     }
                 }
             }
@@ -1352,7 +1437,7 @@ impl DwarfDebugInfo {
                     element_byte_size: elem_size,
                 }
             }
-            TypeNode::Qualifier { target } => self.resolve_type(*target, depth + 1),
+            TypeNode::Qualifier { target, .. } => self.resolve_type(*target, depth + 1),
         }
     }
 
@@ -1584,6 +1669,7 @@ impl DwarfDebugInfo {
                                     | DW_TAG_PARTIAL_UNIT
                                     | DW_TAG_SUBPROGRAM
                                     | DW_TAG_MEMBER
+                                    | DW_TAG_ENUMERATOR
                                     | DW_TAG_SUBRANGE_TYPE
                                     | DW_TAG_VARIABLE
                             );
@@ -1833,22 +1919,69 @@ impl DwarfDebugInfo {
                 self.types
                     .insert(die.offset, TypeNode::Pointer { byte_size });
             }
-            DW_TAG_TYPEDEF | DW_TAG_CONST_TYPE | DW_TAG_VOLATILE_TYPE | DW_TAG_RESTRICT_TYPE
+            DW_TAG_TYPEDEF => {
+                let target = die.attr_ref(DW_AT_TYPE);
+                let typedef_name = die.attr_string(DW_AT_NAME).filter(|s| !s.is_empty());
+                self.types.insert(
+                    die.offset,
+                    TypeNode::Qualifier {
+                        target,
+                        typedef_name,
+                    },
+                );
+            }
+            DW_TAG_CONST_TYPE | DW_TAG_VOLATILE_TYPE | DW_TAG_RESTRICT_TYPE
             | DW_TAG_ATOMIC_TYPE => {
                 let target = die.attr_ref(DW_AT_TYPE);
-                self.types
-                    .insert(die.offset, TypeNode::Qualifier { target });
+                self.types.insert(
+                    die.offset,
+                    TypeNode::Qualifier {
+                        target,
+                        typedef_name: None,
+                    },
+                );
             }
             DW_TAG_ENUMERATION_TYPE => {
                 let name = die.attr_string(DW_AT_NAME).unwrap_or_default();
                 let byte_size = die.attr_u64(DW_AT_BYTE_SIZE).unwrap_or(0) as u32;
                 let underlying = die.attr_ref(DW_AT_TYPE);
+                let direct_encoding = die.attr_u64(DW_AT_ENCODING).map(decode_scalar_encoding);
+                let effective_encoding = resolve_raw_type_encoding(underlying, raw_dies, 0)
+                    .or(direct_encoding)
+                    .unwrap_or(ScalarEncoding::Unsigned);
+                let effective_byte_size = if byte_size > 0 {
+                    byte_size
+                } else {
+                    resolve_raw_type_byte_size(underlying, raw_dies, 0).unwrap_or(4)
+                };
+                let is_signed = effective_encoding == ScalarEncoding::Signed;
+
+                let mut enumerators = Vec::new();
+                for &child_off in &die.children {
+                    if let Some(child) = raw_dies.get(&child_off)
+                        && child.tag == DW_TAG_ENUMERATOR
+                        && let Some(enum_name) =
+                            child.attr_string(DW_AT_NAME).filter(|s| !s.is_empty())
+                        && let Some(val) = parse_enumerator_value(
+                            child.get_attr(DW_AT_CONST_VALUE),
+                            is_signed,
+                            effective_byte_size,
+                        )
+                    {
+                        enumerators.push(DwarfEnumerator {
+                            name: enum_name,
+                            value: val,
+                        });
+                    }
+                }
                 self.types.insert(
                     die.offset,
                     TypeNode::Enum {
                         name,
                         byte_size,
+                        encoding: direct_encoding,
                         underlying,
+                        enumerators,
                     },
                 );
             }
@@ -2245,6 +2378,66 @@ fn parse_data_member_location(attr: Option<&AttrValue<'_>>) -> Option<u32> {
                 u32::try_from(off).ok()
             } else {
                 None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn decode_scalar_encoding(raw: u64) -> ScalarEncoding {
+    match raw {
+        DW_ATE_BOOLEAN => ScalarEncoding::Boolean,
+        DW_ATE_SIGNED | DW_ATE_SIGNED_CHAR => ScalarEncoding::Signed,
+        DW_ATE_UNSIGNED | DW_ATE_UNSIGNED_CHAR | DW_ATE_UTF => ScalarEncoding::Unsigned,
+        DW_ATE_FLOAT => ScalarEncoding::Float,
+        DW_ATE_ADDRESS => ScalarEncoding::Address,
+        other => ScalarEncoding::Unknown(other),
+    }
+}
+
+fn resolve_raw_type_encoding(
+    type_off: Option<usize>,
+    raw_dies: &BTreeMap<usize, RawDie<'_>>,
+    depth: usize,
+) -> Option<ScalarEncoding> {
+    if depth > MAX_TYPE_DEPTH {
+        return None;
+    }
+    let die = raw_dies.get(&type_off?)?;
+    if let Some(enc) = die.attr_u64(DW_AT_ENCODING) {
+        return Some(decode_scalar_encoding(enc));
+    }
+    match die.tag {
+        DW_TAG_TYPEDEF
+        | DW_TAG_CONST_TYPE
+        | DW_TAG_VOLATILE_TYPE
+        | DW_TAG_RESTRICT_TYPE
+        | DW_TAG_ATOMIC_TYPE
+        | DW_TAG_ENUMERATION_TYPE => {
+            resolve_raw_type_encoding(die.attr_ref(DW_AT_TYPE), raw_dies, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+fn parse_enumerator_value(
+    attr: Option<&AttrValue<'_>>,
+    is_signed: bool,
+    byte_size: u32,
+) -> Option<i128> {
+    match *attr? {
+        AttrValue::Signed(v) => Some(i128::from(v)),
+        AttrValue::Unsigned(v) => {
+            if is_signed {
+                match byte_size {
+                    1 if v <= u64::from(u8::MAX) => Some(i128::from((v as u8) as i8)),
+                    2 if v <= u64::from(u16::MAX) => Some(i128::from((v as u16) as i16)),
+                    4 if v <= u64::from(u32::MAX) => Some(i128::from((v as u32) as i32)),
+                    8 => Some(i128::from(v as i64)),
+                    _ => Some(i128::from(v)),
+                }
+            } else {
+                Some(i128::from(v))
             }
         }
         _ => None,
@@ -4981,6 +5174,325 @@ mod tests {
                 err.contains(".debug_info offset 0x"),
                 "missing .debug_info offset for form 0x{form:02x}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn parses_dwarf4_and_dwarf5_signed_unsigned_c_and_rust_enums() {
+        let push_str = |strtab: &mut Vec<u8>, s: &str| -> u32 {
+            let off = strtab.len() as u32;
+            strtab.extend_from_slice(s.as_bytes());
+            strtab.push(0);
+            off
+        };
+        for version in [4u16, 5u16] {
+            let mut abbrev = Vec::new();
+            // 1: DW_TAG_compile_unit (name: strp)
+            push_abbrev(
+                &mut abbrev,
+                1,
+                DW_TAG_COMPILE_UNIT,
+                true,
+                &[(DW_AT_NAME, DW_FORM_STRP)],
+            );
+            // 2: DW_TAG_base_type (name: strp, byte_size: data1, encoding: data1)
+            push_abbrev(
+                &mut abbrev,
+                2,
+                DW_TAG_BASE_TYPE,
+                false,
+                &[
+                    (DW_AT_NAME, DW_FORM_STRP),
+                    (DW_AT_BYTE_SIZE, DW_FORM_DATA1),
+                    (DW_AT_ENCODING, DW_FORM_DATA1),
+                ],
+            );
+            // 3: DW_TAG_enumeration_type (name: strp, byte_size: data1, type: ref4) with children
+            push_abbrev(
+                &mut abbrev,
+                3,
+                DW_TAG_ENUMERATION_TYPE,
+                true,
+                &[
+                    (DW_AT_NAME, DW_FORM_STRP),
+                    (DW_AT_BYTE_SIZE, DW_FORM_DATA1),
+                    (DW_AT_TYPE, DW_FORM_REF4),
+                ],
+            );
+            // 4: DW_TAG_enumerator (name: strp, const_value: udata)
+            push_abbrev(
+                &mut abbrev,
+                4,
+                DW_TAG_ENUMERATOR,
+                false,
+                &[
+                    (DW_AT_NAME, DW_FORM_STRP),
+                    (DW_AT_CONST_VALUE, DW_FORM_UDATA),
+                ],
+            );
+            // 5: DW_TAG_enumerator (name: strp, const_value: sdata)
+            push_abbrev(
+                &mut abbrev,
+                5,
+                DW_TAG_ENUMERATOR,
+                false,
+                &[
+                    (DW_AT_NAME, DW_FORM_STRP),
+                    (DW_AT_CONST_VALUE, DW_FORM_SDATA),
+                ],
+            );
+            // 6: DW_TAG_enumerator (name: strp, const_value: data2) for sign-extension test
+            push_abbrev(
+                &mut abbrev,
+                6,
+                DW_TAG_ENUMERATOR,
+                false,
+                &[
+                    (DW_AT_NAME, DW_FORM_STRP),
+                    (DW_AT_CONST_VALUE, DW_FORM_DATA2),
+                ],
+            );
+            // 7: DW_TAG_enumeration_type anonymous (byte_size: data1, type: ref4) with children
+            push_abbrev(
+                &mut abbrev,
+                7,
+                DW_TAG_ENUMERATION_TYPE,
+                true,
+                &[(DW_AT_BYTE_SIZE, DW_FORM_DATA1), (DW_AT_TYPE, DW_FORM_REF4)],
+            );
+            // 8: DW_TAG_typedef (name: strp, type: ref4)
+            push_abbrev(
+                &mut abbrev,
+                8,
+                DW_TAG_TYPEDEF,
+                false,
+                &[(DW_AT_NAME, DW_FORM_STRP), (DW_AT_TYPE, DW_FORM_REF4)],
+            );
+            // 9: DW_TAG_variable (name: strp, type: ref4, location: exprloc)
+            push_abbrev(
+                &mut abbrev,
+                9,
+                DW_TAG_VARIABLE,
+                false,
+                &[
+                    (DW_AT_NAME, DW_FORM_STRP),
+                    (DW_AT_TYPE, DW_FORM_REF4),
+                    (DW_AT_LOCATION, DW_FORM_EXPRLOC),
+                ],
+            );
+            // 10: DW_TAG_enumerator with DW_FORM_implicit_const = -42 (DWARF v5)
+            push_uleb(&mut abbrev, 10);
+            push_uleb(&mut abbrev, DW_TAG_ENUMERATOR);
+            abbrev.push(0); // no children
+            push_uleb(&mut abbrev, DW_AT_NAME);
+            push_uleb(&mut abbrev, DW_FORM_STRP);
+            push_uleb(&mut abbrev, DW_AT_CONST_VALUE);
+            push_uleb(&mut abbrev, DW_FORM_IMPLICIT_CONST);
+            push_sleb(&mut abbrev, -42);
+            abbrev.push(0);
+            abbrev.push(0);
+            abbrev.push(0); // end of abbrev table
+
+            let mut strtab = vec![0u8];
+            let mut cu = Vec::new();
+            let hdr_len: u32 = if version == 5 { 12 } else { 11 };
+
+            let s = push_str(&mut strtab, "enums.rs");
+            push_uleb(&mut cu, 1);
+            cu.extend_from_slice(&s.to_le_bytes());
+
+            // Base types: u8 and i16
+            let u8_off = hdr_len + cu.len() as u32;
+            let s = push_str(&mut strtab, "u8");
+            push_uleb(&mut cu, 2);
+            cu.extend_from_slice(&s.to_le_bytes());
+            cu.push(1);
+            cu.push(DW_ATE_UNSIGNED as u8);
+
+            let i16_off = hdr_len + cu.len() as u32;
+            let s = push_str(&mut strtab, "i16");
+            push_uleb(&mut cu, 2);
+            cu.extend_from_slice(&s.to_le_bytes());
+            cu.push(2);
+            cu.push(DW_ATE_SIGNED as u8);
+
+            // Unsigned Rust enum: EcuState { Idle = 0, Running = 1, Fault = 255 }
+            let state_off = hdr_len + cu.len() as u32;
+            let s = push_str(&mut strtab, "EcuState");
+            push_uleb(&mut cu, 3);
+            cu.extend_from_slice(&s.to_le_bytes());
+            cu.push(1);
+            cu.extend_from_slice(&u8_off.to_le_bytes());
+            for (vname, val) in [("Idle", 0u64), ("Running", 1), ("Fault", 255)] {
+                let s = push_str(&mut strtab, vname);
+                push_uleb(&mut cu, 4);
+                cu.extend_from_slice(&s.to_le_bytes());
+                push_uleb(&mut cu, val);
+            }
+            cu.push(0);
+
+            // Signed C/Rust enum: SignedErr { ErrFatal = -42 (or -10), ErrMinor = -1 (data2 0xffff), Ok = 0 }
+            let signed_off = hdr_len + cu.len() as u32;
+            let s = push_str(&mut strtab, "SignedErr");
+            push_uleb(&mut cu, 3);
+            cu.extend_from_slice(&s.to_le_bytes());
+            cu.push(2);
+            cu.extend_from_slice(&i16_off.to_le_bytes());
+            if version == 5 {
+                let s = push_str(&mut strtab, "ErrFatal");
+                push_uleb(&mut cu, 10);
+                cu.extend_from_slice(&s.to_le_bytes());
+            } else {
+                let s = push_str(&mut strtab, "ErrFatal");
+                push_uleb(&mut cu, 5);
+                cu.extend_from_slice(&s.to_le_bytes());
+                push_sleb(&mut cu, -42);
+            }
+            let s = push_str(&mut strtab, "ErrMinor");
+            push_uleb(&mut cu, 6);
+            cu.extend_from_slice(&s.to_le_bytes());
+            cu.extend_from_slice(&0xffffu16.to_le_bytes()); // -1 as i16 in DW_FORM_data2
+            let s = push_str(&mut strtab, "Ok");
+            push_uleb(&mut cu, 5);
+            cu.extend_from_slice(&s.to_le_bytes());
+            push_sleb(&mut cu, 0);
+            cu.push(0);
+
+            // Typedef anonymous enum: typedef enum { OFF = 0, ON = 1 } SwitchMode;
+            let anon_td_enum_off = hdr_len + cu.len() as u32;
+            push_uleb(&mut cu, 7);
+            cu.push(1);
+            cu.extend_from_slice(&u8_off.to_le_bytes());
+            for (vname, val) in [("OFF", 0u64), ("ON", 1)] {
+                let s = push_str(&mut strtab, vname);
+                push_uleb(&mut cu, 4);
+                cu.extend_from_slice(&s.to_le_bytes());
+                push_uleb(&mut cu, val);
+            }
+            cu.push(0);
+
+            let td_off = hdr_len + cu.len() as u32;
+            let s = push_str(&mut strtab, "SwitchMode");
+            push_uleb(&mut cu, 8);
+            cu.extend_from_slice(&s.to_le_bytes());
+            cu.extend_from_slice(&anon_td_enum_off.to_le_bytes());
+
+            // Empty enum (0 enumerators)
+            let empty_off = hdr_len + cu.len() as u32;
+            let s = push_str(&mut strtab, "EmptyEnum");
+            push_uleb(&mut cu, 3);
+            cu.extend_from_slice(&s.to_le_bytes());
+            cu.push(1);
+            cu.extend_from_slice(&u8_off.to_le_bytes());
+            cu.push(0);
+
+            // Variables referencing each enum
+            for (vname, ty_off, addr) in [
+                ("g_state", state_off, 0x7000_0000u32),
+                ("g_err", signed_off, 0x7000_0004),
+                ("g_mode", td_off, 0x7000_0008),
+                ("g_empty", empty_off, 0x7000_000c),
+            ] {
+                let s = push_str(&mut strtab, vname);
+                push_uleb(&mut cu, 9);
+                cu.extend_from_slice(&s.to_le_bytes());
+                cu.extend_from_slice(&ty_off.to_le_bytes());
+                push_expr_addr(&mut cu, addr);
+            }
+            cu.push(0); // end CU
+
+            let mut debug_info = Vec::new();
+            if version == 5 {
+                let unit_len = (2 + 1 + 1 + 4 + cu.len()) as u32;
+                debug_info.extend_from_slice(&unit_len.to_le_bytes());
+                debug_info.extend_from_slice(&5u16.to_le_bytes());
+                debug_info.push(DW_UT_COMPILE);
+                debug_info.push(4);
+                debug_info.extend_from_slice(&0u32.to_le_bytes());
+            } else {
+                let unit_len = (2 + 4 + 1 + cu.len()) as u32;
+                debug_info.extend_from_slice(&unit_len.to_le_bytes());
+                debug_info.extend_from_slice(&4u16.to_le_bytes());
+                debug_info.extend_from_slice(&0u32.to_le_bytes());
+                debug_info.push(4);
+            }
+            debug_info.extend_from_slice(&cu);
+
+            let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+            builder
+                .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+                .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+                .add_section(SectionSpec::progbits(".debug_str", &strtab));
+            let db = DwarfDebugInfo::parse_elf32(&builder.build()).unwrap();
+
+            // 1. Unsigned enum
+            let state_var = db.variables().iter().find(|v| v.name == "g_state").unwrap();
+            let state_info = db.enum_info(state_var.type_offset).unwrap();
+            assert_eq!(state_info.name, "EcuState");
+            assert_eq!(state_info.byte_size, 1);
+            assert_eq!(state_info.encoding, ScalarEncoding::Unsigned);
+            assert_eq!(
+                state_info.enumerators,
+                vec![
+                    DwarfEnumerator {
+                        name: "Idle".to_string(),
+                        value: 0,
+                    },
+                    DwarfEnumerator {
+                        name: "Running".to_string(),
+                        value: 1,
+                    },
+                    DwarfEnumerator {
+                        name: "Fault".to_string(),
+                        value: 255,
+                    },
+                ]
+            );
+            // resolve_type compatibility preserved
+            assert_eq!(
+                db.resolve_type_at(state_var.type_offset),
+                ResolvedType::Scalar {
+                    name: "EcuState".to_string(),
+                    byte_size: 1,
+                    encoding: ScalarEncoding::Unsigned,
+                }
+            );
+
+            // 2. Signed enum (sdata / implicit_const + data2 sign extension)
+            let err_var = db.variables().iter().find(|v| v.name == "g_err").unwrap();
+            let err_info = db.enum_info(err_var.type_offset).unwrap();
+            assert_eq!(err_info.name, "SignedErr");
+            assert_eq!(err_info.byte_size, 2);
+            assert_eq!(err_info.encoding, ScalarEncoding::Signed);
+            assert_eq!(
+                err_info.enumerators,
+                vec![
+                    DwarfEnumerator {
+                        name: "ErrFatal".to_string(),
+                        value: -42,
+                    },
+                    DwarfEnumerator {
+                        name: "ErrMinor".to_string(),
+                        value: -1,
+                    },
+                    DwarfEnumerator {
+                        name: "Ok".to_string(),
+                        value: 0,
+                    },
+                ]
+            );
+
+            // 3. Typedef wrapping anonymous enum inherits typedef name
+            let mode_var = db.variables().iter().find(|v| v.name == "g_mode").unwrap();
+            let mode_info = db.enum_info(mode_var.type_offset).unwrap();
+            assert_eq!(mode_info.name, "SwitchMode");
+            assert_eq!(mode_info.enumerators.len(), 2);
+
+            // 4. Empty enum returns empty enumerators list
+            let empty_var = db.variables().iter().find(|v| v.name == "g_empty").unwrap();
+            let empty_info = db.enum_info(empty_var.type_offset).unwrap();
+            assert_eq!(empty_info.name, "EmptyEnum");
+            assert!(empty_info.enumerators.is_empty());
         }
     }
 }

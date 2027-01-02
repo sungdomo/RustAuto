@@ -4,14 +4,15 @@
 //! and bitfields with bounded recursion depth, cumulative block limits, and cycle detection,
 //! classifies symbols into `MEASUREMENT`, `CHARACTERISTIC`, and `AXIS_PTS` blocks using
 //! ELF32 section flags, and emits deterministic ASAP2 1.7 documents with `MOD_COMMON`,
-//! `MOD_PAR` (`MEMORY_SEGMENT`), built-in `NO_COMPU_METHOD` references, and deduplicated
-//! `RECORD_LAYOUT` blocks.
+//! `MOD_PAR` (`MEMORY_SEGMENT`), deduplicated `RECORD_LAYOUT`, `COMPU_VTAB`, and `TAB_VERB`
+//! `COMPU_METHOD` blocks for DWARF enums (falling back to built-in `NO_COMPU_METHOD` for
+//! non-enums, empty enums, or when `--no-enum-vtabs` is set).
 
 use crate::sync::A2lDataType;
 use rustauto_elf::{
-    BitfieldInfo, DWARF_TOMBSTONE_ADDR, DwarfDebugInfo, DwarfVariable, Elf32Phdr, Elf32Shdr,
-    MemoryRegion, PF_W, PF_X, PT_LOAD, ResolvedType, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE,
-    parse_elf32, parse_elf32_sections,
+    BitfieldInfo, DWARF_TOMBSTONE_ADDR, DwarfDebugInfo, DwarfEnumInfo, DwarfVariable, Elf32Phdr,
+    Elf32Shdr, MemoryRegion, PF_W, PF_X, PT_LOAD, ResolvedType, SHF_ALLOC, SHF_EXECINSTR,
+    SHF_WRITE, parse_elf32, parse_elf32_sections,
 };
 use rustauto_targets::json::JsonValue;
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,6 +49,10 @@ pub struct A2lGenerateOptions {
     /// Maximum cumulative number of generated A2L blocks across all symbols and ELF inputs
     /// (default: `65_536`, clamped to `1_000_000` to guard against exponential DAG / nested-array expansion).
     pub max_total_blocks: usize,
+    /// Emit `COMPU_VTAB` and `TAB_VERB` `COMPU_METHOD` blocks for DWARF enum types
+    /// (default: `true`). Set to `false` (via `--no-enum-vtabs`) to omit verbal conversion
+    /// tables and emit `NO_COMPU_METHOD` on every block.
+    pub emit_enum_vtabs: bool,
 }
 
 impl Default for A2lGenerateOptions {
@@ -63,6 +68,7 @@ impl Default for A2lGenerateOptions {
             max_depth: DEFAULT_MAX_DEPTH,
             max_array_expand: DEFAULT_MAX_ARRAY_EXPAND,
             max_total_blocks: DEFAULT_MAX_TOTAL_BLOCKS,
+            emit_enum_vtabs: true,
         }
     }
 }
@@ -85,6 +91,8 @@ pub struct A2lGenerateReport {
     pub axis_pts: usize,
     pub total_blocks: usize,
     pub record_layouts: usize,
+    pub compu_vtabs: usize,
+    pub compu_methods: usize,
     pub memory_segments: usize,
     pub dead_stripped_symbols: usize,
     pub skipped_symbols: usize,
@@ -115,6 +123,14 @@ impl A2lGenerateReport {
         root.insert(
             "record_layouts".to_string(),
             JsonValue::Number(self.record_layouts as i64),
+        );
+        root.insert(
+            "compu_vtabs".to_string(),
+            JsonValue::Number(self.compu_vtabs as i64),
+        );
+        root.insert(
+            "compu_methods".to_string(),
+            JsonValue::Number(self.compu_methods as i64),
         );
         root.insert(
             "memory_segments".to_string(),
@@ -171,6 +187,27 @@ enum GeneratedBlockKind {
     AxisPts,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct EnumTableKey {
+    base_name: String,
+    display_name: String,
+    entries: Vec<(i128, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GeneratedCompuVtab {
+    name: String,
+    description: String,
+    entries: Vec<(i128, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GeneratedCompuMethod {
+    name: String,
+    description: String,
+    vtab_name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GeneratedBlock {
     kind: GeneratedBlockKind,
@@ -181,6 +218,8 @@ struct GeneratedBlock {
     dimensions: Vec<u32>,
     bit_mask: Option<u64>,
     record_layout: Option<String>,
+    enum_key: Option<EnumTableKey>,
+    compu_method: Option<String>,
 }
 
 struct ParsedElfInput {
@@ -296,6 +335,41 @@ pub fn generate_a2l_multi_elf(
             .then_with(|| a.address.cmp(&b.address))
     });
 
+    // Deduplicate enum definitions deterministically across CUs and ELF inputs,
+    // assigning collision-free VTAB_* and CM_* identifiers in canonical key order.
+    let mut unique_enum_keys: BTreeSet<EnumTableKey> = BTreeSet::new();
+    for blk in &raw_blocks {
+        if let Some(ref key) = blk.enum_key {
+            unique_enum_keys.insert(key.clone());
+        }
+    }
+
+    let mut used_compu_names = BTreeSet::new();
+    let mut key_to_cm: BTreeMap<EnumTableKey, String> = BTreeMap::new();
+    let mut compu_vtabs: Vec<GeneratedCompuVtab> = Vec::with_capacity(unique_enum_keys.len());
+    let mut compu_methods: Vec<GeneratedCompuMethod> = Vec::with_capacity(unique_enum_keys.len());
+
+    for key in unique_enum_keys {
+        let vtab_base = sanitize_ident(&format!("VTAB_{}", key.base_name));
+        let cm_base = sanitize_ident(&format!("CM_{}", key.base_name));
+        let vtab_name = allocate_unique_ident(&vtab_base, &mut used_compu_names);
+        let cm_name = allocate_unique_ident(&cm_base, &mut used_compu_names);
+        key_to_cm.insert(key.clone(), cm_name.clone());
+        compu_vtabs.push(GeneratedCompuVtab {
+            name: vtab_name.clone(),
+            description: key.display_name.clone(),
+            entries: key.entries,
+        });
+        compu_methods.push(GeneratedCompuMethod {
+            name: cm_name,
+            description: key.display_name,
+            vtab_name,
+        });
+    }
+
+    compu_vtabs.sort_by(|a, b| a.name.cmp(&b.name));
+    compu_methods.sort_by(|a, b| a.name.cmp(&b.name));
+
     let mut used_names = BTreeSet::new();
     let mut required_layouts: BTreeSet<(LayoutKind, A2lDataType)> = BTreeSet::new();
     let mut measurements = Vec::new();
@@ -305,6 +379,10 @@ pub fn generate_a2l_multi_elf(
     for mut blk in raw_blocks {
         let base_ident = sanitize_ident(&blk.symbol_link);
         blk.name = allocate_unique_ident(&base_ident, &mut used_names);
+        blk.compu_method = blk
+            .enum_key
+            .as_ref()
+            .and_then(|key| key_to_cm.get(key).cloned());
         match blk.kind {
             GeneratedBlockKind::Measurement => {
                 measurements.push(blk);
@@ -331,14 +409,16 @@ pub fn generate_a2l_multi_elf(
     characteristics.sort_by(|a, b| a.name.cmp(&b.name));
     axis_pts.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let content = render_a2l(
+    let content = render_a2l(&RenderInput {
         options,
-        &memory_segments,
-        &required_layouts,
-        &measurements,
-        &characteristics,
-        &axis_pts,
-    );
+        memory_segments: &memory_segments,
+        layouts: &required_layouts,
+        compu_vtabs: &compu_vtabs,
+        compu_methods: &compu_methods,
+        measurements: &measurements,
+        characteristics: &characteristics,
+        axis_pts: &axis_pts,
+    });
 
     let report = A2lGenerateReport {
         measurements: measurements.len(),
@@ -346,6 +426,8 @@ pub fn generate_a2l_multi_elf(
         axis_pts: axis_pts.len(),
         total_blocks: measurements.len() + characteristics.len() + axis_pts.len(),
         record_layouts: required_layouts.len(),
+        compu_vtabs: compu_vtabs.len(),
+        compu_methods: compu_methods.len(),
         memory_segments: memory_segments.len(),
         dead_stripped_symbols,
         skipped_symbols: collector.skipped_symbols,
@@ -408,7 +490,16 @@ impl BlockCollector<'_> {
         if let Some(bf) = bitfield {
             let resolved = ctx.dwarf.resolve_type_at(Some(concrete_off));
             if let Some(dt) = A2lDataType::from_dwarf_type(&resolved) {
-                self.emit_leaf(ctx.role, expr, address, dt, Vec::new(), Some(bf.bit_mask))?;
+                let enum_key = self.resolve_enum_key(ctx.dwarf, type_offset, expr);
+                self.emit_leaf(LeafSpec {
+                    role: ctx.role,
+                    expr,
+                    address,
+                    datatype: dt,
+                    dimensions: Vec::new(),
+                    bit_mask: Some(bf.bit_mask),
+                    enum_key,
+                })?;
             } else {
                 self.skipped_symbols += 1;
             }
@@ -489,7 +580,16 @@ impl BlockCollector<'_> {
                 );
             if is_direct_matrix {
                 if let Some(dt) = A2lDataType::from_dwarf_type(&elem_resolved) {
-                    result = self.emit_leaf(ctx.role, expr, address, dt, dims, None);
+                    let enum_key = self.resolve_enum_key(ctx.dwarf, elem_off, expr);
+                    result = self.emit_leaf(LeafSpec {
+                        role: ctx.role,
+                        expr,
+                        address,
+                        datatype: dt,
+                        dimensions: dims,
+                        bit_mask: None,
+                        enum_key,
+                    });
                 } else {
                     self.skipped_symbols += 1;
                 }
@@ -552,7 +652,16 @@ impl BlockCollector<'_> {
         // Scalar or pointer leaf.
         let resolved = ctx.dwarf.resolve_type_at(Some(concrete_off));
         if let Some(dt) = A2lDataType::from_dwarf_type(&resolved) {
-            self.emit_leaf(ctx.role, expr, address, dt, Vec::new(), None)?;
+            let enum_key = self.resolve_enum_key(ctx.dwarf, type_offset, expr);
+            self.emit_leaf(LeafSpec {
+                role: ctx.role,
+                expr,
+                address,
+                datatype: dt,
+                dimensions: Vec::new(),
+                bit_mask: None,
+                enum_key,
+            })?;
         } else {
             self.skipped_symbols += 1;
         }
@@ -583,7 +692,16 @@ impl BlockCollector<'_> {
             );
         if is_direct_matrix {
             if let Some(dt) = A2lDataType::from_dwarf_type(&elem_resolved) {
-                self.emit_leaf(ctx.role, expr, address, dt, dims.to_vec(), None)?;
+                let enum_key = self.resolve_enum_key(ctx.dwarf, elem_off, expr);
+                self.emit_leaf(LeafSpec {
+                    role: ctx.role,
+                    expr,
+                    address,
+                    datatype: dt,
+                    dimensions: dims.to_vec(),
+                    bit_mask: None,
+                    enum_key,
+                })?;
             } else {
                 self.skipped_symbols += 1;
             }
@@ -627,15 +745,29 @@ impl BlockCollector<'_> {
         Ok(())
     }
 
-    fn emit_leaf(
-        &mut self,
-        role: SectionRole,
+    fn resolve_enum_key(
+        &self,
+        dwarf: &DwarfDebugInfo,
+        type_offset: Option<usize>,
         expr: &str,
-        address: u32,
-        datatype: A2lDataType,
-        dimensions: Vec<u32>,
-        bit_mask: Option<u64>,
-    ) -> Result<(), String> {
+    ) -> Option<EnumTableKey> {
+        if !self.options.emit_enum_vtabs {
+            return None;
+        }
+        let info = dwarf.enum_info(type_offset)?;
+        build_enum_table_key(&info, expr)
+    }
+
+    fn emit_leaf(&mut self, leaf: LeafSpec<'_>) -> Result<(), String> {
+        let LeafSpec {
+            role,
+            expr,
+            address,
+            datatype,
+            dimensions,
+            bit_mask,
+            enum_key,
+        } = leaf;
         if !self.options.symbol_prefixes.is_empty()
             && !self
                 .options
@@ -681,9 +813,44 @@ impl BlockCollector<'_> {
             dimensions,
             bit_mask,
             record_layout: None,
+            enum_key,
+            compu_method: None,
         });
         Ok(())
     }
+}
+
+struct LeafSpec<'a> {
+    role: SectionRole,
+    expr: &'a str,
+    address: u32,
+    datatype: A2lDataType,
+    dimensions: Vec<u32>,
+    bit_mask: Option<u64>,
+    enum_key: Option<EnumTableKey>,
+}
+
+fn build_enum_table_key(info: &DwarfEnumInfo, expr: &str) -> Option<EnumTableKey> {
+    if info.enumerators.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<(i128, String)> = info
+        .enumerators
+        .iter()
+        .map(|e| (e.value, e.name.clone()))
+        .collect();
+    entries.sort();
+    entries.dedup();
+    let (base_name, display_name) = if !info.name.is_empty() {
+        (info.name.clone(), info.name.clone())
+    } else {
+        (format!("ANON_{}", sanitize_ident(expr)), expr.to_string())
+    };
+    Some(EnumTableKey {
+        base_name,
+        display_name,
+        entries,
+    })
 }
 
 fn select_resolvable_base_expr(dwarf: &DwarfDebugInfo, var: &DwarfVariable) -> Option<String> {
@@ -923,6 +1090,7 @@ fn is_asap2_reserved_keyword(ident: &str) -> bool {
             | "COLUMN_DIR"
             | "COMPU_METHOD"
             | "COMPU_TAB"
+            | "COMPU_TAB_REF"
             | "COMPU_VTAB"
             | "COMPU_VTAB_RANGE"
             | "CUBE_4"
@@ -1104,14 +1272,28 @@ const fn datatype_limits(dt: A2lDataType) -> (&'static str, &'static str) {
     }
 }
 
-fn render_a2l(
-    options: &A2lGenerateOptions,
-    memory_segments: &[A2lMemorySegment],
-    layouts: &BTreeSet<(LayoutKind, A2lDataType)>,
-    measurements: &[GeneratedBlock],
-    characteristics: &[GeneratedBlock],
-    axis_pts: &[GeneratedBlock],
-) -> String {
+struct RenderInput<'a> {
+    options: &'a A2lGenerateOptions,
+    memory_segments: &'a [A2lMemorySegment],
+    layouts: &'a BTreeSet<(LayoutKind, A2lDataType)>,
+    compu_vtabs: &'a [GeneratedCompuVtab],
+    compu_methods: &'a [GeneratedCompuMethod],
+    measurements: &'a [GeneratedBlock],
+    characteristics: &'a [GeneratedBlock],
+    axis_pts: &'a [GeneratedBlock],
+}
+
+fn render_a2l(input: &RenderInput<'_>) -> String {
+    let RenderInput {
+        options,
+        memory_segments,
+        layouts,
+        compu_vtabs,
+        compu_methods,
+        measurements,
+        characteristics,
+        axis_pts,
+    } = *input;
     let project = sanitize_ident(&options.project_name);
     let module = sanitize_ident(&options.module_name);
 
@@ -1168,14 +1350,44 @@ fn render_a2l(
         let _ = writeln!(out, "    /end RECORD_LAYOUT");
     }
 
+    for vtab in compu_vtabs {
+        let escaped_desc = escape_a2l_string(&vtab.description);
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "    /begin COMPU_VTAB {} \"{escaped_desc}\"",
+            vtab.name
+        );
+        let _ = writeln!(out, "      TAB_VERB {}", vtab.entries.len());
+        for (val, label) in &vtab.entries {
+            let escaped_label = escape_a2l_string(label);
+            let _ = writeln!(out, "      {val} \"{escaped_label}\"");
+        }
+        let _ = writeln!(out, "    /end COMPU_VTAB");
+    }
+
+    for cm in compu_methods {
+        let escaped_desc = escape_a2l_string(&cm.description);
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "    /begin COMPU_METHOD {} \"{escaped_desc}\"",
+            cm.name
+        );
+        let _ = writeln!(out, "      TAB_VERB \"%6.0\" \"\"");
+        let _ = writeln!(out, "      COMPU_TAB_REF {}", cm.vtab_name);
+        let _ = writeln!(out, "    /end COMPU_METHOD");
+    }
+
     for blk in measurements {
         let (lower, upper) = datatype_limits(blk.datatype);
         let escaped_sym = escape_a2l_string(&blk.symbol_link);
+        let compu = blk.compu_method.as_deref().unwrap_or("NO_COMPU_METHOD");
         let _ = writeln!(out);
         let _ = writeln!(out, "    /begin MEASUREMENT {} \"{escaped_sym}\"", blk.name);
         let _ = writeln!(
             out,
-            "      {} NO_COMPU_METHOD 0 0 {lower} {upper}",
+            "      {} {compu} 0 0 {lower} {upper}",
             blk.datatype.as_str()
         );
         let _ = writeln!(out, "      ECU_ADDRESS 0x{:08X}", blk.address);
@@ -1204,6 +1416,7 @@ fn render_a2l(
             "VAL_BLK"
         };
         let deposit = blk.record_layout.as_deref().unwrap_or("RL_SCALAR_ULONG");
+        let compu = blk.compu_method.as_deref().unwrap_or("NO_COMPU_METHOD");
         let _ = writeln!(out);
         let _ = writeln!(
             out,
@@ -1212,7 +1425,7 @@ fn render_a2l(
         );
         let _ = writeln!(
             out,
-            "      {char_type} 0x{:08X} {deposit} 0 NO_COMPU_METHOD {lower} {upper}",
+            "      {char_type} 0x{:08X} {deposit} 0 {compu} {lower} {upper}",
             blk.address
         );
         if !blk.dimensions.is_empty() {
@@ -1235,12 +1448,13 @@ fn render_a2l(
         let (lower, upper) = datatype_limits(blk.datatype);
         let escaped_sym = escape_a2l_string(&blk.symbol_link);
         let deposit = blk.record_layout.as_deref().unwrap_or("RL_AXIS_ULONG");
+        let compu = blk.compu_method.as_deref().unwrap_or("NO_COMPU_METHOD");
         let max_pts = blk.dimensions.first().copied().unwrap_or(1);
         let _ = writeln!(out);
         let _ = writeln!(out, "    /begin AXIS_PTS {} \"{escaped_sym}\"", blk.name);
         let _ = writeln!(
             out,
-            "      0x{:08X} NO_INPUT_QUANTITY {deposit} 0 NO_COMPU_METHOD {max_pts} {lower} {upper}",
+            "      0x{:08X} NO_INPUT_QUANTITY {deposit} 0 {compu} {max_pts} {lower} {upper}",
             blk.address
         );
         let _ = writeln!(out, "      SYMBOL_LINK \"{escaped_sym}\" 0");
@@ -2103,6 +2317,483 @@ mod tests {
             checked.report.diagnostics.is_empty(),
             "round-trip check failed: {:?}",
             checked.report.diagnostics
+        );
+    }
+
+    fn push_sleb(buf: &mut Vec<u8>, mut val: i64) {
+        loop {
+            let byte = (val & 0x7f) as u8;
+            val >>= 7;
+            let done = (val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0);
+            if done {
+                buf.push(byte);
+                break;
+            }
+            buf.push(byte | 0x80);
+        }
+    }
+
+    #[test]
+    fn generates_enum_compu_vtabs_for_scalars_bitfields_arrays_and_opt_out() {
+        let mut abbrev = Vec::new();
+        // 1: CU
+        push_abbrev(&mut abbrev, 1, 0x11, true, &[(0x03, 0x0e)]);
+        // 2: base type
+        push_abbrev(
+            &mut abbrev,
+            2,
+            0x24,
+            false,
+            &[(0x03, 0x0e), (0x0b, 0x0b), (0x3e, 0x0b)],
+        );
+        // 3: named enum (name, byte_size, type) with children
+        push_abbrev(
+            &mut abbrev,
+            3,
+            0x04,
+            true,
+            &[(0x03, 0x0e), (0x0b, 0x0b), (0x49, 0x13)],
+        );
+        // 4: anonymous enum (byte_size, type) with children
+        push_abbrev(&mut abbrev, 4, 0x04, true, &[(0x0b, 0x0b), (0x49, 0x13)]);
+        // 5: enumerator (name, const_value: sdata)
+        push_abbrev(&mut abbrev, 5, 0x28, false, &[(0x03, 0x0e), (0x1c, 0x0d)]);
+        // 6: struct (name, byte_size) with children
+        push_abbrev(&mut abbrev, 6, 0x13, true, &[(0x03, 0x0e), (0x0b, 0x0b)]);
+        // 7: bitfield member (name, type, bit_size, data_bit_offset)
+        push_abbrev(
+            &mut abbrev,
+            7,
+            0x0d,
+            false,
+            &[(0x03, 0x0e), (0x49, 0x13), (0x0d, 0x0b), (0x6b, 0x0b)],
+        );
+        // 8: array (type) with children
+        push_abbrev(&mut abbrev, 8, 0x01, true, &[(0x49, 0x13)]);
+        // 9: subrange (count: data1)
+        push_abbrev(&mut abbrev, 9, 0x21, false, &[(0x37, 0x0b)]);
+        // 10: variable (name, type, location)
+        push_abbrev(
+            &mut abbrev,
+            10,
+            0x34,
+            false,
+            &[(0x03, 0x0e), (0x49, 0x13), (0x02, 0x18)],
+        );
+        abbrev.push(0);
+
+        let mut strtab = vec![0u8];
+        let mut cu = Vec::new();
+        let hdr = 11u32;
+
+        let s = push_str(&mut strtab, "ecu_enums.c");
+        push_uleb(&mut cu, 1);
+        cu.extend_from_slice(&s.to_le_bytes());
+
+        // Base types: uint8_t, int16_t
+        let u8_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "uint8_t");
+        push_uleb(&mut cu, 2);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(1);
+        cu.push(0x07);
+
+        let i16_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "int16_t");
+        push_uleb(&mut cu, 2);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(2);
+        cu.push(0x05);
+
+        // Named signed enum: EcuState with negative discriminant and escaped label
+        let state_enum_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "EcuState");
+        push_uleb(&mut cu, 3);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(2);
+        cu.extend_from_slice(&i16_off.to_le_bytes());
+        for (vname, val) in [("FAULT_\"CRIT\"\\0", -1i64), ("IDLE", 0), ("RUN", 1)] {
+            let s = push_str(&mut strtab, vname);
+            push_uleb(&mut cu, 5);
+            cu.extend_from_slice(&s.to_le_bytes());
+            push_sleb(&mut cu, val);
+        }
+        cu.push(0);
+
+        // Anonymous C enum
+        let anon_enum_off = hdr + cu.len() as u32;
+        push_uleb(&mut cu, 4);
+        cu.push(1);
+        cu.extend_from_slice(&u8_off.to_le_bytes());
+        for (vname, val) in [("OFF", 0i64), ("ON", 1)] {
+            let s = push_str(&mut strtab, vname);
+            push_uleb(&mut cu, 5);
+            cu.extend_from_slice(&s.to_le_bytes());
+            push_sleb(&mut cu, val);
+        }
+        cu.push(0);
+
+        // Empty enum (0 enumerators -> must fall back to NO_COMPU_METHOD)
+        let empty_enum_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "EmptyEnum");
+        push_uleb(&mut cu, 3);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(1);
+        cu.extend_from_slice(&u8_off.to_le_bytes());
+        cu.push(0);
+
+        // Struct with enum bitfield
+        let flags_struct_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "Flags");
+        push_uleb(&mut cu, 6);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(2);
+        let s = push_str(&mut strtab, "state");
+        push_uleb(&mut cu, 7);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&state_enum_off.to_le_bytes());
+        cu.push(3); // bit_size
+        cu.push(1); // data_bit_offset -> BIT_MASK 0xE
+        cu.push(0);
+
+        // 1D array of EcuState (for AXIS_PTS)
+        let arr1d_off = hdr + cu.len() as u32;
+        push_uleb(&mut cu, 8);
+        cu.extend_from_slice(&state_enum_off.to_le_bytes());
+        push_uleb(&mut cu, 9);
+        cu.push(4);
+        cu.push(0);
+
+        // 2D array of EcuState (for MEASUREMENT matrix)
+        let arr2d_off = hdr + cu.len() as u32;
+        push_uleb(&mut cu, 8);
+        cu.extend_from_slice(&state_enum_off.to_le_bytes());
+        push_uleb(&mut cu, 9);
+        cu.push(2);
+        push_uleb(&mut cu, 9);
+        cu.push(3);
+        cu.push(0);
+
+        // Variables:
+        // - g_state (.data -> MEASUREMENT scalar enum)
+        // - g_flags (.data -> MEASUREMENT bitfield enum)
+        // - g_matrix (.data -> MEASUREMENT 2D array enum)
+        // - g_anon (.data -> MEASUREMENT anonymous enum)
+        // - g_empty (.data -> MEASUREMENT empty enum -> NO_COMPU_METHOD)
+        // - k_default_state (.rodata -> CHARACTERISTIC scalar enum)
+        // - k_state_axis (.axis -> AXIS_PTS 1D array enum)
+        for (vname, ty_off, addr) in [
+            ("g_state", state_enum_off, 0x7000_0000u32),
+            ("g_flags", flags_struct_off, 0x7000_0004),
+            ("g_matrix", arr2d_off, 0x7000_0010),
+            ("g_anon", anon_enum_off, 0x7000_0020),
+            ("g_empty", empty_enum_off, 0x7000_0024),
+            ("k_default_state", state_enum_off, 0x8000_1000),
+            ("k_state_axis", arr1d_off, 0x8000_2000),
+        ] {
+            let s = push_str(&mut strtab, vname);
+            push_uleb(&mut cu, 10);
+            cu.extend_from_slice(&s.to_le_bytes());
+            cu.extend_from_slice(&ty_off.to_le_bytes());
+            push_expr_addr(&mut cu, addr);
+        }
+        cu.push(0);
+
+        let mut debug_info = Vec::new();
+        let unit_len = (2 + 4 + 1 + cu.len()) as u32;
+        debug_info.extend_from_slice(&unit_len.to_le_bytes());
+        debug_info.extend_from_slice(&4u16.to_le_bytes());
+        debug_info.extend_from_slice(&0u32.to_le_bytes());
+        debug_info.push(4);
+        debug_info.extend_from_slice(&cu);
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder.add_text_section(".rodata", 0x8000_1000, SHF_ALLOC, &[0u8; 64]);
+        builder.add_text_section(".axis", 0x8000_2000, SHF_ALLOC, &[0u8; 64]);
+        builder.add_text_section(".data", 0x7000_0000, SHF_ALLOC | SHF_WRITE, &[0u8; 64]);
+        builder
+            .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+            .add_section(SectionSpec::progbits(".debug_str", &strtab));
+        let elf = builder.build();
+
+        let opts = A2lGenerateOptions {
+            axis_sections: vec![".axis".to_string()],
+            ..A2lGenerateOptions::default()
+        };
+        let out = generate_a2l_str(&elf, &opts).unwrap();
+
+        // 2 unique non-empty enums: EcuState + ANON_g_anon
+        assert_eq!(out.report.compu_vtabs, 2);
+        assert_eq!(out.report.compu_methods, 2);
+        let json = out.report.to_json_value();
+        let json_obj = json.as_object().unwrap();
+        assert_eq!(
+            json_obj.get("compu_vtabs").and_then(|v| v.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            json_obj.get("compu_methods").and_then(|v| v.as_i64()),
+            Some(2)
+        );
+
+        // Verify COMPU_VTAB and COMPU_METHOD blocks
+        assert!(
+            out.content
+                .contains("/begin COMPU_VTAB VTAB_EcuState \"EcuState\"")
+        );
+        assert!(out.content.contains("TAB_VERB 3"));
+        assert!(out.content.contains("-1 \"FAULT_\\\"CRIT\\\"\\\\0\""));
+        assert!(out.content.contains("0 \"IDLE\""));
+        assert!(out.content.contains("1 \"RUN\""));
+        assert!(
+            out.content
+                .contains("/begin COMPU_METHOD CM_EcuState \"EcuState\"")
+        );
+        assert!(out.content.contains("COMPU_TAB_REF VTAB_EcuState"));
+
+        assert!(
+            out.content
+                .contains("/begin COMPU_VTAB VTAB_ANON_g_anon \"g_anon\"")
+        );
+        assert!(
+            out.content
+                .contains("/begin COMPU_METHOD CM_ANON_g_anon \"g_anon\"")
+        );
+        assert!(out.content.contains("COMPU_TAB_REF VTAB_ANON_g_anon"));
+
+        // Verify references on MEASUREMENT (scalar, bitfield, 2D array), CHARACTERISTIC, AXIS_PTS
+        assert!(out.content.contains("SWORD CM_EcuState 0 0 -32768 32767"));
+        assert!(out.content.contains("UBYTE CM_ANON_g_anon 0 0 0 255"));
+        assert!(out.content.contains("UBYTE NO_COMPU_METHOD 0 0 0 255")); // g_empty fallback
+        assert!(
+            out.content
+                .contains("VALUE 0x80001000 RL_SCALAR_SWORD 0 CM_EcuState -32768 32767")
+        );
+        assert!(
+            out.content.contains(
+                "0x80002000 NO_INPUT_QUANTITY RL_AXIS_SWORD 0 CM_EcuState 4 -32768 32767"
+            )
+        );
+        assert!(!out.content.contains("EmptyEnum"));
+
+        // Round-trip --check passes with zero diagnostics
+        let check_opts = A2lSyncOptions {
+            check_only: true,
+            strict: true,
+            validate_types: true,
+            sync_types: false,
+        };
+        let checked = sync_a2l_multi_elf(&[&elf], &out.content, &check_opts).unwrap();
+        assert!(
+            checked.report.diagnostics.is_empty(),
+            "round-trip check failed: {:?}",
+            checked.report.diagnostics
+        );
+
+        // Opt-out (--no-enum-vtabs): omits all COMPU_VTAB/COMPU_METHOD and uses NO_COMPU_METHOD
+        let no_vtab_opts = A2lGenerateOptions {
+            axis_sections: vec![".axis".to_string()],
+            emit_enum_vtabs: false,
+            ..A2lGenerateOptions::default()
+        };
+        let out_no_vtabs = generate_a2l_str(&elf, &no_vtab_opts).unwrap();
+        assert_eq!(out_no_vtabs.report.compu_vtabs, 0);
+        assert_eq!(out_no_vtabs.report.compu_methods, 0);
+        assert!(!out_no_vtabs.content.contains("/begin COMPU_VTAB"));
+        assert!(!out_no_vtabs.content.contains("/begin COMPU_METHOD"));
+        assert!(!out_no_vtabs.content.contains("CM_EcuState"));
+        assert!(out_no_vtabs.content.contains("NO_COMPU_METHOD"));
+    }
+
+    #[test]
+    fn deduplicates_identical_enums_and_disambiguates_conflicting_names_deterministically() {
+        let build_two_cu_elf = |reverse_cus: bool| -> Vec<u8> {
+            let mut abbrev = Vec::new();
+            push_abbrev(&mut abbrev, 1, 0x11, true, &[(0x03, 0x0e)]);
+            push_abbrev(
+                &mut abbrev,
+                2,
+                0x24,
+                false,
+                &[(0x03, 0x0e), (0x0b, 0x0b), (0x3e, 0x0b)],
+            );
+            push_abbrev(
+                &mut abbrev,
+                3,
+                0x04,
+                true,
+                &[(0x03, 0x0e), (0x0b, 0x0b), (0x49, 0x13)],
+            );
+            push_abbrev(&mut abbrev, 4, 0x28, false, &[(0x03, 0x0e), (0x1c, 0x0f)]);
+            push_abbrev(
+                &mut abbrev,
+                5,
+                0x34,
+                false,
+                &[(0x03, 0x0e), (0x49, 0x13), (0x02, 0x18)],
+            );
+            abbrev.push(0);
+
+            let mut strtab = vec![0u8];
+            let make_cu = |strtab: &mut Vec<u8>,
+                           cu_name: &str,
+                           shared_var: &str,
+                           shared_addr: u32,
+                           status_var: &str,
+                           status_addr: u32,
+                           status_variants: &[(&str, u64)]|
+             -> Vec<u8> {
+                let mut cu = Vec::new();
+                let hdr = 11u32;
+                let s = push_str(strtab, cu_name);
+                push_uleb(&mut cu, 1);
+                cu.extend_from_slice(&s.to_le_bytes());
+
+                let u8_off = hdr + cu.len() as u32;
+                let s = push_str(strtab, "uint8_t");
+                push_uleb(&mut cu, 2);
+                cu.extend_from_slice(&s.to_le_bytes());
+                cu.push(1);
+                cu.push(0x07);
+
+                // Identical EcuState in both CUs
+                let shared_off = hdr + cu.len() as u32;
+                let s = push_str(strtab, "EcuState");
+                push_uleb(&mut cu, 3);
+                cu.extend_from_slice(&s.to_le_bytes());
+                cu.push(1);
+                cu.extend_from_slice(&u8_off.to_le_bytes());
+                for (vn, vv) in [("INIT", 0u64), ("ACTIVE", 1)] {
+                    let s = push_str(strtab, vn);
+                    push_uleb(&mut cu, 4);
+                    cu.extend_from_slice(&s.to_le_bytes());
+                    push_uleb(&mut cu, vv);
+                }
+                cu.push(0);
+
+                // Conflicting Status enum (same name, different variants per CU)
+                let status_off = hdr + cu.len() as u32;
+                let s = push_str(strtab, "Status");
+                push_uleb(&mut cu, 3);
+                cu.extend_from_slice(&s.to_le_bytes());
+                cu.push(1);
+                cu.extend_from_slice(&u8_off.to_le_bytes());
+                for &(vn, vv) in status_variants {
+                    let s = push_str(strtab, vn);
+                    push_uleb(&mut cu, 4);
+                    cu.extend_from_slice(&s.to_le_bytes());
+                    push_uleb(&mut cu, vv);
+                }
+                cu.push(0);
+
+                let s = push_str(strtab, shared_var);
+                push_uleb(&mut cu, 5);
+                cu.extend_from_slice(&s.to_le_bytes());
+                cu.extend_from_slice(&shared_off.to_le_bytes());
+                push_expr_addr(&mut cu, shared_addr);
+
+                let s = push_str(strtab, status_var);
+                push_uleb(&mut cu, 5);
+                cu.extend_from_slice(&s.to_le_bytes());
+                cu.extend_from_slice(&status_off.to_le_bytes());
+                push_expr_addr(&mut cu, status_addr);
+
+                cu.push(0);
+
+                let mut unit = Vec::new();
+                let unit_len = (2 + 4 + 1 + cu.len()) as u32;
+                unit.extend_from_slice(&unit_len.to_le_bytes());
+                unit.extend_from_slice(&4u16.to_le_bytes());
+                unit.extend_from_slice(&0u32.to_le_bytes());
+                unit.push(4);
+                unit.extend_from_slice(&cu);
+                unit
+            };
+
+            let cu1 = make_cu(
+                &mut strtab,
+                "cu1.c",
+                "g_state_a",
+                0x7000_0000,
+                "g_status_a",
+                0x7000_0004,
+                &[("OK", 0), ("ERR", 1)],
+            );
+            let cu2 = make_cu(
+                &mut strtab,
+                "cu2.c",
+                "g_state_b",
+                0x7000_0008,
+                "g_status_b",
+                0x7000_000c,
+                &[("IDLE", 0), ("BUSY", 1)],
+            );
+
+            let mut debug_info = Vec::new();
+            if reverse_cus {
+                debug_info.extend_from_slice(&cu2);
+                debug_info.extend_from_slice(&cu1);
+            } else {
+                debug_info.extend_from_slice(&cu1);
+                debug_info.extend_from_slice(&cu2);
+            }
+
+            let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+            builder.add_text_section(".data", 0x7000_0000, SHF_ALLOC | SHF_WRITE, &[0u8; 32]);
+            builder
+                .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+                .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+                .add_section(SectionSpec::progbits(".debug_str", &strtab));
+            builder.build()
+        };
+
+        let elf_fwd = build_two_cu_elf(false);
+        let elf_rev = build_two_cu_elf(true);
+
+        let out_fwd = generate_a2l_str(&elf_fwd, &A2lGenerateOptions::default()).unwrap();
+        let out_rev = generate_a2l_str(&elf_rev, &A2lGenerateOptions::default()).unwrap();
+
+        // Bit-for-bit identical output regardless of CU ordering!
+        assert_eq!(out_fwd.content, out_rev.content);
+        assert_eq!(out_fwd.report, out_rev.report);
+
+        // 1 deduplicated EcuState + 2 disambiguated Status tables = 3
+        assert_eq!(out_fwd.report.compu_vtabs, 3);
+        assert_eq!(out_fwd.report.compu_methods, 3);
+        assert_eq!(
+            out_fwd
+                .content
+                .matches("/begin COMPU_VTAB VTAB_EcuState ")
+                .count(),
+            1
+        );
+        assert_eq!(
+            out_fwd
+                .content
+                .matches("/begin COMPU_METHOD CM_EcuState ")
+                .count(),
+            1
+        );
+        assert!(
+            out_fwd
+                .content
+                .contains("/begin COMPU_VTAB VTAB_Status \"Status\"")
+        );
+        assert!(
+            out_fwd
+                .content
+                .contains("/begin COMPU_VTAB VTAB_Status_2 \"Status\"")
+        );
+        assert!(
+            out_fwd
+                .content
+                .contains("/begin COMPU_METHOD CM_Status \"Status\"")
+        );
+        assert!(
+            out_fwd
+                .content
+                .contains("/begin COMPU_METHOD CM_Status_2 \"Status\"")
         );
     }
 }
