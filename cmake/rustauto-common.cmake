@@ -143,6 +143,16 @@ function(rustauto_init_toolchain)
     "Pass -Wl,--print-memory-usage to ld.lld for link-time Flash and RAM utilization summaries"
     ON
   )
+  option(
+    RUSTAUTO_LINKER_MAP
+    "Pass -Wl,-Map=<target>.map to ld.lld for executable linker map generation"
+    ON
+  )
+  option(
+    RUSTAUTO_LINKER_CREF
+    "Pass -Wl,--cref to ld.lld for executable cross-reference symbol retention tables"
+    ON
+  )
 
   list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES
     RUSTAUTO_TOOLCHAIN_DIR
@@ -152,6 +162,8 @@ function(rustauto_init_toolchain)
     RUSTAUTO_BOARD
     RUSTAUTO_ENABLE_AUTOSAR_HEADERS
     RUSTAUTO_PRINT_MEMORY_USAGE
+    RUSTAUTO_LINKER_MAP
+    RUSTAUTO_LINKER_CREF
     RUSTAUTO_STACK_ANALYZER
     RUSTAUTO_IMAGE
     RUSTAUTO_CLANG_TIDY
@@ -242,6 +254,17 @@ function(rustauto_init_toolchain)
   set(CMAKE_CXX_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -fstack-size-section${_ra_prefix_map}${_ra_autosar_flag}" PARENT_SCOPE)
   set(CMAKE_ASM_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag}" PARENT_SCOPE)
   set(CMAKE_EXE_LINKER_FLAGS_INIT "-mcpu=${RUSTAUTO_CPU}${_ra_abi_flag} -Wl,--gc-sections${_ra_print_memory_usage_flag}" PARENT_SCOPE)
+
+  if(RUSTAUTO_LINKER_MAP)
+    add_link_options(
+      "$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:-Wl,-Map=$<TARGET_PROPERTY:BINARY_DIR>/$<TARGET_PROPERTY:NAME>.map>"
+    )
+  endif()
+  if(RUSTAUTO_LINKER_CREF)
+    add_link_options(
+      "$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:-Wl,--cref>"
+    )
+  endif()
 
   set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG" CACHE STRING "Flags used by the C compiler during RELEASE builds.")
   set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG -fno-exceptions -fno-rtti" CACHE STRING "Flags used by the CXX compiler during RELEASE builds.")

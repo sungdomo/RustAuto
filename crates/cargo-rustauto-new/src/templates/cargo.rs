@@ -178,6 +178,8 @@ fn render_cargo_config_target_section(
     cpu: &str,
     board: BoardMode,
     assets: &ResolvedAssets,
+    map_stem: Option<&str>,
+    emit_linker_map: bool,
 ) -> String {
     let bsp = select_bsp(target, cpu, board);
     let is_std = target.os == "rustauto";
@@ -191,33 +193,40 @@ fn render_cargo_config_target_section(
         ));
     }
 
+    let map_flags = if emit_linker_map {
+        let stem = escape_quoted(map_stem.unwrap_or(target.triple));
+        format!("  \"-C\", \"link-arg=-Map={stem}.map\",\n  \"-C\", \"link-arg=--cref\",\n")
+    } else {
+        String::new()
+    };
+
     if is_std {
         if bsp.needs_custom_link {
             let ld_path = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.linker_script);
             out.push_str(&format!(
-                "# Custom {} linker script override (sysroot crt0/libc/libunwind linked automatically)\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n  \"-C\", \"link-arg=--print-memory-usage\",\n]\n",
+                "# Custom {} linker script override (sysroot crt0/libc/libunwind linked automatically)\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n  \"-C\", \"link-arg=--print-memory-usage\",\n{map_flags}]\n",
                 board.as_str(),
                 escape_quoted(&path_str(&ld_path))
             ));
         } else {
-            out.push_str(
-                "# *-unknown-rustauto-eabi links sysroot crt0.o, libc/libm/libunwind, and default.ld automatically.\nrustflags = [\n  \"-C\", \"link-arg=--print-memory-usage\",\n]\n",
-            );
+            out.push_str(&format!(
+                "# *-unknown-rustauto-eabi links sysroot crt0.o, libc/libm/libunwind, and default.ld automatically.\nrustflags = [\n  \"-C\", \"link-arg=--print-memory-usage\",\n{map_flags}]\n"
+            ));
         }
     } else if bsp.needs_custom_link {
         let ld_path = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.linker_script);
         let start_path = assets.bsp_dir.join(bsp.bsp_subdir).join(bsp.start_asm);
         out.push_str(&format!(
-            "# {} board mode: links {} and startup assembled from {} via build.rs\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n  \"-C\", \"link-arg=--print-memory-usage\",\n  \"-Z\", \"emit-stack-sizes\",\n  \"--remap-path-prefix=.=/src\",\n]\n",
+            "# {} board mode: links {} and startup assembled from {} via build.rs\nrustflags = [\n  \"-C\", \"link-arg=-T{}\",\n  \"-C\", \"link-arg=--print-memory-usage\",\n{map_flags}  \"-Z\", \"emit-stack-sizes\",\n  \"--remap-path-prefix=.=/src\",\n]\n",
             board.as_str(),
             bsp.linker_script,
             sanitize_comment(&path_str(&start_path)),
             escape_quoted(&path_str(&ld_path))
         ));
     } else {
-        out.push_str(
-            "rustflags = [\n  \"-C\", \"link-arg=-Tdefault.ld\",\n  \"-C\", \"link-arg=-l:start.o\",\n  \"-C\", \"link-arg=--print-memory-usage\",\n  \"-Z\", \"emit-stack-sizes\",\n  \"--remap-path-prefix=.=/src\",\n]\n",
-        );
+        out.push_str(&format!(
+            "rustflags = [\n  \"-C\", \"link-arg=-Tdefault.ld\",\n  \"-C\", \"link-arg=-l:start.o\",\n  \"-C\", \"link-arg=--print-memory-usage\",\n{map_flags}  \"-Z\", \"emit-stack-sizes\",\n  \"--remap-path-prefix=.=/src\",\n]\n"
+        ));
     }
 
     out
@@ -229,7 +238,19 @@ pub fn render_cargo_config(
     board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
-    let target_section = render_cargo_config_target_section(target, cpu, board, assets);
+    render_cargo_config_with_options(target, cpu, board, assets, None, true)
+}
+
+pub fn render_cargo_config_with_options(
+    target: &CatalogTarget,
+    cpu: &str,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+    map_stem: Option<&str>,
+    emit_linker_map: bool,
+) -> String {
+    let target_section =
+        render_cargo_config_target_section(target, cpu, board, assets, map_stem, emit_linker_map);
     format!(
         "[build]\ntarget = \"{}\"\n\n{target_section}",
         target.triple
@@ -348,6 +369,26 @@ pub fn render_workspace_cargo_config(
     assets: &ResolvedAssets,
     cores: usize,
 ) -> String {
+    render_workspace_cargo_config_with_options(
+        package_name,
+        target,
+        cpu,
+        board,
+        assets,
+        cores,
+        true,
+    )
+}
+
+pub fn render_workspace_cargo_config_with_options(
+    package_name: &str,
+    target: &CatalogTarget,
+    cpu: &str,
+    board: BoardMode,
+    assets: &ResolvedAssets,
+    cores: usize,
+    emit_linker_map: bool,
+) -> String {
     let primary_fw = workspace_primary_firmware_package_name(package_name, cores);
     let escaped_primary = escape_quoted(&primary_fw);
     let triple = target.triple;
@@ -379,7 +420,12 @@ pub fn render_workspace_cargo_config(
     }
     out.push('\n');
     out.push_str(&render_cargo_config_target_section(
-        target, cpu, board, assets,
+        target,
+        cpu,
+        board,
+        assets,
+        Some(&primary_fw),
+        emit_linker_map,
     ));
     out
 }

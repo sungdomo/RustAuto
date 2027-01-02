@@ -306,6 +306,7 @@ fn imports_ads_project_with_lsl_translation_exclusions_and_report() {
         config: None,
         allow_external_roots: Vec::new(),
         dry_run: false,
+        no_linker_map: false,
     };
 
     let summary = scaffold_project(&cfg).expect("ADS import should succeed");
@@ -423,6 +424,7 @@ fn imports_hightec_multiconfig_with_config_selection_and_gnu_ld() {
         config: Some("Release".to_string()),
         allow_external_roots: Vec::new(),
         dry_run: false,
+        no_linker_map: false,
     };
 
     let summary = scaffold_project(&cfg).expect("HighTec import should succeed");
@@ -503,6 +505,7 @@ fn imports_e2studio_and_csplus_rh850_projects_with_sub_translation() {
         config: None,
         allow_external_roots: Vec::new(),
         dry_run: false,
+        no_linker_map: false,
     };
     let e2_summary = scaffold_project(&e2_cfg).expect("e2 studio import should succeed");
     assert_eq!(e2_summary.target_triple, "rh850-g4mh-unknown-none-eabi");
@@ -571,6 +574,7 @@ fn imports_e2studio_and_csplus_rh850_projects_with_sub_translation() {
         config: None,
         allow_external_roots: Vec::new(),
         dry_run: false,
+        no_linker_map: false,
     };
     let cs_summary = scaffold_project(&cs_cfg).expect("CS+ import should succeed");
     assert_eq!(cs_summary.target_triple, "rh850-g3m-unknown-none-eabi");
@@ -621,6 +625,7 @@ fn dry_run_writes_no_files_and_path_traversal_is_rejected() {
         config: None,
         allow_external_roots: Vec::new(),
         dry_run: true,
+        no_linker_map: false,
     };
     let summary = scaffold_project(&dry_cfg).expect("dry-run should succeed");
     assert!(summary.dry_run);
@@ -1046,6 +1051,7 @@ section_layout :vtc:linear {
         config: None,
         allow_external_roots: vec![workspace.clone()],
         dry_run: false,
+        no_linker_map: false,
     };
     let summary = scaffold_project(&cfg).expect("approved external root import should succeed");
     assert!(!summary.dry_run);
@@ -1149,6 +1155,7 @@ fn unapproved_eclipse_linked_resource_is_skipped_with_warning_and_accurate_repor
         config: None,
         allow_external_roots: Vec::new(),
         dry_run: false,
+        no_linker_map: false,
     };
     let summary = scaffold_project(&cfg).expect("import should succeed while skipping link");
     assert!(
@@ -1252,6 +1259,7 @@ fn csplus_external_include_and_linker_script_fail_by_default_and_succeed_with_ap
         config: None,
         allow_external_roots: vec![ws.clone()],
         dry_run: false,
+        no_linker_map: false,
     };
     scaffold_project(&cfg).expect("CS+ import with approved root should succeed");
     assert!(
@@ -1320,6 +1328,7 @@ fn rejects_symlinks_inside_approved_external_roots_and_linked_resources() {
         config: None,
         allow_external_roots: vec![ws.clone()],
         dry_run: false,
+        no_linker_map: false,
     };
     let err = scaffold_project(&cfg).unwrap_err();
     assert!(err.contains("symlink"), "unexpected err: {err}");
@@ -1503,6 +1512,7 @@ fn linked_resource_status_is_skipped_when_excluded_non_code_or_empty_dir() {
         config: None,
         allow_external_roots: vec![ws],
         dry_run: false,
+        no_linker_map: false,
     };
     scaffold_project(&cfg).expect("import should succeed");
     let report = fs::read_to_string(dest.join("IMPORT_REPORT.md")).unwrap();
@@ -1610,6 +1620,7 @@ fn rejects_duplicate_linked_resource_names_and_copy_collisions() {
         config: None,
         allow_external_roots: vec![ws],
         dry_run: false,
+        no_linker_map: false,
     };
     let collide_err = scaffold_project(&cfg).unwrap_err();
     assert!(
@@ -1718,6 +1729,7 @@ fn allows_symlinked_mount_ancestor_for_external_root_absolute_paths_and_linked_r
         config: None,
         allow_external_roots: vec![sym_sdk.clone()],
         dry_run: false,
+        no_linker_map: false,
     };
     scaffold_project(&cfg).expect("import via symlinked mount ancestor should succeed");
     assert!(dest.join("imported/external/sdk/inc/sdk.h").is_file());
@@ -1932,6 +1944,7 @@ fn rejects_linked_resource_shadowing_local_source_file() {
         config: None,
         allow_external_roots: vec![ext],
         dry_run: false,
+        no_linker_map: false,
     };
     let err = scaffold_project(&cfg).unwrap_err();
     assert!(
@@ -2006,6 +2019,7 @@ fn missing_linked_resource_does_not_disclose_canonical_host_path() {
         config: None,
         allow_external_roots: Vec::new(),
         dry_run: false,
+        no_linker_map: false,
     };
     scaffold_project(&cfg).unwrap();
     let report = fs::read_to_string(dest.join("IMPORT_REPORT.md")).unwrap();
@@ -2113,6 +2127,7 @@ fn eclipse_imports_libs_user_objs_and_boolean_options_with_zero_silent_drops() {
         config: None,
         allow_external_roots: vec![ws.clone()],
         dry_run: false,
+        no_linker_map: false,
     };
     scaffold_project(&cfg).expect("import with libs, userObjs, and booleans should succeed");
 
@@ -2293,6 +2308,7 @@ fn eclipse_scoped_c_cxx_asm_tools_and_folder_file_overrides_emit_cmake_rules() {
             config: None,
             allow_external_roots: Vec::new(),
             dry_run: false,
+            no_linker_map: false,
         };
         scaffold_project(&cfg).expect("scoped import should succeed");
     }
@@ -2448,6 +2464,7 @@ fn eclipse_workspace_loc_sibling_include_vendors_when_approved_and_warns_when_un
         config: None,
         allow_external_roots: Vec::new(),
         dry_run: false,
+        no_linker_map: false,
     };
     let summary_unapproved = scaffold_project(&cfg_unapproved).unwrap();
     assert!(
@@ -2486,6 +2503,7 @@ fn eclipse_workspace_loc_sibling_include_vendors_when_approved_and_warns_when_un
         config: None,
         allow_external_roots: vec![ws],
         dry_run: false,
+        no_linker_map: false,
     };
     scaffold_project(&cfg_approved).unwrap();
     assert!(
@@ -2584,6 +2602,7 @@ fn mcu_mapper_and_eclipse_detect_production_tc2xx_tc3xx_tc4xx_and_reject_ambiguo
         config: None,
         allow_external_roots: Vec::new(),
         dry_run: false,
+        no_linker_map: false,
     };
     let summary = scaffold_project(&cfg).expect("TC387QP project should auto-detect");
     assert_eq!(summary.target_triple, "tricore-tc162-unknown-none-eabi");
@@ -3196,6 +3215,7 @@ fn hightec_import_omits_unsafe_map_and_prefix_flags_from_cmake() {
         config: None,
         allow_external_roots: Vec::new(),
         dry_run: false,
+        no_linker_map: false,
     };
     scaffold_project(&cfg).expect("HighTec import should succeed while skipping unsafe flags");
 
@@ -3309,6 +3329,7 @@ fn from_ide_rejects_std_targets_before_writing_files() {
         config: None,
         allow_external_roots: Vec::new(),
         dry_run: false,
+        no_linker_map: false,
     };
     let err = scaffold_project(&cfg).unwrap_err();
     assert!(
@@ -3379,6 +3400,7 @@ fn from_ide_propagates_board_preserves_vendor_ld_and_aligns_cmake_3_21() {
         config: None,
         allow_external_roots: Vec::new(),
         dry_run: false,
+        no_linker_map: false,
     };
     scaffold_project(&no_ld_cfg).unwrap();
 
@@ -3455,6 +3477,7 @@ fn from_ide_propagates_board_preserves_vendor_ld_and_aligns_cmake_3_21() {
         config: None,
         allow_external_roots: Vec::new(),
         dry_run: false,
+        no_linker_map: false,
     };
     scaffold_project(&with_ld_cfg).unwrap();
 
@@ -3548,6 +3571,7 @@ section_layout :vtc:linear {
         config: None,
         allow_external_roots: Vec::new(),
         dry_run: false,
+        no_linker_map: false,
     };
 
     let summary = scaffold_project(&cfg).expect("ADS bundled LSL import should succeed");
@@ -3667,6 +3691,7 @@ section_layout :vtc:linear {
         config: None,
         allow_external_roots: Vec::new(),
         dry_run: false,
+        no_linker_map: false,
     };
 
     let summary = scaffold_project(&cfg).expect("ADS local override LSL import should succeed");

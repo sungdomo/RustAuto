@@ -132,6 +132,7 @@ cargo-rustauto-new <PATH> [OPTIONS]
 | `--config <NAME>` | Build configuration name to select from a multi-configuration vendor IDE project (requires `--from-ide`) |
 | `--allow-external-root <DIR>` | Approve an external host directory outside the source project root for vendoring sibling includes, external linker scripts, and Eclipse linked resources (repeatable; requires `--from-ide`) |
 | `--dry-run` | Preview vendor IDE import results, target mapping, and warnings without writing files to `<PATH>` (requires `--from-ide`) |
+| `--no-linker-map` | Disable default LLD `-Map=<target>.map` and `--cref` flags in generated `.cargo/config.toml` |
 | `--force` | Allow scaffolding into a non-empty directory and overwriting existing files |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
@@ -967,6 +968,9 @@ Zero-dependency per-region Flash and RAM utilization reporter, ELF32 `.symtab` s
 ```bash
 rustauto-size <elf32> [OPTIONS]
 rustauto-size diff <old> <new> [OPTIONS]
+rustauto-size map <file.map> [OPTIONS]
+rustauto-size --map <file.map> [OPTIONS]
+rustauto-size overflow [<file.map>] [OPTIONS]
 ```
 
 ### Flags
@@ -975,9 +979,17 @@ rustauto-size diff <old> <new> [OPTIONS]
 | :--- | :--- |
 | `<elf32>` | Path to ELF32 executable or object (use `--` before paths starting with `-`) |
 | `diff <old> <new>` | Compare baseline `<old>` (ELF32 binary or prior `rustauto-size --json` snapshot) against `<new>` ELF32 (enables section and symbol deltas by default) |
-| `--script <path>` | GNU linker script (`.x` / `.ld`) defining `MEMORY` regions |
+| `map <file.map>` | Analyze an LLD `-Map` file (with optional `--cref` and `--print-gc-sections` logs) without requiring a post-link ELF32 binary |
+| `overflow [<file.map>]` | Diagnose overflowing Flash/RAM regions, excess byte counts, top archive members, symbols, alignment padding waste, and `--cref` retention chains |
+| `--script <path>` | GNU linker script (`.x` / `.ld`) defining `MEMORY` regions (recursively resolves nested `INCLUDE` directives with cycle and containment checks) |
+| `-L`, `--search-path <dir>` | Additional search directory for GNU linker script `INCLUDE` directives (repeatable) |
 | `--profile <name>` | Board profile fallback from `bsp/common/ld/targets.json` (`tricore-tc3xx`, `tricore-tc4xx`, `tricore-tc3xx-illd`, `tricore-tc4xx-illd`, `tricore-tc4xx-ram-hil`, `tricore-tc4xx-ram-hil-std`, `rh850-u2x`) |
 | `--targets-json <path>` | Override path to `bsp/common/ld/targets.json` for profile fallback |
+| `--map <path>` | LLD `-Map` file to analyze without requiring an ELF32 binary |
+| `--cref <path>` | Separate LLD `--cref` cross-reference output file (auto-detected if embedded in the map file) |
+| `--gc-sections-log <path>` | Optional LLD/GNU `--print-gc-sections` output log for discarded-section audit |
+| `--why <symbol>` | Show deterministic `--cref` symbol retention chain for `<symbol>` (repeatable; `map` / `overflow` modes) |
+| `--relink-cmd <cmd>` | Optional fallback shell command in `overflow` mode when LLD aborted before writing a map file |
 | `--baseline <path>` | Compare `<elf32>` against a baseline ELF32 binary or prior `rustauto-size` JSON report |
 | `--sections` | Include per-section VMA and LMA breakdown grouped under each memory region (or section deltas in diff mode) |
 | `--symbols` | Include per-symbol (`.symtab` `STT_FUNC` / `STT_OBJECT` + `STT_FILE` / DWARF `.debug_info` compile-unit names) attribution grouped by region, or symbol deltas (`added`, `removed`, `grown`, `shrunk`) in diff mode |

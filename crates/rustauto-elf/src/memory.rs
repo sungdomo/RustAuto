@@ -7,9 +7,38 @@ use crate::{
     visit_elf32_symbols,
 };
 use std::collections::{BTreeMap, HashSet};
+use std::fs;
 use std::ops::ControlFlow;
+use std::path::{Component, Path, PathBuf};
 
 const ADDR_SPACE_LIMIT_32: u64 = 1u64 << 32;
+
+/// Default maximum nesting depth for GNU linker script `INCLUDE` directives.
+pub const DEFAULT_MAX_INCLUDE_DEPTH: usize = 32;
+/// Default maximum total number of files expanded via GNU linker script `INCLUDE`.
+pub const DEFAULT_MAX_INCLUDE_FILES: usize = 256;
+
+/// Options controlling recursive GNU linker script `INCLUDE` resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkerScriptIncludeOptions {
+    /// Additional search directories (equivalent to linker `-L <dir>` flags)
+    /// searched after the including script's own directory.
+    pub search_paths: Vec<PathBuf>,
+    /// Maximum allowed `INCLUDE` nesting depth.
+    pub max_depth: usize,
+    /// Maximum total number of files allowed during recursive expansion.
+    pub max_files: usize,
+}
+
+impl Default for LinkerScriptIncludeOptions {
+    fn default() -> Self {
+        Self {
+            search_paths: Vec::new(),
+            max_depth: DEFAULT_MAX_INCLUDE_DEPTH,
+            max_files: DEFAULT_MAX_INCLUDE_FILES,
+        }
+    }
+}
 
 /// A memory region declared in a GNU linker script `MEMORY { ... }` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -556,6 +585,382 @@ pub fn parse_linker_script_memory(script: &str) -> Result<Vec<MemoryRegion>, Str
     }
 
     Ok(regions)
+}
+
+fn is_include_path_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == b';' || b == b'{' || b == b'}'
+}
+
+fn parse_include_directive_at(
+    cleaned: &str,
+    kw_end: usize,
+) -> Result<Option<(String, usize)>, String> {
+    let bytes = cleaned.as_bytes();
+    let mut j = kw_end;
+    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+        j += 1;
+    }
+    if j >= bytes.len() || bytes[j] == b'\n' || bytes[j] == b'\r' || bytes[j] == b';' {
+        return Err("INCLUDE directive is missing a file path".to_string());
+    }
+    // Ignore `INCLUDE = ...` or `INCLUDE : ...` if used as a symbol/region identifier.
+    if bytes[j] == b'=' || bytes[j] == b':' || bytes[j] == b'(' || bytes[j] == b'{' {
+        return Ok(None);
+    }
+
+    let (raw_path, next_idx) = if bytes[j] == b'"' || bytes[j] == b'\'' {
+        let quote = bytes[j];
+        j += 1;
+        let path_start = j;
+        while j < bytes.len() && bytes[j] != quote && bytes[j] != b'\n' && bytes[j] != b'\r' {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != quote {
+            return Err("unterminated quoted path in INCLUDE directive".to_string());
+        }
+        let p = cleaned[path_start..j].trim().to_string();
+        j += 1;
+        (p, j)
+    } else {
+        let path_start = j;
+        while j < bytes.len() && !is_include_path_delim(bytes[j]) {
+            j += 1;
+        }
+        let p = cleaned[path_start..j].trim().to_string();
+        (p, j)
+    };
+
+    if raw_path.is_empty() {
+        return Err("INCLUDE directive has an empty file path".to_string());
+    }
+
+    let mut end = next_idx;
+    while end < bytes.len() && (bytes[end] == b' ' || bytes[end] == b'\t') {
+        end += 1;
+    }
+    if end < bytes.len() && bytes[end] == b';' {
+        end += 1;
+    }
+    Ok(Some((raw_path, end)))
+}
+
+enum CandidateOutcome {
+    Found(PathBuf),
+    NotFound,
+}
+
+fn resolve_include_under_root(
+    display_parent: &Path,
+    base_dir: &Path,
+    allowed_root: &Path,
+    inc_path: &str,
+) -> Result<CandidateOutcome, String> {
+    let raw = Path::new(inc_path);
+    if raw.is_absolute() {
+        return Err(format!(
+            "{}: INCLUDE '{inc_path}' must be a relative path within allowed search roots",
+            display_parent.display()
+        ));
+    }
+
+    let mut cur = base_dir.to_path_buf();
+    for comp in raw.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "{}: INCLUDE '{inc_path}' must be a relative path within allowed search roots",
+                    display_parent.display()
+                ));
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cur.pop() || !cur.starts_with(allowed_root) {
+                    return Err(format!(
+                        "{}: INCLUDE '{inc_path}' escapes allowed search root '{}'",
+                        display_parent.display(),
+                        allowed_root.display()
+                    ));
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "{}: INCLUDE '{inc_path}' must not traverse or target a symbolic link",
+                                display_parent.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(CandidateOutcome::NotFound);
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "{}: failed to inspect INCLUDE '{inc_path}': {e}",
+                            display_parent.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let canonical = fs::canonicalize(&cur).map_err(|e| {
+        format!(
+            "{}: failed to resolve INCLUDE '{inc_path}': {e}",
+            display_parent.display()
+        )
+    })?;
+    if !canonical.starts_with(allowed_root) {
+        return Err(format!(
+            "{}: INCLUDE '{inc_path}' escapes allowed search root '{}'",
+            display_parent.display(),
+            allowed_root.display()
+        ));
+    }
+    if !canonical.is_file() {
+        return Err(format!(
+            "{}: INCLUDE '{inc_path}' does not resolve to a regular file",
+            display_parent.display()
+        ));
+    }
+    Ok(CandidateOutcome::Found(canonical))
+}
+
+fn resolve_include_target(
+    display_parent: &Path,
+    parent_dir_canonical: &Path,
+    parent_root_canonical: &Path,
+    search_roots: &[PathBuf],
+    inc_path: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    // 1. Try relative to the including script's directory (contained within its root).
+    if let CandidateOutcome::Found(found) = resolve_include_under_root(
+        display_parent,
+        parent_dir_canonical,
+        parent_root_canonical,
+        inc_path,
+    )? {
+        return Ok((found, parent_root_canonical.to_path_buf()));
+    }
+
+    // 2. Try each configured `-L` search directory in order.
+    for root in search_roots {
+        if let CandidateOutcome::Found(found) =
+            resolve_include_under_root(display_parent, root, root, inc_path)?
+        {
+            return Ok((found, root.clone()));
+        }
+    }
+
+    let mut searched = vec![parent_dir_canonical.display().to_string()];
+    for root in search_roots {
+        let s = root.display().to_string();
+        if !searched.contains(&s) {
+            searched.push(s);
+        }
+    }
+    Err(format!(
+        "{}: INCLUDE file '{inc_path}' not found (searched: {})",
+        display_parent.display(),
+        searched.join(", ")
+    ))
+}
+
+fn expand_linker_script_recursive(
+    display_path: &Path,
+    canonical_path: PathBuf,
+    owning_root: &Path,
+    search_roots: &[PathBuf],
+    options: &LinkerScriptIncludeOptions,
+    active_stack: &mut Vec<PathBuf>,
+    files_loaded: &mut usize,
+) -> Result<String, String> {
+    *files_loaded += 1;
+    if *files_loaded > options.max_files {
+        return Err(format!(
+            "{}: maximum INCLUDE file count ({}) exceeded",
+            display_path.display(),
+            options.max_files
+        ));
+    }
+
+    let raw = fs::read_to_string(&canonical_path).map_err(|e| {
+        format!(
+            "failed to read linker script '{}': {e}",
+            display_path.display()
+        )
+    })?;
+    let cleaned =
+        strip_linker_comments(&raw).map_err(|e| format!("{}: {e}", display_path.display()))?;
+
+    let parent_dir = canonical_path.parent().unwrap_or(owning_root).to_path_buf();
+
+    active_stack.push(canonical_path);
+
+    let bytes = cleaned.as_bytes();
+    let mut out = String::with_capacity(cleaned.len());
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            let ch = cleaned[i..].chars().next().unwrap();
+            out.push(ch);
+            if b == q {
+                in_quote = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+
+        if (b.is_ascii_alphabetic() || b == b'_')
+            && (i == 0 || (bytes[i - 1] != b'.' && !is_ident_char(bytes[i - 1])))
+        {
+            let start = i;
+            while i < bytes.len() && is_ident_char(bytes[i]) {
+                i += 1;
+            }
+            let ident = &cleaned[start..i];
+            if ident.eq_ignore_ascii_case("INCLUDE")
+                && let Some((inc_path, next_i)) = parse_include_directive_at(&cleaned, i)?
+            {
+                let (target_canonical, target_root) = resolve_include_target(
+                    display_path,
+                    &parent_dir,
+                    owning_root,
+                    search_roots,
+                    &inc_path,
+                )?;
+                if active_stack.contains(&target_canonical) {
+                    let mut chain: Vec<String> = active_stack
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect();
+                    chain.push(target_canonical.display().to_string());
+                    active_stack.pop();
+                    return Err(format!(
+                        "{}: cyclic INCLUDE detected for '{}': {}",
+                        display_path.display(),
+                        inc_path,
+                        chain.join(" -> ")
+                    ));
+                }
+                if active_stack.len() >= options.max_depth {
+                    active_stack.pop();
+                    return Err(format!(
+                        "{}: maximum INCLUDE depth ({}) exceeded for '{}'",
+                        display_path.display(),
+                        options.max_depth,
+                        inc_path
+                    ));
+                }
+                let expanded = expand_linker_script_recursive(
+                    &target_canonical,
+                    target_canonical.clone(),
+                    &target_root,
+                    search_roots,
+                    options,
+                    active_stack,
+                    files_loaded,
+                )?;
+                out.push('\n');
+                out.push_str(&expanded);
+                out.push('\n');
+                i = next_i;
+                continue;
+            }
+            out.push_str(ident);
+            continue;
+        }
+
+        let ch = cleaned[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    active_stack.pop();
+    Ok(out)
+}
+
+/// Read a GNU linker script from `path` and recursively expand `INCLUDE`
+/// directives using script-relative resolution and `options.search_paths`.
+pub fn resolve_linker_script_includes_from_file(
+    path: &Path,
+    options: &LinkerScriptIncludeOptions,
+) -> Result<String, String> {
+    if options.max_depth == 0 {
+        return Err("linker script INCLUDE max_depth must be >= 1".to_string());
+    }
+    if options.max_files == 0 {
+        return Err("linker script INCLUDE max_files must be >= 1".to_string());
+    }
+
+    let root_canonical = fs::canonicalize(path)
+        .map_err(|e| format!("failed to read linker script '{}': {e}", path.display()))?;
+    let root_dir = root_canonical
+        .parent()
+        .ok_or_else(|| {
+            format!(
+                "failed to determine parent directory for linker script '{}'",
+                path.display()
+            )
+        })?
+        .to_path_buf();
+
+    let mut search_roots = Vec::with_capacity(options.search_paths.len());
+    for sp in &options.search_paths {
+        let canon = fs::canonicalize(sp).map_err(|e| {
+            format!(
+                "failed to resolve linker script search path '{}': {e}",
+                sp.display()
+            )
+        })?;
+        if !canon.is_dir() {
+            return Err(format!(
+                "linker script search path '{}' is not a directory",
+                sp.display()
+            ));
+        }
+        search_roots.push(canon);
+    }
+
+    let mut active_stack = Vec::new();
+    let mut files_loaded = 0usize;
+    expand_linker_script_recursive(
+        path,
+        root_canonical,
+        &root_dir,
+        &search_roots,
+        options,
+        &mut active_stack,
+        &mut files_loaded,
+    )
+}
+
+/// Parse all `MEMORY { ... }` blocks from a GNU linker script file on disk,
+/// resolving nested `INCLUDE` directives relative to the script directory.
+pub fn parse_linker_script_memory_from_file(path: &Path) -> Result<Vec<MemoryRegion>, String> {
+    parse_linker_script_memory_from_file_with_options(path, &LinkerScriptIncludeOptions::default())
+}
+
+/// Parse all `MEMORY { ... }` blocks from a GNU linker script file on disk,
+/// resolving nested `INCLUDE` directives using script-relative and `-L` search paths.
+pub fn parse_linker_script_memory_from_file_with_options(
+    path: &Path,
+    options: &LinkerScriptIncludeOptions,
+) -> Result<Vec<MemoryRegion>, String> {
+    let expanded = resolve_linker_script_includes_from_file(path, options)?;
+    parse_linker_script_memory(&expanded)
 }
 
 /// Find the index of the first region that owns `[addr, addr + size)`.
@@ -1579,5 +1984,111 @@ SECTIONS {
         assert!(skipped.has_symtab);
         assert_eq!(skipped.total_flash_used, full.total_flash_used);
         assert_eq!(skipped.total_ram_used, full.total_ram_used);
+    }
+
+    #[test]
+    fn resolves_nested_linker_script_includes_and_search_paths() {
+        let dir = std::env::temp_dir().join(format!("rustauto_ld_inc_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let board_dir = dir.join("board");
+        let shared_dir = dir.join("shared");
+        let sub_dir = board_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        fs::write(
+            shared_dir.join("flash.ld"),
+            "MEMORY {\n  PFLASH0 (rx) : ORIGIN = 0x80000000, LENGTH = 2M\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            sub_dir.join("ram.ld"),
+            "/* nested include from search path */\nINCLUDE \"flash.ld\"\nMEMORY {\n  DSPR0 (rwx) : ORIGIN = 0x70000000, LENGTH = 240K\n}\n",
+        )
+        .unwrap();
+        let top_ld = board_dir.join("link.ld");
+        fs::write(
+            &top_ld,
+            "// commented INCLUDE nonexistent.ld\nINCLUDE sub/ram.ld;\nSECTIONS { .text : { *(.text*) } > PFLASH0 }\n",
+        )
+        .unwrap();
+
+        let opts = LinkerScriptIncludeOptions {
+            search_paths: vec![shared_dir.clone()],
+            ..LinkerScriptIncludeOptions::default()
+        };
+        let regions = parse_linker_script_memory_from_file_with_options(&top_ld, &opts).unwrap();
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].name, "PFLASH0");
+        assert_eq!(regions[0].length, 2 * 1024 * 1024);
+        assert_eq!(regions[1].name, "DSPR0");
+        assert_eq!(regions[1].length, 240 * 1024);
+
+        // Missing file error
+        let missing_ld = board_dir.join("missing.ld");
+        fs::write(&missing_ld, "INCLUDE does_not_exist.ld\n").unwrap();
+        let err = parse_linker_script_memory_from_file(&missing_ld).unwrap_err();
+        assert!(err.contains("not found"), "unexpected err: {err}");
+
+        // Cycle detection (a -> b -> a)
+        let cyc_a = board_dir.join("cyc_a.ld");
+        let cyc_b = board_dir.join("cyc_b.ld");
+        fs::write(&cyc_a, "INCLUDE cyc_b.ld\n").unwrap();
+        fs::write(&cyc_b, "INCLUDE cyc_a.ld\n").unwrap();
+        let err = parse_linker_script_memory_from_file(&cyc_a).unwrap_err();
+        assert!(err.contains("cyclic INCLUDE"), "unexpected err: {err}");
+
+        // Depth limit
+        let d1 = board_dir.join("d1.ld");
+        let d2 = board_dir.join("d2.ld");
+        let d3 = board_dir.join("d3.ld");
+        fs::write(&d1, "INCLUDE d2.ld\n").unwrap();
+        fs::write(&d2, "INCLUDE d3.ld\n").unwrap();
+        fs::write(&d3, "MEMORY { R (rwx) : ORIGIN = 0, LENGTH = 1K }\n").unwrap();
+        let err = parse_linker_script_memory_from_file_with_options(
+            &d1,
+            &LinkerScriptIncludeOptions {
+                search_paths: Vec::new(),
+                max_depth: 2,
+                max_files: 16,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("maximum INCLUDE depth"),
+            "unexpected err: {err}"
+        );
+
+        // Path traversal escape outside root rejected
+        let escape_ld = board_dir.join("escape.ld");
+        fs::write(&escape_ld, "INCLUDE ../shared/flash.ld\n").unwrap();
+        let err = parse_linker_script_memory_from_file(&escape_ld).unwrap_err();
+        assert!(
+            err.contains("escapes allowed search root"),
+            "unexpected err: {err}"
+        );
+
+        // Absolute path rejected
+        let abs_ld = board_dir.join("abs.ld");
+        fs::write(
+            &abs_ld,
+            format!("INCLUDE \"{}\"\n", shared_dir.join("flash.ld").display()),
+        )
+        .unwrap();
+        let err = parse_linker_script_memory_from_file(&abs_ld).unwrap_err();
+        assert!(err.contains("relative path"), "unexpected err: {err}");
+
+        // Symlink rejected (Unix)
+        #[cfg(unix)]
+        {
+            let sym_path = board_dir.join("sym_flash.ld");
+            std::os::unix::fs::symlink(shared_dir.join("flash.ld"), &sym_path).unwrap();
+            let sym_ld = board_dir.join("uses_sym.ld");
+            fs::write(&sym_ld, "INCLUDE sym_flash.ld\n").unwrap();
+            let err = parse_linker_script_memory_from_file(&sym_ld).unwrap_err();
+            assert!(err.contains("symbolic link"), "unexpected err: {err}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

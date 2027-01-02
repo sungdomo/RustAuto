@@ -247,6 +247,7 @@ pub struct CliConfig {
     pub config: Option<String>,
     pub allow_external_roots: Vec<PathBuf>,
     pub dry_run: bool,
+    pub no_linker_map: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +299,7 @@ Options:
       --config <NAME>             Build configuration name to import from a multi-configuration vendor project
       --allow-external-root <DIR> Approve an external host directory outside the source project root for --from-ide (repeatable)
       --dry-run                   Preview vendor IDE import results and warnings without writing files to <PATH>
+      --no-linker-map             Disable default LLD -Map=<target>.map and --cref flags in .cargo/config.toml
       --force                     Allow scaffolding into a non-empty directory / overwriting files
   -h, --help                      Print this help message
   -V, --version                   Print version information
@@ -334,6 +336,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
     let mut config: Option<String> = None;
     let mut allow_external_roots: Vec<PathBuf> = Vec::new();
     let mut dry_run = false;
+    let mut no_linker_map = false;
 
     while let Some(token) = parser.next_token() {
         match token {
@@ -463,6 +466,13 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
                 dry_run = true;
             }
             ArgToken::Flag {
+                name: "--no-linker-map",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--no-linker-map", inline_value)?;
+                no_linker_map = true;
+            }
+            ArgToken::Flag {
                 name: "--force",
                 inline_value,
             } => {
@@ -533,6 +543,7 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
         config,
         allow_external_roots,
         dry_run,
+        no_linker_map,
     })))
 }
 
