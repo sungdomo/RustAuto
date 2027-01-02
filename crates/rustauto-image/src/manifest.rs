@@ -100,6 +100,8 @@ pub struct ManifestSignature {
     pub symbol: Option<String>,
     pub cmd: String,
     pub args: Vec<String>,
+    pub verify_cmd: Option<String>,
+    pub verify_args: Vec<String>,
     pub sig_len: usize,
     pub input_mode: SignInputMode,
     pub handoff: SignHandoff,
@@ -1054,6 +1056,54 @@ fn parse_signature_entry(
         }
     };
 
+    let verify_cmd = match obj.get("verify_cmd").or_else(|| obj.get("verify-cmd")) {
+        None | Some(JsonValue::Null) => None,
+        Some(val) => {
+            let s = val.as_str().ok_or_else(|| {
+                format!(
+                    "manifest '{prefix}.verify_cmd' must be a string or null, found {}",
+                    val.type_name()
+                )
+            })?;
+            if s.trim().is_empty() {
+                return Err(format!("manifest '{prefix}.verify_cmd' must not be empty"));
+            }
+            if s.contains('\0') {
+                return Err(format!(
+                    "manifest '{prefix}.verify_cmd' must not contain NUL bytes"
+                ));
+            }
+            Some(s.to_string())
+        }
+    };
+
+    let mut verify_args = Vec::new();
+    match obj.get("verify_args").or_else(|| obj.get("verify-args")) {
+        None | Some(JsonValue::Null) => {}
+        Some(val) => {
+            let arr = val.as_array().ok_or_else(|| {
+                format!(
+                    "manifest '{prefix}.verify_args' must be an array of strings, found {}",
+                    val.type_name()
+                )
+            })?;
+            for (arg_idx, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    format!(
+                        "manifest '{prefix}.verify_args[{arg_idx}]' must be a string, found {}",
+                        item.type_name()
+                    )
+                })?;
+                if s.contains('\0') {
+                    return Err(format!(
+                        "manifest '{prefix}.verify_args[{arg_idx}]' must not contain NUL bytes"
+                    ));
+                }
+                verify_args.push(s.to_string());
+            }
+        }
+    }
+
     let fill_byte = parse_optional_fill_byte(obj, &format!("{prefix}.fill_byte"))?;
 
     Ok(ManifestSignature {
@@ -1062,6 +1112,8 @@ fn parse_signature_entry(
         symbol,
         cmd: cmd_str.to_string(),
         args,
+        verify_cmd,
+        verify_args,
         sig_len,
         input_mode,
         handoff,
@@ -1265,6 +1317,27 @@ mod tests {
         assert_eq!(a2l.output, PathBuf::from("build/ecu_synced.a2l"));
         assert!(a2l.sync_types);
         assert!(a2l.strict);
+    }
+
+    #[test]
+    fn rejects_nul_bytes_in_verify_cmd_and_verify_args() {
+        let err_cmd = ImageManifest::parse_json_str(
+            r#"{"image": {"signatures": [{"range": "0x0..0x10", "addr": "0x10", "cmd": "sign", "verify_cmd": "ver\u0000ify", "sig_len": 32}]}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            err_cmd.contains("verify_cmd") && err_cmd.contains("NUL"),
+            "{err_cmd}"
+        );
+
+        let err_arg = ImageManifest::parse_json_str(
+            r#"{"image": {"signatures": [{"range": "0x0..0x10", "addr": "0x10", "cmd": "sign", "verify_cmd": "verify", "verify_args": ["ok", "bad\u0000arg"], "sig_len": 32}]}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            err_arg.contains("verify_args[1]") && err_arg.contains("NUL"),
+            "{err_arg}"
+        );
     }
 
     #[test]

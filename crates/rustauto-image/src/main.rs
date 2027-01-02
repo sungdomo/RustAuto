@@ -1,11 +1,12 @@
 use rustauto_a2l::{A2lFileSyncOutput, A2lSyncOptions, sync_a2l_file_multi_elf};
 use rustauto_image::{
     AddressRange, AlignResult, BinOptions, CrcBlockConfig, CrcBlockResult, CrcEndianness,
-    CrcProfile, CrcTarget, DEFAULT_IHEX_WIDTH, ElfSource, FlashImage, HashAlgo, HashBlockConfig,
-    HashBlockResult, IhexOptions, ImageFormat, ImageManifest, ManifestPatchData, NamedImage,
-    PatchBlockConfig, PatchBlockResult, RemapResult, RemapSpec, SignBlockConfig, SignBlockResult,
-    SignHandoff, SignInputMode, SrecOptions, SrecVariant, format_digest_hex, parse_hex_bytes,
-    parse_u8_byte, parse_u32_addr,
+    CrcProfile, CrcTarget, CrcVerifyResult, DEFAULT_IHEX_WIDTH, DiffKind, DiffOptions, DiffReport,
+    DiffSpan, ElfSource, FlashImage, HashAlgo, HashBlockConfig, HashBlockResult, HashVerifyResult,
+    IhexOptions, ImageFormat, ImageManifest, ManifestPatchData, NamedImage, PatchBlockConfig,
+    PatchBlockResult, RemapResult, RemapSpec, SignBlockConfig, SignBlockResult, SignHandoff,
+    SignInputMode, SignVerifyResult, SrecOptions, SrecVariant, VerifySignBlockConfig,
+    format_digest_hex, parse_hex_bytes, parse_u8_byte, parse_u32_addr,
 };
 use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error,
@@ -22,6 +23,8 @@ use std::process;
 
 const TOOL_NAME: &str = "rustauto-image";
 const USAGE_LINE: &str = "rustauto-image [ELF_PATH] [--input <SPEC> ...] [OPTIONS]";
+const DIFF_USAGE_LINE: &str = "rustauto-image diff <LEFT> <RIGHT> [OPTIONS]";
+const VERIFY_USAGE_LINE: &str = "rustauto-image verify <IMAGE> [OPTIONS]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputFormat {
@@ -134,9 +137,45 @@ struct CliConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct DiffCliConfig {
+    left: InputSpec,
+    right: InputSpec,
+    window: Option<AddressRange>,
+    ignore_ranges: Vec<AddressRange>,
+    fill_byte: Option<u8>,
+    compare_entry: bool,
+    json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifyCliConfig {
+    inputs: Vec<InputSpec>,
+    elf_paths: Vec<PathBuf>,
+    manifest_path: Option<PathBuf>,
+    allow_manifest_verifiers: bool,
+    remaps: Vec<RemapSpec>,
+    fill_byte: Option<u8>,
+    crc_range: Option<AddressRange>,
+    crc_addr: Option<u32>,
+    crc_symbol: Option<String>,
+    crc_profile: CrcProfile,
+    crc_profile_set: bool,
+    crc_endianness: CrcEndianness,
+    crc_endianness_set: bool,
+    crc_specs: Vec<CrcSpec>,
+    hash_specs: Vec<HashSpec>,
+    sign_specs: Vec<SignSpec>,
+    json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ParseOutcome {
     Run(Box<CliConfig>),
+    Diff(Box<DiffCliConfig>),
+    Verify(Box<VerifyCliConfig>),
     Help,
+    DiffHelp,
+    VerifyHelp,
     Version,
 }
 
@@ -144,11 +183,19 @@ fn print_help() {
     println!(
         "\
 Usage: {USAGE_LINE}
+       {DIFF_USAGE_LINE}
+       {VERIFY_USAGE_LINE}
 
-Generate deterministic, flash-ready ECU images (Intel HEX, Motorola S-Record, raw BIN)
-from one or more ELF32, Intel HEX, Motorola S-Record, and addressed raw binary inputs
-with optional address remapping, gap fill, page alignment, constant patching,
-post-link CRC-32 / CRC-16, SHA-256 hashing, and external signing.
+Generate, compare, and verify deterministic, flash-ready ECU images (Intel HEX,
+Motorola S-Record, raw BIN) from one or more ELF32, Intel HEX, Motorola S-Record,
+and addressed raw binary inputs with optional address remapping, gap fill, page
+alignment, constant patching, post-link CRC-32 / CRC-16, SHA-256 hashing, and
+external signing.
+
+Subcommands:
+  diff <LEFT> <RIGHT>       Compare two flash images by physical address (ignoring record layout).
+  verify <IMAGE>            Verify CRC-32/CRC-16, SHA-256, and external signatures read-only.
+                            Run 'rustauto-image <subcommand> --help' for subcommand options.
 
 Pipeline order:
   1. merge inputs  2. --remap  3. --gap-fill  4. --align  5. --patch
@@ -710,7 +757,385 @@ fn parse_sign_spec(raw: &str) -> Result<SignSpec, String> {
     })
 }
 
+fn print_diff_help() {
+    println!(
+        "\
+Usage: {DIFF_USAGE_LINE}
+
+Compare two flash images by physical address without record-layout false positives.
+Supported inputs: ELF32 (.elf), Intel HEX (.hex, .ihex), Motorola S-Record
+(.srec, .mot, .s19, .s28, .s37), and addressed raw binary (<PATH>@<ADDR>).
+
+Options:
+  --range <START..END>         Restrict comparison to address window (<START>..<END> or <START>..=<END>).
+  --ignore-range <START..END>  Exclude address range from comparison (repeatable).
+  --fill-byte <BYTE>           Normalize unpopulated gaps against <BYTE> (e.g. 0xFF).
+  --compare-entry              Also compare entry-point / start linear addresses.
+  --json                       Emit machine-readable JSON diff report to stdout.
+  -h, --help                   Show this help message and exit.
+  -V, --version                Show version information and exit.
+
+Exit codes:
+  0  Images match (zero differences).
+  1  Images differ, or an input/I/O error occurred.
+  2  Invalid command-line arguments."
+    );
+}
+
+fn print_verify_help() {
+    println!(
+        "\
+Usage: {VERIFY_USAGE_LINE}
+
+Verify CRC-32 / CRC-16 checksums, FIPS 180-4 SHA-256 hashes, and external
+signatures on an existing flash image without mutating any files.
+
+Inputs:
+  <IMAGE>                      Primary flash image to verify (.elf, .hex, .ihex, .srec, .mot,
+                               .s19, .s28, .s37, or addressed raw binary <PATH>@<ADDR>).
+  --input <SPEC>               Add an additional image input (repeatable).
+  --elf <PATH>                 Optional ELF32 symbol source for symbol-addressed targets (repeatable).
+
+Options:
+  --manifest <PATH>            Load CRC, hash, signature (verify_cmd), fill_byte, and remap
+                               settings from a JSON build manifest.
+  --allow-manifest-verifiers   Allow external verifier commands declared in manifest
+                               image.signatures[*].verify_cmd (disabled by default for security).
+  --remap <SPEC>               Record address remap for ELF symbol translation (repeatable).
+  --fill-byte <BYTE>           Default fill byte for unpopulated gaps (default: 0xFF).
+  --crc <SPEC>                 Verify a CRC block (repeatable):
+                                 range=<START..END>, addr=<ADDR>|symbol=<NAME>,
+                                 [profile=<PROFILE>], [endian=<little|big>], [fill=<BYTE>].
+  --crc-range <START..END>     Legacy single-CRC: address window to verify.
+  --crc-addr <ADDR>            Legacy single-CRC: stored checksum address.
+  --crc-symbol <SYMBOL>        Legacy single-CRC: stored checksum ELF32 symbol.
+  --crc-algo <PROFILE>         CRC profile: ieee (default), autosar-p4, castagnoli, mpeg2, bzip2,
+                               crc16-ccitt, crc16-xmodem, crc16-modbus.
+  --crc-endian <ORDER>         CRC byte order: little (default) or big.
+  --hash <SPEC>                Verify a SHA-256 digest (repeatable):
+                                 [algo=sha256], range=<START..END>,
+                                 [addr=<ADDR>|symbol=<NAME>], [out=<PATH>], [fill=<BYTE>].
+  --verify-sign <SPEC>         Verify an external signature directly without a shell (repeatable):
+                                 range=<START..END>, addr=<ADDR>|symbol=<NAME>, cmd=<PROG>,
+                                 sig-len=<BYTES>, [arg=<VAL>...], [input=<digest|raw>],
+                                 [handoff=<stdin|file>], [fill=<BYTE>].
+  --json                       Emit machine-readable JSON verification report to stdout.
+  -h, --help                   Show this help message and exit.
+  -V, --version                Show version information and exit.
+
+Exit codes:
+  0  All configured checks passed.
+  1  One or more checks failed, or an input/symbol/verifier/I/O error occurred.
+  2  Invalid command-line arguments."
+    );
+}
+
+fn parse_diff_args(args: &[String]) -> Result<ParseOutcome, String> {
+    let mut positionals: Vec<InputSpec> = Vec::new();
+    let mut window: Option<AddressRange> = None;
+    let mut ignore_ranges: Vec<AddressRange> = Vec::new();
+    let mut fill_byte: Option<u8> = None;
+    let mut compare_entry = false;
+    let mut json = false;
+
+    let mut parser = ArgParser::new(args);
+    while let Some(tok) = parser.next_token() {
+        match tok {
+            ArgToken::Flag { name, inline_value } if ArgParser::is_help_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(ParseOutcome::DiffHelp);
+            }
+            ArgToken::Flag { name, inline_value } if ArgParser::is_version_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(ParseOutcome::Version);
+            }
+            ArgToken::Flag {
+                name: "--range",
+                inline_value,
+            } => {
+                let val = parser.take_value("--range", inline_value, Some("<START..END>"))?;
+                window = Some(AddressRange::parse(val)?);
+            }
+            ArgToken::Flag {
+                name: "--ignore-range",
+                inline_value,
+            } => {
+                let val =
+                    parser.take_value("--ignore-range", inline_value, Some("<START..END>"))?;
+                ignore_ranges.push(AddressRange::parse(val)?);
+            }
+            ArgToken::Flag {
+                name: "--fill-byte",
+                inline_value,
+            } => {
+                let val = parser.take_value("--fill-byte", inline_value, Some("<BYTE>"))?;
+                fill_byte = Some(parse_u8_byte(val)?);
+            }
+            ArgToken::Flag {
+                name: "--compare-entry",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--compare-entry", inline_value)?;
+                compare_entry = true;
+            }
+            ArgToken::Flag {
+                name: "--json",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--json", inline_value)?;
+                json = true;
+            }
+            ArgToken::Flag { name, .. } => {
+                return Err(format!(
+                    "unknown option '{name}' for 'diff' (use 'rustauto-image diff --help' for usage)"
+                ));
+            }
+            ArgToken::Positional(pos) => {
+                if positionals.len() >= 2 {
+                    return Err(format!(
+                        "unexpected extra positional argument '{pos}' (diff expects exactly <LEFT> and <RIGHT>)"
+                    ));
+                }
+                positionals.push(parse_input_spec(pos)?);
+            }
+        }
+    }
+
+    let [left, right]: [InputSpec; 2] = positionals.try_into().map_err(|_| {
+        "diff requires exactly two input images: <LEFT> <RIGHT> (use 'rustauto-image diff --help')"
+            .to_string()
+    })?;
+
+    Ok(ParseOutcome::Diff(Box::new(DiffCliConfig {
+        left,
+        right,
+        window,
+        ignore_ranges,
+        fill_byte,
+        compare_entry,
+        json,
+    })))
+}
+
+fn parse_verify_args(args: &[String]) -> Result<ParseOutcome, String> {
+    let mut inputs: Vec<InputSpec> = Vec::new();
+    let mut elf_paths: Vec<PathBuf> = Vec::new();
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut allow_manifest_verifiers = false;
+    let mut remaps: Vec<RemapSpec> = Vec::new();
+    let mut fill_byte: Option<u8> = None;
+    let mut crc_range: Option<AddressRange> = None;
+    let mut crc_addr: Option<u32> = None;
+    let mut crc_symbol: Option<String> = None;
+    let mut crc_profile = CrcProfile::default();
+    let mut crc_profile_set = false;
+    let mut crc_endianness = CrcEndianness::Little;
+    let mut crc_endianness_set = false;
+    let mut crc_specs: Vec<CrcSpec> = Vec::new();
+    let mut hash_specs: Vec<HashSpec> = Vec::new();
+    let mut sign_specs: Vec<SignSpec> = Vec::new();
+    let mut json = false;
+
+    let mut parser = ArgParser::new(args);
+    while let Some(tok) = parser.next_token() {
+        match tok {
+            ArgToken::Flag { name, inline_value } if ArgParser::is_help_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(ParseOutcome::VerifyHelp);
+            }
+            ArgToken::Flag { name, inline_value } if ArgParser::is_version_flag(name) => {
+                ArgParser::reject_value(name, inline_value)?;
+                return Ok(ParseOutcome::Version);
+            }
+            ArgToken::Flag {
+                name: "--input",
+                inline_value,
+            } => {
+                let val = parser.take_value("--input", inline_value, Some("<SPEC>"))?;
+                inputs.push(parse_input_spec(val)?);
+            }
+            ArgToken::Flag {
+                name: "--elf",
+                inline_value,
+            } => {
+                let val = parser.take_value("--elf", inline_value, Some("<PATH>"))?;
+                if val.trim().is_empty() {
+                    return Err("--elf path must not be empty".to_string());
+                }
+                elf_paths.push(PathBuf::from(val));
+            }
+            ArgToken::Flag {
+                name: "--manifest",
+                inline_value,
+            } => {
+                let val = parser.take_value("--manifest", inline_value, Some("<PATH>"))?;
+                if val.trim().is_empty() {
+                    return Err("--manifest path must not be empty".to_string());
+                }
+                manifest_path = Some(PathBuf::from(val));
+            }
+            ArgToken::Flag {
+                name: "--allow-manifest-verifiers",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--allow-manifest-verifiers", inline_value)?;
+                allow_manifest_verifiers = true;
+            }
+            ArgToken::Flag {
+                name: "--remap",
+                inline_value,
+            } => {
+                let val = parser.take_value("--remap", inline_value, Some("<SPEC>"))?;
+                remaps.push(RemapSpec::parse(val)?);
+            }
+            ArgToken::Flag {
+                name: "--fill-byte",
+                inline_value,
+            } => {
+                let val = parser.take_value("--fill-byte", inline_value, Some("<BYTE>"))?;
+                fill_byte = Some(parse_u8_byte(val)?);
+            }
+            ArgToken::Flag {
+                name: "--crc",
+                inline_value,
+            } => {
+                let val = parser.take_value("--crc", inline_value, Some("<SPEC>"))?;
+                crc_specs.push(parse_crc_spec(val)?);
+            }
+            ArgToken::Flag {
+                name: "--crc-range",
+                inline_value,
+            } => {
+                let val = parser.take_value("--crc-range", inline_value, Some("<START..END>"))?;
+                crc_range = Some(AddressRange::parse(val)?);
+            }
+            ArgToken::Flag {
+                name: "--crc-addr",
+                inline_value,
+            } => {
+                let val = parser.take_value("--crc-addr", inline_value, Some("<ADDR>"))?;
+                crc_addr = Some(parse_u32_addr(val)?);
+            }
+            ArgToken::Flag {
+                name: "--crc-symbol",
+                inline_value,
+            } => {
+                let val = parser.take_value("--crc-symbol", inline_value, Some("<SYMBOL>"))?;
+                if val.trim().is_empty() {
+                    return Err("--crc-symbol must not be empty".to_string());
+                }
+                crc_symbol = Some(val.to_string());
+            }
+            ArgToken::Flag {
+                name: "--crc-algo",
+                inline_value,
+            } => {
+                let val = parser.take_value("--crc-algo", inline_value, Some("<PROFILE>"))?;
+                crc_profile = CrcProfile::parse(val)?;
+                crc_profile_set = true;
+            }
+            ArgToken::Flag {
+                name: "--crc-endian",
+                inline_value,
+            } => {
+                let val = parser.take_value("--crc-endian", inline_value, Some("<little|big>"))?;
+                crc_endianness = CrcEndianness::parse(val)?;
+                crc_endianness_set = true;
+            }
+            ArgToken::Flag {
+                name: "--hash",
+                inline_value,
+            } => {
+                let val = parser.take_value("--hash", inline_value, Some("<SPEC>"))?;
+                hash_specs.push(parse_hash_spec(val)?);
+            }
+            ArgToken::Flag {
+                name: "--verify-sign",
+                inline_value,
+            } => {
+                let val = parser.take_value("--verify-sign", inline_value, Some("<SPEC>"))?;
+                sign_specs.push(parse_sign_spec(val)?);
+            }
+            ArgToken::Flag {
+                name: "--json",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--json", inline_value)?;
+                json = true;
+            }
+            ArgToken::Flag { name, .. } => {
+                return Err(format!(
+                    "unknown option '{name}' for 'verify' (use 'rustauto-image verify --help' for usage)"
+                ));
+            }
+            ArgToken::Positional(pos) => {
+                inputs.push(parse_input_spec(pos)?);
+            }
+        }
+    }
+
+    if inputs.is_empty() {
+        return Err(
+            "verify requires an input image: <IMAGE> or --input <SPEC> (use 'rustauto-image verify --help')"
+                .to_string(),
+        );
+    }
+    if crc_addr.is_some() && crc_symbol.is_some() {
+        return Err("cannot specify both --crc-addr and --crc-symbol".to_string());
+    }
+    if manifest_path.is_none() {
+        if crc_range.is_some() && crc_addr.is_none() && crc_symbol.is_none() {
+            return Err(
+                "--crc-range requires either --crc-addr <ADDR> or --crc-symbol <SYMBOL>"
+                    .to_string(),
+            );
+        }
+        if crc_range.is_none() && (crc_addr.is_some() || crc_symbol.is_some()) {
+            return Err("--crc-addr / --crc-symbol requires --crc-range <START..END>".to_string());
+        }
+        if crc_range.is_none()
+            && crc_specs.is_empty()
+            && hash_specs.is_empty()
+            && sign_specs.is_empty()
+        {
+            return Err(
+                "verify requires --manifest <PATH> or at least one --crc, --crc-range, --hash, or --verify-sign check"
+                    .to_string(),
+            );
+        }
+    }
+
+    Ok(ParseOutcome::Verify(Box::new(VerifyCliConfig {
+        inputs,
+        elf_paths,
+        manifest_path,
+        allow_manifest_verifiers,
+        remaps,
+        fill_byte,
+        crc_range,
+        crc_addr,
+        crc_symbol,
+        crc_profile,
+        crc_profile_set,
+        crc_endianness,
+        crc_endianness_set,
+        crc_specs,
+        hash_specs,
+        sign_specs,
+        json,
+    })))
+}
+
 fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
+    if let Some(first) = args.first().map(String::as_str) {
+        if first == "diff" {
+            return parse_diff_args(&args[1..]);
+        }
+        if first == "verify" {
+            return parse_verify_args(&args[1..]);
+        }
+    }
+
     let mut positional_elf: Option<PathBuf> = None;
     let mut inputs: Vec<InputSpec> = Vec::new();
     let mut manifest_path: Option<PathBuf> = None;
@@ -2073,6 +2498,629 @@ fn apply_manifest(
     Ok(())
 }
 
+fn load_input_spec(
+    input: &InputSpec,
+    elf_buffers: &mut Vec<(String, Vec<u8>)>,
+) -> Result<FlashImage, String> {
+    match input.format {
+        InputFormat::Elf32 => {
+            let bytes = fs::read(&input.path)
+                .map_err(|e| format!("failed to read ELF {}: {e}", input.path.display()))?;
+            let img = FlashImage::from_elf32(&bytes)
+                .map_err(|e| format!("failed to decode ELF {}: {e}", input.path.display()))?;
+            elf_buffers.push((input.raw.clone(), bytes));
+            Ok(img)
+        }
+        InputFormat::Ihex => {
+            let text = fs::read_to_string(&input.path)
+                .map_err(|e| format!("failed to read Intel HEX {}: {e}", input.path.display()))?;
+            FlashImage::from_ihex(&text)
+                .map_err(|e| format!("failed to decode Intel HEX {}: {e}", input.path.display()))
+        }
+        InputFormat::Srec => {
+            let text = fs::read_to_string(&input.path)
+                .map_err(|e| format!("failed to read S-Record {}: {e}", input.path.display()))?;
+            FlashImage::from_srec(&text)
+                .map_err(|e| format!("failed to decode S-Record {}: {e}", input.path.display()))
+        }
+        InputFormat::Bin { base_addr } => {
+            let bytes = fs::read(&input.path)
+                .map_err(|e| format!("failed to read raw binary {}: {e}", input.path.display()))?;
+            FlashImage::from_bin(base_addr, &bytes)
+                .map_err(|e| format!("failed to load raw binary {}: {e}", input.path.display()))
+        }
+    }
+}
+
+fn format_hex_preview(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn format_diff_span_json(span: &DiffSpan) -> String {
+    format!(
+        "{{\"kind\":\"{}\",\"range\":\"0x{:08x}..0x{:08x}\",\"bytes\":{},\"left_preview\":\"{}\",\"right_preview\":\"{}\"}}",
+        span.kind.as_str(),
+        span.range.start,
+        span.range.end,
+        span.range.len(),
+        format_hex_preview(&span.left_preview),
+        format_hex_preview(&span.right_preview),
+    )
+}
+
+fn format_optional_entry_json(entry: Option<u32>) -> String {
+    match entry {
+        Some(addr) => format!("\"0x{addr:08x}\""),
+        None => "null".to_string(),
+    }
+}
+
+fn format_optional_entry_text(entry: Option<u32>) -> String {
+    match entry {
+        Some(addr) => format!("0x{addr:08x}"),
+        None => "none".to_string(),
+    }
+}
+
+fn format_diff_side_json(spec: &InputSpec, img: &FlashImage) -> String {
+    let base_field = match spec.format.base_addr() {
+        Some(addr) => format!(",\"base_addr\":\"0x{addr:08x}\""),
+        None => String::new(),
+    };
+    format!(
+        "{{\"path\":\"{}\",\"format\":\"{}\"{base_field},\"entry\":{},\"regions\":{},\"bytes\":{}}}",
+        json_escape(&spec.path.display().to_string()),
+        spec.format.as_str(),
+        format_optional_entry_json(img.entry()),
+        img.regions().len(),
+        img.total_bytes(),
+    )
+}
+
+fn emit_diff_report(
+    cfg: &DiffCliConfig,
+    left: &FlashImage,
+    right: &FlashImage,
+    report: &DiffReport,
+) {
+    if cfg.json {
+        let entry_diff_json = match report.entry_diff {
+            Some(ed) => format!(
+                "{{\"left\":{},\"right\":{}}}",
+                format_optional_entry_json(ed.left),
+                format_optional_entry_json(ed.right),
+            ),
+            None => "null".to_string(),
+        };
+        let spans_json: Vec<String> = report.spans.iter().map(format_diff_span_json).collect();
+        println!(
+            "{{\"tool\":\"{TOOL_NAME}\",\"subcommand\":\"diff\",\"equal\":{},\"left\":{},\"right\":{},\"entry_diff\":{entry_diff_json},\"summary\":{{\"equal_bytes\":{},\"added_bytes\":{},\"removed_bytes\":{},\"modified_bytes\":{},\"left_bytes\":{},\"right_bytes\":{},\"diff_spans\":{}}},\"spans\":[{}]}}",
+            report.is_equal(),
+            format_diff_side_json(&cfg.left, left),
+            format_diff_side_json(&cfg.right, right),
+            report.equal_bytes,
+            report.added_bytes,
+            report.removed_bytes,
+            report.modified_bytes,
+            report.left_bytes,
+            report.right_bytes,
+            report.spans.len(),
+            spans_json.join(","),
+        );
+        return;
+    }
+
+    if report.is_equal() {
+        println!(
+            "diff: MATCH (equal_bytes={}, left={}, right={})",
+            report.equal_bytes, cfg.left.raw, cfg.right.raw
+        );
+        return;
+    }
+
+    println!(
+        "diff: MISMATCH (spans={}, added={}, removed={}, modified={}, equal={})",
+        report.spans.len(),
+        report.added_bytes,
+        report.removed_bytes,
+        report.modified_bytes,
+        report.equal_bytes
+    );
+    if let Some(ed) = report.entry_diff {
+        println!(
+            "  entry: left={} right={}",
+            format_optional_entry_text(ed.left),
+            format_optional_entry_text(ed.right),
+        );
+    }
+    for span in &report.spans {
+        let len = span.range.len();
+        match span.kind {
+            DiffKind::Added => {
+                println!(
+                    "  + 0x{:08x}..0x{:08x} ({len} bytes) right={}",
+                    span.range.start,
+                    span.range.end,
+                    format_hex_preview(&span.right_preview)
+                );
+            }
+            DiffKind::Removed => {
+                println!(
+                    "  - 0x{:08x}..0x{:08x} ({len} bytes) left={}",
+                    span.range.start,
+                    span.range.end,
+                    format_hex_preview(&span.left_preview)
+                );
+            }
+            DiffKind::Modified => {
+                println!(
+                    "  ~ 0x{:08x}..0x{:08x} ({len} bytes) left={} right={}",
+                    span.range.start,
+                    span.range.end,
+                    format_hex_preview(&span.left_preview),
+                    format_hex_preview(&span.right_preview)
+                );
+            }
+        }
+    }
+}
+
+fn run_diff(cfg: &DiffCliConfig) -> Result<bool, String> {
+    let mut elf_buffers = Vec::new();
+    let left = load_input_spec(&cfg.left, &mut elf_buffers)?;
+    let right = load_input_spec(&cfg.right, &mut elf_buffers)?;
+    let opts = DiffOptions {
+        window: cfg.window,
+        ignore_ranges: cfg.ignore_ranges.clone(),
+        fill_byte: cfg.fill_byte,
+        compare_entry: cfg.compare_entry,
+    };
+    let report = left.diff(&right, &opts)?;
+    emit_diff_report(cfg, &left, &right, &report);
+    Ok(report.is_equal())
+}
+
+fn apply_verify_manifest(
+    cfg: &mut VerifyCliConfig,
+    manifest: &ImageManifest,
+    manifest_root: &Path,
+) -> Result<(), String> {
+    if cfg.fill_byte.is_none() {
+        cfg.fill_byte = manifest.fill_byte;
+    }
+
+    if !manifest.remaps.is_empty() {
+        let mut combined = manifest.remaps.clone();
+        combined.extend(cfg.remaps.iter().copied());
+        cfg.remaps = combined;
+    }
+
+    if let Some(ref mcrc) = manifest.crc {
+        if cfg.crc_range.is_none() {
+            cfg.crc_range = Some(mcrc.range);
+        }
+        if cfg.crc_addr.is_none() && cfg.crc_symbol.is_none() {
+            cfg.crc_addr = mcrc.addr;
+            cfg.crc_symbol = mcrc.symbol.clone();
+        }
+        if !cfg.crc_profile_set {
+            cfg.crc_profile = CrcProfile::from(mcrc.profile);
+        }
+        if !cfg.crc_endianness_set {
+            cfg.crc_endianness = mcrc.endianness;
+        }
+    }
+
+    if !manifest.crcs.is_empty() {
+        let mut combined = Vec::with_capacity(manifest.crcs.len() + cfg.crc_specs.len());
+        for mc in &manifest.crcs {
+            let target = if let Some(addr) = mc.addr {
+                CrcTarget::Address(addr)
+            } else if let Some(ref sym) = mc.symbol {
+                CrcTarget::Symbol(sym.clone())
+            } else {
+                return Err("manifest crcs entry missing target".to_string());
+            };
+            combined.push(CrcSpec {
+                profile: mc.profile,
+                range: mc.range,
+                target,
+                endianness: mc.endianness,
+                fill_byte: mc.fill_byte,
+            });
+        }
+        combined.extend(cfg.crc_specs.iter().cloned());
+        cfg.crc_specs = combined;
+    }
+
+    if !manifest.hashes.is_empty() {
+        let mut combined = Vec::with_capacity(manifest.hashes.len() + cfg.hash_specs.len());
+        for (idx, mh) in manifest.hashes.iter().enumerate() {
+            let target = if let Some(addr) = mh.addr {
+                Some(CrcTarget::Address(addr))
+            } else {
+                mh.symbol.clone().map(CrcTarget::Symbol)
+            };
+            let out_path = match &mh.out_path {
+                Some(p) => Some(resolve_confined_manifest_input(
+                    manifest_root,
+                    p,
+                    &format!("image.hashes[{idx}].out"),
+                )?),
+                None => None,
+            };
+            combined.push(HashSpec {
+                algo: mh.algo,
+                range: mh.range,
+                target,
+                out_path,
+                fill_byte: mh.fill_byte,
+            });
+        }
+        combined.extend(cfg.hash_specs.iter().cloned());
+        cfg.hash_specs = combined;
+    }
+
+    if !manifest.signatures.is_empty() {
+        let mut combined = Vec::with_capacity(manifest.signatures.len() + cfg.sign_specs.len());
+        for (idx, ms) in manifest.signatures.iter().enumerate() {
+            let Some(ref verify_cmd) = ms.verify_cmd else {
+                return Err(format!(
+                    "manifest 'image.signatures[{idx}]' is missing 'verify_cmd'; cannot verify declared signature without a verifier command"
+                ));
+            };
+            if !cfg.allow_manifest_verifiers {
+                return Err(
+                    "manifest 'image.signatures' defines external verifier command(s), which are disabled by default for security; pass --allow-manifest-verifiers to opt in"
+                        .to_string(),
+                );
+            }
+            let target = if let Some(addr) = ms.addr {
+                CrcTarget::Address(addr)
+            } else if let Some(ref sym) = ms.symbol {
+                CrcTarget::Symbol(sym.clone())
+            } else {
+                return Err("manifest signatures entry missing target".to_string());
+            };
+            combined.push(SignSpec {
+                range: ms.range,
+                target,
+                cmd: verify_cmd.clone(),
+                args: ms.verify_args.clone(),
+                sig_len: ms.sig_len,
+                input_mode: ms.input_mode,
+                handoff: ms.handoff,
+                fill_byte: ms.fill_byte,
+            });
+        }
+        combined.extend(cfg.sign_specs.iter().cloned());
+        cfg.sign_specs = combined;
+    }
+
+    if cfg.crc_range.is_some() && cfg.crc_addr.is_none() && cfg.crc_symbol.is_none() {
+        return Err(
+            "--crc-range requires either --crc-addr <ADDR> or --crc-symbol <SYMBOL>".to_string(),
+        );
+    }
+    if cfg.crc_range.is_none() && (cfg.crc_addr.is_some() || cfg.crc_symbol.is_some()) {
+        return Err("--crc-addr / --crc-symbol requires --crc-range <START..END>".to_string());
+    }
+    if cfg.crc_range.is_none()
+        && cfg.crc_specs.is_empty()
+        && cfg.hash_specs.is_empty()
+        && cfg.sign_specs.is_empty()
+    {
+        return Err(
+            "no verification checks found in manifest or CLI flags (expected crc/crcs, hashes, or signatures with verify_cmd)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn format_crc_verify_json(r: &CrcVerifyResult) -> String {
+    let detail_json = match &r.detail {
+        Some(d) => format!("\"{}\"", json_escape(d)),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"profile\":\"{}\",\"width_bits\":{},\"endianness\":\"{}\",\"range\":\"0x{:08x}..0x{:08x}\",\"target\":\"0x{:08x}\",\"expected\":\"{}\",\"actual\":\"{}\",\"passed\":{},\"detail\":{detail_json}}}",
+        r.profile.as_str(),
+        r.profile.bit_width(),
+        r.endianness.as_str(),
+        r.range.start,
+        r.range.end,
+        r.target_addr,
+        r.profile.format_checksum(r.expected),
+        r.profile.format_checksum(r.actual),
+        r.passed,
+    )
+}
+
+fn format_hash_verify_json(r: &HashVerifyResult) -> String {
+    let target_json = match r.target_addr {
+        Some(addr) => format!("\"0x{addr:08x}\""),
+        None => "null".to_string(),
+    };
+    let out_json = match &r.out_path {
+        Some(p) => format!("\"{}\"", json_escape(&p.display().to_string())),
+        None => "null".to_string(),
+    };
+    let actual_emb_json = match &r.actual_embedded {
+        Some(d) => format!("\"{}\"", format_digest_hex(d)),
+        None => "null".to_string(),
+    };
+    let actual_side_json = match &r.actual_sidecar {
+        Some(d) => format!("\"{}\"", format_digest_hex(d)),
+        None => "null".to_string(),
+    };
+    let detail_json = match &r.detail {
+        Some(d) => format!("\"{}\"", json_escape(d)),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"algo\":\"{}\",\"range\":\"0x{:08x}..0x{:08x}\",\"target\":{target_json},\"out\":{out_json},\"expected\":\"{}\",\"actual_embedded\":{actual_emb_json},\"actual_sidecar\":{actual_side_json},\"passed\":{},\"detail\":{detail_json}}}",
+        r.algo.as_str(),
+        r.range.start,
+        r.range.end,
+        format_digest_hex(&r.expected),
+        r.passed,
+    )
+}
+
+fn format_sign_verify_json(r: &SignVerifyResult) -> String {
+    let exit_json = match r.exit_code {
+        Some(c) => c.to_string(),
+        None => "null".to_string(),
+    };
+    let detail_json = match &r.detail {
+        Some(d) => format!("\"{}\"", json_escape(d)),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"cmd\":\"{}\",\"input\":\"{}\",\"handoff\":\"{}\",\"range\":\"0x{:08x}..0x{:08x}\",\"target\":\"0x{:08x}\",\"sig_len\":{},\"digest\":\"{}\",\"signature_sha256\":\"{}\",\"exit_code\":{exit_json},\"passed\":{},\"detail\":{detail_json}}}",
+        json_escape(&r.cmd),
+        r.input_mode.as_str(),
+        r.handoff.as_str(),
+        r.range.start,
+        r.range.end,
+        r.target_addr,
+        r.sig_len,
+        format_digest_hex(&r.digest),
+        format_digest_hex(&r.signature_sha256),
+        r.passed,
+    )
+}
+
+fn run_verify(cfg: &VerifyCliConfig) -> Result<bool, String> {
+    let mut effective = cfg.clone();
+    if let Some(ref manifest_path) = cfg.manifest_path {
+        let manifest = ImageManifest::from_file(manifest_path)?;
+        let manifest_root = canonical_manifest_root(manifest_path)?;
+        apply_verify_manifest(&mut effective, &manifest, &manifest_root)?;
+    }
+    let cfg = &effective;
+
+    let mut named_images: Vec<NamedImage> = Vec::with_capacity(cfg.inputs.len());
+    let mut elf_buffers: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut input_summaries: Vec<InputSummary> = Vec::with_capacity(cfg.inputs.len());
+
+    for input in &cfg.inputs {
+        let img = load_input_spec(input, &mut elf_buffers)?;
+        input_summaries.push(InputSummary {
+            path: input.path.clone(),
+            format: input.format,
+            regions: img.regions().len(),
+            bytes: img.total_bytes(),
+        });
+        named_images.push(NamedImage {
+            source: input.raw.clone(),
+            image: img,
+        });
+    }
+
+    for elf_path in &cfg.elf_paths {
+        let bytes = fs::read(elf_path)
+            .map_err(|e| format!("failed to read ELF {}: {e}", elf_path.display()))?;
+        elf_buffers.push((elf_path.display().to_string(), bytes));
+    }
+
+    let mut image = FlashImage::merge_named(named_images)?;
+    if !cfg.remaps.is_empty() {
+        image.record_remaps(&cfg.remaps);
+    }
+
+    let elf_sources: Vec<ElfSource<'_>> = elf_buffers
+        .iter()
+        .map(|(src, bytes)| ElfSource {
+            source: src.as_str(),
+            bytes: bytes.as_slice(),
+        })
+        .collect();
+
+    let default_fill = cfg.fill_byte.unwrap_or(0xFF);
+
+    let mut crc_blocks: Vec<CrcBlockConfig> =
+        Vec::with_capacity(cfg.crc_specs.len() + usize::from(cfg.crc_range.is_some()));
+    if let Some(range) = cfg.crc_range {
+        let target = if let Some(addr) = cfg.crc_addr {
+            CrcTarget::Address(addr)
+        } else if let Some(ref sym) = cfg.crc_symbol {
+            CrcTarget::Symbol(sym.clone())
+        } else {
+            return Err("internal error: missing CRC target".to_string());
+        };
+        crc_blocks.push(CrcBlockConfig {
+            range,
+            target,
+            profile: cfg.crc_profile,
+            endianness: cfg.crc_endianness,
+            fill_byte: default_fill,
+        });
+    }
+    for spec in &cfg.crc_specs {
+        crc_blocks.push(CrcBlockConfig {
+            range: spec.range,
+            target: spec.target.clone(),
+            profile: spec.profile,
+            endianness: spec.endianness,
+            fill_byte: spec.fill_byte.unwrap_or(default_fill),
+        });
+    }
+    let crc_results = image.verify_crc_blocks(&elf_sources, &crc_blocks)?;
+
+    let hash_blocks: Vec<HashBlockConfig> = cfg
+        .hash_specs
+        .iter()
+        .map(|spec| HashBlockConfig {
+            algo: spec.algo,
+            range: spec.range,
+            target: spec.target.clone(),
+            out_path: spec.out_path.clone(),
+            fill_byte: spec.fill_byte.unwrap_or(default_fill),
+        })
+        .collect();
+    let hash_results = image.verify_hash_blocks(&elf_sources, &hash_blocks)?;
+
+    let sign_blocks: Vec<VerifySignBlockConfig> = cfg
+        .sign_specs
+        .iter()
+        .map(|spec| VerifySignBlockConfig {
+            range: spec.range,
+            target: spec.target.clone(),
+            cmd: spec.cmd.clone(),
+            args: spec.args.clone(),
+            sig_len: spec.sig_len,
+            input_mode: spec.input_mode,
+            handoff: spec.handoff,
+            fill_byte: spec.fill_byte.unwrap_or(default_fill),
+        })
+        .collect();
+    let sign_results = image.verify_sign_blocks(&elf_sources, &sign_blocks)?;
+
+    let total_checks = crc_results.len() + hash_results.len() + sign_results.len();
+    let passed_checks = crc_results.iter().filter(|r| r.passed).count()
+        + hash_results.iter().filter(|r| r.passed).count()
+        + sign_results.iter().filter(|r| r.passed).count();
+    let failed_checks = total_checks - passed_checks;
+    let all_passed = failed_checks == 0;
+
+    if cfg.json {
+        let inputs_json: Vec<String> = input_summaries
+            .iter()
+            .map(|inp| {
+                let base_field = match inp.format.base_addr() {
+                    Some(addr) => format!(",\"base_addr\":\"0x{addr:08x}\""),
+                    None => String::new(),
+                };
+                format!(
+                    "{{\"path\":\"{}\",\"format\":\"{}\"{base_field},\"regions\":{},\"bytes\":{}}}",
+                    json_escape(&inp.path.display().to_string()),
+                    inp.format.as_str(),
+                    inp.regions,
+                    inp.bytes
+                )
+            })
+            .collect();
+        let crcs_json: Vec<String> = crc_results.iter().map(format_crc_verify_json).collect();
+        let hashes_json: Vec<String> = hash_results.iter().map(format_hash_verify_json).collect();
+        let signs_json: Vec<String> = sign_results.iter().map(format_sign_verify_json).collect();
+        println!(
+            "{{\"tool\":\"{TOOL_NAME}\",\"subcommand\":\"verify\",\"passed\":{all_passed},\"total_checks\":{total_checks},\"passed_checks\":{passed_checks},\"failed_checks\":{failed_checks},\"inputs\":[{}],\"crcs\":[{}],\"hashes\":[{}],\"signatures\":[{}]}}",
+            inputs_json.join(","),
+            crcs_json.join(","),
+            hashes_json.join(","),
+            signs_json.join(","),
+        );
+    } else {
+        for r in &crc_results {
+            let status = if r.passed { "PASS" } else { "FAIL" };
+            if r.passed {
+                println!(
+                    "  [{status}] crc {} 0x{:08x}..0x{:08x} @ 0x{:08x}: {}",
+                    r.profile.as_str(),
+                    r.range.start,
+                    r.range.end,
+                    r.target_addr,
+                    r.profile.format_checksum(r.expected),
+                );
+            } else {
+                println!(
+                    "  [{status}] crc {} 0x{:08x}..0x{:08x} @ 0x{:08x}: expected {} actual {}{}",
+                    r.profile.as_str(),
+                    r.range.start,
+                    r.range.end,
+                    r.target_addr,
+                    r.profile.format_checksum(r.expected),
+                    r.profile.format_checksum(r.actual),
+                    r.detail
+                        .as_deref()
+                        .map_or(String::new(), |d| format!(" ({d})")),
+                );
+            }
+        }
+        for r in &hash_results {
+            let status = if r.passed { "PASS" } else { "FAIL" };
+            let loc = match (r.target_addr, &r.out_path) {
+                (Some(a), Some(p)) => format!("0x{a:08x} + {}", p.display()),
+                (Some(a), None) => format!("0x{a:08x}"),
+                (None, Some(p)) => p.display().to_string(),
+                (None, None) => "<none>".to_string(),
+            };
+            if r.passed {
+                println!(
+                    "  [{status}] hash {} 0x{:08x}..0x{:08x} @ {loc}: {}",
+                    r.algo.as_str(),
+                    r.range.start,
+                    r.range.end,
+                    format_digest_hex(&r.expected),
+                );
+            } else {
+                println!(
+                    "  [{status}] hash {} 0x{:08x}..0x{:08x} @ {loc}: {}",
+                    r.algo.as_str(),
+                    r.range.start,
+                    r.range.end,
+                    r.detail.as_deref().unwrap_or("digest mismatch"),
+                );
+            }
+        }
+        for r in &sign_results {
+            let status = if r.passed { "PASS" } else { "FAIL" };
+            if r.passed {
+                println!(
+                    "  [{status}] sign 0x{:08x}..0x{:08x} @ 0x{:08x} ({} bytes) via '{}'",
+                    r.range.start, r.range.end, r.target_addr, r.sig_len, r.cmd,
+                );
+            } else {
+                println!(
+                    "  [{status}] sign 0x{:08x}..0x{:08x} @ 0x{:08x} ({} bytes) via '{}': {}",
+                    r.range.start,
+                    r.range.end,
+                    r.target_addr,
+                    r.sig_len,
+                    r.cmd,
+                    r.detail
+                        .as_deref()
+                        .unwrap_or("signature verification failed"),
+                );
+            }
+        }
+        if all_passed {
+            println!("verify: PASS ({passed_checks}/{total_checks} checks passed)");
+        } else {
+            println!("verify: FAIL ({failed_checks}/{total_checks} checks failed)");
+        }
+    }
+
+    Ok(all_passed)
+}
+
 fn run(cfg: &CliConfig) -> Result<(), String> {
     let mut effective = cfg.clone();
     if let Some(ref manifest_path) = cfg.manifest_path {
@@ -2087,40 +3135,7 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
     let mut input_summaries: Vec<InputSummary> = Vec::with_capacity(cfg.inputs.len());
 
     for input in &cfg.inputs {
-        let img = match input.format {
-            InputFormat::Elf32 => {
-                let bytes = fs::read(&input.path)
-                    .map_err(|e| format!("failed to read ELF {}: {e}", input.path.display()))?;
-                let img = FlashImage::from_elf32(&bytes)
-                    .map_err(|e| format!("failed to decode ELF {}: {e}", input.path.display()))?;
-                elf_buffers.push((input.raw.clone(), bytes));
-                img
-            }
-            InputFormat::Ihex => {
-                let text = fs::read_to_string(&input.path).map_err(|e| {
-                    format!("failed to read Intel HEX {}: {e}", input.path.display())
-                })?;
-                FlashImage::from_ihex(&text).map_err(|e| {
-                    format!("failed to decode Intel HEX {}: {e}", input.path.display())
-                })?
-            }
-            InputFormat::Srec => {
-                let text = fs::read_to_string(&input.path).map_err(|e| {
-                    format!("failed to read S-Record {}: {e}", input.path.display())
-                })?;
-                FlashImage::from_srec(&text).map_err(|e| {
-                    format!("failed to decode S-Record {}: {e}", input.path.display())
-                })?
-            }
-            InputFormat::Bin { base_addr } => {
-                let bytes = fs::read(&input.path).map_err(|e| {
-                    format!("failed to read raw binary {}: {e}", input.path.display())
-                })?;
-                FlashImage::from_bin(base_addr, &bytes).map_err(|e| {
-                    format!("failed to load raw binary {}: {e}", input.path.display())
-                })?
-            }
-        };
+        let img = load_input_spec(input, &mut elf_buffers)?;
 
         input_summaries.push(InputSummary {
             path: input.path.clone(),
@@ -2431,9 +3446,22 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    let usage = match args.first().map(String::as_str) {
+        Some("diff") => DIFF_USAGE_LINE,
+        Some("verify") => VERIFY_USAGE_LINE,
+        _ => USAGE_LINE,
+    };
     match parse_args(&args) {
         Ok(ParseOutcome::Help) => {
             print_help();
+            process::exit(EXIT_OK);
+        }
+        Ok(ParseOutcome::DiffHelp) => {
+            print_diff_help();
+            process::exit(EXIT_OK);
+        }
+        Ok(ParseOutcome::VerifyHelp) => {
+            print_verify_help();
             process::exit(EXIT_OK);
         }
         Ok(ParseOutcome::Version) => {
@@ -2447,8 +3475,24 @@ fn main() {
             }
             process::exit(EXIT_OK);
         }
+        Ok(ParseOutcome::Diff(cfg)) => match run_diff(&cfg) {
+            Ok(true) => process::exit(EXIT_OK),
+            Ok(false) => process::exit(EXIT_ERROR),
+            Err(err) => {
+                eprintln!("{TOOL_NAME}: error: {err}");
+                process::exit(EXIT_ERROR);
+            }
+        },
+        Ok(ParseOutcome::Verify(cfg)) => match run_verify(&cfg) {
+            Ok(true) => process::exit(EXIT_OK),
+            Ok(false) => process::exit(EXIT_ERROR),
+            Err(err) => {
+                eprintln!("{TOOL_NAME}: error: {err}");
+                process::exit(EXIT_ERROR);
+            }
+        },
         Err(err) => {
-            print_arg_error(TOOL_NAME, &err, USAGE_LINE);
+            print_arg_error(TOOL_NAME, &err, usage);
             process::exit(EXIT_USAGE);
         }
     }
@@ -3238,6 +4282,257 @@ mod tests {
             "{straddle_err}"
         );
         assert!(!straddle_hex.exists());
+    }
+
+    #[test]
+    fn parses_diff_and_verify_subcommand_cli_options() {
+        assert_eq!(
+            parse_args(&to_vec(&["diff", "--help"])).unwrap(),
+            ParseOutcome::DiffHelp
+        );
+        assert_eq!(
+            parse_args(&to_vec(&["verify", "--help"])).unwrap(),
+            ParseOutcome::VerifyHelp
+        );
+
+        let ParseOutcome::Diff(dcfg) = parse_args(&to_vec(&[
+            "diff",
+            "a.hex",
+            "b.srec",
+            "--range",
+            "0x80000000..0x80010000",
+            "--ignore-range",
+            "0x80000100..0x80000200",
+            "--ignore-range",
+            "0x80000300..=0x80000303",
+            "--fill-byte",
+            "0xFF",
+            "--compare-entry",
+            "--json",
+        ]))
+        .unwrap() else {
+            panic!("expected Diff outcome");
+        };
+        assert_eq!(dcfg.left.format, InputFormat::Ihex);
+        assert_eq!(dcfg.right.format, InputFormat::Srec);
+        assert_eq!(
+            dcfg.window,
+            Some(AddressRange::new(0x8000_0000, 0x8001_0000).unwrap())
+        );
+        assert_eq!(dcfg.ignore_ranges.len(), 2);
+        assert_eq!(dcfg.fill_byte, Some(0xFF));
+        assert!(dcfg.compare_entry);
+        assert!(dcfg.json);
+
+        // diff rejects missing or extra positionals
+        assert!(parse_args(&to_vec(&["diff", "only_one.hex"])).is_err());
+        assert!(parse_args(&to_vec(&["diff", "a.hex", "b.hex", "c.hex"])).is_err());
+
+        let ParseOutcome::Verify(vcfg) = parse_args(&to_vec(&[
+            "verify",
+            "release.hex",
+            "--manifest",
+            "build.json",
+            "--elf",
+            "app.elf",
+            "--remap",
+            "+0x20000000",
+            "--fill-byte",
+            "0xFF",
+            "--crc",
+            "profile=ieee,range=0x80000000..0x8000FFFC,symbol=__app_crc32",
+            "--hash",
+            "algo=sha256,range=0x80000000..0x80010000,addr=0x80010000",
+            "--verify-sign",
+            "range=0x80000000..0x80010000,addr=0x80010020,cmd=verifier,sig-len=64,input=digest,handoff=file",
+            "--json",
+        ]))
+        .unwrap() else {
+            panic!("expected Verify outcome");
+        };
+        assert_eq!(vcfg.inputs.len(), 1);
+        assert_eq!(vcfg.elf_paths, vec![PathBuf::from("app.elf")]);
+        assert_eq!(vcfg.manifest_path, Some(PathBuf::from("build.json")));
+        assert_eq!(vcfg.remaps.len(), 1);
+        assert_eq!(vcfg.crc_specs.len(), 1);
+        assert_eq!(vcfg.hash_specs.len(), 1);
+        assert_eq!(vcfg.sign_specs.len(), 1);
+        assert!(vcfg.json);
+
+        // verify without manifest or checks fails
+        assert!(parse_args(&to_vec(&["verify", "release.hex"])).is_err());
+        assert!(parse_args(&to_vec(&["verify"])).is_err());
+    }
+
+    #[test]
+    fn apply_verify_manifest_confines_hash_out_and_gates_verify_cmd() {
+        use rustauto_targets::temp_fs::PrivateTempDir;
+
+        let tmp = PrivateTempDir::new("rustauto-image-verify-manifest").unwrap();
+        let mdir = tmp.path().join("build");
+        let digests = mdir.join("digests");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&digests).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let digest_file = digests.join("fw.sha256");
+        fs::write(&digest_file, [0u8; 32]).unwrap();
+        let outside_file = outside.join("secret.sha256");
+        fs::write(&outside_file, [0u8; 32]).unwrap();
+
+        let manifest_file = mdir.join("manifest.json");
+        fs::write(&manifest_file, "{}").unwrap();
+        let manifest_root = canonical_manifest_root(&manifest_file).unwrap();
+
+        let ParseOutcome::Verify(mut cfg) = parse_args(&to_vec(&[
+            "verify",
+            "release.hex",
+            "--manifest",
+            manifest_file.to_str().unwrap(),
+        ]))
+        .unwrap() else {
+            panic!("expected Verify outcome");
+        };
+
+        // Relative hash sidecar path confined inside manifest_root resolves cleanly.
+        let manifest_with_hashes = ImageManifest::parse_json_str(
+            r#"{
+  "schema_version": 1,
+  "image": {
+    "hashes": [
+      { "algo": "sha256", "range": "0x80000000..0x80000040", "out": "digests/fw.sha256" }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        apply_verify_manifest(&mut cfg, &manifest_with_hashes, &manifest_root).unwrap();
+        assert_eq!(cfg.hash_specs.len(), 1);
+        assert_eq!(
+            cfg.hash_specs[0].out_path,
+            Some(fs::canonicalize(&digest_file).unwrap())
+        );
+
+        // Absolute and parent-traversal hash sidecar paths must be rejected at parse time.
+        for (bad_out, expected_err) in [
+            (outside_file.display().to_string(), "relative path"),
+            (
+                "../outside/secret.sha256".to_string(),
+                "parent directory traversal",
+            ),
+        ] {
+            let err = ImageManifest::parse_json_str(&format!(
+                r#"{{"schema_version":1,"image":{{"hashes":[{{"algo":"sha256","range":"0x80000000..0x80000040","out":"{}"}}]}}}}"#,
+                bad_out.replace('\\', "\\\\")
+            ))
+            .unwrap_err();
+            assert!(
+                err.contains(expected_err),
+                "bad_out={bad_out}: expected '{expected_err}', got '{err}'"
+            );
+        }
+
+        // Symlinked hash sidecar path escaping manifest_root must be rejected by apply_verify_manifest.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, digests.join("sym.sha256")).unwrap();
+            let ParseOutcome::Verify(mut sym_cfg) = parse_args(&to_vec(&[
+                "verify",
+                "release.hex",
+                "--manifest",
+                manifest_file.to_str().unwrap(),
+            ]))
+            .unwrap() else {
+                panic!("expected Verify outcome");
+            };
+            let sym_manifest = ImageManifest::parse_json_str(
+                r#"{"schema_version":1,"image":{"hashes":[{"algo":"sha256","range":"0x80000000..0x80000040","out":"digests/sym.sha256"}]}}"#,
+            )
+            .unwrap();
+            let err =
+                apply_verify_manifest(&mut sym_cfg, &sym_manifest, &manifest_root).unwrap_err();
+            assert!(err.contains("symbolic link"), "{err}");
+        }
+
+        // Manifest with a signature lacking verify_cmd must fail closed even when CRCs exist.
+        let ParseOutcome::Verify(mut sig_cfg) = parse_args(&to_vec(&[
+            "verify",
+            "release.hex",
+            "--manifest",
+            manifest_file.to_str().unwrap(),
+        ]))
+        .unwrap() else {
+            panic!("expected Verify outcome");
+        };
+        let manifest_missing_verify_cmd = ImageManifest::parse_json_str(
+            r#"{
+  "schema_version": 1,
+  "image": {
+    "crcs": [
+      { "profile": "ieee", "range": "0x80000000..0x80000040", "addr": "0x80000040" }
+    ],
+    "signatures": [
+      {
+        "range": "0x80000000..0x80000040",
+        "addr": "0x80000060",
+        "cmd": "signer",
+        "sig_len": 64
+      }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        let err = apply_verify_manifest(&mut sig_cfg, &manifest_missing_verify_cmd, &manifest_root)
+            .unwrap_err();
+        assert!(err.contains("image.signatures[0]"), "{err}");
+        assert!(err.contains("verify_cmd"), "{err}");
+
+        // Manifest with verify_cmd requires explicit --allow-manifest-verifiers opt-in.
+        let manifest_with_verify_cmd = ImageManifest::parse_json_str(
+            r#"{
+  "schema_version": 1,
+  "image": {
+    "signatures": [
+      {
+        "range": "0x80000000..0x80000040",
+        "addr": "0x80000060",
+        "cmd": "signer",
+        "verify_cmd": "verifier",
+        "verify_args": ["--check"],
+        "sig_len": 64
+      }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        let ParseOutcome::Verify(mut denied_cfg) = parse_args(&to_vec(&[
+            "verify",
+            "release.hex",
+            "--manifest",
+            manifest_file.to_str().unwrap(),
+        ]))
+        .unwrap() else {
+            panic!("expected Verify outcome");
+        };
+        let err = apply_verify_manifest(&mut denied_cfg, &manifest_with_verify_cmd, &manifest_root)
+            .unwrap_err();
+        assert!(err.contains("--allow-manifest-verifiers"), "{err}");
+
+        let ParseOutcome::Verify(mut allowed_cfg) = parse_args(&to_vec(&[
+            "verify",
+            "release.hex",
+            "--manifest",
+            manifest_file.to_str().unwrap(),
+            "--allow-manifest-verifiers",
+        ]))
+        .unwrap() else {
+            panic!("expected Verify outcome");
+        };
+        apply_verify_manifest(&mut allowed_cfg, &manifest_with_verify_cmd, &manifest_root).unwrap();
+        assert_eq!(allowed_cfg.sign_specs.len(), 1);
+        assert_eq!(allowed_cfg.sign_specs[0].cmd, "verifier");
     }
 
     #[cfg(unix)]

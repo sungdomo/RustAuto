@@ -7,11 +7,13 @@
 
 pub mod bin;
 pub mod crc;
+pub mod diff;
 pub mod ihex;
 pub mod manifest;
 pub mod sha256;
 pub mod signer;
 pub mod srec;
+pub mod verify;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -23,6 +25,9 @@ use rustauto_elf::{
 
 pub use bin::{BinOptions, DEFAULT_MAX_BIN_BYTES, encode_bin};
 pub use crc::{Crc16Profile, Crc32Profile, CrcEndianness, CrcProfile};
+pub use diff::{
+    DIFF_PREVIEW_BYTES, DiffKind, DiffOptions, DiffReport, DiffSpan, EntryDiff, diff_images,
+};
 pub use ihex::{DEFAULT_IHEX_WIDTH, DecodedIhex, IhexOptions, decode_ihex, encode_ihex};
 pub use manifest::{
     ImageFormat, ImageManifest, ManifestA2l, ManifestCrc, ManifestCrcBlock, ManifestHash,
@@ -32,6 +37,10 @@ pub use sha256::{SHA256_LEN, Sha256, format_digest_hex, sha256};
 pub use signer::{SignBlockConfig, SignBlockResult, SignHandoff, SignInputMode};
 pub use srec::{
     DEFAULT_SREC_WIDTH, DecodedSrec, SrecOptions, SrecVariant, decode_srec, encode_srec,
+};
+pub use verify::{
+    CrcVerifyResult, HashVerifyResult, SignVerifyResult, VerifySignBlockConfig, verify_crc_blocks,
+    verify_hash_blocks, verify_sign_blocks,
 };
 
 /// Half-open 32-bit address range `[start, end)` where `end <= 0x1_0000_0000`.
@@ -830,6 +839,34 @@ impl FlashImage {
         Ok(cur_start as u32)
     }
 
+    /// Record address remaps for symbol-address translation without mutating loaded
+    /// region bytes (used when verifying an already-remapped flash image against an
+    /// unremapped ELF32 symbol table).
+    pub fn record_remaps(&mut self, remaps: &[RemapSpec]) {
+        self.applied_remaps.extend_from_slice(remaps);
+    }
+
+    /// Returns `true` if every byte in `range` is populated in this image.
+    #[must_use]
+    pub fn is_range_populated(&self, range: AddressRange) -> bool {
+        let mut cursor = u64::from(range.start);
+        for region in &self.regions {
+            let r_start = u64::from(region.start);
+            let r_end = region.end();
+            if r_end <= cursor {
+                continue;
+            }
+            if r_start > cursor {
+                return false;
+            }
+            cursor = r_end;
+            if cursor >= range.end {
+                return true;
+            }
+        }
+        cursor >= range.end
+    }
+
     fn contains_span(&self, addr: u32, width: u64) -> bool {
         if width == 0 {
             return false;
@@ -844,12 +881,13 @@ impl FlashImage {
         idx > 0 && end <= self.regions[idx - 1].end()
     }
 
-    fn resolve_target_addr(
+    fn resolve_target_addr_inner(
         &self,
         target: &CrcTarget,
         resolved_symbols: &HashMap<&str, ResolvedLoadableSymbol>,
         width: u64,
         kind: &str,
+        require_loaded_span: bool,
     ) -> Result<u32, String> {
         match target {
             CrcTarget::Address(addr) => Ok(*addr),
@@ -863,8 +901,8 @@ impl FlashImage {
                 let target_addr = self
                     .remap_symbol_span(sym_info.lma, width)
                     .map_err(|err| format!("{kind} target symbol '{sym}': {err}"))?;
-                let target_end = u64::from(target_addr) + width;
-                if !self.contains_span(target_addr, width) {
+                if require_loaded_span && !self.contains_span(target_addr, width) {
+                    let target_end = u64::from(target_addr) + width;
                     return Err(format!(
                         "{kind} target symbol '{sym}' (VMA 0x{:08x}, LMA 0x{:08x}) write span 0x{target_addr:08x}..0x{target_end:08x} ({width} bytes) falls outside loaded flash regions",
                         sym_info.vma, sym_info.lma
@@ -873,6 +911,26 @@ impl FlashImage {
                 Ok(target_addr)
             }
         }
+    }
+
+    fn resolve_target_addr(
+        &self,
+        target: &CrcTarget,
+        resolved_symbols: &HashMap<&str, ResolvedLoadableSymbol>,
+        width: u64,
+        kind: &str,
+    ) -> Result<u32, String> {
+        self.resolve_target_addr_inner(target, resolved_symbols, width, kind, true)
+    }
+
+    pub(crate) fn resolve_target_addr_for_verify(
+        &self,
+        target: &CrcTarget,
+        resolved_symbols: &HashMap<&str, ResolvedLoadableSymbol>,
+        width: u64,
+        kind: &str,
+    ) -> Result<u32, String> {
+        self.resolve_target_addr_inner(target, resolved_symbols, width, kind, false)
     }
 
     /// Clip the image to only retain bytes inside `window`.
@@ -1316,7 +1374,12 @@ impl FlashImage {
         }
     }
 
-    fn compute_crc_range(&self, range: AddressRange, profile: CrcProfile, fill_byte: u8) -> u32 {
+    pub(crate) fn compute_crc_range(
+        &self,
+        range: AddressRange,
+        profile: CrcProfile,
+        fill_byte: u8,
+    ) -> u32 {
         match profile {
             CrcProfile::Crc32(p32) => {
                 let mut state = p32.init();
@@ -1779,6 +1842,38 @@ impl FlashImage {
         Ok(results)
     }
 
+    /// Compare this image against `other` by physical address without mutating either image.
+    pub fn diff(&self, other: &Self, opts: &DiffOptions) -> Result<DiffReport, String> {
+        diff::diff_images(self, other, opts)
+    }
+
+    /// Verify one or more CRC-32 or CRC-16 blocks against stored image bytes without mutating.
+    pub fn verify_crc_blocks(
+        &self,
+        elf_sources: &[ElfSource<'_>],
+        blocks: &[CrcBlockConfig],
+    ) -> Result<Vec<CrcVerifyResult>, String> {
+        verify::verify_crc_blocks(self, elf_sources, blocks)
+    }
+
+    /// Verify one or more SHA-256 hash blocks against embedded bytes and/or sidecar files.
+    pub fn verify_hash_blocks(
+        &self,
+        elf_sources: &[ElfSource<'_>],
+        blocks: &[HashBlockConfig],
+    ) -> Result<Vec<HashVerifyResult>, String> {
+        verify::verify_hash_blocks(self, elf_sources, blocks)
+    }
+
+    /// Verify one or more external signature blocks via direct command execution (no shell).
+    pub fn verify_sign_blocks(
+        &self,
+        elf_sources: &[ElfSource<'_>],
+        blocks: &[VerifySignBlockConfig],
+    ) -> Result<Vec<SignVerifyResult>, String> {
+        verify::verify_sign_blocks(self, elf_sources, blocks)
+    }
+
     fn validate_target(
         &self,
         target: &CrcTarget,
@@ -1911,7 +2006,7 @@ fn enforce_range_byte_budget(
     Ok(())
 }
 
-fn format_target_label(target: &CrcTarget, target_addr: u32, target_end: u64) -> String {
+pub(crate) fn format_target_label(target: &CrcTarget, target_addr: u32, target_end: u64) -> String {
     match target {
         CrcTarget::Address(_) => format!("0x{target_addr:08x}..0x{target_end:08x}"),
         CrcTarget::Symbol(sym) => {
@@ -1920,7 +2015,7 @@ fn format_target_label(target: &CrcTarget, target_addr: u32, target_end: u64) ->
     }
 }
 
-fn resolve_symbols_across_elfs<'a>(
+pub(crate) fn resolve_symbols_across_elfs<'a>(
     elf_sources: &[ElfSource<'_>],
     sym_names: &[&'a str],
     kind: &str,
