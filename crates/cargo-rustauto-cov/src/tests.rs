@@ -2555,6 +2555,154 @@ rustflags = ["-C", "link-arg=-Trh850.ld"]
 }
 
 #[test]
+fn parse_target_rustflags_evaluates_cfg_predicates_and_rejects_subtables_and_malformed() {
+    let cfg = r#"
+[target.'cfg(target_os = "none")']
+rustflags = ["-C", "link-arg=-Tbaremetal.ld"]
+
+[target.'cfg(all(target_arch = "tricore", target_abi = "eabi", target_pointer_width = "32", target_endian = "little"))']
+rustflags = ["-C", "link-arg=-Ttricore-eabi.ld"]
+
+[target.'cfg(any(target_arch = "rh850", target_arch = "tricore",))']
+rustflags = ["-C", "link-arg=-l:auto_crt0.o"]
+
+[target.'cfg(not(target_os = "linux"))']
+rustflags = ["-C", "link-arg=--no-linux"]
+
+[target.'cfg(all())']
+rustflags = ["-C", "link-arg=--always-on"]
+
+[target.'cfg(any())']
+rustflags = ["-C", "link-arg=--never-on"]
+
+[target."cfg(target_os = \"none\")"]
+rustflags = ["-C", "link-arg=--escaped-double-quoted"]
+
+[target.'cfg(target_arch = "rh850")']
+rustflags = ["-C", "link-arg=--rh850-only"]
+
+[target.'cfg(unix)']
+rustflags = ["-C", "link-arg=--unix-only"]
+
+[target.'cfg(target_os = "none")'.env]
+rustflags = ["-C", "link-arg=--must-ignore-single-subtable"]
+
+[target."cfg(target_os = \"none\")".env]
+rustflags = ["-C", "link-arg=--must-ignore-double-subtable"]
+
+[target.'cfg(not(target_os = "none", target_arch = "tricore"))']
+rustflags = ["-C", "link-arg=--must-ignore-malformed"]
+
+[target.'cfg(target_vendor = "unknown")']
+rustflags = ["-C", "link-arg=--after-malformed"]
+"#;
+
+    assert_eq!(
+        parse_target_rustflags_from_config(cfg, "tricore-tc18-unknown-none-eabi"),
+        vec![
+            "-C",
+            "link-arg=-Tbaremetal.ld",
+            "-C",
+            "link-arg=-Ttricore-eabi.ld",
+            "-C",
+            "link-arg=-l:auto_crt0.o",
+            "-C",
+            "link-arg=--no-linux",
+            "-C",
+            "link-arg=--always-on",
+            "-C",
+            "link-arg=--escaped-double-quoted",
+            "-C",
+            "link-arg=--after-malformed",
+        ]
+    );
+
+    assert_eq!(
+        parse_target_rustflags_from_config(cfg, "rh850-g4mh-unknown-none-ccrh"),
+        vec![
+            "-C",
+            "link-arg=-Tbaremetal.ld",
+            "-C",
+            "link-arg=-l:auto_crt0.o",
+            "-C",
+            "link-arg=--no-linux",
+            "-C",
+            "link-arg=--always-on",
+            "-C",
+            "link-arg=--escaped-double-quoted",
+            "-C",
+            "link-arg=--rh850-only",
+            "-C",
+            "link-arg=--after-malformed",
+        ]
+    );
+
+    // Direct validation of malformed cfg syntax and subtable rejection.
+    let facts = TargetCfgFacts::from_target_triple("tricore-tc18-unknown-none-eabi");
+    assert_eq!(
+        section_matches_target_with_cfg(
+            r#"target.'cfg(target_os = "none")'.env"#,
+            "tricore-tc18-unknown-none-eabi",
+            &facts,
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        section_matches_target_with_cfg(
+            r#"target."cfg(target_os = \"none\")".env"#,
+            "tricore-tc18-unknown-none-eabi",
+            &facts,
+        ),
+        Ok(false)
+    );
+    for malformed in [
+        r#"target.'cfg()'"#,
+        r#"target.'cfg(not(target_os = "none", target_arch = "tricore"))'"#,
+        r#"target.'cfg(target_os = "none"'"#,
+        r#"target.'cfg(target_os = 123)'"#,
+        r#"target.'cfg(all(target_os = "none")) trailing'"#,
+    ] {
+        assert!(
+            section_matches_target_with_cfg(malformed, "tricore-tc18-unknown-none-eabi", &facts,)
+                .is_err(),
+            "expected malformed cfg header to return Err: {malformed}"
+        );
+    }
+
+    // Verify rustc --print cfg output parsing (bare flags + multi-valued keys).
+    let rustc_facts = TargetCfgFacts::from_rustc_output(
+        r#"
+debug_assertions
+target_arch="tricore"
+target_abi="eabi"
+target_endian="little"
+target_env=""
+target_feature="tc18"
+target_feature="fpu"
+target_os="none"
+target_pointer_width="32"
+target_vendor="unknown"
+"#,
+    );
+    assert!(rustc_facts.has_flag("debug_assertions"));
+    assert!(!rustc_facts.has_flag("unix"));
+    assert!(rustc_facts.matches_kv("target_feature", "tc18"));
+    assert!(rustc_facts.matches_kv("target_feature", "fpu"));
+    assert!(rustc_facts.matches_kv("target_env", ""));
+    assert_eq!(
+        parse_target_rustflags_from_config_with_cfg(
+            r#"
+[target.'cfg(all(debug_assertions, target_feature = "tc18", target_env = ""))']
+rustflags = ["-C", "link-arg=-Ttc18-debug.ld"]
+"#,
+            "tricore-tc18-unknown-none-eabi",
+            &rustc_facts,
+        ),
+        vec!["-C", "link-arg=-Ttc18-debug.ld"]
+    );
+}
+
+#[test]
 fn cargo_config_target_precedence_and_manifest_path_ancestor_chain() {
     let _tmp_guard = PrivateTempDir::new("rustauto_cov_target_precedence").unwrap();
     let tmp = _tmp_guard.path().to_path_buf();
@@ -2800,6 +2948,149 @@ rustflags = ["-C", "link-arg=-l:member_start.o"]
         !parts.iter().any(|p| p.starts_with("-Z")),
         "must not contain -Z flags: {parts:?}"
     );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn build_cargo_mcdc_command_evaluates_cfg_predicates_from_triple_and_rustc() {
+    let _tmp_guard = PrivateTempDir::new("rustauto_cov_mcdc_cmd_cfg").unwrap();
+    let tmp = _tmp_guard.path().to_path_buf();
+
+    let ws_root = tmp.join("ws");
+    let member_dir = ws_root.join("crates").join("ecu");
+    fs::create_dir_all(ws_root.join(".cargo")).unwrap();
+    fs::create_dir_all(member_dir.join(".cargo")).unwrap();
+    fs::write(member_dir.join("Cargo.toml"), "[package]\nname = \"ecu\"\n").unwrap();
+
+    fs::write(
+        ws_root.join(".cargo/config.toml"),
+        r#"
+[build]
+target = "tricore-tc18-unknown-none-eabi"
+
+[target.'cfg(target_os = "none")']
+rustflags = ["-C", "link-arg=-Tws-baremetal.ld"]
+
+[target.'cfg(target_arch = "rh850")']
+rustflags = ["-C", "link-arg=-Trh850-skip.ld"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        member_dir.join(".cargo/config.toml"),
+        r#"
+[target."cfg(all(target_arch = \"tricore\", not(target_os = \"linux\")))"]
+rustflags = ["-C", "link-arg=-l:tc18_startup.o"]
+
+[target.'cfg(all(target_feature = "tc18", custom_rustc_flag))']
+rustflags = ["-C", "link-arg=--from-rustc-cfg"]
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = parse_args(&svec(&[
+        "--manifest-path",
+        member_dir.join("Cargo.toml").to_str().unwrap(),
+    ]))
+    .unwrap()
+    .unwrap();
+    let no_env = |_: &str| -> Option<String> { None };
+    cfg.resolve_cargo_config_with_env(&tmp, no_env);
+    assert_eq!(cfg.target, "tricore-tc18-unknown-none-eabi");
+
+    // 1. Without rustc on disk, triple-derived cfg facts evaluate os/arch predicates.
+    let tc_missing = ToolchainPaths {
+        rustc: PathBuf::from("/nonexistent/rustc"),
+        llvm_profdata: PathBuf::from("llvm-profdata"),
+        llvm_cov: PathBuf::from("llvm-cov"),
+        llvm_nm: PathBuf::from("llvm-nm"),
+        toolchain_dir: None,
+    };
+    let cmd_fallback = build_cargo_mcdc_command_with_env(&cfg, &tc_missing, &tmp, no_env);
+    let encoded_fallback = cmd_fallback
+        .get_envs()
+        .find_map(|(k, v)| {
+            if k == "CARGO_ENCODED_RUSTFLAGS" {
+                Some(v?.to_str()?.to_string())
+            } else {
+                None
+            }
+        })
+        .expect("CARGO_ENCODED_RUSTFLAGS set");
+    let parts_fallback: Vec<&str> = encoded_fallback.split('\x1f').collect();
+    assert_eq!(
+        parts_fallback,
+        vec![
+            "-C",
+            "link-arg=-Tws-baremetal.ld",
+            "-C",
+            "link-arg=-l:tc18_startup.o",
+            "-C",
+            "instrument-coverage=mcdc",
+            "-C",
+            "opt-level=0",
+            "-g",
+        ]
+    );
+
+    // 2. With a mock rustc on disk, `rustc --print cfg --target <target>` supplies full cfg facts.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mock_rustc = tmp.join("mock-rustc");
+        fs::write(
+            &mock_rustc,
+            r#"#!/bin/sh
+if [ "$1" = "--print" ] && [ "$2" = "cfg" ] && [ "$3" = "--target" ] && [ "$4" = "tricore-tc18-unknown-none-eabi" ]; then
+  printf 'custom_rustc_flag\ntarget_arch="tricore"\ntarget_os="none"\ntarget_abi="eabi"\ntarget_feature="tc18"\n'
+  exit 0
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_rustc).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_rustc, perms).unwrap();
+
+        let tc_mock = ToolchainPaths {
+            rustc: mock_rustc,
+            llvm_profdata: PathBuf::from("llvm-profdata"),
+            llvm_cov: PathBuf::from("llvm-cov"),
+            llvm_nm: PathBuf::from("llvm-nm"),
+            toolchain_dir: None,
+        };
+        let cmd_rustc = build_cargo_mcdc_command_with_env(&cfg, &tc_mock, &tmp, no_env);
+        let encoded_rustc = cmd_rustc
+            .get_envs()
+            .find_map(|(k, v)| {
+                if k == "CARGO_ENCODED_RUSTFLAGS" {
+                    Some(v?.to_str()?.to_string())
+                } else {
+                    None
+                }
+            })
+            .expect("CARGO_ENCODED_RUSTFLAGS set");
+        let parts_rustc: Vec<&str> = encoded_rustc.split('\x1f').collect();
+        assert_eq!(
+            parts_rustc,
+            vec![
+                "-C",
+                "link-arg=-Tws-baremetal.ld",
+                "-C",
+                "link-arg=-l:tc18_startup.o",
+                "-C",
+                "link-arg=--from-rustc-cfg",
+                "-C",
+                "instrument-coverage=mcdc",
+                "-C",
+                "opt-level=0",
+                "-g",
+            ]
+        );
+    }
 
     let _ = fs::remove_dir_all(&tmp);
 }
