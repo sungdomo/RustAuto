@@ -164,22 +164,59 @@ fn translate_single_flag(ide: VendorIde, flag: &str) -> SingleFlagOutcome {
         _ => {}
     }
 
-    if flag.starts_with("-std=") || flag.starts_with("-Wno-") {
-        return SingleFlagOutcome::Compile {
-            flags: vec![flag.to_string()],
-            note: None,
+    if let Some(std_value) = flag.strip_prefix("-std=") {
+        if is_valid_prefix_flag_suffix(std_value) {
+            return SingleFlagOutcome::Compile {
+                flags: vec![flag.to_string()],
+                note: None,
+            };
+        }
+        return SingleFlagOutcome::Unmapped(format!(
+            "Rejected malformed language standard flag '{flag}': expected '-std=<standard>' using only [A-Za-z0-9_+.-]. Configure a valid standard flag manually in CMakeLists.txt if required."
+        ));
+    }
+    if let Some(warn_name) = flag.strip_prefix("-Wno-") {
+        if is_valid_prefix_flag_suffix(warn_name) {
+            return SingleFlagOutcome::Compile {
+                flags: vec![flag.to_string()],
+                note: None,
+            };
+        }
+        return SingleFlagOutcome::Unmapped(format!(
+            "Rejected malformed warning suppression flag '{flag}': expected '-Wno-<warning>' using only [A-Za-z0-9_+.-]. Configure a valid warning flag manually in CMakeLists.txt if required."
+        ));
+    }
+    if let Some(map_file) = flag.strip_prefix("-Wl,-Map=") {
+        return match validate_safe_map_path(map_file) {
+            Some(normalized) => SingleFlagOutcome::Link {
+                flags: vec![format!("-Wl,-Map={normalized}")],
+                note: None,
+            },
+            None => SingleFlagOutcome::Unmapped(format!(
+                "Rejected unsafe linker map flag '{flag}': map path must be a safe relative path within the build directory using only [A-Za-z0-9._/-] without commas, '..' traversal, absolute prefixes, drive letters, backslashes, whitespace, control characters, or leading '-'/'@'. Configure a safe '-Wl,-Map=<name>.map' option manually in CMakeLists.txt if needed."
+            )),
         };
     }
-    if flag.starts_with("-Wl,-Map=") || flag.starts_with("-Wl,--Map=") {
-        return SingleFlagOutcome::Link {
-            flags: vec![flag.to_string()],
-            note: None,
+    if let Some(map_file) = flag.strip_prefix("-Wl,--Map=") {
+        return match validate_safe_map_path(map_file) {
+            Some(normalized) => SingleFlagOutcome::Link {
+                flags: vec![format!("-Wl,--Map={normalized}")],
+                note: None,
+            },
+            None => SingleFlagOutcome::Unmapped(format!(
+                "Rejected unsafe linker map flag '{flag}': map path must be a safe relative path within the build directory using only [A-Za-z0-9._/-] without commas, '..' traversal, absolute prefixes, drive letters, backslashes, whitespace, control characters, or leading '-'/'@'. Configure a safe '-Wl,-Map=<name>.map' option manually in CMakeLists.txt if needed."
+            )),
         };
     }
     if let Some(map_file) = flag.strip_prefix("-Map=") {
-        return SingleFlagOutcome::Link {
-            flags: vec![format!("-Wl,-Map={map_file}")],
-            note: Some("Forwarded map output flag to LLD".to_string()),
+        return match validate_safe_map_path(map_file) {
+            Some(normalized) => SingleFlagOutcome::Link {
+                flags: vec![format!("-Wl,-Map={normalized}")],
+                note: Some("Forwarded map output flag to LLD".to_string()),
+            },
+            None => SingleFlagOutcome::Unmapped(format!(
+                "Rejected unsafe linker map flag '{flag}': map path must be a safe relative path within the build directory using only [A-Za-z0-9._/-] without commas, '..' traversal, absolute prefixes, drive letters, backslashes, whitespace, control characters, or leading '-'/'@'. Configure a safe '-Wl,-Map=<name>.map' option manually in CMakeLists.txt if needed."
+            )),
         };
     }
 
@@ -396,4 +433,48 @@ fn split_flag_tokens(raw: &str) -> Vec<String> {
         tokens.push(current);
     }
     tokens
+}
+
+fn is_valid_prefix_flag_suffix(suffix: &str) -> bool {
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'.' | b'-'))
+}
+
+fn validate_safe_map_path(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw.starts_with('@')
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw == "."
+        || raw.ends_with("/.")
+    {
+        return None;
+    }
+
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        return None;
+    }
+
+    let mut normalized = Vec::new();
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == ".." {
+            return None;
+        }
+        if segment == "." {
+            continue;
+        }
+        normalized.push(segment);
+    }
+
+    if normalized.is_empty() || normalized[0].starts_with('-') {
+        return None;
+    }
+
+    Some(normalized.join("/"))
 }
