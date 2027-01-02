@@ -2,6 +2,7 @@ use crate::cli::{
     PROF_RAW_MAGIC_32, PROF_RAW_VERSION, ReportFormat, RunnerKind, ThresholdConfig, ToolchainPaths,
     parse_percentage,
 };
+use crate::waivers::{WaiverReport, render_waiver_report_json_object};
 use rustauto_targets::json::{JsonValue, escape_json_string, parse_json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -501,6 +502,18 @@ pub struct GeneratedArtifacts {
     pub lcov: Option<PathBuf>,
     pub llvm_json: Option<PathBuf>,
     pub cobertura: Option<PathBuf>,
+    pub waiver_register: Option<PathBuf>,
+}
+
+/// Export machine-readable LLVM JSON coverage data (`llvm-cov export --format=text`).
+pub fn export_llvm_cov_json(
+    elf: &Path,
+    objects: &[PathBuf],
+    profdata: &Path,
+    ignore_filename_regex: &[String],
+    tc: &ToolchainPaths,
+) -> Result<String, String> {
+    run_llvm_cov_export(elf, objects, profdata, "text", ignore_filename_regex, tc)
 }
 
 pub(super) fn run_llvm_cov_export(
@@ -533,6 +546,18 @@ pub(super) fn run_llvm_cov_export(
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Parameters for generating coverage report exports from a merged `.profdata` file.
+pub struct CoverageExportRequest<'a> {
+    pub elf: &'a Path,
+    pub objects: &'a [PathBuf],
+    pub profdata: &'a Path,
+    pub artifact_dir: &'a Path,
+    pub formats: &'a [ReportFormat],
+    pub ignore_filename_regex: &'a [String],
+    pub tc: &'a ToolchainPaths,
+    pub prefetched_llvm_json: Option<&'a str>,
+}
+
 /// Generate requested coverage report exports (`html`, `lcov`, `llvm-json`, `cobertura`)
 /// into `artifact_dir`, aggregating across `elf` and pre-validated `objects`.
 pub fn generate_coverage_exports_with_validated_objects(
@@ -544,6 +569,32 @@ pub fn generate_coverage_exports_with_validated_objects(
     ignore_filename_regex: &[String],
     tc: &ToolchainPaths,
 ) -> Result<GeneratedArtifacts, String> {
+    generate_coverage_exports_with_request(&CoverageExportRequest {
+        elf,
+        objects,
+        profdata,
+        artifact_dir,
+        formats,
+        ignore_filename_regex,
+        tc,
+        prefetched_llvm_json: None,
+    })
+}
+
+/// Generate requested coverage report exports (`html`, `lcov`, `llvm-json`, `cobertura`)
+/// using a [`CoverageExportRequest`], optionally reusing a pre-fetched
+/// `llvm-cov export --format=text` payload.
+pub fn generate_coverage_exports_with_request(
+    req: &CoverageExportRequest<'_>,
+) -> Result<GeneratedArtifacts, String> {
+    let elf = req.elf;
+    let objects = req.objects;
+    let profdata = req.profdata;
+    let artifact_dir = req.artifact_dir;
+    let formats = req.formats;
+    let ignore_filename_regex = req.ignore_filename_regex;
+    let tc = req.tc;
+    let prefetched_llvm_json = req.prefetched_llvm_json;
     if formats.is_empty() {
         return Ok(GeneratedArtifacts::default());
     }
@@ -610,24 +661,31 @@ pub fn generate_coverage_exports_with_validated_objects(
         let text_handle = want_text.then(|| {
             scope.spawn(
                 move || -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
-                    let llvm_json = run_llvm_cov_export(
-                        elf,
-                        objects,
-                        profdata,
-                        "text",
-                        ignore_filename_regex,
-                        tc,
-                    )?;
+                    let owned_json;
+                    let llvm_json: &str = match prefetched_llvm_json {
+                        Some(existing) => existing,
+                        None => {
+                            owned_json = run_llvm_cov_export(
+                                elf,
+                                objects,
+                                profdata,
+                                "text",
+                                ignore_filename_regex,
+                                tc,
+                            )?;
+                            owned_json.as_str()
+                        }
+                    };
                     let llvm_json_path = if want_llvm_json {
                         let json_path = artifact_dir.join("coverage.llvm.json");
-                        fs::write(&json_path, &llvm_json)
+                        fs::write(&json_path, llvm_json)
                             .map_err(|e| format!("failed to write {}: {e}", json_path.display()))?;
                         Some(json_path)
                     } else {
                         None
                     };
                     let cobertura_path = if want_cobertura {
-                        let xml = llvm_json_to_cobertura_xml(&llvm_json)?;
+                        let xml = llvm_json_to_cobertura_xml(llvm_json)?;
                         let xml_path = artifact_dir.join("cobertura.xml");
                         fs::write(&xml_path, xml)
                             .map_err(|e| format!("failed to write {}: {e}", xml_path.display()))?;
@@ -1238,6 +1296,8 @@ pub struct AuditManifest {
     pub artifacts: GeneratedArtifacts,
     pub c_cpp_instrumentation: CCppInstrumentationStatus,
     pub summary: CoverageSummary,
+    pub adjusted_summary: CoverageSummary,
+    pub waivers: WaiverReport,
     pub thresholds: ThresholdConfig,
     pub verdict: ThresholdVerdict,
 }
@@ -1275,6 +1335,7 @@ pub fn render_audit_manifest_json(manifest: &AuditManifest) -> String {
         Some(w) => escape_json_string(w),
         None => "null".to_string(),
     };
+    let waivers_json = render_waiver_report_json_object(&manifest.waivers, 2);
 
     format!(
         "{{\n\
@@ -1291,7 +1352,8 @@ pub fn render_audit_manifest_json(manifest: &AuditManifest) -> String {
     \"html\": {},\n\
     \"lcov\": {},\n\
     \"llvm_json\": {},\n\
-    \"cobertura\": {}\n\
+    \"cobertura\": {},\n\
+    \"waiver_register\": {}\n\
   }},\n\
   \"c_cpp_instrumentation\": {{\n\
     \"mode\": {},\n\
@@ -1307,6 +1369,14 @@ pub fn render_audit_manifest_json(manifest: &AuditManifest) -> String {
     \"branch_percent\": {},\n\
     \"mcdc_percent\": {}\n\
   }},\n\
+  \"adjusted_coverage\": {{\n\
+    \"region_percent\": {},\n\
+    \"function_percent\": {},\n\
+    \"line_percent\": {},\n\
+    \"branch_percent\": {},\n\
+    \"mcdc_percent\": {}\n\
+  }},\n\
+  \"waivers\": {},\n\
   \"thresholds\": {{\n\
     \"min_mcdc\": {},\n\
     \"min_branch\": {},\n\
@@ -1328,6 +1398,7 @@ pub fn render_audit_manifest_json(manifest: &AuditManifest) -> String {
         fmt_opt_path(manifest.artifacts.lcov.as_deref()),
         fmt_opt_path(manifest.artifacts.llvm_json.as_deref()),
         fmt_opt_path(manifest.artifacts.cobertura.as_deref()),
+        fmt_opt_path(manifest.artifacts.waiver_register.as_deref()),
         escape_json_string(&manifest.c_cpp_instrumentation.mode),
         detected_units_json.join(", "),
         mapped_files_json.join(", "),
@@ -1338,6 +1409,12 @@ pub fn render_audit_manifest_json(manifest: &AuditManifest) -> String {
         fmt_opt_f64(manifest.summary.line_pct),
         fmt_opt_f64(manifest.summary.branch_pct),
         fmt_opt_f64(manifest.summary.mcdc_pct),
+        fmt_opt_f64(manifest.adjusted_summary.region_pct),
+        fmt_opt_f64(manifest.adjusted_summary.function_pct),
+        fmt_opt_f64(manifest.adjusted_summary.line_pct),
+        fmt_opt_f64(manifest.adjusted_summary.branch_pct),
+        fmt_opt_f64(manifest.adjusted_summary.mcdc_pct),
+        waivers_json,
         fmt_f64(manifest.thresholds.min_mcdc),
         fmt_opt_f64(manifest.thresholds.min_branch),
         fmt_opt_f64(manifest.thresholds.min_line),
@@ -1355,6 +1432,8 @@ pub struct CoverageReport {
     pub profraw: Option<PathBuf>,
     pub profdata: Option<PathBuf>,
     pub summary: Option<CoverageSummary>,
+    pub adjusted_summary: Option<CoverageSummary>,
+    pub waivers: WaiverReport,
     pub thresholds: ThresholdConfig,
     pub verdict: ThresholdVerdict,
     pub raw_report: Option<String>,
@@ -1411,6 +1490,24 @@ pub fn render_json_report(rep: &CoverageReport) -> String {
             "null".to_string(),
         ),
     };
+    let (adj_mcdc_str, adj_region_str, adj_fn_str, adj_line_str, adj_branch_str) =
+        match rep.adjusted_summary.as_ref().or(rep.summary.as_ref()) {
+            Some(s) => (
+                fmt_opt_f64(s.mcdc_pct),
+                fmt_opt_f64(s.region_pct),
+                fmt_opt_f64(s.function_pct),
+                fmt_opt_f64(s.line_pct),
+                fmt_opt_f64(s.branch_pct),
+            ),
+            None => (
+                "null".to_string(),
+                "null".to_string(),
+                "null".to_string(),
+                "null".to_string(),
+                "null".to_string(),
+            ),
+        };
+    let waivers_json = render_waiver_report_json_object(&rep.waivers, 2);
     let raw_str = match &rep.raw_report {
         Some(r) => escape_json_string(r),
         None => "null".to_string(),
@@ -1432,6 +1529,14 @@ pub fn render_json_report(rep: &CoverageReport) -> String {
     \"branch_percent\": {},\n\
     \"mcdc_percent\": {}\n\
   }},\n\
+  \"adjusted_coverage\": {{\n\
+    \"region_percent\": {},\n\
+    \"function_percent\": {},\n\
+    \"line_percent\": {},\n\
+    \"branch_percent\": {},\n\
+    \"mcdc_percent\": {}\n\
+  }},\n\
+  \"waivers\": {},\n\
   \"thresholds\": {{\n\
     \"min_mcdc\": {},\n\
     \"min_branch\": {},\n\
@@ -1452,6 +1557,12 @@ pub fn render_json_report(rep: &CoverageReport) -> String {
         line_str,
         branch_str,
         mcdc_str,
+        adj_region_str,
+        adj_fn_str,
+        adj_line_str,
+        adj_branch_str,
+        adj_mcdc_str,
+        waivers_json,
         fmt_f64(rep.thresholds.min_mcdc),
         fmt_opt_f64(rep.thresholds.min_branch),
         fmt_opt_f64(rep.thresholds.min_line),

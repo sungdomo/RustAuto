@@ -114,6 +114,7 @@ pub struct CliConfig {
     pub json_out: Option<PathBuf>,
     pub formats: Vec<ReportFormat>,
     pub audit_bundle: Option<PathBuf>,
+    pub justifications: Vec<PathBuf>,
     pub ignore_filename_regex: Vec<String>,
     pub winidea: WinIdeaConfig,
     pub(super) target_explicit: bool,
@@ -153,6 +154,7 @@ impl Default for CliConfig {
             json_out: None,
             formats: Vec::new(),
             audit_bundle: None,
+            justifications: Vec::new(),
             ignore_filename_regex: Vec::new(),
             winidea: WinIdeaConfig::default(),
             target_explicit: false,
@@ -378,6 +380,7 @@ pub fn usage_text() -> &'static str {
        --min-line <pct>               Optional minimum line coverage %\n\
        --json                         Print machine-readable JSON report to stdout\n\
        --json-out <path>              Write machine-readable JSON report to file\n\
+       --justifications <path>        JSON waiver manifest for justified uncovered items (repeatable)\n\
        --ignore-filename-regex <re>   Skip files matching regex in llvm-cov report (repeatable)\n\
        -h, --help                     Print this help message\n\
        -V, --version                  Print version information"
@@ -703,6 +706,16 @@ pub fn parse_cli_args(raw_args: &[String]) -> Result<CliAction, String> {
             } => {
                 cfg.audit_bundle = Some(PathBuf::from(parser.take_value(
                     "--audit-bundle",
+                    inline_value,
+                    None,
+                )?));
+            }
+            ArgToken::Flag {
+                name: "--justifications",
+                inline_value,
+            } => {
+                cfg.justifications.push(PathBuf::from(parser.take_value(
+                    "--justifications",
                     inline_value,
                     None,
                 )?));
