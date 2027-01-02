@@ -8,6 +8,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -1278,13 +1279,148 @@ class TestInstallToolchainLifecycle(unittest.TestCase):
                 0,
             )
 
+    @staticmethod
+    def _discover_bundled_cargo_demos(examples_dir: Path) -> list[str]:
+        return sorted(
+            manifest.parent.name
+            for manifest in examples_dir.glob("cargo-*/Cargo.toml")
+            if manifest.is_file()
+        )
+
+    @staticmethod
+    def _parse_bash_array(script_path: Path, array_name: str) -> list[str]:
+        text = script_path.read_text(encoding="utf-8")
+        match = re.search(rf"\b{re.escape(array_name)}=\((.*?)\)", text, re.DOTALL)
+        if not match:
+            raise AssertionError(f"{script_path} missing {array_name}=(...)")
+        body = re.sub(r"#.*", "", match.group(1))
+        return [tok.strip("\"'") for tok in body.split() if tok.strip("\"'")]
+
+    @staticmethod
+    def _parse_packaging_standalone_demos(packaging_mk: Path) -> set[str]:
+        text = packaging_mk.read_text(encoding="utf-8")
+        var_to_demo: dict[str, str] = {}
+        for match in re.finditer(
+            r"^(PACKAGE_STANDALONE_[A-Z0-9_]+_ELFS)\s*:=\s*.*build/package-standalone/(cargo-[a-z0-9-]+)/",
+            text,
+            re.MULTILINE,
+        ):
+            var_to_demo[match.group(1)] = match.group(2)
+        agg_match = re.search(r"^PACKAGE_STANDALONE_ELFS\s*:=\s*(.+)$", text, re.MULTILINE)
+        if not agg_match:
+            raise AssertionError(f"{packaging_mk} missing PACKAGE_STANDALONE_ELFS")
+        referenced_vars = re.findall(r"\$\((PACKAGE_STANDALONE_[A-Z0-9_]+_ELFS)\)", agg_match.group(1))
+        return {var_to_demo[v] for v in referenced_vars if v in var_to_demo}
+
+    def _assert_bundled_cargo_demo_catalog_parity(
+        self,
+        *,
+        examples_dir: Path,
+        release_common: Path,
+        packaging_mk: Path,
+        check_docs_nostd_demos: list[str],
+    ) -> None:
+        discovered = self._discover_bundled_cargo_demos(examples_dir)
+        self.assertTrue(discovered, f"no examples/cargo-*/Cargo.toml found under {examples_dir}")
+
+        nostd_demos = self._parse_bash_array(release_common, "BUNDLED_NOSTD_CARGO_DEMOS")
+        std_demos = self._parse_bash_array(release_common, "BUNDLED_STD_CARGO_DEMOS")
+        self.assertEqual(
+            set(nostd_demos) & set(std_demos),
+            set(),
+            "BUNDLED_NOSTD_CARGO_DEMOS and BUNDLED_STD_CARGO_DEMOS must be disjoint",
+        )
+        self.assertEqual(
+            set(nostd_demos) | set(std_demos),
+            set(discovered),
+            f"scripts/release-common.sh demo catalog drift vs {examples_dir}",
+        )
+
+        standalone_demos = self._parse_packaging_standalone_demos(packaging_mk)
+        self.assertEqual(
+            standalone_demos,
+            set(discovered),
+            f"mk/packaging.mk PACKAGE_STANDALONE_ELFS drift vs {examples_dir}",
+        )
+
+        self.assertEqual(
+            set(check_docs_nostd_demos),
+            set(nostd_demos),
+            "scripts/check-docs.py #![no_std] demo list drift vs scripts/release-common.sh",
+        )
+
     def test_bundled_examples_pin_rust_toolchain_toml(self) -> None:
-        for demo in ("cargo-nostd-demo", "cargo-std-demo", "cargo-c-ffi-demo"):
+        discovered = self._discover_bundled_cargo_demos(ROOT_DIR / "examples")
+        self.assertIn("cargo-multicore-demo", discovered)
+        self.assertGreaterEqual(len(discovered), 4)
+        for demo in discovered:
             manifest = ROOT_DIR / "examples" / demo / "rust-toolchain.toml"
             self.assertTrue(manifest.is_file(), msg=f"missing {manifest}")
             text = manifest.read_text(encoding="utf-8")
-            self.assertIn('[toolchain]', text)
+            self.assertIn("[toolchain]", text)
             self.assertIn('channel = "rustauto-0.4.0"', text)
+
+    def test_bundled_cargo_demo_catalog_parity(self) -> None:
+        check_docs = _load_script_module("check-docs.py", "rustauto_check_docs_demo_parity")
+        errors: list[str] = []
+        check_docs_nostd = check_docs.load_bundled_nostd_cargo_demos(errors)
+        self.assertEqual(errors, [], msg=f"unexpected check-docs errors: {errors}")
+
+        self._assert_bundled_cargo_demo_catalog_parity(
+            examples_dir=ROOT_DIR / "examples",
+            release_common=SCRIPTS_DIR / "release-common.sh",
+            packaging_mk=ROOT_DIR / "mk" / "packaging.mk",
+            check_docs_nostd_demos=check_docs_nostd,
+        )
+
+        discovered_nostd = [
+            demo
+            for demo in self._discover_bundled_cargo_demos(ROOT_DIR / "examples")
+            if "#![no_std]" in (ROOT_DIR / "examples" / demo / "src" / "main.rs").read_text(encoding="utf-8")
+        ]
+        self.assertEqual(set(check_docs_nostd), set(discovered_nostd))
+
+    def test_bundled_cargo_demo_catalog_parity_detects_uncataloged_demo(self) -> None:
+        check_docs = _load_script_module("check-docs.py", "rustauto_check_docs_demo_parity_neg")
+        errors: list[str] = []
+        check_docs_nostd = check_docs.load_bundled_nostd_cargo_demos(errors)
+        self.assertEqual(errors, [])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            examples_dir = root / "examples"
+            examples_dir.mkdir()
+            for demo in self._discover_bundled_cargo_demos(ROOT_DIR / "examples"):
+                (examples_dir / demo).symlink_to(ROOT_DIR / "examples" / demo)
+
+            synthetic = examples_dir / "cargo-uncataloged-demo"
+            synthetic.mkdir()
+            (synthetic / "Cargo.toml").write_text('[package]\nname = "cargo-uncataloged-demo"\n', encoding="utf-8")
+
+            # Missing from scripts/release-common.sh must fail.
+            with self.assertRaises(AssertionError):
+                self._assert_bundled_cargo_demo_catalog_parity(
+                    examples_dir=examples_dir,
+                    release_common=SCRIPTS_DIR / "release-common.sh",
+                    packaging_mk=ROOT_DIR / "mk" / "packaging.mk",
+                    check_docs_nostd_demos=check_docs_nostd,
+                )
+
+            # Present in release-common.sh but missing from mk/packaging.mk must also fail.
+            tmp_release_common = root / "release-common.sh"
+            rc_text = (SCRIPTS_DIR / "release-common.sh").read_text(encoding="utf-8")
+            rc_text = rc_text.replace(
+                "  cargo-multicore-demo\n)",
+                "  cargo-multicore-demo\n  cargo-uncataloged-demo\n)",
+            )
+            tmp_release_common.write_text(rc_text, encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                self._assert_bundled_cargo_demo_catalog_parity(
+                    examples_dir=examples_dir,
+                    release_common=tmp_release_common,
+                    packaging_mk=ROOT_DIR / "mk" / "packaging.mk",
+                    check_docs_nostd_demos=[*check_docs_nostd, "cargo-uncataloged-demo"],
+                )
 
 
 if __name__ == "__main__":
