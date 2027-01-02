@@ -1,13 +1,14 @@
 use cargo_rustauto_cov::{
-    AuditManifest, CliAction, CliConfig, CoverageExportRequest, CoverageReport, ReportFormat,
-    RunnerKind, ThresholdVerdict, WaiverReport, build_cargo_mcdc, collect_profraw_inputs,
-    discover_toolchain, evaluate_thresholds, export_llvm_cov_json, extract_profile_gdb_with_bytes,
-    extract_profile_qemu_with_bytes, extract_profile_winidea_with_bytes,
-    generate_coverage_exports_with_request, inspect_c_cpp_instrumentation_with_object_metadata,
-    list_elf32_sections, load_waiver_manifests, parse_cli_args, reassemble_chunks,
-    reconcile_waivers_against_llvm_json, render_audit_manifest_json, render_json_report,
-    render_waiver_register_json, run_llvm_coverage_pipeline_multi_with_validated_objects,
-    usage_text, validate_object_elf32_files_streaming, validate_runner_preflight,
+    AuditManifest, CliAction, CliConfig, CoverageExportRequest, CoverageReport, ReconcileOptions,
+    ReportFormat, RunnerKind, ThresholdVerdict, WaiverReport, build_cargo_mcdc,
+    collect_profraw_inputs, discover_toolchain, evaluate_thresholds, export_llvm_cov_json,
+    extract_profile_gdb_with_bytes, extract_profile_qemu_with_bytes,
+    extract_profile_winidea_with_bytes, generate_coverage_exports_with_request,
+    inspect_c_cpp_instrumentation_with_object_metadata, list_elf32_sections, load_waiver_manifests,
+    parse_cli_args, reassemble_chunks, reconcile_waivers_against_llvm_json_with_options,
+    render_audit_manifest_json, render_json_report, render_waiver_register_json,
+    run_llvm_coverage_pipeline_multi_with_validated_objects, usage_text,
+    validate_object_elf32_files_streaming, validate_runner_preflight,
 };
 use rustauto_targets::cli::{
     EXIT_ERROR, EXIT_OK, EXIT_USAGE, print_arg_error, print_help, print_version,
@@ -178,11 +179,14 @@ fn run(cfg: &CliConfig) -> Result<i32, String> {
             &cfg.ignore_filename_regex,
             tc,
         )?;
-        let (adj, wrep) = reconcile_waivers_against_llvm_json(
+        let (adj, wrep) = reconcile_waivers_against_llvm_json_with_options(
             &loaded_waivers,
             &llvm_json,
             &summary,
             &cfg.justifications,
+            &ReconcileOptions {
+                allow_unverified_offline_anchors: cfg.allow_unverified_offline_anchors,
+            },
         )?;
         (adj, wrep, Some(llvm_json))
     };

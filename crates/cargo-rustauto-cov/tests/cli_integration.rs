@@ -1454,7 +1454,7 @@ printf 'MOCK_PROFDATA' > "$out"
 
     let escaped_filename = rustauto_targets::json::escape_json_string(source_filename);
     let llvm_json = format!(
-        r#"{{"type":"llvm.coverage.json.export","version":"2.0.1","data":[{{"files":[{{"filename":{escaped_filename},"segments":[[10,1,4,true,true,false],[11,5,2,true,true,false]],"branches":[[10,8,10,21,3,1,0,0,4]],"mcdc_records":[[10,8,10,63,0,6,[true,true,false]]],"summary":{{"lines":{{"count":2,"covered":2,"percent":100.0}},"branches":{{"count":2,"covered":2,"notcovered":0,"percent":100.0}},"mcdc":{{"count":3,"covered":2,"notcovered":1,"percent":66.67}}}}}}],"totals":{{"lines":{{"count":2,"covered":2,"percent":100.0}},"branches":{{"count":2,"covered":2,"notcovered":0,"percent":100.0}},"mcdc":{{"count":3,"covered":2,"notcovered":1,"percent":66.67}}}}}}]}}"#
+        r#"{{"type":"llvm.coverage.json.export","version":"3.1.0","data":[{{"files":[{{"filename":{escaped_filename},"segments":[[10,1,4,true,true,false],[11,1,2,true,true,false]],"branches":[[10,8,10,21,3,1,0,0,4]],"mcdc_records":[[10,8,10,63,0,0,0,0,5,[true,true,false]]],"summary":{{"lines":{{"count":2,"covered":2,"percent":100.0}},"branches":{{"count":2,"covered":2,"notcovered":0,"percent":100.0}},"mcdc":{{"count":3,"covered":2,"notcovered":1,"percent":66.67}}}}}}],"totals":{{"lines":{{"count":2,"covered":2,"percent":100.0}},"branches":{{"count":2,"covered":2,"notcovered":0,"percent":100.0}},"mcdc":{{"count":3,"covered":2,"notcovered":1,"percent":66.67}}}}}}]}}"#
     );
     let llvm_cov_script = format!(
         r#"#!/bin/sh
@@ -1539,7 +1539,9 @@ fn justifications_waiver_passes_default_mcdc_gate_and_writes_audit_bundle_and_wa
         String::from_utf8_lossy(&out_no_waiver.stderr)
     );
 
-    // 2. With valid approved --justifications waiver, default --min-mcdc 100.0 passes!
+    // 2. With valid approved --justifications waiver and offline source_anchor:
+    //    - Without --allow-unverified-offline-anchors, must fail closed.
+    //    - With --allow-unverified-offline-anchors, default --min-mcdc 100.0 passes!
     let waiver_path = tmp.join("waivers.json");
     fs::write(
         &waiver_path,
@@ -1558,12 +1560,39 @@ fn justifications_waiver_passes_default_mcdc_gate_and_writes_audit_bundle_and_wa
               "rationale": "Hardware ECC double-bit fault cannot trigger under QEMU.",
               "author": "alice@safety.example",
               "reviewer": "bob@assessor.example",
-              "approval_date": "2027-01-01"
+              "approval_date": "2027-01-01",
+              "approved": true,
+              "status": "approved"
             }
           ]
         }"#,
     )
     .unwrap();
+
+    let out_offline_blocked = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf.to_str().unwrap(),
+            "--profraw",
+            profraw.to_str().unwrap(),
+            "--runner",
+            "none",
+            "--toolchain-dir",
+            tc_dir.to_str().unwrap(),
+            "--out-dir",
+            tmp.join("out_offline_blocked").to_str().unwrap(),
+            "--justifications",
+            waiver_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_offline_blocked.status.code(), Some(1));
+    let blocked_stderr = String::from_utf8_lossy(&out_offline_blocked.stderr);
+    assert!(
+        blocked_stderr.contains("WAIVER-FAULT-001")
+            && blocked_stderr.contains("--allow-unverified-offline-anchors"),
+        "expected fail-closed offline anchor diagnostic, got:\n{blocked_stderr}"
+    );
 
     let bundle_dir = tmp.join("bundle");
     let json_out = tmp.join("report.json");
@@ -1581,6 +1610,7 @@ fn justifications_waiver_passes_default_mcdc_gate_and_writes_audit_bundle_and_wa
             tmp.join("out_pass").to_str().unwrap(),
             "--justifications",
             waiver_path.to_str().unwrap(),
+            "--allow-unverified-offline-anchors",
             "--audit-bundle",
             bundle_dir.to_str().unwrap(),
             "--json-out",
@@ -1719,27 +1749,32 @@ fn justifications_fail_closed_on_unapproved_empty_rationale_duplicate_already_co
         (
             "unapproved",
             "W-UNAPPROVED",
-            r#"{"waivers":[{"id":"W-UNAPPROVED","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"category":"defensive_code","rationale":"Needs review","author":"alice","reviewer":"bob","approval_date":"2027-01-01","approved":false}]}"#,
+            r#"{"schema_version":1,"waivers":[{"id":"W-UNAPPROVED","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"category":"defensive_code","rationale":"Needs review","author":"alice","reviewer":"bob","approval_date":"2027-01-01","approved":false,"status":"approved"}]}"#,
         ),
         (
             "empty_rationale",
             "W-EMPTY-RAT",
-            r#"{"waivers":[{"id":"W-EMPTY-RAT","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"category":"defensive_code","rationale":"   ","author":"alice","reviewer":"bob","approval_date":"2027-01-01"}]}"#,
+            r#"{"schema_version":1,"waivers":[{"id":"W-EMPTY-RAT","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"category":"defensive_code","rationale":"   ","author":"alice","reviewer":"bob","approval_date":"2027-01-01","approved":true,"status":"approved"}]}"#,
         ),
         (
             "duplicate_id",
             "W-DUP-ID",
-            r#"{"waivers":[{"id":"W-DUP-ID","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"category":"defensive_code","rationale":"A","author":"alice","reviewer":"bob","approval_date":"2027-01-01"},{"id":"W-DUP-ID","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"category":"defensive_code","rationale":"B","author":"alice","reviewer":"bob","approval_date":"2027-01-01"}]}"#,
+            r#"{"schema_version":1,"waivers":[{"id":"W-DUP-ID","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"category":"defensive_code","rationale":"A","author":"alice","reviewer":"bob","approval_date":"2027-01-01","approved":true,"status":"approved"},{"id":"W-DUP-ID","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"category":"defensive_code","rationale":"B","author":"alice","reviewer":"bob","approval_date":"2027-01-01","approved":true,"status":"approved"}]}"#,
         ),
         (
             "already_covered",
             "W-COVERED",
-            r#"{"waivers":[{"id":"W-COVERED","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":0,"category":"defensive_code","rationale":"Already covered condition","author":"alice","reviewer":"bob","approval_date":"2027-01-01"}]}"#,
+            r#"{"schema_version":1,"waivers":[{"id":"W-COVERED","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":0,"category":"defensive_code","rationale":"Already covered condition","author":"alice","reviewer":"bob","approval_date":"2027-01-01","approved":true,"status":"approved"}]}"#,
         ),
         (
             "drifted_anchor",
             "W-STALE-ANCHOR",
-            r#"{"waivers":[{"id":"W-STALE-ANCHOR","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"source_anchor":"if refactored_expression","category":"defensive_code","rationale":"Drifted after refactor","author":"alice","reviewer":"bob","approval_date":"2027-01-01"}]}"#,
+            r#"{"schema_version":1,"waivers":[{"id":"W-STALE-ANCHOR","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"source_anchor":"if refactored_expression","category":"defensive_code","rationale":"Drifted after refactor","author":"alice","reviewer":"bob","approval_date":"2027-01-01","approved":true,"status":"approved"}]}"#,
+        ),
+        (
+            "expired_waiver",
+            "W-EXPIRED",
+            r#"{"schema_version":1,"waivers":[{"id":"W-EXPIRED","file":"fault_handler.rs","line_start":10,"line_end":10,"kind":"mcdc_condition","condition_index":2,"category":"defensive_code","rationale":"Temporary waiver","author":"alice","reviewer":"bob","approval_date":"2020-01-01","expires_on":"2020-06-01","approved":true,"status":"approved"}]}"#,
         ),
     ];
 
