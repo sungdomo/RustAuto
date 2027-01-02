@@ -890,9 +890,20 @@ pub struct ImportedCmakeParams<'a> {
     pub assets: &'a ResolvedAssets,
     pub source_files: &'a [String],
     pub include_paths: &'a [String],
+    pub c_include_paths: &'a [String],
+    pub cxx_include_paths: &'a [String],
+    pub asm_include_paths: &'a [String],
     pub macros: &'a [String],
+    pub c_macros: &'a [String],
+    pub cxx_macros: &'a [String],
+    pub asm_macros: &'a [String],
     pub compile_flags: &'a [String],
+    pub c_compile_flags: &'a [String],
+    pub cxx_compile_flags: &'a [String],
+    pub asm_compile_flags: &'a [String],
+    pub file_overrides: &'a [crate::ide_import::FileCompileOverride],
     pub link_flags: &'a [String],
+    pub link_libraries: &'a [String],
     pub linker_script_rel: Option<&'a str>,
     pub source_ide_label: &'a str,
 }
@@ -911,9 +922,20 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
     let assets = params.assets;
     let source_files = params.source_files;
     let include_paths = params.include_paths;
+    let c_include_paths = params.c_include_paths;
+    let cxx_include_paths = params.cxx_include_paths;
+    let asm_include_paths = params.asm_include_paths;
     let macros = params.macros;
+    let c_macros = params.c_macros;
+    let cxx_macros = params.cxx_macros;
+    let asm_macros = params.asm_macros;
     let compile_flags = params.compile_flags;
+    let c_compile_flags = params.c_compile_flags;
+    let cxx_compile_flags = params.cxx_compile_flags;
+    let asm_compile_flags = params.asm_compile_flags;
+    let file_overrides = params.file_overrides;
     let link_flags = params.link_flags;
+    let link_libraries = params.link_libraries;
     let linker_script_rel = params.linker_script_rel;
     let source_ide_label = params.source_ide_label;
     let cmake_ident = sanitize_cmake_ident(project_name);
@@ -962,40 +984,131 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
             .collect::<String>()
     };
 
-    let includes_block = if include_paths.is_empty() {
-        String::new()
-    } else {
-        let items: String = include_paths
-            .iter()
-            .map(|inc| {
-                format!(
-                    "  \"${{CMAKE_CURRENT_SOURCE_DIR}}/imported/{}\"\n",
+    let mut include_items: Vec<String> = include_paths
+        .iter()
+        .map(|inc| {
+            format!(
+                "  \"${{CMAKE_CURRENT_SOURCE_DIR}}/imported/{}\"\n",
+                escape_cmake_quoted(inc)
+            )
+        })
+        .collect();
+    for (lang, scoped_incs) in [
+        ("C", c_include_paths),
+        ("CXX", cxx_include_paths),
+        ("ASM", asm_include_paths),
+    ] {
+        for inc in scoped_incs {
+            if !include_paths.contains(inc) {
+                include_items.push(format!(
+                    "  \"$<$<COMPILE_LANGUAGE:{lang}>:${{CMAKE_CURRENT_SOURCE_DIR}}/imported/{}>\"\n",
                     escape_cmake_quoted(inc)
-                )
-            })
-            .collect();
-        format!("target_include_directories({project_name}.elf PRIVATE\n{items})\n\n")
-    };
-
-    let macros_block = if macros.is_empty() {
+                ));
+            }
+        }
+    }
+    let includes_block = if include_items.is_empty() {
         String::new()
     } else {
-        let items: String = macros
-            .iter()
-            .map(|m| format!("  \"{}\"\n", escape_cmake_quoted(m)))
-            .collect();
-        format!("target_compile_definitions({project_name}.elf PRIVATE\n{items})\n\n")
+        format!(
+            "target_include_directories({project_name}.elf PRIVATE\n{})\n\n",
+            include_items.concat()
+        )
     };
 
-    let compile_opts_block = if compile_flags.is_empty() {
+    let mut macro_items: Vec<String> = macros
+        .iter()
+        .map(|m| format!("  \"{}\"\n", escape_cmake_quoted(m)))
+        .collect();
+    for (lang, scoped_macros) in [("C", c_macros), ("CXX", cxx_macros), ("ASM", asm_macros)] {
+        for m in scoped_macros {
+            if !macros.contains(m) {
+                macro_items.push(format!(
+                    "  \"$<$<COMPILE_LANGUAGE:{lang}>:{}>\"\n",
+                    escape_cmake_quoted(m)
+                ));
+            }
+        }
+    }
+    let macros_block = if macro_items.is_empty() {
         String::new()
     } else {
-        let items: String = compile_flags
-            .iter()
-            .map(|f| format!("  \"{}\"\n", escape_cmake_quoted(f)))
-            .collect();
-        format!("target_compile_options({project_name}.elf PRIVATE\n{items})\n\n")
+        format!(
+            "target_compile_definitions({project_name}.elf PRIVATE\n{})\n\n",
+            macro_items.concat()
+        )
     };
+
+    let mut compile_items: Vec<String> = compile_flags
+        .iter()
+        .map(|f| format!("  \"{}\"\n", escape_cmake_quoted(f)))
+        .collect();
+    for (lang, scoped_flags) in [
+        ("C", c_compile_flags),
+        ("CXX", cxx_compile_flags),
+        ("ASM", asm_compile_flags),
+    ] {
+        for f in scoped_flags {
+            if !compile_flags.contains(f) {
+                compile_items.push(format!(
+                    "  \"$<$<COMPILE_LANGUAGE:{lang}>:{}>\"\n",
+                    escape_cmake_quoted(f)
+                ));
+            }
+        }
+    }
+    let compile_opts_block = if compile_items.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "target_compile_options({project_name}.elf PRIVATE\n{})\n\n",
+            compile_items.concat()
+        )
+    };
+
+    let mut file_overrides_block = String::new();
+    for ov in file_overrides {
+        let mut prop_lines = Vec::new();
+        if !ov.compile_flags.is_empty() {
+            let joined = ov
+                .compile_flags
+                .iter()
+                .map(|f| escape_cmake_quoted(f))
+                .collect::<Vec<_>>()
+                .join(";");
+            prop_lines.push(format!("  COMPILE_OPTIONS \"{joined}\"\n"));
+        }
+        if !ov.macros.is_empty() {
+            let joined = ov
+                .macros
+                .iter()
+                .map(|m| escape_cmake_quoted(m))
+                .collect::<Vec<_>>()
+                .join(";");
+            prop_lines.push(format!("  COMPILE_DEFINITIONS \"{joined}\"\n"));
+        }
+        if !ov.include_paths.is_empty() {
+            let joined = ov
+                .include_paths
+                .iter()
+                .map(|inc| {
+                    format!(
+                        "${{CMAKE_CURRENT_SOURCE_DIR}}/imported/{}",
+                        escape_cmake_quoted(inc)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(";");
+            prop_lines.push(format!("  INCLUDE_DIRECTORIES \"{joined}\"\n"));
+        }
+        if !prop_lines.is_empty() {
+            file_overrides_block.push_str(&format!(
+                "set_source_files_properties(\"imported/{}\" PROPERTIES\n{})\n\n",
+                escape_cmake_quoted(&ov.file_rel_path),
+                prop_lines.concat()
+            ));
+        }
+    }
 
     let mut link_opts: Vec<String> = link_flags
         .iter()
@@ -1014,6 +1127,21 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
             "target_link_options({project_name}.elf PRIVATE\n{})\n\n",
             link_opts.concat()
         )
+    };
+
+    let link_libs_block = if link_libraries.is_empty() {
+        String::new()
+    } else {
+        let items: String = link_libraries
+            .iter()
+            .map(|lib| {
+                format!(
+                    "  \"${{CMAKE_CURRENT_SOURCE_DIR}}/{}\"\n",
+                    escape_cmake_quoted(lib)
+                )
+            })
+            .collect();
+        format!("target_link_libraries({project_name}.elf PRIVATE\n{items})\n\n")
     };
 
     let clang_tidy_preset = if has_cxx { "cpp17" } else { "c11" };
@@ -1043,7 +1171,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 add_executable({project_name}.elf
 {sources_block})
 
-{includes_block}{macros_block}{compile_opts_block}{link_opts_block}option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust staticlib into {project_name}.elf" OFF)
+{includes_block}{macros_block}{compile_opts_block}{file_overrides_block}{link_opts_block}{link_libs_block}option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust staticlib into {project_name}.elf" OFF)
 option(RUSTAUTO_ENABLE_THIN_LTO "Enable cross-language ThinLTO between C/C++ and Rust staticlib" OFF)
 if(RUSTAUTO_ENABLE_RUST_STATICLIB AND COMMAND rustauto_add_rust_staticlib)
   set(_rust_dsp_extra_args "")

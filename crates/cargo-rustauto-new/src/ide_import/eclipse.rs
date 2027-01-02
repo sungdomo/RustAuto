@@ -1,10 +1,11 @@
 //! Eclipse CDT `.project` and `.cproject` parser for Infineon ADS, HighTec,
 //! and Renesas e2 studio projects.
 
+use crate::ide_import::flags::EclipseBooleanOption;
 use crate::ide_import::{
     ImportWarning, ImportedProject, LinkedResource, LinkedResourceStatus, LinkerScriptInfo,
-    LinkerScriptKind, VendorIde, is_source_file_ext, normalize_rel_path,
-    validate_safe_relative_path,
+    LinkerScriptKind, ResourceOverride, ScopedOptions, ToolScope, VendorIde,
+    WorkspaceSiblingInclude, is_source_file_ext, normalize_rel_path, validate_safe_relative_path,
 };
 use crate::xml::{XmlElement, parse_xml};
 use std::collections::BTreeSet;
@@ -183,160 +184,65 @@ pub fn parse_eclipse_project(
         }
     }
 
-    // Extract include paths, macros, optimization, MCU, linker script, and raw flags
-    let mut include_paths: BTreeSet<String> = BTreeSet::new();
-    let mut macros: BTreeSet<String> = BTreeSet::new();
-    let mut raw_flags: Vec<String> = Vec::new();
-    let mut detected_mcu: Option<String> = None;
-    let mut linker_script_raw: Option<String> = None;
+    // Extract include paths, macros, optimization, MCU, linker script, libraries,
+    // user objects, boolean toggles, and per-folder/per-file overrides hierarchically.
+    let mut state = EclipseParseState::new(&project_name, &selected_config_name, src_dir);
 
     // Check configuration attributes for MCU hints
     for attr_key in ["description", "name", "id", "artifactName"] {
-        if detected_mcu.is_none()
+        if state.detected_mcu.is_none()
             && let Some(val) = selected_cfg.attr(attr_key)
         {
-            detected_mcu = extract_mcu_hint(val);
+            state.detected_mcu = extract_mcu_hint(val);
         }
     }
 
-    for option in selected_cfg.descendants_named("option") {
-        let super_class = option.attr("superClass").unwrap_or("").to_ascii_lowercase();
-        let id = option.attr("id").unwrap_or("").to_ascii_lowercase();
-        let name = option.attr("name").unwrap_or("").to_ascii_lowercase();
-        let value_type = option.attr("valueType").unwrap_or("");
-        let value = option.attr("value").unwrap_or("").trim();
-
-        match value_type {
-            "includePath" => {
-                for item in option.children_named("listOptionValue") {
-                    if let Some(raw_inc) = item.attr("value") {
-                        let expanded = expand_eclipse_vars(
-                            raw_inc,
-                            &project_name,
-                            &selected_config_name,
-                            src_dir,
-                        );
-                        if !expanded.is_empty() {
-                            include_paths.insert(expanded);
-                        }
-                    }
-                }
-            }
-            "definedSymbols" => {
-                for item in option.children_named("listOptionValue") {
-                    if let Some(raw_def) = item.attr("value") {
-                        let cleaned = raw_def.trim().trim_matches('"').to_string();
-                        if !cleaned.is_empty() {
-                            macros.insert(cleaned);
-                        }
-                    }
-                }
-            }
-            "libs" | "userObjs" | "boolean" => {}
-            _ => {
-                // Check for MCU/CPU/derivative option
-                if is_mcu_option(&super_class, &id, &name) && !value.is_empty() {
-                    let candidate = strip_option_prefix(value);
-                    if !candidate.is_empty()
-                        && (detected_mcu.is_none()
-                            || super::mcu::map_mcu_to_target(&candidate).is_ok())
-                    {
-                        detected_mcu = Some(candidate);
-                    }
-                }
-
-                // Check for linker script option
-                if is_linker_script_option(&super_class, &id, &name) {
-                    if !value.is_empty() {
-                        let expanded = expand_eclipse_vars(
-                            value,
-                            &project_name,
-                            &selected_config_name,
-                            src_dir,
-                        );
-                        if !expanded.is_empty() {
-                            linker_script_raw = Some(expanded);
-                        }
-                    }
-                    for item in option.children_named("listOptionValue") {
-                        if let Some(v) = item.attr("value") {
-                            let expanded = expand_eclipse_vars(
-                                v,
-                                &project_name,
-                                &selected_config_name,
-                                src_dir,
-                            );
-                            if !expanded.is_empty() {
-                                linker_script_raw = Some(expanded);
-                            }
-                        }
-                    }
-                }
-
-                // Check for optimization level enum
-                if (super_class.contains("optimization")
-                    || id.contains("optimization")
-                    || super_class.contains("optlevel")
-                    || name.contains("optimization"))
-                    && !value.is_empty()
-                    && let Some(opt_flag) = map_eclipse_opt_enum(value)
-                {
-                    raw_flags.push(opt_flag.to_string());
-                }
-
-                // Check for raw / other flags
-                if super_class.contains("otherflags")
-                    || id.contains("otherflags")
-                    || super_class.contains("misc.other")
-                    || name.contains("other flags")
-                    || name.contains("additional options")
-                    || super_class.contains("userflags")
-                {
-                    if !value.is_empty() {
-                        extract_linker_and_mcu_from_flags(
-                            value,
-                            &project_name,
-                            &selected_config_name,
-                            src_dir,
-                            &mut linker_script_raw,
-                            &mut detected_mcu,
-                            &mut raw_flags,
-                        );
-                    }
-                    for item in option.children_named("listOptionValue") {
-                        if let Some(v) = item.attr("value") {
-                            extract_linker_and_mcu_from_flags(
-                                v,
-                                &project_name,
-                                &selected_config_name,
-                                src_dir,
-                                &mut linker_script_raw,
-                                &mut detected_mcu,
-                                &mut raw_flags,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
+    state.walk_configuration(selected_cfg);
 
     // Fallback: check toolChain attributes for MCU hints
-    if detected_mcu.is_none() {
+    if state.detected_mcu.is_none() {
         for tc in selected_cfg.descendants_named("toolChain") {
             for key in ["name", "superClass", "id"] {
                 if let Some(v) = tc.attr(key)
                     && let Some(hint) = extract_mcu_hint(v)
                 {
-                    detected_mcu = Some(hint);
+                    state.detected_mcu = Some(hint);
                     break;
                 }
             }
-            if detected_mcu.is_some() {
+            if state.detected_mcu.is_some() {
                 break;
             }
         }
     }
+
+    let EclipseParseState {
+        common_includes,
+        common_macros,
+        common_flags,
+        common_booleans,
+        c_includes,
+        c_macros,
+        c_flags,
+        c_booleans,
+        cxx_includes,
+        cxx_macros,
+        cxx_flags,
+        cxx_booleans,
+        asm_includes,
+        asm_macros,
+        asm_flags,
+        asm_booleans,
+        linker_booleans,
+        workspace_sibling_includes,
+        resource_overrides,
+        raw_libraries,
+        library_search_paths,
+        raw_user_objs,
+        detected_mcu,
+        linker_script_raw,
+        ..
+    } = state;
 
     let linker_script = linker_script_raw.map(|raw_path| {
         let kind = LinkerScriptKind::from_path(Path::new(&raw_path));
@@ -360,16 +266,691 @@ pub fn parse_eclipse_project(
         detected_mcu,
         source_files: source_files.into_iter().collect(),
         excluded_patterns: all_exclusions.into_iter().collect(),
-        include_paths: include_paths.into_iter().collect(),
+        include_paths: common_includes.into_iter().collect(),
         external_includes: Vec::new(),
         approved_external_roots: Vec::new(),
-        macros: macros.into_iter().collect(),
-        raw_flags,
+        macros: common_macros.into_iter().collect(),
+        raw_flags: common_flags,
+        boolean_options: common_booleans,
+        c_options: ScopedOptions {
+            include_paths: c_includes.into_iter().collect(),
+            macros: c_macros.into_iter().collect(),
+            raw_flags: c_flags,
+            boolean_options: c_booleans,
+        },
+        cxx_options: ScopedOptions {
+            include_paths: cxx_includes.into_iter().collect(),
+            macros: cxx_macros.into_iter().collect(),
+            raw_flags: cxx_flags,
+            boolean_options: cxx_booleans,
+        },
+        asm_options: ScopedOptions {
+            include_paths: asm_includes.into_iter().collect(),
+            macros: asm_macros.into_iter().collect(),
+            raw_flags: asm_flags,
+            boolean_options: asm_booleans,
+        },
+        linker_boolean_options: linker_booleans,
+        workspace_sibling_includes,
+        resource_overrides,
+        raw_libraries,
+        library_search_paths,
+        raw_user_objs,
+        vendored_binaries: Vec::new(),
+        link_libraries: Vec::new(),
         linker_script,
         linked_resources,
         linked_files_to_copy: Vec::new(),
         warnings,
     })
+}
+
+struct EclipseParseState<'a> {
+    project_name: &'a str,
+    config_name: &'a str,
+    src_dir: &'a Path,
+    common_includes: BTreeSet<String>,
+    common_macros: BTreeSet<String>,
+    common_flags: Vec<String>,
+    common_booleans: Vec<EclipseBooleanOption>,
+    c_includes: BTreeSet<String>,
+    c_macros: BTreeSet<String>,
+    c_flags: Vec<String>,
+    c_booleans: Vec<EclipseBooleanOption>,
+    cxx_includes: BTreeSet<String>,
+    cxx_macros: BTreeSet<String>,
+    cxx_flags: Vec<String>,
+    cxx_booleans: Vec<EclipseBooleanOption>,
+    asm_includes: BTreeSet<String>,
+    asm_macros: BTreeSet<String>,
+    asm_flags: Vec<String>,
+    asm_booleans: Vec<EclipseBooleanOption>,
+    linker_booleans: Vec<EclipseBooleanOption>,
+    workspace_sibling_includes: Vec<WorkspaceSiblingInclude>,
+    resource_overrides: Vec<ResourceOverride>,
+    raw_libraries: Vec<String>,
+    library_search_paths: Vec<String>,
+    raw_user_objs: Vec<String>,
+    detected_mcu: Option<String>,
+    linker_script_raw: Option<String>,
+}
+
+impl<'a> EclipseParseState<'a> {
+    fn new(project_name: &'a str, config_name: &'a str, src_dir: &'a Path) -> Self {
+        Self {
+            project_name,
+            config_name,
+            src_dir,
+            common_includes: BTreeSet::new(),
+            common_macros: BTreeSet::new(),
+            common_flags: Vec::new(),
+            common_booleans: Vec::new(),
+            c_includes: BTreeSet::new(),
+            c_macros: BTreeSet::new(),
+            c_flags: Vec::new(),
+            c_booleans: Vec::new(),
+            cxx_includes: BTreeSet::new(),
+            cxx_macros: BTreeSet::new(),
+            cxx_flags: Vec::new(),
+            cxx_booleans: Vec::new(),
+            asm_includes: BTreeSet::new(),
+            asm_macros: BTreeSet::new(),
+            asm_flags: Vec::new(),
+            asm_booleans: Vec::new(),
+            linker_booleans: Vec::new(),
+            workspace_sibling_includes: Vec::new(),
+            resource_overrides: Vec::new(),
+            raw_libraries: Vec::new(),
+            library_search_paths: Vec::new(),
+            raw_user_objs: Vec::new(),
+            detected_mcu: None,
+            linker_script_raw: None,
+        }
+    }
+
+    fn walk_configuration(&mut self, cfg: &XmlElement) {
+        for child in cfg.children_elements() {
+            match child.name.as_str() {
+                "folderInfo" => {
+                    let res_path = normalize_resource_path(
+                        child.attr("resourcePath").unwrap_or(""),
+                        self.project_name,
+                        self.src_dir,
+                    );
+                    if res_path.is_empty() {
+                        self.walk_root_container(child);
+                    } else {
+                        self.walk_resource_override(child, &res_path, true);
+                    }
+                }
+                "fileInfo" => {
+                    let res_path = normalize_resource_path(
+                        child.attr("resourcePath").unwrap_or(""),
+                        self.project_name,
+                        self.src_dir,
+                    );
+                    if !res_path.is_empty() {
+                        self.walk_resource_override(child, &res_path, false);
+                    }
+                }
+                "toolChain" => self.walk_root_toolchain(child),
+                "tool" => {
+                    let scope = classify_tool(child);
+                    self.walk_root_tool(child, scope);
+                }
+                "option" => self.process_root_option(child, ToolScope::Common),
+                _ => {}
+            }
+        }
+    }
+
+    fn walk_root_container(&mut self, container: &XmlElement) {
+        for child in container.children_elements() {
+            match child.name.as_str() {
+                "toolChain" => self.walk_root_toolchain(child),
+                "tool" => {
+                    let scope = classify_tool(child);
+                    self.walk_root_tool(child, scope);
+                }
+                "option" => self.process_root_option(child, ToolScope::Common),
+                _ => {}
+            }
+        }
+    }
+
+    fn walk_root_toolchain(&mut self, tc: &XmlElement) {
+        for child in tc.children_elements() {
+            match child.name.as_str() {
+                "tool" => {
+                    let scope = classify_tool(child);
+                    self.walk_root_tool(child, scope);
+                }
+                "option" => self.process_root_option(child, ToolScope::Common),
+                _ => {}
+            }
+        }
+    }
+
+    fn walk_root_tool(&mut self, tool: &XmlElement, scope: ToolScope) {
+        for child in tool.children_elements() {
+            if child.name == "option" {
+                self.process_root_option(child, scope);
+            }
+        }
+    }
+
+    fn collect_override_tool(
+        &mut self,
+        tool: &XmlElement,
+        res_path: &str,
+        is_folder: bool,
+        scope: ToolScope,
+    ) {
+        let mut acc = OverrideAccumulator::default();
+        for opt in tool.children_named("option") {
+            self.process_override_option(opt, scope, &mut acc);
+        }
+        if let Some(ov) = acc.into_override(res_path, is_folder, scope) {
+            self.resource_overrides.push(ov);
+        }
+    }
+
+    fn walk_resource_override(&mut self, node: &XmlElement, res_path: &str, is_folder: bool) {
+        let mut direct = OverrideAccumulator::default();
+
+        for child in node.children_elements() {
+            match child.name.as_str() {
+                "toolChain" => {
+                    for tc_child in child.children_elements() {
+                        match tc_child.name.as_str() {
+                            "tool" => {
+                                let scope = classify_tool(tc_child);
+                                self.collect_override_tool(tc_child, res_path, is_folder, scope);
+                            }
+                            "option" => {
+                                self.process_override_option(
+                                    tc_child,
+                                    ToolScope::Common,
+                                    &mut direct,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "tool" => {
+                    let scope = classify_tool(child);
+                    self.collect_override_tool(child, res_path, is_folder, scope);
+                }
+                "option" => {
+                    self.process_override_option(child, ToolScope::Common, &mut direct);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(ov) = direct.into_override(res_path, is_folder, ToolScope::Common) {
+            self.resource_overrides.push(ov);
+        }
+    }
+
+    fn push_scoped_include(&mut self, scope: ToolScope, path: String) {
+        match scope {
+            ToolScope::Common | ToolScope::Linker => {
+                self.common_includes.insert(path);
+            }
+            ToolScope::C => {
+                self.c_includes.insert(path);
+            }
+            ToolScope::Cxx => {
+                self.cxx_includes.insert(path);
+            }
+            ToolScope::Asm => {
+                self.asm_includes.insert(path);
+            }
+        }
+    }
+
+    fn push_scoped_macro(&mut self, scope: ToolScope, mac: String) {
+        match scope {
+            ToolScope::Common | ToolScope::Linker => {
+                self.common_macros.insert(mac);
+            }
+            ToolScope::C => {
+                self.c_macros.insert(mac);
+            }
+            ToolScope::Cxx => {
+                self.cxx_macros.insert(mac);
+            }
+            ToolScope::Asm => {
+                self.asm_macros.insert(mac);
+            }
+        }
+    }
+
+    fn scoped_flags_mut(&mut self, scope: ToolScope) -> &mut Vec<String> {
+        match scope {
+            ToolScope::Common | ToolScope::Linker => &mut self.common_flags,
+            ToolScope::C => &mut self.c_flags,
+            ToolScope::Cxx => &mut self.cxx_flags,
+            ToolScope::Asm => &mut self.asm_flags,
+        }
+    }
+
+    fn push_scoped_boolean(&mut self, scope: ToolScope, opt: EclipseBooleanOption) {
+        match scope {
+            ToolScope::Common => self.common_booleans.push(opt),
+            ToolScope::C => self.c_booleans.push(opt),
+            ToolScope::Cxx => self.cxx_booleans.push(opt),
+            ToolScope::Asm => self.asm_booleans.push(opt),
+            ToolScope::Linker => self.linker_booleans.push(opt),
+        }
+    }
+
+    fn process_root_option(&mut self, option: &XmlElement, scope: ToolScope) {
+        let super_class_raw = option.attr("superClass").unwrap_or("");
+        let id_raw = option.attr("id").unwrap_or("");
+        let name_raw = option.attr("name").unwrap_or("");
+        let super_class = super_class_raw.to_ascii_lowercase();
+        let id = id_raw.to_ascii_lowercase();
+        let name = name_raw.to_ascii_lowercase();
+        let value_type = option.attr("valueType").unwrap_or("");
+        let value = option.attr("value").unwrap_or("").trim();
+
+        match value_type {
+            "includePath" => {
+                for raw_inc in collect_option_values(option) {
+                    let expanded = expand_eclipse_path(
+                        raw_inc,
+                        self.project_name,
+                        self.config_name,
+                        self.src_dir,
+                    );
+                    if expanded.path.is_empty() {
+                        continue;
+                    }
+                    if expanded.is_workspace_sibling {
+                        self.workspace_sibling_includes
+                            .push(WorkspaceSiblingInclude {
+                                raw_reference: raw_inc.trim().trim_matches('"').to_string(),
+                                expanded_path: expanded.path,
+                                scope,
+                            });
+                    } else {
+                        self.push_scoped_include(scope, expanded.path);
+                    }
+                }
+            }
+            "definedSymbols" => {
+                for raw_def in collect_option_values(option) {
+                    let cleaned = raw_def.trim().trim_matches('"').to_string();
+                    if !cleaned.is_empty() {
+                        self.push_scoped_macro(scope, cleaned);
+                    }
+                }
+            }
+            "libs" => {
+                for raw_lib in collect_option_values(option) {
+                    let cleaned = raw_lib.trim().trim_matches('"');
+                    if cleaned.is_empty() {
+                        continue;
+                    }
+                    if cleaned.contains("${")
+                        || cleaned.contains('/')
+                        || cleaned.contains('\\')
+                        || cleaned.ends_with(".a")
+                        || cleaned.ends_with(".lib")
+                    {
+                        let expanded = expand_eclipse_path(
+                            cleaned,
+                            self.project_name,
+                            self.config_name,
+                            self.src_dir,
+                        );
+                        if !expanded.path.is_empty() {
+                            self.raw_libraries.push(expanded.path);
+                        }
+                    } else {
+                        self.raw_libraries.push(cleaned.to_string());
+                    }
+                }
+            }
+            "libPaths" => {
+                for raw_dir in collect_option_values(option) {
+                    let expanded = expand_eclipse_path(
+                        raw_dir,
+                        self.project_name,
+                        self.config_name,
+                        self.src_dir,
+                    );
+                    if !expanded.path.is_empty() {
+                        self.library_search_paths.push(expanded.path);
+                    }
+                }
+            }
+            "userObjs" => {
+                for raw_obj in collect_option_values(option) {
+                    let expanded = expand_eclipse_path(
+                        raw_obj,
+                        self.project_name,
+                        self.config_name,
+                        self.src_dir,
+                    );
+                    if !expanded.path.is_empty() {
+                        self.raw_user_objs.push(expanded.path);
+                    }
+                }
+            }
+            "boolean" => {
+                let bool_val = value.eq_ignore_ascii_case("true") || value == "1";
+                self.push_scoped_boolean(
+                    scope,
+                    EclipseBooleanOption {
+                        id: id_raw.to_string(),
+                        super_class: super_class_raw.to_string(),
+                        name: name_raw.to_string(),
+                        value: bool_val,
+                    },
+                );
+            }
+            _ => {
+                if is_lib_search_path_option(&super_class, &id, &name) {
+                    for raw_dir in collect_option_values(option) {
+                        let expanded = expand_eclipse_path(
+                            raw_dir,
+                            self.project_name,
+                            self.config_name,
+                            self.src_dir,
+                        );
+                        if !expanded.path.is_empty() {
+                            self.library_search_paths.push(expanded.path);
+                        }
+                    }
+                }
+
+                // Check for MCU/CPU/derivative option
+                if is_mcu_option(&super_class, &id, &name) && !value.is_empty() {
+                    let candidate = strip_option_prefix(value);
+                    if !candidate.is_empty()
+                        && (self.detected_mcu.is_none()
+                            || super::mcu::map_mcu_to_target(&candidate).is_ok())
+                    {
+                        self.detected_mcu = Some(candidate);
+                    }
+                }
+
+                // Check for linker script option
+                if is_linker_script_option(&super_class, &id, &name) {
+                    for raw_ld in collect_option_values(option) {
+                        let expanded = expand_eclipse_vars(
+                            raw_ld,
+                            self.project_name,
+                            self.config_name,
+                            self.src_dir,
+                        );
+                        if !expanded.is_empty() {
+                            self.linker_script_raw = Some(expanded);
+                        }
+                    }
+                }
+
+                // Check for optimization level enum
+                if is_opt_level_option(&super_class, &id, &name)
+                    && !value.is_empty()
+                    && let Some(opt_flag) = map_eclipse_opt_enum(value)
+                {
+                    self.scoped_flags_mut(scope).push(opt_flag.to_string());
+                }
+
+                // Check for raw / other flags
+                if is_other_flags_option(&super_class, &id, &name) {
+                    let mut extracted_flags = Vec::new();
+                    for raw_f in collect_option_values(option) {
+                        extract_linker_and_mcu_from_flags(
+                            raw_f,
+                            self.project_name,
+                            self.config_name,
+                            self.src_dir,
+                            &mut self.linker_script_raw,
+                            &mut self.detected_mcu,
+                            &mut extracted_flags,
+                        );
+                    }
+                    self.scoped_flags_mut(scope).extend(extracted_flags);
+                }
+            }
+        }
+    }
+
+    fn process_override_option(
+        &self,
+        option: &XmlElement,
+        scope: ToolScope,
+        acc: &mut OverrideAccumulator,
+    ) {
+        let super_class_raw = option.attr("superClass").unwrap_or("");
+        let id_raw = option.attr("id").unwrap_or("");
+        let name_raw = option.attr("name").unwrap_or("");
+        let super_class = super_class_raw.to_ascii_lowercase();
+        let id = id_raw.to_ascii_lowercase();
+        let name = name_raw.to_ascii_lowercase();
+        let value_type = option.attr("valueType").unwrap_or("");
+        let value = option.attr("value").unwrap_or("").trim();
+
+        match value_type {
+            "includePath" => {
+                for raw_inc in collect_option_values(option) {
+                    let expanded = expand_eclipse_path(
+                        raw_inc,
+                        self.project_name,
+                        self.config_name,
+                        self.src_dir,
+                    );
+                    if expanded.path.is_empty() {
+                        continue;
+                    }
+                    if expanded.is_workspace_sibling {
+                        acc.sib_incs.push(WorkspaceSiblingInclude {
+                            raw_reference: raw_inc.trim().trim_matches('"').to_string(),
+                            expanded_path: expanded.path,
+                            scope,
+                        });
+                    } else {
+                        acc.inc_set.insert(expanded.path);
+                    }
+                }
+            }
+            "definedSymbols" => {
+                for raw_def in collect_option_values(option) {
+                    let cleaned = raw_def.trim().trim_matches('"').to_string();
+                    if !cleaned.is_empty() {
+                        acc.macro_set.insert(cleaned);
+                    }
+                }
+            }
+            "boolean" => {
+                let bool_val = value.eq_ignore_ascii_case("true") || value == "1";
+                acc.bools.push(EclipseBooleanOption {
+                    id: id_raw.to_string(),
+                    super_class: super_class_raw.to_string(),
+                    name: name_raw.to_string(),
+                    value: bool_val,
+                });
+            }
+            _ => {
+                if is_opt_level_option(&super_class, &id, &name)
+                    && !value.is_empty()
+                    && let Some(opt_flag) = map_eclipse_opt_enum(value)
+                {
+                    acc.raw_flags.push(opt_flag.to_string());
+                }
+                if is_other_flags_option(&super_class, &id, &name) {
+                    let mut dummy_ld = None;
+                    let mut dummy_mcu = None;
+                    for raw_f in collect_option_values(option) {
+                        extract_linker_and_mcu_from_flags(
+                            raw_f,
+                            self.project_name,
+                            self.config_name,
+                            self.src_dir,
+                            &mut dummy_ld,
+                            &mut dummy_mcu,
+                            &mut acc.raw_flags,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct OverrideAccumulator {
+    inc_set: BTreeSet<String>,
+    sib_incs: Vec<WorkspaceSiblingInclude>,
+    macro_set: BTreeSet<String>,
+    raw_flags: Vec<String>,
+    bools: Vec<EclipseBooleanOption>,
+}
+
+impl OverrideAccumulator {
+    fn into_override(
+        self,
+        res_path: &str,
+        is_folder: bool,
+        scope: ToolScope,
+    ) -> Option<ResourceOverride> {
+        if self.inc_set.is_empty()
+            && self.sib_incs.is_empty()
+            && self.macro_set.is_empty()
+            && self.raw_flags.is_empty()
+            && self.bools.is_empty()
+        {
+            return None;
+        }
+        Some(ResourceOverride {
+            resource_path: res_path.to_string(),
+            is_folder,
+            scope,
+            include_paths: self.inc_set.into_iter().collect(),
+            workspace_sibling_includes: self.sib_incs,
+            macros: self.macro_set.into_iter().collect(),
+            raw_flags: self.raw_flags,
+            boolean_options: self.bools,
+        })
+    }
+}
+
+fn collect_option_values(option: &XmlElement) -> Vec<&str> {
+    let mut vals = Vec::new();
+    if let Some(v) = option.attr("value") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            vals.push(trimmed);
+        }
+    }
+    for item in option.children_named("listOptionValue") {
+        if let Some(v) = item.attr("value") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                vals.push(trimmed);
+            }
+        }
+    }
+    vals
+}
+
+fn classify_tool(tool: &XmlElement) -> ToolScope {
+    let super_class = tool.attr("superClass").unwrap_or("").to_ascii_lowercase();
+    let id = tool.attr("id").unwrap_or("").to_ascii_lowercase();
+    let name = tool.attr("name").unwrap_or("").to_ascii_lowercase();
+    let combined = format!("{super_class} {id} {name}");
+
+    if id == "ld"
+        || combined.contains("linker")
+        || combined.contains(".link.")
+        || combined.contains(".link ")
+        || combined.contains("_link")
+        || combined.contains("tricore.ltc")
+        || combined.contains("rlink")
+    {
+        return ToolScope::Linker;
+    }
+    if id == "as"
+        || id == "asm"
+        || combined.contains("assembler")
+        || combined.contains(".asm")
+        || combined.contains("asm.")
+        || combined.contains("_asm")
+        || combined.contains("tricore.astc")
+    {
+        return ToolScope::Asm;
+    }
+    if combined.contains("cpp")
+        || combined.contains("c++")
+        || combined.contains("cxx")
+        || combined.contains("g++")
+        || combined.contains("cptc")
+        || combined.contains("cplusplus")
+    {
+        return ToolScope::Cxx;
+    }
+    if id == "c"
+        || combined.contains("c.compiler")
+        || combined.contains(".c.compile")
+        || combined.contains("gnu.c.")
+        || combined.contains("tasking.c.")
+        || combined.contains("hightec.c.")
+        || combined.contains("renesas.c.")
+        || combined.contains("c_compiler")
+        || combined.contains("c compiler")
+        || combined.contains("tricore.ctc")
+    {
+        return ToolScope::C;
+    }
+    ToolScope::Common
+}
+
+fn normalize_resource_path(raw: &str, project_name: &str, src_dir: &Path) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    let stripped = trimmed.trim_start_matches('/');
+    let norm = normalize_rel_path(stripped);
+    if norm.is_empty() || norm == "." {
+        return String::new();
+    }
+    if !src_dir.join(&norm).exists()
+        && let Some(after_proj) = norm.strip_prefix(&format!("{project_name}/"))
+        && src_dir.join(after_proj).exists()
+    {
+        return after_proj.to_string();
+    }
+    norm
+}
+
+fn is_lib_search_path_option(super_class: &str, id: &str, name: &str) -> bool {
+    let combined = format!("{super_class} {id} {name}");
+    combined.contains("libpath")
+        || combined.contains("lib.path")
+        || combined.contains("library.path")
+        || combined.contains("library.search")
+        || combined.contains("libsearch")
+        || combined.contains("linker.paths")
+}
+
+fn is_opt_level_option(super_class: &str, id: &str, name: &str) -> bool {
+    super_class.contains("optimization")
+        || id.contains("optimization")
+        || super_class.contains("optlevel")
+        || name.contains("optimization")
+}
+
+fn is_other_flags_option(super_class: &str, id: &str, name: &str) -> bool {
+    super_class.contains("otherflags")
+        || id.contains("otherflags")
+        || super_class.contains("misc.other")
+        || name.contains("other flags")
+        || name.contains("additional options")
+        || super_class.contains("userflags")
 }
 
 fn detect_eclipse_ide(cproject_raw: &str, natures: &[String]) -> VendorIde {
@@ -568,12 +1149,23 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn expand_eclipse_vars(raw: &str, proj_name: &str, config_name: &str, src_dir: &Path) -> String {
+struct ExpandedEclipsePath {
+    path: String,
+    is_workspace_sibling: bool,
+}
+
+fn expand_eclipse_path(
+    raw: &str,
+    proj_name: &str,
+    config_name: &str,
+    src_dir: &Path,
+) -> ExpandedEclipsePath {
     let mut s = raw.trim().trim_matches('"').replace('\\', "/");
     s = s.replace("${ProjName}", proj_name);
     s = s.replace("${ConfigName}", config_name);
     s = s.replace("${ProjDirPath}", ".");
 
+    let mut is_workspace_sibling = false;
     let ws_prefix_with_proj = format!("${{workspace_loc:/{proj_name}/");
     if let Some(rest) = s.strip_prefix(&ws_prefix_with_proj) {
         s = rest.trim_end_matches('}').to_string();
@@ -584,18 +1176,28 @@ fn expand_eclipse_vars(raw: &str, proj_name: &str, config_name: &str, src_dir: &
         } else if trimmed == proj_name {
             s = ".".to_string();
         } else {
-            s = trimmed.to_string();
+            s = format!("../{}", trimmed.trim_start_matches('/'));
+            is_workspace_sibling = true;
         }
     }
 
-    // Eclipse CDT stores include paths relative to the build configuration subdirectory (e.g. "../inc")
-    if let Some(stripped) = s.strip_prefix("../")
+    // Eclipse CDT stores include paths relative to the build configuration subdirectory (e.g. "../inc").
+    // Do not strip "../" when the path came from a sibling ${workspace_loc:/OtherProject/...} reference.
+    if !is_workspace_sibling
+        && let Some(stripped) = s.strip_prefix("../")
         && src_dir.join(stripped).exists()
     {
         s = stripped.to_string();
     }
 
-    normalize_rel_path(&s)
+    ExpandedEclipsePath {
+        path: normalize_rel_path(&s),
+        is_workspace_sibling,
+    }
+}
+
+fn expand_eclipse_vars(raw: &str, proj_name: &str, config_name: &str, src_dir: &Path) -> String {
+    expand_eclipse_path(raw, proj_name, config_name, src_dir).path
 }
 
 fn is_mcu_option(super_class: &str, id: &str, name: &str) -> bool {
@@ -700,14 +1302,13 @@ fn extract_linker_and_mcu_from_flags(
 fn extract_mcu_hint(s: &str) -> Option<String> {
     let upper = s.to_ascii_uppercase();
     for token in upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
-        if token.starts_with("TC27")
-            || token.starts_with("TC37")
-            || token.starts_with("TC39")
-            || token.starts_with("TC49")
-            || token.starts_with("TC4D")
-            || token.starts_with("R7F70")
-            || token.starts_with("RH850G3")
-            || token.starts_with("RH850G4")
+        if [
+            "TC21", "TC22", "TC23", "TC24", "TC26", "TC27", "TC29", "TC32", "TC33", "TC35", "TC36",
+            "TC37", "TC38", "TC39", "TC3E", "TC44", "TC45", "TC46", "TC47", "TC48", "TC49", "TC4D",
+            "TC4A", "TC4S", "R7F70", "RH850G3", "RH850G4",
+        ]
+        .iter()
+        .any(|prefix| token.starts_with(prefix))
         {
             return Some(token.to_string());
         }

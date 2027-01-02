@@ -3,10 +3,11 @@
 
 use rustauto_targets::catalog::{CatalogTarget, TARGET_CATALOG, lookup_target};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedMcu {
     pub target: &'static CatalogTarget,
     pub cpu: &'static str,
+    pub fallback_note: Option<String>,
 }
 
 /// Maps a raw vendor MCU / derivative string (e.g., `"TC377TP"`, `"TC4D9XP"`,
@@ -43,7 +44,7 @@ pub fn map_mcu_to_target(raw_mcu: &str) -> Result<ResolvedMcu, String> {
         ));
     }
 
-    // TriCore TC1.6.2 derivatives
+    // TriCore TC1.6.2 exact catalog derivatives
     if norm.starts_with("TC27") || norm == "TC27X" {
         return resolve_catalog_pair("tricore-tc162-unknown-none-eabi", "tc27x");
     }
@@ -54,12 +55,54 @@ pub fn map_mcu_to_target(raw_mcu: &str) -> Result<ResolvedMcu, String> {
         return resolve_catalog_pair("tricore-tc162-unknown-none-eabi", "tc39x");
     }
 
-    // TriCore TC1.8 derivatives
+    // Production AURIX TC2xx derivatives mapped to the tc27x core profile
+    if ["TC21", "TC22", "TC23", "TC24", "TC26", "TC29"]
+        .iter()
+        .any(|prefix| norm.starts_with(prefix))
+    {
+        return resolve_catalog_pair_with_fallback(
+            "tricore-tc162-unknown-none-eabi",
+            "tc27x",
+            format!(
+                "Detected AURIX derivative '{trimmed}' mapped to TARGET_CATALOG core profile 'tc27x' (tricore-tc162-unknown-none-eabi)"
+            ),
+        );
+    }
+
+    // Production AURIX TC3xx derivatives mapped to the tc37x TC1.6.2 core profile
+    if ["TC32", "TC33", "TC35", "TC36", "TC38", "TC3E"]
+        .iter()
+        .any(|prefix| norm.starts_with(prefix))
+    {
+        return resolve_catalog_pair_with_fallback(
+            "tricore-tc162-unknown-none-eabi",
+            "tc37x",
+            format!(
+                "Detected AURIX derivative '{trimmed}' mapped to TARGET_CATALOG core profile 'tc37x' (tricore-tc162-unknown-none-eabi)"
+            ),
+        );
+    }
+
+    // TriCore TC1.8 exact catalog derivatives
     if norm.starts_with("TC49") || norm == "TC49X" {
         return resolve_catalog_pair("tricore-tc18-unknown-none-eabi", "tc49x");
     }
     if norm.starts_with("TC4D") || norm == "TC4DX" {
         return resolve_catalog_pair("tricore-tc18-unknown-none-eabi", "tc4dx");
+    }
+
+    // Production AURIX TC4xx derivatives mapped to the tc49x TC1.8 core profile
+    if ["TC44", "TC45", "TC46", "TC47", "TC48", "TC4A", "TC4S"]
+        .iter()
+        .any(|prefix| norm.starts_with(prefix))
+    {
+        return resolve_catalog_pair_with_fallback(
+            "tricore-tc18-unknown-none-eabi",
+            "tc49x",
+            format!(
+                "Detected AURIX derivative '{trimmed}' mapped to TARGET_CATALOG core profile 'tc49x' (tricore-tc18-unknown-none-eabi)"
+            ),
+        );
     }
 
     // RH850 G4MH / U2x derivatives (check FXU before plain G4MH)
@@ -121,11 +164,13 @@ pub fn resolve_imported_target_and_cpu(
                 return Ok(ResolvedMcu {
                     target,
                     cpu: det.cpu,
+                    fallback_note: det.fallback_note,
                 });
             }
             Ok(ResolvedMcu {
                 target,
                 cpu: target.default_cpu,
+                fallback_note: None,
             })
         }
         (None, Some(cpu)) => {
@@ -141,6 +186,7 @@ pub fn resolve_imported_target_and_cpu(
                         .copied()
                         .find(|&c| c == cpu)
                         .unwrap_or(det.cpu),
+                    fallback_note: None,
                 });
             }
             let matching: Vec<&'static CatalogTarget> = TARGET_CATALOG
@@ -158,6 +204,7 @@ pub fn resolve_imported_target_and_cpu(
                 Ok(ResolvedMcu {
                     target,
                     cpu: static_cpu,
+                    fallback_note: None,
                 })
             } else {
                 Err(format!(
@@ -203,9 +250,20 @@ fn validate_pair(triple: &str, cpu: &str) -> Result<ResolvedMcu, String> {
     Ok(ResolvedMcu {
         target,
         cpu: static_cpu,
+        fallback_note: None,
     })
 }
 
 fn resolve_catalog_pair(triple: &str, cpu: &str) -> Result<ResolvedMcu, String> {
     validate_pair(triple, cpu)
+}
+
+fn resolve_catalog_pair_with_fallback(
+    triple: &str,
+    cpu: &str,
+    note: String,
+) -> Result<ResolvedMcu, String> {
+    let mut resolved = validate_pair(triple, cpu)?;
+    resolved.fallback_note = Some(note);
+    Ok(resolved)
 }

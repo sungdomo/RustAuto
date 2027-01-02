@@ -11,7 +11,7 @@ mod tests;
 use crate::scaffold::{
     ResolvedAssets, validate_no_control_chars_path, validate_no_control_chars_str,
 };
-use flags::{FlagTranslationResult, translate_vendor_flags};
+use flags::{EclipseBooleanOption, FlagTranslationResult, translate_vendor_flags_and_booleans};
 use rustauto_targets::Architecture;
 use rustauto_targets::catalog::CatalogTarget;
 use std::collections::{BTreeMap, BTreeSet};
@@ -144,6 +144,88 @@ pub struct PragmaFinding {
     pub note: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ToolScope {
+    Common,
+    C,
+    Cxx,
+    Asm,
+    Linker,
+}
+
+impl ToolScope {
+    pub fn matches_source_file(self, rel_path: &str) -> bool {
+        let ext = Path::new(rel_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match self {
+            Self::Common => true,
+            Self::C => ext == "c",
+            Self::Cxx => matches!(ext.as_str(), "cpp" | "cc" | "cxx"),
+            Self::Asm => matches!(ext.as_str(), "s" | "asm"),
+            Self::Linker => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopedOptions {
+    pub include_paths: Vec<String>,
+    pub macros: Vec<String>,
+    pub raw_flags: Vec<String>,
+    pub boolean_options: Vec<EclipseBooleanOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSiblingInclude {
+    pub raw_reference: String,
+    pub expanded_path: String,
+    pub scope: ToolScope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceOverride {
+    pub resource_path: String,
+    pub is_folder: bool,
+    pub scope: ToolScope,
+    pub include_paths: Vec<String>,
+    pub workspace_sibling_includes: Vec<WorkspaceSiblingInclude>,
+    pub macros: Vec<String>,
+    pub raw_flags: Vec<String>,
+    pub boolean_options: Vec<EclipseBooleanOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCompileOverride {
+    pub file_rel_path: String,
+    pub include_paths: Vec<String>,
+    pub macros: Vec<String>,
+    pub compile_flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VendoredBinaryKind {
+    StaticLibrary,
+    ObjectFile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendoredBinary {
+    pub raw_reference: String,
+    pub source_path: PathBuf,
+    pub dest_rel_under_imported: String,
+    pub kind: VendoredBinaryKind,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopedCompileFlags {
+    pub c: Vec<String>,
+    pub cxx: Vec<String>,
+    pub asm: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedProject {
     pub ide: VendorIde,
@@ -159,6 +241,18 @@ pub struct ImportedProject {
     pub approved_external_roots: Vec<PathBuf>,
     pub macros: Vec<String>,
     pub raw_flags: Vec<String>,
+    pub boolean_options: Vec<EclipseBooleanOption>,
+    pub c_options: ScopedOptions,
+    pub cxx_options: ScopedOptions,
+    pub asm_options: ScopedOptions,
+    pub linker_boolean_options: Vec<EclipseBooleanOption>,
+    pub workspace_sibling_includes: Vec<WorkspaceSiblingInclude>,
+    pub resource_overrides: Vec<ResourceOverride>,
+    pub raw_libraries: Vec<String>,
+    pub library_search_paths: Vec<String>,
+    pub raw_user_objs: Vec<String>,
+    pub vendored_binaries: Vec<VendoredBinary>,
+    pub link_libraries: Vec<String>,
     pub linker_script: Option<LinkerScriptInfo>,
     pub linked_resources: Vec<LinkedResource>,
     pub linked_files_to_copy: Vec<LinkedCopyFile>,
@@ -169,6 +263,8 @@ pub struct ImportedProject {
 pub struct PreparedImport {
     pub project: ImportedProject,
     pub flags: FlagTranslationResult,
+    pub scoped_flags: ScopedCompileFlags,
+    pub file_overrides: Vec<FileCompileOverride>,
     pub pragma_findings: Vec<PragmaFinding>,
     pub target: &'static CatalogTarget,
     pub cpu: &'static str,
@@ -312,57 +408,118 @@ pub fn parse_vendor_project_with_roots(
 
     // Validate include paths, resolving parent/absolute paths against source_root
     // and approved external roots.
-    let mut resolved_include_paths: BTreeSet<String> = BTreeSet::new();
     let mut external_includes_seen: BTreeSet<String> = BTreeSet::new();
     let mut external_includes: Vec<ExternalInclude> = Vec::new();
-    for inc in &project.include_paths {
-        validate_no_control_chars_str("include path", inc)?;
-        if validate_safe_relative_path(inc).is_ok() {
-            resolved_include_paths.insert(inc.clone());
-            continue;
-        }
-        match resolve_path_within_approved_roots(inc, &canon_source_root, &approved_roots)? {
-            ApprovedTarget::InsideSourceRoot { rel_path, .. } => {
-                if !rel_path.is_empty() {
-                    resolved_include_paths.insert(rel_path);
+    let mut resolved_include_paths = resolve_include_list(
+        &project.include_paths,
+        &canon_source_root,
+        &approved_roots,
+        &mut external_includes_seen,
+        &mut external_includes,
+    )?;
+    let mut resolved_c_includes = resolve_include_list(
+        &project.c_options.include_paths,
+        &canon_source_root,
+        &approved_roots,
+        &mut external_includes_seen,
+        &mut external_includes,
+    )?;
+    let mut resolved_cxx_includes = resolve_include_list(
+        &project.cxx_options.include_paths,
+        &canon_source_root,
+        &approved_roots,
+        &mut external_includes_seen,
+        &mut external_includes,
+    )?;
+    let mut resolved_asm_includes = resolve_include_list(
+        &project.asm_options.include_paths,
+        &canon_source_root,
+        &approved_roots,
+        &mut external_includes_seen,
+        &mut external_includes,
+    )?;
+
+    // Resolve Eclipse ${workspace_loc:/OtherProject/...} sibling includes through
+    // resolve_path_within_approved_roots, warning without fabricating local paths
+    // when unapproved.
+    for sib in &project.workspace_sibling_includes {
+        if let Some(dest_rel) = resolve_workspace_sibling_include(
+            sib,
+            &canon_source_root,
+            &approved_roots,
+            &mut external_includes_seen,
+            &mut external_includes,
+            &mut project.warnings,
+        )? {
+            match sib.scope {
+                ToolScope::Common | ToolScope::Linker => {
+                    resolved_include_paths.insert(dest_rel);
                 }
-            }
-            ApprovedTarget::InsideExternalRoot {
-                canon_path,
-                root_slug,
-                rel_in_root,
-            } => {
-                if !canon_path.is_dir() {
-                    return Err(format!(
-                        "approved external include path '{}' ('{}') is not a directory",
-                        inc,
-                        canon_path.display()
-                    ));
+                ToolScope::C => {
+                    resolved_c_includes.insert(dest_rel);
                 }
-                let dest_rel = if rel_in_root.is_empty() {
-                    format!("external/{root_slug}")
-                } else {
-                    format!("external/{root_slug}/{rel_in_root}")
-                };
-                validate_safe_relative_path(&dest_rel)?;
-                resolved_include_paths.insert(dest_rel.clone());
-                if external_includes_seen.insert(dest_rel.clone()) {
-                    external_includes.push(ExternalInclude {
-                        raw_reference: inc.clone(),
-                        source_dir: canon_path,
-                        dest_rel_under_imported: dest_rel,
-                    });
+                ToolScope::Cxx => {
+                    resolved_cxx_includes.insert(dest_rel);
+                }
+                ToolScope::Asm => {
+                    resolved_asm_includes.insert(dest_rel);
                 }
             }
         }
     }
 
-    for m in &project.macros {
+    // Validate and resolve per-folder / per-file resource overrides
+    for ov in &mut project.resource_overrides {
+        validate_safe_relative_path(&ov.resource_path)?;
+        let mut ov_includes = resolve_include_list(
+            &ov.include_paths,
+            &canon_source_root,
+            &approved_roots,
+            &mut external_includes_seen,
+            &mut external_includes,
+        )?;
+        for sib in &ov.workspace_sibling_includes {
+            if let Some(dest_rel) = resolve_workspace_sibling_include(
+                sib,
+                &canon_source_root,
+                &approved_roots,
+                &mut external_includes_seen,
+                &mut external_includes,
+                &mut project.warnings,
+            )? {
+                ov_includes.insert(dest_rel);
+            }
+        }
+        ov.include_paths = ov_includes.into_iter().collect();
+        for m in &ov.macros {
+            validate_no_control_chars_str("preprocessor macro", m)?;
+        }
+        for f in &ov.raw_flags {
+            validate_no_control_chars_str("compiler/linker flag", f)?;
+        }
+    }
+
+    for m in project
+        .macros
+        .iter()
+        .chain(project.c_options.macros.iter())
+        .chain(project.cxx_options.macros.iter())
+        .chain(project.asm_options.macros.iter())
+    {
         validate_no_control_chars_str("preprocessor macro", m)?;
     }
-    for f in &project.raw_flags {
+    for f in project
+        .raw_flags
+        .iter()
+        .chain(project.c_options.raw_flags.iter())
+        .chain(project.cxx_options.raw_flags.iter())
+        .chain(project.asm_options.raw_flags.iter())
+    {
         validate_no_control_chars_str("compiler/linker flag", f)?;
     }
+
+    // Resolve and stage static libraries and user object files into imported/libs/ and imported/objs/
+    resolve_libraries_and_objects(&mut project, &canon_source_root, &approved_roots)?;
 
     // Validate linker script, allowing parent/absolute paths only when they resolve
     // inside source_root or an approved external root.
@@ -548,10 +705,452 @@ pub fn parse_vendor_project_with_roots(
 
     project.source_files = source_files_set.into_iter().collect();
     project.include_paths = resolved_include_paths.into_iter().collect();
+    project.c_options.include_paths = resolved_c_includes.into_iter().collect();
+    project.cxx_options.include_paths = resolved_cxx_includes.into_iter().collect();
+    project.asm_options.include_paths = resolved_asm_includes.into_iter().collect();
     project.external_includes = external_includes;
     project.linked_files_to_copy = linked_files_to_copy;
 
     Ok(project)
+}
+
+fn resolve_include_list(
+    raw_includes: &[String],
+    canon_source_root: &Path,
+    approved_roots: &[ApprovedExternalRoot],
+    external_includes_seen: &mut BTreeSet<String>,
+    external_includes: &mut Vec<ExternalInclude>,
+) -> Result<BTreeSet<String>, String> {
+    let mut resolved: BTreeSet<String> = BTreeSet::new();
+    for inc in raw_includes {
+        validate_no_control_chars_str("include path", inc)?;
+        if validate_safe_relative_path(inc).is_ok() {
+            resolved.insert(inc.clone());
+            continue;
+        }
+        match resolve_path_within_approved_roots(inc, canon_source_root, approved_roots)? {
+            ApprovedTarget::InsideSourceRoot { rel_path, .. } => {
+                if !rel_path.is_empty() {
+                    resolved.insert(rel_path);
+                }
+            }
+            ApprovedTarget::InsideExternalRoot {
+                canon_path,
+                root_slug,
+                rel_in_root,
+            } => {
+                if !canon_path.is_dir() {
+                    return Err(format!(
+                        "approved external include path '{}' ('{}') is not a directory",
+                        inc,
+                        canon_path.display()
+                    ));
+                }
+                let dest_rel = if rel_in_root.is_empty() {
+                    format!("external/{root_slug}")
+                } else {
+                    format!("external/{root_slug}/{rel_in_root}")
+                };
+                validate_safe_relative_path(&dest_rel)?;
+                resolved.insert(dest_rel.clone());
+                if external_includes_seen.insert(dest_rel.clone()) {
+                    external_includes.push(ExternalInclude {
+                        raw_reference: inc.clone(),
+                        source_dir: canon_path,
+                        dest_rel_under_imported: dest_rel,
+                    });
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn resolve_workspace_sibling_include(
+    sib: &WorkspaceSiblingInclude,
+    canon_source_root: &Path,
+    approved_roots: &[ApprovedExternalRoot],
+    external_includes_seen: &mut BTreeSet<String>,
+    external_includes: &mut Vec<ExternalInclude>,
+    warnings: &mut Vec<ImportWarning>,
+) -> Result<Option<String>, String> {
+    validate_no_control_chars_str("workspace include path", &sib.expanded_path)?;
+    match resolve_path_within_approved_roots(&sib.expanded_path, canon_source_root, approved_roots)
+    {
+        Ok(ApprovedTarget::InsideSourceRoot { rel_path, .. }) => {
+            if rel_path.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(rel_path))
+            }
+        }
+        Ok(ApprovedTarget::InsideExternalRoot {
+            canon_path,
+            root_slug,
+            rel_in_root,
+        }) => {
+            if !canon_path.is_dir() {
+                warnings.push(ImportWarning {
+                    category: "workspace-include".to_string(),
+                    message: format!(
+                        "Workspace sibling include '{}' ('{}') is not a directory",
+                        sib.raw_reference, sib.expanded_path
+                    ),
+                    remediation:
+                        "Verify the sibling project path exists and points to a header directory."
+                            .to_string(),
+                });
+                return Ok(None);
+            }
+            let dest_rel = if rel_in_root.is_empty() {
+                format!("external/{root_slug}")
+            } else {
+                format!("external/{root_slug}/{rel_in_root}")
+            };
+            validate_safe_relative_path(&dest_rel)?;
+            if external_includes_seen.insert(dest_rel.clone()) {
+                external_includes.push(ExternalInclude {
+                    raw_reference: sib.raw_reference.clone(),
+                    source_dir: canon_path,
+                    dest_rel_under_imported: dest_rel.clone(),
+                });
+            }
+            Ok(Some(dest_rel))
+        }
+        Err(err) => {
+            if err.contains("symlink") {
+                return Err(err);
+            }
+            warnings.push(ImportWarning {
+                category: "workspace-include".to_string(),
+                message: format!(
+                    "Skipped unapproved Eclipse workspace sibling include '{}' (resolved to '{}')",
+                    sib.raw_reference, sib.expanded_path
+                ),
+                remediation: "Re-run with --allow-external-root <WORKSPACE_DIR> to vendor headers from the sibling Eclipse project.".to_string(),
+            });
+            Ok(None)
+        }
+    }
+}
+
+struct BinaryStageCtx<'a> {
+    canon_source_root: &'a Path,
+    approved_roots: &'a [ApprovedExternalRoot],
+    seen_dests: BTreeSet<String>,
+    vendored_binaries: &'a mut Vec<VendoredBinary>,
+    link_libraries: &'a mut Vec<String>,
+    warnings: &'a mut Vec<ImportWarning>,
+}
+
+impl<'a> BinaryStageCtx<'a> {
+    fn stage_file_ref(&mut self, raw_ref: &str, kind: VendoredBinaryKind) -> Result<bool, String> {
+        validate_no_control_chars_str("binary artifact path", raw_ref)?;
+        let (subdir, kind_label, ext_cat) = match kind {
+            VendoredBinaryKind::StaticLibrary => ("libs", "static library", "external-library"),
+            VendoredBinaryKind::ObjectFile => ("objs", "object file", "external-object"),
+        };
+
+        if validate_safe_relative_path(raw_ref).is_ok() {
+            let local_candidate = self.canon_source_root.join(raw_ref);
+            if fs::symlink_metadata(&local_candidate).is_err() {
+                return Ok(false);
+            }
+            ensure_no_symlinks_relative(
+                self.canon_source_root,
+                Path::new(raw_ref),
+                raw_ref,
+                false,
+            )?;
+            let canon_path = fs::canonicalize(&local_candidate).map_err(|e| {
+                format!(
+                    "failed to canonicalize {kind_label} '{}': {e}",
+                    local_candidate.display()
+                )
+            })?;
+            if !canon_path.starts_with(self.canon_source_root) {
+                return Err(format!(
+                    "unsafe {kind_label} path '{raw_ref}' escapes project root (path traversal rejected)"
+                ));
+            }
+            if !canon_path.is_file() {
+                return Ok(false);
+            }
+            let norm_rel = normalize_rel_path(raw_ref);
+            let dest_rel = format!("{subdir}/{norm_rel}");
+            validate_safe_relative_path(&dest_rel)?;
+            self.record_vendored(raw_ref, canon_path, dest_rel, kind, kind_label);
+            return Ok(true);
+        }
+
+        match resolve_path_within_approved_roots(
+            raw_ref,
+            self.canon_source_root,
+            self.approved_roots,
+        ) {
+            Ok(ApprovedTarget::InsideSourceRoot {
+                canon_path,
+                rel_path,
+            }) => {
+                if !canon_path.is_file() || rel_path.is_empty() {
+                    return Ok(false);
+                }
+                let dest_rel = format!("{subdir}/{rel_path}");
+                validate_safe_relative_path(&dest_rel)?;
+                self.record_vendored(raw_ref, canon_path, dest_rel, kind, kind_label);
+                Ok(true)
+            }
+            Ok(ApprovedTarget::InsideExternalRoot {
+                canon_path,
+                root_slug,
+                rel_in_root,
+            }) => {
+                if !canon_path.is_file() || rel_in_root.is_empty() {
+                    return Ok(false);
+                }
+                let dest_rel = format!("{subdir}/external/{root_slug}/{rel_in_root}");
+                validate_safe_relative_path(&dest_rel)?;
+                self.record_vendored(raw_ref, canon_path, dest_rel, kind, kind_label);
+                Ok(true)
+            }
+            Err(err) => {
+                if err.contains("symlink") {
+                    return Err(err);
+                }
+                self.warnings.push(ImportWarning {
+                    category: ext_cat.to_string(),
+                    message: format!(
+                        "Skipped unapproved or missing external {kind_label} '{raw_ref}'"
+                    ),
+                    remediation: "Re-run with --allow-external-root <DIR> pointing to the external directory containing the binary, or copy it into the project.".to_string(),
+                });
+                Ok(true)
+            }
+        }
+    }
+
+    fn record_vendored(
+        &mut self,
+        raw_ref: &str,
+        canon_path: PathBuf,
+        dest_rel: String,
+        kind: VendoredBinaryKind,
+        kind_label: &str,
+    ) {
+        if self.seen_dests.insert(dest_rel.clone()) {
+            self.vendored_binaries.push(VendoredBinary {
+                raw_reference: raw_ref.to_string(),
+                source_path: canon_path,
+                dest_rel_under_imported: dest_rel.clone(),
+                kind,
+            });
+            self.link_libraries.push(format!("imported/{dest_rel}"));
+            self.warnings.push(ImportWarning {
+                category: "vendor-binary".to_string(),
+                message: format!(
+                    "Vendored prebuilt {kind_label} '{raw_ref}' to 'imported/{dest_rel}'; binary ABI compatibility with Clang/LLD is not guaranteed"
+                ),
+                remediation: "Rebuild this archive/object from source with RustAuto Clang if link errors or vendor ABI mismatches (TASKING/HighTec/CC-RH) occur.".to_string(),
+            });
+        }
+    }
+}
+
+struct ResolvedLibSearchDir {
+    canon_dir: PathBuf,
+    dest_prefix: String,
+}
+
+fn resolve_libraries_and_objects(
+    project: &mut ImportedProject,
+    canon_source_root: &Path,
+    approved_roots: &[ApprovedExternalRoot],
+) -> Result<(), String> {
+    let lib_search_paths = project.library_search_paths.clone();
+    let raw_libraries = project.raw_libraries.clone();
+    let raw_user_objs = project.raw_user_objs.clone();
+    let vendored_binaries = &mut project.vendored_binaries;
+    let link_libraries = &mut project.link_libraries;
+    let warnings = &mut project.warnings;
+    let mut search_dirs: Vec<ResolvedLibSearchDir> = vec![ResolvedLibSearchDir {
+        canon_dir: canon_source_root.to_path_buf(),
+        dest_prefix: "libs".to_string(),
+    }];
+
+    for raw_dir in &lib_search_paths {
+        validate_no_control_chars_str("library search path", raw_dir)?;
+        if validate_safe_relative_path(raw_dir).is_ok() {
+            let local_dir = canon_source_root.join(raw_dir);
+            if fs::symlink_metadata(&local_dir).is_ok() {
+                ensure_no_symlinks_relative(canon_source_root, Path::new(raw_dir), raw_dir, false)?;
+                let canon_dir = fs::canonicalize(&local_dir).map_err(|e| {
+                    format!(
+                        "failed to canonicalize library search path '{}': {e}",
+                        local_dir.display()
+                    )
+                })?;
+                if canon_dir.is_dir() && canon_dir.starts_with(canon_source_root) {
+                    let norm = normalize_rel_path(raw_dir);
+                    let dest_prefix = if norm.is_empty() {
+                        "libs".to_string()
+                    } else {
+                        format!("libs/{norm}")
+                    };
+                    search_dirs.push(ResolvedLibSearchDir {
+                        canon_dir,
+                        dest_prefix,
+                    });
+                }
+            }
+            continue;
+        }
+        match resolve_path_within_approved_roots(raw_dir, canon_source_root, approved_roots) {
+            Ok(ApprovedTarget::InsideSourceRoot {
+                canon_path,
+                rel_path,
+            }) => {
+                if canon_path.is_dir() {
+                    let dest_prefix = if rel_path.is_empty() {
+                        "libs".to_string()
+                    } else {
+                        format!("libs/{rel_path}")
+                    };
+                    search_dirs.push(ResolvedLibSearchDir {
+                        canon_dir: canon_path,
+                        dest_prefix,
+                    });
+                }
+            }
+            Ok(ApprovedTarget::InsideExternalRoot {
+                canon_path,
+                root_slug,
+                rel_in_root,
+            }) => {
+                if canon_path.is_dir() {
+                    let dest_prefix = if rel_in_root.is_empty() {
+                        format!("libs/external/{root_slug}")
+                    } else {
+                        format!("libs/external/{root_slug}/{rel_in_root}")
+                    };
+                    search_dirs.push(ResolvedLibSearchDir {
+                        canon_dir: canon_path,
+                        dest_prefix,
+                    });
+                }
+            }
+            Err(err) => {
+                if err.contains("symlink") {
+                    return Err(err);
+                }
+                warnings.push(ImportWarning {
+                    category: "library-search-path".to_string(),
+                    message: format!("Skipped unapproved external library search path '{raw_dir}'"),
+                    remediation: "Re-run with --allow-external-root <DIR> to allow resolving static libraries from this directory.".to_string(),
+                });
+            }
+        }
+    }
+
+    let mut stage = BinaryStageCtx {
+        canon_source_root,
+        approved_roots,
+        seen_dests: BTreeSet::new(),
+        vendored_binaries,
+        link_libraries,
+        warnings,
+    };
+
+    for raw_lib in &raw_libraries {
+        let trimmed = raw_lib.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            continue;
+        }
+        validate_no_control_chars_str("library reference", trimmed)?;
+        let looks_like_path = trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.ends_with(".a")
+            || trimmed.ends_with(".lib");
+        if looks_like_path {
+            if !stage.stage_file_ref(trimmed, VendoredBinaryKind::StaticLibrary)? {
+                stage.warnings.push(ImportWarning {
+                    category: "missing-library".to_string(),
+                    message: format!("Referenced static library '{trimmed}' was not found"),
+                    remediation: "Copy the archive into imported/libs/ and add it to target_link_libraries in CMakeLists.txt.".to_string(),
+                });
+            }
+            continue;
+        }
+
+        let short_name = trimmed.strip_prefix("-l").unwrap_or(trimmed).trim();
+        if short_name.is_empty() {
+            continue;
+        }
+        let candidates = [
+            format!("lib{short_name}.a"),
+            format!("{short_name}.a"),
+            format!("{short_name}.lib"),
+            format!("lib{short_name}.lib"),
+            short_name.to_string(),
+        ];
+        let mut found = false;
+        'search: for sdir in &search_dirs {
+            for cand in &candidates {
+                let p = sdir.canon_dir.join(cand);
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing symlinked static library '{}' (symlinks are rejected for safety)",
+                            p.display()
+                        ));
+                    }
+                    if meta.file_type().is_file() {
+                        let canon_file = fs::canonicalize(&p).map_err(|e| {
+                            format!(
+                                "failed to canonicalize static library '{}': {e}",
+                                p.display()
+                            )
+                        })?;
+                        let dest_rel = format!("{}/{cand}", sdir.dest_prefix);
+                        validate_safe_relative_path(&dest_rel)?;
+                        stage.record_vendored(
+                            trimmed,
+                            canon_file,
+                            dest_rel,
+                            VendoredBinaryKind::StaticLibrary,
+                            "static library",
+                        );
+                        found = true;
+                        break 'search;
+                    }
+                }
+            }
+        }
+        if !found {
+            stage.warnings.push(ImportWarning {
+                category: "missing-library".to_string(),
+                message: format!(
+                    "Library '{trimmed}' was not found in project or approved library search paths"
+                ),
+                remediation: "Copy the static archive into imported/libs/ (or pass --allow-external-root <DIR>) and wire it in target_link_libraries if needed.".to_string(),
+            });
+        }
+    }
+
+    for raw_obj in &raw_user_objs {
+        let trimmed = raw_obj.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !stage.stage_file_ref(trimmed, VendoredBinaryKind::ObjectFile)? {
+            stage.warnings.push(ImportWarning {
+                category: "missing-object".to_string(),
+                message: format!("Referenced user object file '{trimmed}' was not found"),
+                remediation: "Copy the object file into imported/objs/ and add it to target_link_libraries in CMakeLists.txt.".to_string(),
+            });
+        }
+    }
+
+    Ok(())
 }
 
 struct ApprovedExternalRoot {
@@ -1104,7 +1703,170 @@ pub fn prepare_import_with_roots(
     )?;
     let resolved =
         mcu::resolve_imported_target_and_cpu(project.detected_mcu.as_deref(), cli_target, cli_cpu)?;
-    let flags = translate_vendor_flags(project.ide, &project.raw_flags);
+    if let Some(note) = &resolved.fallback_note {
+        project.warnings.push(ImportWarning {
+            category: "mcu-fallback".to_string(),
+            message: note.clone(),
+            remediation: format!(
+                "Verify memory layout and peripheral definitions for '{}'; pass --cpu <CPU> if a different profile is needed.",
+                project.detected_mcu.as_deref().unwrap_or(resolved.cpu)
+            ),
+        });
+    }
+
+    let mut flags = translate_vendor_flags_and_booleans(
+        project.ide,
+        &project.raw_flags,
+        &project.boolean_options,
+    );
+    let linker_bool_res =
+        translate_vendor_flags_and_booleans(project.ide, &[], &project.linker_boolean_options);
+    flags.extend_from(&linker_bool_res);
+
+    let c_res = translate_vendor_flags_and_booleans(
+        project.ide,
+        &project.c_options.raw_flags,
+        &project.c_options.boolean_options,
+    );
+    let cxx_res = translate_vendor_flags_and_booleans(
+        project.ide,
+        &project.cxx_options.raw_flags,
+        &project.cxx_options.boolean_options,
+    );
+    let asm_res = translate_vendor_flags_and_booleans(
+        project.ide,
+        &project.asm_options.raw_flags,
+        &project.asm_options.boolean_options,
+    );
+
+    // Merge link flags, translations, and unmapped flags from language-scoped tools into the
+    // master FlagTranslationResult, while keeping language-specific compile flags scoped.
+    for scoped_res in [&c_res, &cxx_res, &asm_res] {
+        for f in &scoped_res.link_flags {
+            if !flags.link_flags.contains(f) {
+                flags.link_flags.push(f.clone());
+            }
+        }
+        for tr in &scoped_res.translations {
+            if !flags.translations.contains(tr) {
+                flags.translations.push(tr.clone());
+            }
+        }
+        for u in &scoped_res.unmapped {
+            if !flags
+                .unmapped
+                .iter()
+                .any(|x| x.vendor_flag == u.vendor_flag)
+            {
+                flags.unmapped.push(u.clone());
+            }
+        }
+    }
+
+    let scoped_flags = ScopedCompileFlags {
+        c: c_res.compile_flags,
+        cxx: cxx_res.compile_flags,
+        asm: asm_res.compile_flags,
+    };
+
+    // Expand per-folder (<folderInfo>) and per-file (<fileInfo>) overrides onto matched sources.
+    let mut file_override_map: BTreeMap<String, FileCompileOverride> = BTreeMap::new();
+    let mut folder_overrides: Vec<&ResourceOverride> = Vec::new();
+    let mut file_only_overrides: Vec<&ResourceOverride> = Vec::new();
+    for ov in &project.resource_overrides {
+        if ov.is_folder {
+            folder_overrides.push(ov);
+        } else {
+            file_only_overrides.push(ov);
+        }
+    }
+
+    let mut override_warnings: Vec<ImportWarning> = Vec::new();
+    for ov in folder_overrides.into_iter().chain(file_only_overrides) {
+        let ov_res =
+            translate_vendor_flags_and_booleans(project.ide, &ov.raw_flags, &ov.boolean_options);
+        for tr in &ov_res.translations {
+            if !flags.translations.contains(tr) {
+                flags.translations.push(tr.clone());
+            }
+        }
+        for u in &ov_res.unmapped {
+            if !flags
+                .unmapped
+                .iter()
+                .any(|x| x.vendor_flag == u.vendor_flag)
+            {
+                flags.unmapped.push(u.clone());
+            }
+        }
+        for f in &ov_res.link_flags {
+            if !flags.link_flags.contains(f) {
+                flags.link_flags.push(f.clone());
+            }
+        }
+
+        let matched_files: Vec<String> = project
+            .source_files
+            .iter()
+            .filter(|src| {
+                let path_match = if ov.is_folder {
+                    let folder = ov.resource_path.trim_end_matches('/');
+                    *src == folder || src.starts_with(&format!("{folder}/"))
+                } else {
+                    *src == &ov.resource_path
+                };
+                path_match && ov.scope.matches_source_file(src)
+            })
+            .cloned()
+            .collect();
+
+        if matched_files.is_empty() {
+            override_warnings.push(ImportWarning {
+                category: "resource-override".to_string(),
+                message: format!(
+                    "Eclipse {} override for '{}' did not match any imported source file",
+                    if ov.is_folder { "folderInfo" } else { "fileInfo" },
+                    ov.resource_path
+                ),
+                remediation: "Verify the file or folder is not excluded and apply any required per-file properties manually in CMakeLists.txt.".to_string(),
+            });
+            continue;
+        }
+
+        for src_rel in matched_files {
+            let entry =
+                file_override_map
+                    .entry(src_rel.clone())
+                    .or_insert_with(|| FileCompileOverride {
+                        file_rel_path: src_rel,
+                        include_paths: Vec::new(),
+                        macros: Vec::new(),
+                        compile_flags: Vec::new(),
+                    });
+            for inc in &ov.include_paths {
+                if !entry.include_paths.contains(inc) {
+                    entry.include_paths.push(inc.clone());
+                }
+            }
+            for mac in &ov.macros {
+                if !entry.macros.contains(mac) {
+                    entry.macros.push(mac.clone());
+                }
+            }
+            for fl in &ov_res.compile_flags {
+                if !entry.compile_flags.contains(fl) {
+                    entry.compile_flags.push(fl.clone());
+                }
+            }
+        }
+    }
+    project.warnings.extend(override_warnings);
+    let file_overrides: Vec<FileCompileOverride> = file_override_map
+        .into_values()
+        .filter(|ov| {
+            !ov.include_paths.is_empty() || !ov.macros.is_empty() || !ov.compile_flags.is_empty()
+        })
+        .collect();
 
     for unmapped in &flags.unmapped {
         project.warnings.push(ImportWarning {
@@ -1141,6 +1903,8 @@ pub fn prepare_import_with_roots(
     Ok(PreparedImport {
         project,
         flags,
+        scoped_flags,
+        file_overrides,
         pragma_findings,
         target: resolved.target,
         cpu: resolved.cpu,
@@ -1420,6 +2184,62 @@ pub fn copy_imported_sources(
             format!(
                 "failed to copy linked file '{}' -> '{}': {e}",
                 linked.source_path.display(),
+                dst_path.display()
+            )
+        })?;
+        written_dests.insert(dst_path.clone(), canon_src);
+        written.push(dst_path);
+    }
+
+    // Copy local and approved external static libraries and object files into
+    // imported/libs/ and imported/objs/.
+    for bin in &project.vendored_binaries {
+        validate_safe_relative_path(&bin.dest_rel_under_imported)?;
+        let meta = fs::symlink_metadata(&bin.source_path).map_err(|e| {
+            format!(
+                "failed to inspect vendored binary '{}': {e}",
+                bin.source_path.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to copy symlink '{}' (symlinks are rejected for safety)",
+                bin.source_path.display()
+            ));
+        }
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let canon_src = fs::canonicalize(&bin.source_path).map_err(|e| {
+            format!(
+                "failed to canonicalize vendored binary '{}': {e}",
+                bin.source_path.display()
+            )
+        })?;
+        if !is_within_allowed_roots(&canon_src, &canon_root, &project.approved_external_roots) {
+            return Err(format!(
+                "unsafe vendored binary '{}' resolves outside approved roots (path traversal rejected)",
+                bin.raw_reference
+            ));
+        }
+        let dst_path = imported_dir.join(&bin.dest_rel_under_imported);
+        if let Some(prev_src) = written_dests.get(&dst_path) {
+            if prev_src != &canon_src {
+                return Err(format!(
+                    "destination collision at 'imported/{}': vendored binary collides with an existing imported file",
+                    bin.dest_rel_under_imported
+                ));
+            }
+            continue;
+        }
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+        }
+        fs::copy(&canon_src, &dst_path).map_err(|e| {
+            format!(
+                "failed to copy vendored binary '{}' -> '{}': {e}",
+                bin.source_path.display(),
                 dst_path.display()
             )
         })?;
@@ -1852,20 +2672,103 @@ pub fn render_import_report(prepared: &PreparedImport, package_name: &str) -> St
 
     out.push_str("## Include Paths & Preprocessor Macros\n\n");
     out.push_str("### Include Paths\n\n");
-    if p.include_paths.is_empty() {
+    if p.include_paths.is_empty()
+        && p.c_options.include_paths.is_empty()
+        && p.cxx_options.include_paths.is_empty()
+        && p.asm_options.include_paths.is_empty()
+    {
         out.push_str("_None_\n\n");
     } else {
         for inc in &p.include_paths {
             out.push_str(&format!("- `imported/{inc}`\n"));
         }
+        for inc in &p.c_options.include_paths {
+            out.push_str(&format!("- `[C]` `imported/{inc}`\n"));
+        }
+        for inc in &p.cxx_options.include_paths {
+            out.push_str(&format!("- `[CXX]` `imported/{inc}`\n"));
+        }
+        for inc in &p.asm_options.include_paths {
+            out.push_str(&format!("- `[ASM]` `imported/{inc}`\n"));
+        }
         out.push('\n');
     }
     out.push_str("### Preprocessor Macros\n\n");
-    if p.macros.is_empty() {
+    if p.macros.is_empty()
+        && p.c_options.macros.is_empty()
+        && p.cxx_options.macros.is_empty()
+        && p.asm_options.macros.is_empty()
+    {
         out.push_str("_None_\n\n");
     } else {
         for mac in &p.macros {
             out.push_str(&format!("- `{mac}`\n"));
+        }
+        for mac in &p.c_options.macros {
+            out.push_str(&format!("- `[C]` `{mac}`\n"));
+        }
+        for mac in &p.cxx_options.macros {
+            out.push_str(&format!("- `[CXX]` `{mac}`\n"));
+        }
+        for mac in &p.asm_options.macros {
+            out.push_str(&format!("- `[ASM]` `{mac}`\n"));
+        }
+        out.push('\n');
+    }
+
+    if !prepared.file_overrides.is_empty() {
+        out.push_str("## Per-File Scoped Overrides\n\n");
+        out.push_str("| Source File | Compile Options | Macros | Include Paths |\n");
+        out.push_str("| :--- | :--- | :--- | :--- |\n");
+        for ov in &prepared.file_overrides {
+            let flags_str = if ov.compile_flags.is_empty() {
+                "—".to_string()
+            } else {
+                ov.compile_flags
+                    .iter()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let macros_str = if ov.macros.is_empty() {
+                "—".to_string()
+            } else {
+                ov.macros
+                    .iter()
+                    .map(|m| format!("`{m}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let incs_str = if ov.include_paths.is_empty() {
+                "—".to_string()
+            } else {
+                ov.include_paths
+                    .iter()
+                    .map(|i| format!("`imported/{i}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            out.push_str(&format!(
+                "| `imported/{}` | {} | {} | {} |\n",
+                ov.file_rel_path, flags_str, macros_str, incs_str
+            ));
+        }
+        out.push('\n');
+    }
+
+    if !p.vendored_binaries.is_empty() {
+        out.push_str("## Vendored Libraries & Object Files\n\n");
+        out.push_str("| Type | Source Reference | Vendored Path | Notes |\n");
+        out.push_str("| :--- | :--- | :--- | :--- |\n");
+        for bin in &p.vendored_binaries {
+            let kind_str = match bin.kind {
+                VendoredBinaryKind::StaticLibrary => "Static library",
+                VendoredBinaryKind::ObjectFile => "Object file",
+            };
+            out.push_str(&format!(
+                "| {kind_str} | `{}` | `imported/{}` | Prebuilt vendor binary — verify ABI compatibility with Clang/LLD |\n",
+                bin.raw_reference, bin.dest_rel_under_imported
+            ));
         }
         out.push('\n');
     }
