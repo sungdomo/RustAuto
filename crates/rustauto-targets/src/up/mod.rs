@@ -4,14 +4,17 @@ use crate::self_test::{
 use crate::temp_fs::PrivateTempDir;
 use std::collections::{HashMap, VecDeque};
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 
 /// Default `RUSTAUTO_HOME` environment variable name.
 pub const ENV_RUSTAUTO_HOME: &str = "RUSTAUTO_HOME";
+/// Environment variable opting into parallel `pigz` compression (`=1`) or opting out of `pigz` decompression (`=0`).
+pub const ENV_RUSTAUTO_USE_PIGZ: &str = "RUSTAUTO_USE_PIGZ";
 
 /// Resolved RustAuto home layout (`${RUSTAUTO_HOME:-~/.local/rustauto}`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1351,20 +1354,7 @@ fn cmd_install_with(
             .map_err(|e| format!("failed to create directory '{}': {e}", parent_dir.display()))?;
         let guard = PrivateTempDir::new_in(&parent_dir, ".rustauto-extract")?;
         let extract_root = guard.path().to_path_buf();
-        let tar_out = Command::new("tar")
-            .arg("-xf")
-            .arg(&source_abs)
-            .arg("-C")
-            .arg(&extract_root)
-            .output()
-            .map_err(|e| format!("failed to invoke 'tar' to extract archive: {e}"))?;
-        if !tar_out.status.success() {
-            let stderr = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
-            return Err(format!(
-                "failed to extract archive '{}': {stderr}",
-                source_abs.display()
-            ));
-        }
+        extract_archive(&source_abs, &extract_root)?;
         validate_tree_symlinks(&extract_root)?;
         let root = locate_extracted_package_root(&extract_root)?;
         _extract_guard = Some(guard);
@@ -1843,11 +1833,176 @@ fn generate_archive_manifest_file(
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ArchiveCompressor {
+    Pigz { bin: PathBuf, threads: usize },
+    Gzip,
+}
+
+fn find_executable_in_path(program: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    for dir in env::split_paths(path_var) {
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_gzip_file(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b]
+}
+
+fn resolve_compressor(
+    use_pigz_env: Option<&OsStr>,
+    path_var: Option<&OsStr>,
+    threads: usize,
+) -> ArchiveCompressor {
+    if use_pigz_env == Some(OsStr::new("1"))
+        && let Some(bin) = find_executable_in_path("pigz", path_var)
+    {
+        return ArchiveCompressor::Pigz {
+            bin,
+            threads: threads.max(1),
+        };
+    }
+    ArchiveCompressor::Gzip
+}
+
+fn resolve_decompressor(
+    source: &Path,
+    use_pigz_env: Option<&OsStr>,
+    path_var: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if use_pigz_env == Some(OsStr::new("0")) || !is_gzip_file(source) {
+        return None;
+    }
+    find_executable_in_path("pigz", path_var)
+}
+
+fn extract_archive(source_abs: &Path, extract_root: &Path) -> Result<(), String> {
+    let use_pigz = env::var_os(ENV_RUSTAUTO_USE_PIGZ);
+    let path_var = env::var_os("PATH");
+    extract_archive_with(
+        source_abs,
+        extract_root,
+        use_pigz.as_deref(),
+        path_var.as_deref(),
+    )
+}
+
+fn extract_archive_with(
+    source_abs: &Path,
+    extract_root: &Path,
+    use_pigz_env: Option<&OsStr>,
+    path_var: Option<&OsStr>,
+) -> Result<(), String> {
+    if let Some(pigz_bin) = resolve_decompressor(source_abs, use_pigz_env, path_var) {
+        let mut pigz_child = Command::new(&pigz_bin)
+            .arg("-dc")
+            .arg(source_abs)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn 'pigz' to decompress archive: {e}"))?;
+
+        let pigz_stdout = pigz_child
+            .stdout
+            .take()
+            .ok_or_else(|| "failed to capture pigz stdout pipe".to_string())?;
+
+        let tar_res = Command::new("tar")
+            .arg("-xf")
+            .arg("-")
+            .arg("-C")
+            .arg(extract_root)
+            .stdin(Stdio::from(pigz_stdout))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+
+        let tar_out = match tar_res {
+            Ok(out) => out,
+            Err(e) => {
+                let _ = pigz_child.kill();
+                let _ = pigz_child.wait();
+                return Err(format!("failed to invoke 'tar' to extract archive: {e}"));
+            }
+        };
+
+        let pigz_out = pigz_child
+            .wait_with_output()
+            .map_err(|e| format!("failed waiting for 'pigz': {e}"))?;
+
+        if !pigz_out.status.success() || !tar_out.status.success() {
+            let pigz_err = String::from_utf8_lossy(&pigz_out.stderr).trim().to_string();
+            let tar_err = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
+            let detail = match (pigz_err.is_empty(), tar_err.is_empty()) {
+                (false, false) => format!("pigz: {pigz_err}; tar: {tar_err}"),
+                (false, true) => pigz_err,
+                (true, false) => tar_err,
+                (true, true) => "non-zero exit status".to_string(),
+            };
+            return Err(format!(
+                "failed to extract archive '{}': {detail}",
+                source_abs.display()
+            ));
+        }
+        return Ok(());
+    }
+
+    let tar_out = Command::new("tar")
+        .arg("-xf")
+        .arg(source_abs)
+        .arg("-C")
+        .arg(extract_root)
+        .output()
+        .map_err(|e| format!("failed to invoke 'tar' to extract archive: {e}"))?;
+    if !tar_out.status.success() {
+        let stderr = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
+        return Err(format!(
+            "failed to extract archive '{}': {stderr}",
+            source_abs.display()
+        ));
+    }
+    Ok(())
+}
+
 fn pack_deterministic_tar_gz(
     stage_root: &Path,
     pkg_name: &str,
     epoch: &str,
     out_file: File,
+) -> Result<(), String> {
+    let use_pigz = env::var_os(ENV_RUSTAUTO_USE_PIGZ);
+    let path_var = env::var_os("PATH");
+    let threads = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    pack_deterministic_tar_gz_with(
+        stage_root,
+        pkg_name,
+        epoch,
+        out_file,
+        use_pigz.as_deref(),
+        path_var.as_deref(),
+        threads,
+    )
+}
+
+fn pack_deterministic_tar_gz_with(
+    stage_root: &Path,
+    pkg_name: &str,
+    epoch: &str,
+    out_file: File,
+    use_pigz_env: Option<&OsStr>,
+    path_var: Option<&OsStr>,
+    threads: usize,
 ) -> Result<(), String> {
     let mut tar_child = Command::new("tar")
         .arg("--sort=name")
@@ -1870,13 +2025,34 @@ fn pack_deterministic_tar_gz(
         .take()
         .ok_or_else(|| "failed to capture tar stdout pipe".to_string())?;
 
-    let gzip_out = Command::new("gzip")
-        .arg("-n")
+    let (compressor_name, mut compress_cmd) =
+        match resolve_compressor(use_pigz_env, path_var, threads) {
+            ArchiveCompressor::Pigz { bin, threads } => {
+                let mut cmd = Command::new(bin);
+                cmd.arg("-n").arg("-p").arg(threads.to_string());
+                ("pigz", cmd)
+            }
+            ArchiveCompressor::Gzip => {
+                let mut cmd = Command::new("gzip");
+                cmd.arg("-n");
+                ("gzip", cmd)
+            }
+        };
+
+    let compress_res = compress_cmd
         .stdin(Stdio::from(tar_stdout))
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to invoke 'gzip': {e}"))?;
+        .output();
+
+    let compress_out = match compress_res {
+        Ok(out) => out,
+        Err(e) => {
+            let _ = tar_child.kill();
+            let _ = tar_child.wait();
+            return Err(format!("failed to invoke '{compressor_name}': {e}"));
+        }
+    };
 
     let tar_out = tar_child
         .wait_with_output()
@@ -1886,9 +2062,13 @@ fn pack_deterministic_tar_gz(
         let stderr = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
         return Err(format!("tar failed while creating archive: {stderr}"));
     }
-    if !gzip_out.status.success() {
-        let stderr = String::from_utf8_lossy(&gzip_out.stderr).trim().to_string();
-        return Err(format!("gzip failed while compressing archive: {stderr}"));
+    if !compress_out.status.success() {
+        let stderr = String::from_utf8_lossy(&compress_out.stderr)
+            .trim()
+            .to_string();
+        return Err(format!(
+            "{compressor_name} failed while compressing archive: {stderr}"
+        ));
     }
     Ok(())
 }
