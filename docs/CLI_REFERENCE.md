@@ -474,6 +474,7 @@ Static worst-case stack-usage, TriCore CSA frame, and call-graph analyzer for Tr
 
 ```bash
 rustauto-stack-analyzer <elf32> [OPTIONS]
+rustauto-stack-analyzer diff <old> <new> [OPTIONS]
 ```
 
 ### Flags
@@ -481,25 +482,30 @@ rustauto-stack-analyzer <elf32> [OPTIONS]
 | Flag | Description |
 | :--- | :--- |
 | `<elf32>` | Path to ELF32 object or executable (use `--` before paths starting with `-`) |
+| `diff <old> <new>` | Compare baseline `<old>` (ELF32 or saved `AnalysisReport` JSON snapshot) against `<new>` ELF32 |
+| `--baseline <path>` | Compare against baseline ELF32 binary or saved `AnalysisReport` JSON snapshot (cannot be combined with `diff`) |
 | `--config <file.json>` | Load JSON analyzer configuration manifest |
 | `--entry <sym>` | Add entry-point symbol (repeatable) |
 | `--isr <sym>:<prio>` | Add ISR symbol and numeric priority for preemption nesting (repeatable) |
 | `--max-stack <bytes>` | Fail if worst-case stack exceeds `<bytes>` |
 | `--max-csa <frames>` | Fail if worst-case TriCore CSA frames exceed `<frames>` |
+| `--max-delta-stack <bytes>` | Fail if worst-case stack grows by more than `<bytes>` vs baseline (requires `--baseline` or `diff`) |
+| `--max-delta-csa <frames>` | Fail if worst-case TriCore CSA frames grow by more than `<frames>` vs baseline (requires `--baseline` or `diff`) |
 | `--indirect-calls <file>` | Load indirect-call bounds (`caller[@offset]: callee1, callee2`) |
 | `--dot <path>` | Write Graphviz DOT call graph to `<path>` |
-| `--csv <path>` | Write deterministic CSV audit report to `<path>` |
-| `--sarif <path>` | Write deterministic SARIF 2.1.0 audit report to `<path>` |
+| `--csv <path>` | Write deterministic CSV audit or diff report to `<path>` |
+| `--sarif <path>` | Write deterministic SARIF 2.1.0 audit or diff report to `<path>` |
+| `--json-out <path>` | Write deterministic JSON `AnalysisReport` snapshot (or diff JSON in diff mode) to `<path>` |
 | `--strict` | Fail on recursion, unresolved indirect calls, unknown frames, or dynamic frames |
 | `--no-strict` | Disable strict mode (overrides `strict: true` from `--config`) |
-| `--demangle` | Demangle Rust (v0/legacy) and common C++ Itanium symbols in human, JSON, CSV, SARIF, and DOT output (raw symbol names remain used in `--config`, `--entry`, `--isr`, and `--indirect-calls`) |
+| `--demangle` | Demangle Rust (v0/legacy) and common C++ Itanium symbols in human, JSON, CSV, SARIF, and DOT output (raw symbol names remain used in `--config`, `--entry`, `--isr`, `--indirect-calls`, and baseline matching) |
 | `--json` | Emit machine-readable JSON report to stdout |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
 
 ### JSON Configuration Manifest (`--config <file.json>`)
 
-The JSON manifest root must be an object containing any subset of the ten supported top-level keys below. Unknown keys and type mismatches are rejected with exit code `1`.
+The JSON manifest root must be an object containing any subset of the twelve supported top-level keys below. Unknown keys and type mismatches are rejected with exit code `1`.
 
 | Key | JSON Type | Description | CLI / ELF Precedence |
 | :--- | :--- | :--- | :--- |
@@ -509,9 +515,11 @@ The JSON manifest root must be an object containing any subset of the ten suppor
 | `stack_overrides` | `{"<symbol>": u64}` | Manual worst-case frame size in bytes (e.g., for hand-written assembly or dynamic `alloca`) | Config-only override; takes precedence over `.stack_sizes` and disassembly |
 | `recursion_bounds` | `{"<symbol>": u32}` | Positive maximum recursion depth (`>= 1`) for bounded recursive call cycles (self or mutual recursion) | Config-only; allows bounded cycles to produce deterministic stack/CSA totals and pass `--strict` |
 | `isr_cores` | `{"<isr_symbol>": u8 \| u8[]}` | Bind ISR symbols to one or more core IDs (`0..=255` or `"cpu0"`/`"core0"`/`"pe0"`-style names) to tighten multi-core attribution | Config-only; merged with per-ISR `core`/`cores` and `cores.<id>.isrs` |
-| `cores` | `{"<core_id>": { "entries"?: string[], "isrs"?: IsrSpec[], "ustack_budget_bytes" \| "max_ustack"?: u64 \| null, "istack_budget_bytes" \| "max_istack"?: u64 \| null, "csa_budget_frames" \| "max_csa"?: u64 \| null }}` | Multi-core per-core entry points, core-local ISRs, and independent user-stack, interrupt-stack, and TriCore CSA budgets | Config-only; overrides per-core ELF budgets for each configured core |
+| `cores` | `{"<core_id>": { "entries"?: string[], "isrs"?: IsrSpec[], "ustack_budget_bytes" \| "max_ustack"?: u64 \| null, "istack_budget_bytes" \| "max_istack"?: u64 \| null, "csa_budget_frames" \| "max_csa"?: u64 \| null, "max_delta_ustack_bytes"?: u64 \| null, "max_delta_istack_bytes"?: u64 \| null, "max_delta_csa_frames"?: u64 \| null }}` | Multi-core per-core entry points, core-local ISRs, absolute user-stack/interrupt-stack/CSA budgets, and per-core delta regression limits | Config-only; overrides per-core ELF budgets; delta limits require `--baseline` or `diff` |
 | `max_stack` | `u64 \| null` | Maximum allowed stack usage in bytes | Overridden by `--max-stack`; overrides ELF `.stack` / `__STACK_BEGIN`..`__STACK_END` budget |
 | `max_csa` | `u64 \| null` | Maximum allowed TriCore CSA frames | Overridden by `--max-csa`; overrides ELF `.csa` / `__CSA_BEGIN`..`__CSA_END` budget |
+| `max_delta_stack` | `u64 \| null` | Maximum allowed system worst-case stack growth in bytes vs baseline | Overridden by `--max-delta-stack`; fails closed with exit `1` if set without `--baseline` or `diff` |
+| `max_delta_csa` | `u64 \| null` | Maximum allowed system worst-case TriCore CSA growth vs baseline | Overridden by `--max-delta-csa`; fails closed with exit `1` if set without `--baseline` or `diff` |
 | `strict` | `boolean` | Fail on unbounded recursion, unresolved indirect calls, unknown frames, or dynamic stack allocations | Overridden by `--strict` or `--no-strict` |
 
 Example `stack-budget.json`:
