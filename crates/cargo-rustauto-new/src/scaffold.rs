@@ -726,13 +726,13 @@ where
             write_project_file(
                 &cfg.project_dir,
                 "CMakeLists.txt",
-                &templates::render_cmake_lists(&package_name, target, cpu, &assets),
+                &templates::render_cmake_lists(&package_name, target, cpu, board, &assets),
                 &mut written,
             )?;
             write_project_file(
                 &cfg.project_dir,
                 "CMakePresets.json",
-                &templates::render_cmake_presets(&package_name, target, cpu, &assets),
+                &templates::render_cmake_presets(&package_name, target, cpu, board, &assets),
                 &mut written,
             )?;
             write_project_file(
@@ -888,13 +888,19 @@ where
             write_project_file(
                 &cfg.project_dir,
                 "CMakeLists.txt",
-                &templates::render_autosar_cmake_lists(&package_name, target, cpu, &assets),
+                &templates::render_autosar_cmake_lists(&package_name, target, cpu, board, &assets),
                 &mut written,
             )?;
             write_project_file(
                 &cfg.project_dir,
                 "CMakePresets.json",
-                &templates::render_autosar_cmake_presets(&package_name, target, cpu, &assets),
+                &templates::render_autosar_cmake_presets(
+                    &package_name,
+                    target,
+                    cpu,
+                    board,
+                    &assets,
+                ),
                 &mut written,
             )?;
             write_project_file(
@@ -1285,6 +1291,7 @@ where
         project_name: &package_name,
         target,
         cpu,
+        board,
         assets: &assets,
         source_files: &prepared.project.source_files,
         include_paths: &prepared.project.include_paths,
@@ -1304,7 +1311,7 @@ where
     write_project_file(
         &cfg.project_dir,
         "CMakePresets.json",
-        &templates::render_cmake_presets(&package_name, target, cpu, &assets),
+        &templates::render_cmake_presets(&package_name, target, cpu, board, &assets),
         &mut written,
     )?;
     write_project_file(

@@ -556,6 +556,7 @@ fn render_cmake_lists_with_config(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
+    board: BoardMode,
     assets: &ResolvedAssets,
     config: &CmakeListsConfig,
 ) -> String {
@@ -564,6 +565,7 @@ fn render_cmake_lists_with_config(
         .cmake_dir
         .join(cmake_toolchain_file_name(target.arch));
     let toolchain_dir = sanitize_comment(&path_str(&assets.prefix_dir));
+    let board_str = board.as_str();
     let autosar_configure_line = if config.enable_autosar_headers {
         "\n#     -DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON \\"
     } else {
@@ -624,7 +626,7 @@ endif()
     );
 
     format!(
-        r#"cmake_minimum_required(VERSION 3.20)
+        r#"cmake_minimum_required(VERSION 3.21)
 # Configure and build with CMakePresets.json{preset_comment_suffix}:
 #   cmake --preset debug && cmake --build --preset debug
 #   cmake --preset release && cmake --build --preset release
@@ -634,7 +636,8 @@ endif()
 #   cmake -S . -B build \
 #     -DCMAKE_TOOLCHAIN_FILE="{toolchain_file}" \
 #     -DRUSTAUTO_TOOLCHAIN_DIR="{toolchain_dir}" \
-#     -DRUSTAUTO_CPU={cpu} \{autosar_configure_line}
+#     -DRUSTAUTO_CPU={cpu} \
+#     -DRUSTAUTO_BOARD={board_str} \{autosar_configure_line}
 #     -DCMAKE_BUILD_TYPE=Release
 project({cmake_ident} LANGUAGES {project_languages})
 
@@ -649,6 +652,9 @@ target_compile_options({lib_name} PRIVATE -Wall -Werror -g)
 add_executable({project_name}.elf {main_source})
 target_link_libraries({project_name}.elf PRIVATE {exe_link_libs})
 target_compile_options({project_name}.elf PRIVATE {exe_compile_options})
+if(COMMAND rustauto_configure_board)
+  rustauto_configure_board({project_name}.elf)
+endif()
 
 option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] {rust_staticlib_label} into {project_name}.elf" {rust_staticlib_default})
 option(RUSTAUTO_ENABLE_THIN_LTO "{thin_lto_description}" OFF)
@@ -717,6 +723,7 @@ fn render_cmake_presets_with_config(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
+    board: BoardMode,
     assets: &ResolvedAssets,
     config: &CmakePresetsConfig,
 ) -> String {
@@ -729,6 +736,7 @@ fn render_cmake_presets_with_config(
     let project_label = escape_quoted(project_name);
     let cpu_escaped = escape_quoted(cpu);
     let abi_escaped = escape_quoted(target.abi);
+    let board_escaped = escape_quoted(board.as_str());
     let autosar_headers_var = if config.enable_autosar_headers {
         "\n        \"RUSTAUTO_ENABLE_AUTOSAR_HEADERS\": \"ON\",\n        \"RUSTAUTO_ENABLE_RUST_STATICLIB\": \"ON\","
     } else {
@@ -737,10 +745,10 @@ fn render_cmake_presets_with_config(
 
     format!(
         r#"{{
-  "version": 6,
+  "version": 3,
   "cmakeMinimumRequired": {{
     "major": 3,
-    "minor": 25,
+    "minor": 21,
     "patch": 0
   }},
   "configurePresets": [
@@ -751,7 +759,8 @@ fn render_cmake_presets_with_config(
       "cacheVariables": {{
         "RUSTAUTO_TOOLCHAIN_DIR": "{toolchain_dir}",
         "RUSTAUTO_CPU": "{cpu_escaped}",
-        "RUSTAUTO_ABI": "{abi_escaped}",{autosar_headers_var}
+        "RUSTAUTO_ABI": "{abi_escaped}",
+        "RUSTAUTO_BOARD": "{board_escaped}",{autosar_headers_var}
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }}
     }},
@@ -827,12 +836,14 @@ pub fn render_cmake_lists(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
+    board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
     render_cmake_lists_with_config(
         project_name,
         target,
         cpu,
+        board,
         assets,
         &CmakeListsConfig {
             preset_comment_suffix: "",
@@ -861,12 +872,14 @@ pub fn render_cmake_presets(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
+    board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
     render_cmake_presets_with_config(
         project_name,
         target,
         cpu,
+        board,
         assets,
         &CmakePresetsConfig {
             enable_autosar_headers: false,
@@ -887,6 +900,7 @@ pub struct ImportedCmakeParams<'a> {
     pub project_name: &'a str,
     pub target: &'static CatalogTarget,
     pub cpu: &'a str,
+    pub board: BoardMode,
     pub assets: &'a ResolvedAssets,
     pub source_files: &'a [String],
     pub include_paths: &'a [String],
@@ -908,6 +922,7 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
     let project_name = params.project_name;
     let target = params.target;
     let cpu = params.cpu;
+    let board_str = params.board.as_str();
     let assets = params.assets;
     let source_files = params.source_files;
     let include_paths = params.include_paths;
@@ -1017,9 +1032,18 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
     };
 
     let clang_tidy_preset = if has_cxx { "cpp17" } else { "c11" };
+    let board_configure_block = if linker_script_rel.is_some() {
+        format!(
+            "if(COMMAND rustauto_configure_board)\n  rustauto_configure_board({project_name}.elf SKIP_LINKER_SCRIPT)\nendif()\n\n"
+        )
+    } else {
+        format!(
+            "if(COMMAND rustauto_configure_board)\n  rustauto_configure_board({project_name}.elf)\nendif()\n\n"
+        )
+    };
 
     format!(
-        r#"cmake_minimum_required(VERSION 3.20)
+        r#"cmake_minimum_required(VERSION 3.21)
 # Imported from {ide_comment} by cargo-rustauto-new --from-ide.
 # See IMPORT_REPORT.md for translated flags, linker script status, and manual review notes.
 #
@@ -1033,6 +1057,7 @@ pub fn render_imported_cmake_lists(params: &ImportedCmakeParams<'_>) -> String {
 #     -DCMAKE_TOOLCHAIN_FILE="{toolchain_file}" \
 #     -DRUSTAUTO_TOOLCHAIN_DIR="{toolchain_dir}" \
 #     -DRUSTAUTO_CPU={cpu} \
+#     -DRUSTAUTO_BOARD={board_str} \
 #     -DCMAKE_BUILD_TYPE=Release
 project({cmake_ident} LANGUAGES {project_languages})
 
@@ -1043,7 +1068,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 add_executable({project_name}.elf
 {sources_block})
 
-{includes_block}{macros_block}{compile_opts_block}{link_opts_block}option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust staticlib into {project_name}.elf" OFF)
+{includes_block}{macros_block}{compile_opts_block}{link_opts_block}{board_configure_block}option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust staticlib into {project_name}.elf" OFF)
 option(RUSTAUTO_ENABLE_THIN_LTO "Enable cross-language ThinLTO between C/C++ and Rust staticlib" OFF)
 if(RUSTAUTO_ENABLE_RUST_STATICLIB AND COMMAND rustauto_add_rust_staticlib)
   set(_rust_dsp_extra_args "")
@@ -1236,12 +1261,14 @@ pub fn render_autosar_cmake_lists(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
+    board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
     render_cmake_lists_with_config(
         project_name,
         target,
         cpu,
+        board,
         assets,
         &CmakeListsConfig {
             preset_comment_suffix: " (enables opt-in AUTOSAR Classic headers)",
@@ -1270,12 +1297,14 @@ pub fn render_autosar_cmake_presets(
     project_name: &str,
     target: &CatalogTarget,
     cpu: &str,
+    board: BoardMode,
     assets: &ResolvedAssets,
 ) -> String {
     render_cmake_presets_with_config(
         project_name,
         target,
         cpu,
+        board,
         assets,
         &CmakePresetsConfig {
             enable_autosar_headers: true,
