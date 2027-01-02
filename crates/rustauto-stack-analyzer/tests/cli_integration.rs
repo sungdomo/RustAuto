@@ -993,3 +993,376 @@ fn cli_rh850_multicore_pe_vectors_and_unified_stack_budget() {
         "stdout={stdout_pass}"
     );
 }
+
+#[test]
+fn cli_diff_elf_vs_elf_and_critical_chain_regression() {
+    // old.elf: rust_main (sub.a a10, 16; call path_a [+4]) -> path_a (sub.a a10, 32; ret)
+    // new.elf: rust_main (sub.a a10, 16; call path_b [+4]) -> path_b (sub.a a10, 96; svlcx; ret)
+    // TriCore: sub.a a10, 16 = [0x20, 0x10], call +6 (offset 2 -> addr+8) = [0x6D, 0x00, 0x03, 0x00], ret = [0x00, 0x90]
+    let old_elf = build_tricore_elf(&[
+        ("rust_main", &[0x20, 16, 0x6D, 0x00, 0x03, 0x00, 0x00, 0x90]),
+        ("path_a", &[0x20, 32, 0x00, 0x90]),
+    ]);
+    let new_elf = build_tricore_elf(&[
+        ("rust_main", &[0x20, 16, 0x6D, 0x00, 0x03, 0x00, 0x00, 0x90]),
+        ("path_b", &[0x0D, 0x00, 0x00, 0x02, 0x20, 96, 0x00, 0x90]),
+    ]);
+
+    let old_path = temp_file_path("diff_old", "elf");
+    let new_path = temp_file_path("diff_new", "elf");
+    let json_path = temp_file_path("diff_out", "json");
+    let csv_path = temp_file_path("diff_out", "csv");
+    let sarif_path = temp_file_path("diff_out", "sarif");
+    fs::write(&old_path, &old_elf).unwrap();
+    fs::write(&new_path, &new_elf).unwrap();
+
+    let out = Command::new(bin_path())
+        .arg("diff")
+        .arg(&old_path)
+        .arg(&new_path)
+        .arg("--entry")
+        .arg("rust_main")
+        .arg("--json-out")
+        .arg(&json_path)
+        .arg("--csv")
+        .arg(&csv_path)
+        .arg("--sarif")
+        .arg(&sarif_path)
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("System worst stack: 48 B -> 112 B (+64 B)"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("old chain: rust_main -> path_a"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("new chain: rust_main -> path_b"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("[added] path_b"), "stdout={stdout}");
+    assert!(stdout.contains("[removed] path_a"), "stdout={stdout}");
+
+    let json = fs::read_to_string(&json_path).unwrap();
+    assert!(json.contains("\"mode\": \"diff\""), "json={json}");
+    assert!(json.contains("\"delta_stack_bytes\": 64"), "json={json}");
+    assert!(json.contains("\"chain_changed\": true"), "json={json}");
+
+    let csv = fs::read_to_string(&csv_path).unwrap();
+    assert!(csv.contains("rust_main -> path_a"), "csv={csv}");
+    assert!(csv.contains("rust_main -> path_b"), "csv={csv}");
+
+    let sarif = fs::read_to_string(&sarif_path).unwrap();
+    assert!(sarif.contains("\"version\": \"2.1.0\""), "sarif={sarif}");
+    assert!(sarif.contains("RUSTAUTO-STACK-017"), "sarif={sarif}");
+
+    let _ = fs::remove_file(&old_path);
+    let _ = fs::remove_file(&new_path);
+    let _ = fs::remove_file(&json_path);
+    let _ = fs::remove_file(&csv_path);
+    let _ = fs::remove_file(&sarif_path);
+}
+
+#[test]
+fn cli_json_out_snapshot_and_baseline_diff_with_delta_gates() {
+    let old_elf = build_tricore_elf(&[("rust_main", &[0x20, 32, 0x00, 0x90])]);
+    let new_elf =
+        build_tricore_elf(&[("rust_main", &[0x0D, 0x00, 0x00, 0x02, 0x20, 64, 0x00, 0x90])]);
+
+    let old_path = temp_file_path("snap_old", "elf");
+    let new_path = temp_file_path("snap_new", "elf");
+    let snap_path = temp_file_path("snap_old", "json");
+    let sarif_path = temp_file_path("snap_breach", "sarif");
+    fs::write(&old_path, &old_elf).unwrap();
+    fs::write(&new_path, &new_elf).unwrap();
+
+    // 1. Save JSON snapshot while preserving human-readable stdout.
+    let snap_out = Command::new(bin_path())
+        .arg(&old_path)
+        .arg("--entry")
+        .arg("rust_main")
+        .arg("--json-out")
+        .arg(&snap_path)
+        .output()
+        .unwrap();
+    assert_eq!(snap_out.status.code(), Some(0));
+    let snap_stdout = String::from_utf8_lossy(&snap_out.stdout);
+    assert!(snap_stdout.contains("Summary:"), "stdout={snap_stdout}");
+    assert!(snap_path.is_file());
+
+    // 2. Compare new ELF against JSON snapshot within delta limits -> exit 0.
+    let pass_out = Command::new(bin_path())
+        .arg(&new_path)
+        .arg("--entry")
+        .arg("rust_main")
+        .arg("--baseline")
+        .arg(&snap_path)
+        .arg("--max-delta-stack")
+        .arg("32")
+        .arg("--max-delta-csa")
+        .arg("1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pass_stdout = String::from_utf8_lossy(&pass_out.stdout);
+    assert!(
+        pass_stdout.contains("System worst stack: 32 B -> 64 B (+32 B) (max delta: +32 B) [PASS]"),
+        "stdout={pass_stdout}"
+    );
+
+    // 3. Compare new ELF against JSON snapshot exceeding delta limits -> exit 1 + SARIF findings.
+    let fail_out = Command::new(bin_path())
+        .arg(&new_path)
+        .arg("--entry")
+        .arg("rust_main")
+        .arg("--baseline")
+        .arg(&snap_path)
+        .arg("--max-delta-stack")
+        .arg("16")
+        .arg("--max-delta-csa")
+        .arg("0")
+        .arg("--sarif")
+        .arg(&sarif_path)
+        .output()
+        .unwrap();
+    assert_eq!(fail_out.status.code(), Some(1));
+    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        fail_stderr.contains("system worst-case stack delta exceeded: +32 B > +16 B"),
+        "stderr={fail_stderr}"
+    );
+    assert!(
+        fail_stderr.contains("system worst-case CSA delta exceeded: +1 frames > +0 frames"),
+        "stderr={fail_stderr}"
+    );
+    let sarif = fs::read_to_string(&sarif_path).unwrap();
+    assert!(sarif.contains("RUSTAUTO-STACK-012"), "sarif={sarif}");
+    assert!(sarif.contains("RUSTAUTO-STACK-013"), "sarif={sarif}");
+
+    let _ = fs::remove_file(&old_path);
+    let _ = fs::remove_file(&new_path);
+    let _ = fs::remove_file(&snap_path);
+    let _ = fs::remove_file(&sarif_path);
+}
+
+#[test]
+fn cli_delta_gates_fail_closed_without_baseline_and_reject_ambiguous_diff_baseline() {
+    let elf = build_tricore_elf(&[("rust_main", &[0x20, 16, 0x00, 0x90])]);
+    let elf_path = temp_file_path("fail_closed", "elf");
+    let cfg_path = temp_file_path("fail_closed_cfg", "json");
+    fs::write(&elf_path, &elf).unwrap();
+    fs::write(
+        &cfg_path,
+        r#"{"entries": ["rust_main"], "max_delta_stack": 16}"#,
+    )
+    .unwrap();
+
+    // CLI --max-delta-stack without baseline -> exit 1.
+    let out1 = Command::new(bin_path())
+        .arg(&elf_path)
+        .arg("--max-delta-stack")
+        .arg("16")
+        .output()
+        .unwrap();
+    assert_eq!(out1.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out1.stderr).contains("without --baseline or 'diff <old> <new>'"),
+        "stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // Config max_delta_stack without baseline -> exit 1.
+    let out2 = Command::new(bin_path())
+        .arg(&elf_path)
+        .arg("--config")
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out2.stderr).contains("without --baseline or 'diff <old> <new>'"),
+        "stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // Combining `diff` with `--baseline` -> exit 2.
+    let out3 = Command::new(bin_path())
+        .arg("diff")
+        .arg(&elf_path)
+        .arg(&elf_path)
+        .arg("--baseline")
+        .arg(&elf_path)
+        .output()
+        .unwrap();
+    assert_eq!(out3.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out3.stderr)
+            .contains("cannot combine 'diff <old> <new>' with --baseline"),
+        "stderr={}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+
+    let _ = fs::remove_file(&elf_path);
+    let _ = fs::remove_file(&cfg_path);
+}
+
+#[test]
+fn cli_baseline_arch_mismatch_and_demangle_raw_symbol_matching() {
+    let tc_elf = build_tricore_elf(&[("_RNvCs1234_7ecu_app4step", &[0x20, 32, 0x00, 0x90])]);
+    let tc_elf2 = build_tricore_elf(&[("_RNvCs1234_7ecu_app4step", &[0x20, 48, 0x00, 0x90])]);
+    let mut rh_eb = ElfBuilder::new(EM_V800);
+    rh_eb.add_func("rust_main", &[0x7F, 0x00]);
+    let rh_elf = rh_eb.build();
+
+    let tc1_path = temp_file_path("arch_tc1", "elf");
+    let tc2_path = temp_file_path("arch_tc2", "elf");
+    let rh_path = temp_file_path("arch_rh", "elf");
+    let snap_path = temp_file_path("arch_tc1", "json");
+    fs::write(&tc1_path, &tc_elf).unwrap();
+    fs::write(&tc2_path, &tc_elf2).unwrap();
+    fs::write(&rh_path, &rh_elf).unwrap();
+
+    // Architecture mismatch rejected with exit 1.
+    let mismatch = Command::new(bin_path())
+        .arg("diff")
+        .arg(&tc1_path)
+        .arg(&rh_path)
+        .output()
+        .unwrap();
+    assert_eq!(mismatch.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&mismatch.stderr).contains("architecture mismatch"),
+        "stderr={}",
+        String::from_utf8_lossy(&mismatch.stderr)
+    );
+
+    // Save snapshot with --demangle + --json-out: snapshot stays raw so reload matches by raw symbol,
+    // while diff with --demangle displays demangled names.
+    let snap = Command::new(bin_path())
+        .arg(&tc1_path)
+        .arg("--entry")
+        .arg("_RNvCs1234_7ecu_app4step")
+        .arg("--demangle")
+        .arg("--json-out")
+        .arg(&snap_path)
+        .output()
+        .unwrap();
+    assert_eq!(snap.status.code(), Some(0));
+
+    let diff_out = Command::new(bin_path())
+        .arg(&tc2_path)
+        .arg("--entry")
+        .arg("_RNvCs1234_7ecu_app4step")
+        .arg("--baseline")
+        .arg(&snap_path)
+        .arg("--demangle")
+        .output()
+        .unwrap();
+    assert_eq!(
+        diff_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(
+        stdout.contains("ecu_app::step [changed]: stack 32 B -> 48 B (+16 B)"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("[grown] ecu_app::step: 32 B -> 48 B (+16 B)"),
+        "stdout={stdout}"
+    );
+
+    let _ = fs::remove_file(&tc1_path);
+    let _ = fs::remove_file(&tc2_path);
+    let _ = fs::remove_file(&rh_path);
+    let _ = fs::remove_file(&snap_path);
+}
+
+#[test]
+fn cli_multicore_config_delta_gates_pass_and_fail() {
+    let build_mc = |c0_frame: u8, c1_frame: u8| {
+        let mut eb = ElfBuilder::new(EM_TRICORE);
+        eb.add_func("rust_main", &[0x20, c0_frame, 0x00, 0x90]);
+        eb.add_func("rust_main_core1", &[0x20, c1_frame, 0x00, 0x90]);
+        eb.build()
+    };
+
+    let old_path = temp_file_path("mc_delta_old", "elf");
+    let new_path = temp_file_path("mc_delta_new", "elf");
+    let cfg_pass = temp_file_path("mc_delta_pass", "json");
+    let cfg_fail = temp_file_path("mc_delta_fail", "json");
+    fs::write(&old_path, build_mc(32, 32)).unwrap();
+    fs::write(&new_path, build_mc(64, 40)).unwrap();
+    fs::write(
+        &cfg_pass,
+        r#"{
+            "cores": {
+                "0": {"max_delta_ustack_bytes": 32},
+                "1": {"max_delta_ustack_bytes": 16}
+            }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        &cfg_fail,
+        r#"{
+            "cores": {
+                "0": {"max_delta_ustack_bytes": 16},
+                "1": {"max_delta_ustack_bytes": 16}
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let out_pass = Command::new(bin_path())
+        .arg("diff")
+        .arg(&old_path)
+        .arg(&new_path)
+        .arg("--config")
+        .arg(&cfg_pass)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_pass.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_pass.stderr)
+    );
+
+    let out_fail = Command::new(bin_path())
+        .arg("diff")
+        .arg(&old_path)
+        .arg(&new_path)
+        .arg("--config")
+        .arg(&cfg_fail)
+        .output()
+        .unwrap();
+    assert_eq!(out_fail.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out_fail.stderr);
+    assert!(
+        stderr.contains("USTACK delta exceeded for cpu0: +32 B > +16 B"),
+        "stderr={stderr}"
+    );
+
+    let _ = fs::remove_file(&old_path);
+    let _ = fs::remove_file(&new_path);
+    let _ = fs::remove_file(&cfg_pass);
+    let _ = fs::remove_file(&cfg_fail);
+}

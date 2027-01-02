@@ -362,7 +362,7 @@ test-cmake-validation-stack-check:
 	cp "$$root/custom-analyzer" "$$root/analyzer-dir/rustauto-stack-analyzer"; \
 	chmod +x "$$root/analyzer-dir/rustauto-stack-analyzer"; \
 	printf 'int main(void) { return 0; }\n' > "$$root/probe-stack/main.c"; \
-	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_stack LANGUAGES C)\ninclude("$${STACK_CHECK_MODULE}")\nadd_executable(probe_app main.c)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_stack_check(probe_app MAX_STACKS 2048)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_VAL")\n  rustauto_add_stack_check(probe_app MAX_STACK)\nelse()\n  rustauto_add_stack_check(probe_app MAX_STACK 2048 MAX_CSA 16 INDIRECT_CALLS bounds.txt)\nendif()\n' > "$$root/probe-stack/CMakeLists.txt"; \
+	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_stack LANGUAGES C)\ninclude("$${STACK_CHECK_MODULE}")\nadd_executable(probe_app main.c)\nif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "BAD_KW")\n  rustauto_add_stack_check(probe_app MAX_STACKS 2048)\nelseif(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MISSING_VAL")\n  rustauto_add_stack_check(probe_app MAX_STACK)\nelse()\n  rustauto_add_stack_check(probe_app BASELINE old.stack.json JSON out.stack.json MAX_STACK 2048 MAX_CSA 16 MAX_DELTA_STACK 0 MAX_DELTA_CSA 2 INDIRECT_CALLS bounds.txt)\nendif()\n' > "$$root/probe-stack/CMakeLists.txt"; \
 	RUSTAUTO_STACK_ANALYZER="$$root/custom-analyzer" cmake -S "$$root/probe-stack" -B "$$root/env-inrepo" \
 		-DSTACK_CHECK_MODULE="$(CURDIR)/cmake/rustauto-stack-check.cmake" >/dev/null; \
 	grep -qx "RUSTAUTO_STACK_ANALYZER:FILEPATH=$$root/custom-analyzer" "$$root/env-inrepo/CMakeCache.txt"; \
@@ -386,13 +386,21 @@ test-cmake-validation-stack-check:
 	grep -q "MAX_STACK" "$$root/missing-val.log"; \
 	RUSTAUTO_TEST_LOG="$$root/post-build.log" cmake --build "$$root/env-inrepo" >/dev/null; \
 	grep -q -- "--strict" "$$root/post-build.log"; \
+	grep -q -- "--baseline old.stack.json" "$$root/post-build.log"; \
+	grep -q -- "--json-out out.stack.json" "$$root/post-build.log"; \
 	grep -q -- "--max-stack 2048" "$$root/post-build.log"; \
 	grep -q -- "--max-csa 16" "$$root/post-build.log"; \
+	grep -q -- "--max-delta-stack 0" "$$root/post-build.log"; \
+	grep -q -- "--max-delta-csa 2" "$$root/post-build.log"; \
 	grep -q -- "--indirect-calls bounds.txt" "$$root/post-build.log"; \
 	RUSTAUTO_TEST_LOG="$$root/target-check.log" cmake --build "$$root/env-inrepo" --target probe_app_stack_check >/dev/null; \
 	grep -q -- "--strict" "$$root/target-check.log"; \
+	grep -q -- "--baseline old.stack.json" "$$root/target-check.log"; \
+	grep -q -- "--json-out out.stack.json" "$$root/target-check.log"; \
 	grep -q -- "--max-stack 2048" "$$root/target-check.log"; \
 	grep -q -- "--max-csa 16" "$$root/target-check.log"; \
+	grep -q -- "--max-delta-stack 0" "$$root/target-check.log"; \
+	grep -q -- "--max-delta-csa 2" "$$root/target-check.log"; \
 	grep -q -- "--indirect-calls bounds.txt" "$$root/target-check.log"
 
 test-cmake-validation-memory-report:

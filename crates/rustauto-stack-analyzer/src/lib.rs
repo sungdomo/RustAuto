@@ -171,6 +171,9 @@ pub struct CoreConfig {
     pub ustack_budget_bytes: Option<u64>,
     pub istack_budget_bytes: Option<u64>,
     pub csa_budget_frames: Option<u64>,
+    pub max_delta_ustack_bytes: Option<u64>,
+    pub max_delta_istack_bytes: Option<u64>,
+    pub max_delta_csa_frames: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,7 +248,22 @@ pub struct AnalyzerConfig {
     pub cores: BTreeMap<u8, CoreConfig>,
     pub max_stack: Option<u64>,
     pub max_csa: Option<u64>,
+    pub max_delta_stack: Option<u64>,
+    pub max_delta_csa: Option<u64>,
     pub strict: bool,
+}
+
+impl AnalyzerConfig {
+    /// Returns true if any system-level or per-core delta gate is configured.
+    pub fn has_delta_gates(&self) -> bool {
+        self.max_delta_stack.is_some()
+            || self.max_delta_csa.is_some()
+            || self.cores.values().any(|c| {
+                c.max_delta_ustack_bytes.is_some()
+                    || c.max_delta_istack_bytes.is_some()
+                    || c.max_delta_csa_frames.is_some()
+            })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,6 +340,7 @@ impl AnalysisReport {
 #[path = "../tests/common/mod.rs"]
 mod common;
 mod decode;
+mod diff;
 mod graph;
 mod report;
 #[cfg(test)]
@@ -337,10 +356,18 @@ use decode::{
     discover_rh850_vectors, discover_tricore_vectors, parse_rh850_vector_section_kind,
     parse_vector_section_kind, section_slice,
 };
+pub use diff::{
+    CoreDiff, DeltaGateEvaluation, DeltaViolation, DeltaViolationKind, DiffStatus, EntryDiff,
+    FunctionDiff, FunctionDiffStatus, FunctionDiffSummary, IsrDiff, StackDiffReport, TrapDiff,
+    compute_stack_diff, evaluate_delta_gates, parse_analysis_report_json,
+};
 use graph::{CallGraph, RecursionBoundsCtx, WorstScratch};
 pub use report::{
-    render_csv, render_csv_with_options, render_dot, render_dot_with_options, render_json,
-    render_json_with_options, render_sarif, render_sarif_with_options,
+    render_csv, render_csv_with_options, render_diff_csv, render_diff_csv_with_options,
+    render_diff_human, render_diff_human_with_options, render_diff_json,
+    render_diff_json_with_options, render_diff_sarif, render_diff_sarif_with_options, render_dot,
+    render_dot_with_options, render_json, render_json_with_options, render_sarif,
+    render_sarif_with_options,
 };
 
 /// Parse indirect-call bounds lines of the form `<caller>: <callee1>, <callee2>`.
@@ -936,6 +963,48 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
                             ("csa_budget_frames" | "max_csa", JsonValue::Null) => {
                                 core_cfg.csa_budget_frames = None;
                             }
+                            (
+                                "max_delta_ustack_bytes" | "max_delta_ustack",
+                                val @ JsonValue::Number(_),
+                            ) => {
+                                let Some(b) = val.as_u64() else {
+                                    return Err(format!(
+                                        "cores['{core_key}'].{ck} must be a non-negative integer"
+                                    ));
+                                };
+                                core_cfg.max_delta_ustack_bytes = Some(b);
+                            }
+                            ("max_delta_ustack_bytes" | "max_delta_ustack", JsonValue::Null) => {
+                                core_cfg.max_delta_ustack_bytes = None;
+                            }
+                            (
+                                "max_delta_istack_bytes" | "max_delta_istack",
+                                val @ JsonValue::Number(_),
+                            ) => {
+                                let Some(b) = val.as_u64() else {
+                                    return Err(format!(
+                                        "cores['{core_key}'].{ck} must be a non-negative integer"
+                                    ));
+                                };
+                                core_cfg.max_delta_istack_bytes = Some(b);
+                            }
+                            ("max_delta_istack_bytes" | "max_delta_istack", JsonValue::Null) => {
+                                core_cfg.max_delta_istack_bytes = None;
+                            }
+                            (
+                                "max_delta_csa_frames" | "max_delta_csa",
+                                val @ JsonValue::Number(_),
+                            ) => {
+                                let Some(c) = val.as_u64() else {
+                                    return Err(format!(
+                                        "cores['{core_key}'].{ck} must be a non-negative integer"
+                                    ));
+                                };
+                                core_cfg.max_delta_csa_frames = Some(c);
+                            }
+                            ("max_delta_csa_frames" | "max_delta_csa", JsonValue::Null) => {
+                                core_cfg.max_delta_csa_frames = None;
+                            }
                             (other, _) => {
                                 return Err(format!(
                                     "unknown or invalid key '{other}' in cores['{core_key}']"
@@ -975,6 +1044,40 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
                     ));
                 }
             },
+            "max_delta_stack" => match v {
+                val @ JsonValue::Number(_) => {
+                    let Some(b) = val.as_u64() else {
+                        return Err(
+                            "config 'max_delta_stack' must be a non-negative integer".to_string()
+                        );
+                    };
+                    cfg.max_delta_stack = Some(b);
+                }
+                JsonValue::Null => cfg.max_delta_stack = None,
+                other => {
+                    return Err(format!(
+                        "config 'max_delta_stack' must be a non-negative integer or null (got {})",
+                        json_type_name(&other)
+                    ));
+                }
+            },
+            "max_delta_csa" => match v {
+                val @ JsonValue::Number(_) => {
+                    let Some(c) = val.as_u64() else {
+                        return Err(
+                            "config 'max_delta_csa' must be a non-negative integer".to_string()
+                        );
+                    };
+                    cfg.max_delta_csa = Some(c);
+                }
+                JsonValue::Null => cfg.max_delta_csa = None,
+                other => {
+                    return Err(format!(
+                        "config 'max_delta_csa' must be a non-negative integer or null (got {})",
+                        json_type_name(&other)
+                    ));
+                }
+            },
             "strict" => {
                 let JsonValue::Bool(b) = v else {
                     return Err(format!(
@@ -988,7 +1091,7 @@ pub fn parse_config_json(input: &str) -> Result<AnalyzerConfig, String> {
                 return Err(format!(
                     "unknown config key '{other}'; valid keys are: \
                      entries, isrs, indirect_calls, stack_overrides, recursion_bounds, isr_cores, \
-                     cores, max_stack, max_csa, strict"
+                     cores, max_stack, max_csa, max_delta_stack, max_delta_csa, strict"
                 ));
             }
         }

@@ -4,9 +4,13 @@
 #   include(rustauto-stack-check) # automatically included by tricore/rh850 toolchain files
 #   rustauto_add_stack_check(my_firmware.elf
 #     CONFIG "${CMAKE_CURRENT_SOURCE_DIR}/stack_config.json"
+#     BASELINE "${CMAKE_CURRENT_SOURCE_DIR}/baseline.stack.json"
 #     MAX_STACK 2048
 #     MAX_CSA 16
+#     MAX_DELTA_STACK 64
+#     MAX_DELTA_CSA 2
 #     INDIRECT_CALLS "${CMAKE_CURRENT_SOURCE_DIR}/indirect_calls.txt"
+#     JSON "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.stack.json"
 #     CSV "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.stack.csv"
 #     SARIF "${CMAKE_CURRENT_BINARY_DIR}/my_firmware.stack.sarif"
 #   )
@@ -28,7 +32,7 @@ unset(_ra_stack_analyzer)
 
 function(rustauto_add_stack_check TARGET_NAME)
   set(options NO_STRICT)
-  set(oneValueArgs CONFIG CSV SARIF DOT MAX_STACK MAX_CSA INDIRECT_CALLS)
+  set(oneValueArgs CONFIG BASELINE JSON CSV SARIF DOT MAX_STACK MAX_CSA MAX_DELTA_STACK MAX_DELTA_CSA INDIRECT_CALLS)
   set(multiValueArgs ENTRY ISR EXTRA_ARGS)
   cmake_parse_arguments(RASC "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
@@ -57,14 +61,26 @@ function(rustauto_add_stack_check TARGET_NAME)
   if(RASC_CONFIG)
     list(APPEND _cmd "--config" "${RASC_CONFIG}")
   endif()
+  if(RASC_BASELINE)
+    list(APPEND _cmd "--baseline" "${RASC_BASELINE}")
+  endif()
   if(RASC_MAX_STACK)
     list(APPEND _cmd "--max-stack" "${RASC_MAX_STACK}")
   endif()
   if(RASC_MAX_CSA)
     list(APPEND _cmd "--max-csa" "${RASC_MAX_CSA}")
   endif()
+  if(DEFINED RASC_MAX_DELTA_STACK AND NOT RASC_MAX_DELTA_STACK STREQUAL "")
+    list(APPEND _cmd "--max-delta-stack" "${RASC_MAX_DELTA_STACK}")
+  endif()
+  if(DEFINED RASC_MAX_DELTA_CSA AND NOT RASC_MAX_DELTA_CSA STREQUAL "")
+    list(APPEND _cmd "--max-delta-csa" "${RASC_MAX_DELTA_CSA}")
+  endif()
   if(RASC_INDIRECT_CALLS)
     list(APPEND _cmd "--indirect-calls" "${RASC_INDIRECT_CALLS}")
+  endif()
+  if(RASC_JSON)
+    list(APPEND _cmd "--json-out" "${RASC_JSON}")
   endif()
   if(RASC_CSV)
     list(APPEND _cmd "--csv" "${RASC_CSV}")
