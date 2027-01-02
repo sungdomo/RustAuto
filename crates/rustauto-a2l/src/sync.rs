@@ -16,7 +16,7 @@ const MAX_INCLUDE_DEPTH: usize = 32;
 const MAX_INCLUDE_FILES: usize = 512;
 
 /// Standard ASAP2 scalar data types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum A2lDataType {
     Ubyte,
     Sbyte,

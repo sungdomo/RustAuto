@@ -1,5 +1,8 @@
-use rustauto_elf::test_support::{Elf32Builder, SectionSpec, SymbolSpec};
-use rustauto_elf::{DWARF_TOMBSTONE_ADDR, EM_TRICORE, EM_V800, ET_EXEC, SHF_ALLOC};
+use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec, SectionSpec, SymbolSpec};
+use rustauto_elf::{
+    DWARF_TOMBSTONE_ADDR, EM_TRICORE, EM_V800, ET_EXEC, PF_R, PF_W, PF_X, SHF_ALLOC, SHF_EXECINSTR,
+    SHF_WRITE,
+};
 use rustauto_targets::json::parse_json;
 use rustauto_targets::temp_fs::PrivateTempDir;
 use std::fs;
@@ -573,4 +576,430 @@ fn cli_rejects_include_traversal_and_symlinks_without_modifying_outside_files() 
         assert_eq!(sym.status.code(), Some(1));
         assert_eq!(fs::read_to_string(&outside).unwrap(), outside_content);
     }
+}
+
+fn build_generate_fixture_elf(
+    machine: u16,
+    core_tag: &str,
+    base_ram: u32,
+    base_flash: u32,
+) -> Vec<u8> {
+    let mut abbrev = Vec::new();
+    // 1: compile_unit
+    push_abbrev(&mut abbrev, 1, 0x11, true, &[(0x03, 0x0e)]);
+    // 2: base_type
+    push_abbrev(
+        &mut abbrev,
+        2,
+        0x24,
+        false,
+        &[(0x03, 0x0e), (0x0b, 0x0b), (0x3e, 0x0b)],
+    );
+    // 3: structure_type
+    push_abbrev(&mut abbrev, 3, 0x13, true, &[(0x03, 0x0e), (0x0b, 0x0b)]);
+    // 4: member
+    push_abbrev(
+        &mut abbrev,
+        4,
+        0x0d,
+        false,
+        &[(0x03, 0x0e), (0x49, 0x13), (0x38, 0x0b)],
+    );
+    // 5: bitfield member
+    push_abbrev(
+        &mut abbrev,
+        5,
+        0x0d,
+        false,
+        &[(0x03, 0x0e), (0x49, 0x13), (0x0d, 0x0b), (0x6b, 0x0b)],
+    );
+    // 6: array_type
+    push_abbrev(&mut abbrev, 6, 0x01, true, &[(0x49, 0x13)]);
+    // 7: subrange_type
+    push_abbrev(&mut abbrev, 7, 0x21, false, &[(0x37, 0x0b)]);
+    // 8: variable
+    push_abbrev(
+        &mut abbrev,
+        8,
+        0x34,
+        false,
+        &[(0x03, 0x0e), (0x49, 0x13), (0x02, 0x18)],
+    );
+    abbrev.push(0);
+
+    let mut strtab = vec![0u8];
+    let mut cu = Vec::new();
+    let hdr = 11u32;
+
+    let s = push_str(&mut strtab, "gen_fixture.c");
+    push_uleb(&mut cu, 1);
+    cu.extend_from_slice(&s.to_le_bytes());
+
+    let u16_off = hdr + cu.len() as u32;
+    let s = push_str(&mut strtab, "uint16_t");
+    push_uleb(&mut cu, 2);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.push(2);
+    cu.push(0x07);
+
+    let f32_off = hdr + cu.len() as u32;
+    let s = push_str(&mut strtab, "float");
+    push_uleb(&mut cu, 2);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.push(4);
+    cu.push(0x04);
+
+    let u32_off = hdr + cu.len() as u32;
+    let s = push_str(&mut strtab, "uint32_t");
+    push_uleb(&mut cu, 2);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.push(4);
+    cu.push(0x07);
+
+    // struct Ctrl { uint16_t rpm; uint32_t active:1; uint32_t state:2; }
+    let ctrl_off = hdr + cu.len() as u32;
+    let s = push_str(&mut strtab, "Ctrl");
+    push_uleb(&mut cu, 3);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.push(8);
+    let s = push_str(&mut strtab, "rpm");
+    push_uleb(&mut cu, 4);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.extend_from_slice(&u16_off.to_le_bytes());
+    cu.push(0);
+    let s = push_str(&mut strtab, "active");
+    push_uleb(&mut cu, 5);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.extend_from_slice(&u32_off.to_le_bytes());
+    cu.push(1);
+    cu.push(32);
+    let s = push_str(&mut strtab, "state");
+    push_uleb(&mut cu, 5);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.extend_from_slice(&u32_off.to_le_bytes());
+    cu.push(2);
+    cu.push(33);
+    cu.push(0);
+
+    // float[2][2]
+    let mat_off = hdr + cu.len() as u32;
+    push_uleb(&mut cu, 6);
+    cu.extend_from_slice(&f32_off.to_le_bytes());
+    push_uleb(&mut cu, 7);
+    cu.push(2);
+    push_uleb(&mut cu, 7);
+    cu.push(2);
+    cu.push(0);
+
+    // uint16_t[4]
+    let axis_off = hdr + cu.len() as u32;
+    push_uleb(&mut cu, 6);
+    cu.extend_from_slice(&u16_off.to_le_bytes());
+    push_uleb(&mut cu, 7);
+    cu.push(4);
+    cu.push(0);
+
+    // RAM struct variable
+    let s = push_str(&mut strtab, &format!("g_{core_tag}_ctrl"));
+    push_uleb(&mut cu, 8);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.extend_from_slice(&ctrl_off.to_le_bytes());
+    push_expr_addr(&mut cu, base_ram);
+
+    // Shared variable name across cores (to test multi-ELF deduplication)
+    let s = push_str(&mut strtab, "g_shared_tick");
+    push_uleb(&mut cu, 8);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.extend_from_slice(&u32_off.to_le_bytes());
+    push_expr_addr(&mut cu, base_ram + 0x10);
+
+    // Calibration RAM override section variable
+    let s = push_str(&mut strtab, &format!("k_{core_tag}_ram_cal"));
+    push_uleb(&mut cu, 8);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.extend_from_slice(&f32_off.to_le_bytes());
+    push_expr_addr(&mut cu, base_ram + 0x40);
+
+    // Flash calibration 2D array
+    let s = push_str(&mut strtab, &format!("k_{core_tag}_map"));
+    push_uleb(&mut cu, 8);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.extend_from_slice(&mat_off.to_le_bytes());
+    push_expr_addr(&mut cu, base_flash);
+
+    // Flash axis 1D array
+    let s = push_str(&mut strtab, &format!("k_{core_tag}_axis"));
+    push_uleb(&mut cu, 8);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.extend_from_slice(&axis_off.to_le_bytes());
+    push_expr_addr(&mut cu, base_flash + 0x40);
+
+    // Dead-stripped tombstone
+    let s = push_str(&mut strtab, &format!("g_{core_tag}_dead"));
+    push_uleb(&mut cu, 8);
+    cu.extend_from_slice(&s.to_le_bytes());
+    cu.extend_from_slice(&u16_off.to_le_bytes());
+    push_expr_addr(&mut cu, DWARF_TOMBSTONE_ADDR);
+
+    cu.push(0);
+
+    let mut debug_info = Vec::new();
+    let unit_len = (2 + 4 + 1 + cu.len()) as u32;
+    debug_info.extend_from_slice(&unit_len.to_le_bytes());
+    debug_info.extend_from_slice(&4u16.to_le_bytes());
+    debug_info.extend_from_slice(&0u32.to_le_bytes());
+    debug_info.push(4);
+    debug_info.extend_from_slice(&cu);
+
+    let mut builder = Elf32Builder::new(ET_EXEC, machine);
+    builder.add_phdr(ProgramHeaderSpec {
+        p_flags: PF_R | PF_X,
+        ..ProgramHeaderSpec::load_fill(base_flash - 0x1000, 0x1000, 0x1000, 0)
+    });
+    builder.add_phdr(ProgramHeaderSpec {
+        p_flags: PF_R,
+        ..ProgramHeaderSpec::load_fill(base_flash, 0x100, 0x100, 0)
+    });
+    builder.add_phdr(ProgramHeaderSpec {
+        p_flags: PF_R | PF_W,
+        ..ProgramHeaderSpec::load_fill(base_ram, 0x100, 0x100, 0)
+    });
+    builder.add_text_section(
+        ".text",
+        base_flash - 0x1000,
+        SHF_ALLOC | SHF_EXECINSTR,
+        &[0u8; 32],
+    );
+    builder.add_text_section(".rodata", base_flash, SHF_ALLOC, &[0u8; 0x40]);
+    builder.add_text_section(".axis", base_flash + 0x40, SHF_ALLOC, &[0u8; 0x40]);
+    builder.add_text_section(".data", base_ram, SHF_ALLOC | SHF_WRITE, &[0u8; 0x40]);
+    builder.add_text_section(
+        ".cal_ram",
+        base_ram + 0x40,
+        SHF_ALLOC | SHF_WRITE,
+        &[0u8; 0x40],
+    );
+    builder
+        .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+        .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+        .add_section(SectionSpec::progbits(".debug_str", &strtab));
+    builder.build()
+}
+
+#[test]
+fn cli_generate_tricore_and_rh850_roundtrip_check_and_determinism() {
+    let tmp = PrivateTempDir::new("rustauto-a2l-gen-cli").unwrap();
+
+    for (tag, machine) in [("tricore", EM_TRICORE), ("rh850", EM_V800)] {
+        let elf_path = tmp.path().join(format!("{tag}.elf"));
+        let out1 = tmp.path().join(format!("{tag}_1.a2l"));
+        let out2 = tmp.path().join(format!("{tag}_2.a2l"));
+        let json1 = tmp.path().join(format!("{tag}_1.json"));
+        let json2 = tmp.path().join(format!("{tag}_2.json"));
+
+        fs::write(
+            &elf_path,
+            build_generate_fixture_elf(machine, "c0", 0x7000_0000, 0x8000_1000),
+        )
+        .unwrap();
+
+        let run1 = Command::new(bin_path())
+            .args([
+                "--elf",
+                elf_path.to_str().unwrap(),
+                "--generate",
+                "--output",
+                out1.to_str().unwrap(),
+                "--cal-section",
+                ".cal_ram",
+                "--axis-section",
+                ".axis",
+                "--json",
+                "--json-out",
+                json1.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run1.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&run1.stderr)
+        );
+
+        let run2 = Command::new(bin_path())
+            .args([
+                "--elf",
+                elf_path.to_str().unwrap(),
+                "--generate",
+                "--output",
+                out2.to_str().unwrap(),
+                "--cal-section",
+                ".cal_ram",
+                "--axis-section",
+                ".axis",
+                "--json-out",
+                json2.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(run2.status.success());
+
+        // Byte-for-byte identical .a2l output
+        let a2l_1 = fs::read_to_string(&out1).unwrap();
+        let a2l_2 = fs::read_to_string(&out2).unwrap();
+        assert_eq!(a2l_1, a2l_2);
+
+        // Byte-for-byte identical JSON report (with output paths normalized via JSON fields)
+        let stdout_json = String::from_utf8(run1.stdout).unwrap();
+        let file_json1 = fs::read_to_string(&json1).unwrap();
+        assert_eq!(stdout_json, file_json1);
+        let parsed_json = parse_json(&file_json1).unwrap();
+        let obj = parsed_json.as_object().unwrap();
+        assert_eq!(obj.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(obj.get("mode").and_then(|v| v.as_str()), Some("generate"));
+        assert_eq!(
+            obj.get("dead_stripped_symbols").and_then(|v| v.as_i64()),
+            Some(1)
+        );
+        // 3 struct members + g_shared_tick = 4 measurements; k_c0_ram_cal + k_c0_map = 2 chars; k_c0_axis = 1 axis
+        assert_eq!(obj.get("measurements").and_then(|v| v.as_i64()), Some(4));
+        assert_eq!(obj.get("characteristics").and_then(|v| v.as_i64()), Some(2));
+        assert_eq!(obj.get("axis_pts").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(obj.get("total_blocks").and_then(|v| v.as_i64()), Some(7));
+
+        assert!(a2l_1.contains("/begin MOD_COMMON"));
+        assert!(a2l_1.contains("/begin MOD_PAR"));
+        assert!(a2l_1.contains("/begin MEMORY_SEGMENT"));
+        assert!(a2l_1.contains("BIT_MASK 0x1"));
+        assert!(a2l_1.contains("BIT_MASK 0x6"));
+        assert!(a2l_1.contains("MATRIX_DIM 2 2"));
+        assert!(!a2l_1.contains("g_c0_dead"));
+
+        // Round-trip verification: rustauto-a2l --elf <ELF> --a2l <OUT> --check must exit 0 with 0 diagnostics
+        let chk = Command::new(bin_path())
+            .args([
+                "--elf",
+                elf_path.to_str().unwrap(),
+                "--a2l",
+                out1.to_str().unwrap(),
+                "--check",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            chk.status.code(),
+            Some(0),
+            "round-trip check failed for {tag}: stdout={} stderr={}",
+            String::from_utf8_lossy(&chk.stdout),
+            String::from_utf8_lossy(&chk.stderr)
+        );
+        let chk_json = parse_json(&String::from_utf8(chk.stdout).unwrap()).unwrap();
+        let chk_obj = chk_json.as_object().unwrap();
+        assert_eq!(chk_obj.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            chk_obj
+                .get("diagnostics")
+                .and_then(|v| v.as_array())
+                .map(<[_]>::len),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn cli_generate_multi_elf_with_linker_script_and_filters_passes_roundtrip_check() {
+    let tmp = PrivateTempDir::new("rustauto-a2l-multi-gen").unwrap();
+    let elf0 = tmp.path().join("core0.elf");
+    let elf1 = tmp.path().join("core1.elf");
+    let ld_path = tmp.path().join("memory.x");
+    let out_path = tmp.path().join("multicore.a2l");
+
+    fs::write(
+        &elf0,
+        build_generate_fixture_elf(EM_TRICORE, "c0", 0x7000_0000, 0x8000_1000),
+    )
+    .unwrap();
+    fs::write(
+        &elf1,
+        build_generate_fixture_elf(EM_TRICORE, "c1", 0x6000_0000, 0x8001_1000),
+    )
+    .unwrap();
+    fs::write(
+        &ld_path,
+        r#"
+        MEMORY {
+            PFLASH0 (rx)  : ORIGIN = 0x80000000, LENGTH = 2M
+            DSPR0   (rwx) : ORIGIN = 0x70000000, LENGTH = 240K
+            DSPR1   (rwx) : ORIGIN = 0x60000000, LENGTH = 240K
+        }
+        "#,
+    )
+    .unwrap();
+
+    let gen_out = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf0.to_str().unwrap(),
+            "--elf",
+            elf1.to_str().unwrap(),
+            "--generate",
+            "--output",
+            out_path.to_str().unwrap(),
+            "--linker-script",
+            ld_path.to_str().unwrap(),
+            "--cal-section",
+            ".cal_ram",
+            "--axis-section",
+            ".axis",
+            "--project",
+            "TC4X_ECU",
+            "--module",
+            "DUAL_CORE",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gen_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    let gen_json = parse_json(&String::from_utf8(gen_out.stdout).unwrap()).unwrap();
+    let obj = gen_json.as_object().unwrap();
+    assert_eq!(obj.get("memory_segments").and_then(|v| v.as_i64()), Some(3));
+    assert_eq!(
+        obj.get("dead_stripped_symbols").and_then(|v| v.as_i64()),
+        Some(2)
+    );
+    // 7 blocks from core0 + 6 unique blocks from core1 (g_shared_tick deduplicated) = 13
+    assert_eq!(obj.get("total_blocks").and_then(|v| v.as_i64()), Some(13));
+
+    let a2l = fs::read_to_string(&out_path).unwrap();
+    assert!(a2l.contains("/begin PROJECT TC4X_ECU"));
+    assert!(a2l.contains("/begin MODULE DUAL_CORE"));
+    assert!(a2l.contains("PFLASH0 \"\""));
+    assert!(a2l.contains("DSPR0 \"\""));
+    assert!(a2l.contains("DSPR1 \"\""));
+    assert_eq!(a2l.matches("SYMBOL_LINK \"g_shared_tick\" 0").count(), 1);
+
+    // Round-trip --check against both ELFs must exit 0 with zero errors
+    let chk = Command::new(bin_path())
+        .args([
+            "--elf",
+            elf0.to_str().unwrap(),
+            "--elf",
+            elf1.to_str().unwrap(),
+            "--a2l",
+            out_path.to_str().unwrap(),
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        chk.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
 }

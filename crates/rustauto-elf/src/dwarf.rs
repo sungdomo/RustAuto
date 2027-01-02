@@ -414,6 +414,7 @@ pub struct DwarfDebugInfo {
     by_qualified: BTreeMap<String, usize>,
     by_name: BTreeMap<String, usize>,
     tombstones: BTreeSet<String>,
+    tombstone_vars: BTreeSet<String>,
 }
 
 impl DwarfDebugInfo {
@@ -483,6 +484,57 @@ impl DwarfDebugInfo {
     #[must_use]
     pub fn is_tombstone(&self, symbol: &str) -> bool {
         self.tombstones.contains(symbol) && self.lookup_variable(symbol).is_none()
+    }
+
+    /// Number of unique dead-stripped (`0xffffffff` tombstone) variables with no live definition.
+    #[must_use]
+    pub fn tombstone_count(&self) -> usize {
+        self.tombstone_vars
+            .iter()
+            .filter(|sym| self.lookup_variable(sym).is_none())
+            .count()
+    }
+
+    /// Peel `typedef`/`const`/`volatile`/`restrict`/`atomic` qualifiers from a DWARF type DIE
+    /// offset with bounded recursion depth, returning the underlying concrete type DIE offset.
+    #[must_use]
+    pub fn peel_type_qualifiers(&self, type_offset: Option<usize>) -> Option<usize> {
+        self.peel_qualifiers(type_offset, 0)
+    }
+
+    /// Resolve a DWARF type DIE offset into a [`ResolvedType`].
+    #[must_use]
+    pub fn resolve_type_at(&self, type_offset: Option<usize>) -> ResolvedType {
+        self.resolve_type(type_offset, 0)
+    }
+
+    /// Return the byte size of a DWARF type DIE offset, if known.
+    #[must_use]
+    pub fn type_byte_size_at(&self, type_offset: Option<usize>) -> Option<u32> {
+        self.type_byte_size(type_offset, 0)
+    }
+
+    /// Return the ordered members of a struct, union, or class type DIE (peeling qualifiers).
+    #[must_use]
+    pub fn composite_members(&self, type_offset: Option<usize>) -> Option<&[DwarfMember]> {
+        let off = self.peel_qualifiers(type_offset, 0)?;
+        match self.types.get(&off)? {
+            TypeNode::Composite { members, .. } => Some(members.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Return `(element_type_offset, dimensions)` for an array type DIE (peeling qualifiers).
+    #[must_use]
+    pub fn array_info(&self, type_offset: Option<usize>) -> Option<(Option<usize>, &[u32])> {
+        let off = self.peel_qualifiers(type_offset, 0)?;
+        match self.types.get(&off)? {
+            TypeNode::Array {
+                element,
+                dimensions,
+            } => Some((*element, dimensions.as_slice())),
+            _ => None,
+        }
     }
 
     /// Resolve a symbol or member/array path expression (e.g. `g_rpm`, `g_ecu.motor.rpm`,
@@ -1479,6 +1531,14 @@ impl DwarfDebugInfo {
 
         match parsed_loc {
             StaticLocation::Tombstone => {
+                let canonical = linkage_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!qualified_name.is_empty()).then_some(qualified_name.as_str()))
+                    .or_else(|| (!name.is_empty()).then_some(name.as_str()));
+                if let Some(canon) = canonical {
+                    self.tombstone_vars.insert(canon.to_string());
+                }
                 if !name.is_empty() {
                     self.tombstones.insert(name);
                 }
@@ -3198,5 +3258,181 @@ mod tests {
             db.resolve_symbol_at_offset("g_arr", 16).unwrap().1,
             OffsetResolveOutcome::Ambiguous(_)
         ));
+    }
+
+    #[test]
+    fn exposes_readonly_type_member_array_traversal_and_tombstone_count() {
+        let mut abbrev = Vec::new();
+        // 1: compile_unit
+        push_abbrev(&mut abbrev, 1, 0x11, true, &[(DW_AT_NAME, DW_FORM_STRP)]);
+        // 2: base_type
+        push_abbrev(
+            &mut abbrev,
+            2,
+            DW_TAG_BASE_TYPE,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_BYTE_SIZE, DW_FORM_DATA1),
+                (DW_AT_ENCODING, DW_FORM_DATA1),
+            ],
+        );
+        // 3: typedef (qualifier)
+        push_abbrev(
+            &mut abbrev,
+            3,
+            DW_TAG_TYPEDEF,
+            false,
+            &[(DW_AT_TYPE, DW_FORM_REF4)],
+        );
+        // 4: structure_type
+        push_abbrev(
+            &mut abbrev,
+            4,
+            DW_TAG_STRUCTURE_TYPE,
+            true,
+            &[(DW_AT_NAME, DW_FORM_STRP), (DW_AT_BYTE_SIZE, DW_FORM_DATA1)],
+        );
+        // 5: member
+        push_abbrev(
+            &mut abbrev,
+            5,
+            DW_TAG_MEMBER,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_DATA_MEMBER_LOCATION, DW_FORM_DATA1),
+            ],
+        );
+        // 6: array_type
+        push_abbrev(
+            &mut abbrev,
+            6,
+            DW_TAG_ARRAY_TYPE,
+            true,
+            &[(DW_AT_TYPE, DW_FORM_REF4)],
+        );
+        // 7: subrange_type
+        push_abbrev(
+            &mut abbrev,
+            7,
+            DW_TAG_SUBRANGE_TYPE,
+            false,
+            &[(DW_AT_COUNT, DW_FORM_DATA1)],
+        );
+        // 8: variable
+        push_abbrev(
+            &mut abbrev,
+            8,
+            DW_TAG_VARIABLE,
+            false,
+            &[
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_LOCATION, DW_FORM_EXPRLOC),
+            ],
+        );
+        abbrev.push(0);
+
+        let mut strtab = vec![0u8];
+        let mut cu = Vec::new();
+        let hdr = 11u32;
+
+        let s = push_str_table(&mut strtab, "traverse.c");
+        push_uleb(&mut cu, 1);
+        cu.extend_from_slice(&s.to_le_bytes());
+
+        let u16_off = hdr + cu.len() as u32;
+        let s = push_str_table(&mut strtab, "uint16_t");
+        push_uleb(&mut cu, 2);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(2);
+        cu.push(DW_ATE_UNSIGNED as u8);
+
+        let struct_off = hdr + cu.len() as u32;
+        let s = push_str_table(&mut strtab, "Pair");
+        push_uleb(&mut cu, 4);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(4);
+        let s = push_str_table(&mut strtab, "a");
+        push_uleb(&mut cu, 5);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+        cu.push(0);
+        let s = push_str_table(&mut strtab, "b");
+        push_uleb(&mut cu, 5);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+        cu.push(2);
+        cu.push(0);
+
+        let typedef_off = hdr + cu.len() as u32;
+        push_uleb(&mut cu, 3);
+        cu.extend_from_slice(&struct_off.to_le_bytes());
+
+        let arr_off = hdr + cu.len() as u32;
+        push_uleb(&mut cu, 6);
+        cu.extend_from_slice(&typedef_off.to_le_bytes());
+        push_uleb(&mut cu, 7);
+        cu.push(3);
+        cu.push(0);
+
+        let s = push_str_table(&mut strtab, "g_pairs");
+        push_uleb(&mut cu, 8);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&arr_off.to_le_bytes());
+        push_expr_addr(&mut cu, 0x7000_0200);
+
+        let s = push_str_table(&mut strtab, "g_dead");
+        push_uleb(&mut cu, 8);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+        push_expr_addr(&mut cu, DWARF_TOMBSTONE_ADDR);
+
+        cu.push(0);
+
+        let mut debug_info = Vec::new();
+        let unit_len = (2 + 4 + 1 + cu.len()) as u32;
+        debug_info.extend_from_slice(&unit_len.to_le_bytes());
+        debug_info.extend_from_slice(&4u16.to_le_bytes());
+        debug_info.extend_from_slice(&0u32.to_le_bytes());
+        debug_info.push(4);
+        debug_info.extend_from_slice(&cu);
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder
+            .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+            .add_section(SectionSpec::progbits(".debug_str", &strtab));
+        let elf = builder.build();
+        let db = DwarfDebugInfo::parse_elf32(&elf).unwrap();
+
+        assert_eq!(db.tombstone_count(), 1);
+        assert!(db.is_tombstone("g_dead"));
+        assert_eq!(db.variables().len(), 1);
+
+        let var = &db.variables()[0];
+        assert_eq!(var.name, "g_pairs");
+        assert_eq!(db.type_byte_size_at(var.type_offset), Some(12));
+
+        let (elem_off, dims) = db.array_info(var.type_offset).unwrap();
+        assert_eq!(dims, &[3]);
+        assert_eq!(db.peel_type_qualifiers(elem_off), Some(struct_off as usize));
+
+        let members = db.composite_members(elem_off).unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].name, "a");
+        assert_eq!(members[0].byte_offset, 0);
+        assert_eq!(members[1].name, "b");
+        assert_eq!(members[1].byte_offset, 2);
+        assert_eq!(
+            db.resolve_type_at(members[0].type_offset),
+            ResolvedType::Scalar {
+                name: "uint16_t".to_string(),
+                byte_size: 2,
+                encoding: ScalarEncoding::Unsigned,
+            }
+        );
     }
 }
