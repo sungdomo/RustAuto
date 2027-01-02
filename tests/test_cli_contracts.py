@@ -414,6 +414,119 @@ class TestCliUtil(unittest.TestCase):
             large.write_bytes(payload)
             self.assertEqual(cli_util.sha256_file(large), hashlib.sha256(payload).hexdigest())
 
+    def test_cached_sha256_file_and_prefetch_deduplicate_symlinks_str_and_path(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target_a = root / "tool-a"
+            target_b = root / "tool-b"
+            payload_a = b"tool-a-payload\n"
+            payload_b = b"tool-b-payload\n"
+            target_a.write_bytes(payload_a)
+            target_b.write_bytes(payload_b)
+            expected_a = hashlib.sha256(payload_a).hexdigest()
+            expected_b = hashlib.sha256(payload_b).hexdigest()
+
+            link_a1 = root / "link-a1"
+            link_a2 = root / "link-a2"
+            link_a1.symlink_to("tool-a")
+            link_a2.symlink_to("tool-a")
+
+            # 1. Path cache keys (default normalize_key) deduplicate symlinks.
+            path_cache: dict[Path, str] = {}
+            path_calls: list[Path] = []
+
+            def path_hasher(p: Path) -> str:
+                path_calls.append(p)
+                return cli_util.sha256_file(p)
+
+            self.assertEqual(
+                cli_util.cached_sha256_file(link_a1, path_cache, hasher=path_hasher),
+                expected_a,
+            )
+            self.assertEqual(
+                cli_util.cached_sha256_file(link_a2, path_cache, hasher=path_hasher),
+                expected_a,
+            )
+            self.assertEqual(path_calls, [target_a.resolve()])
+            self.assertEqual(list(path_cache.keys()), [target_a.resolve()])
+
+            # 2. str cache keys (os.path.realpath) deduplicate symlinks.
+            str_cache: dict[str, str] = {}
+            str_calls: list[str] = []
+
+            def str_hasher(p: str) -> str:
+                str_calls.append(p)
+                return cli_util.sha256_file(p)
+
+            self.assertEqual(
+                cli_util.cached_sha256_file(
+                    str(link_a1),
+                    str_cache,
+                    hasher=str_hasher,
+                    normalize_key=os.path.realpath,
+                ),
+                expected_a,
+            )
+            self.assertEqual(
+                cli_util.cached_sha256_file(
+                    str(link_a2),
+                    str_cache,
+                    hasher=str_hasher,
+                    normalize_key=os.path.realpath,
+                ),
+                expected_a,
+            )
+            self.assertEqual(str_calls, [os.path.realpath(str(target_a))])
+            self.assertEqual(list(str_cache.keys()), [os.path.realpath(str(target_a))])
+
+            # 3. prefetch_sha256 deduplicates symlinks, skips cached/missing/dirs, and handles OSError.
+            prefetch_cache: dict[Path, str] = {}
+            prefetch_calls: list[Path] = []
+
+            def prefetch_hasher(p: Path) -> str:
+                prefetch_calls.append(p)
+                return cli_util.sha256_file(p)
+
+            def flaky_resolve(p: Path) -> Path:
+                if p.name == "unresolvable":
+                    raise OSError("simulated resolve failure")
+                return p.resolve()
+
+            cli_util.prefetch_sha256(
+                [link_a1, link_a2, target_b, root / "missing", root, root / "unresolvable"],
+                prefetch_cache,
+                workers=4,
+                hasher=prefetch_hasher,
+                normalize_key=flaky_resolve,
+                ignore_resolve_errors=True,
+            )
+            self.assertEqual(prefetch_cache[target_a.resolve()], expected_a)
+            self.assertEqual(prefetch_cache[target_b.resolve()], expected_b)
+            self.assertEqual(len(prefetch_cache), 2)
+            self.assertEqual(len(prefetch_calls), 2)
+
+            # Re-prefetching cached paths performs zero additional hashing.
+            cli_util.prefetch_sha256(
+                [link_a1, target_b],
+                prefetch_cache,
+                workers=1,
+                hasher=prefetch_hasher,
+                normalize_key=Path.resolve,
+            )
+            self.assertEqual(len(prefetch_calls), 2)
+
+            # ignore_resolve_errors=False propagates OSError from normalize_key.
+            with self.assertRaises(OSError):
+                cli_util.prefetch_sha256(
+                    [root / "unresolvable"],
+                    {},
+                    workers=1,
+                    normalize_key=flaky_resolve,
+                    ignore_resolve_errors=False,
+                )
+
     def test_run_captured_forwards_env_and_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)

@@ -1640,6 +1640,124 @@ class TestCiCacheStamps(unittest.TestCase):
             self.assertFalse((ws / "build/toolchain").exists())
             self.assertTrue((ws / "build/stamps/sysroot.stamp").is_file())
 
+    def test_build_c_runtime_atomic_writes_clean_up_temp_files_on_failure(self) -> None:
+        mod = _load_module("build-c-runtime.py", "test_bcr_atomic_cleanup_mod")
+        with tempfile.TemporaryDirectory(prefix="rustauto-bcr-atomic-") as td:
+            root = Path(td)
+
+            # 1. run_atomic_tool: non-zero exit cleans up partial temp output and preserves target.
+            out_obj = root / "unit.o"
+            out_obj.write_bytes(b"ORIGINAL-OBJ")
+            fail_tool_cmd = [
+                sys.executable,
+                "-c",
+                (
+                    "import pathlib, sys; "
+                    "out = sys.argv[sys.argv.index('-o') + 1]; "
+                    "pathlib.Path(out).write_bytes(b'PARTIAL'); "
+                    "print('tool-out'); print('tool-err', file=sys.stderr); sys.exit(3)"
+                ),
+            ]
+            with self.assertRaises(RuntimeError) as ctx:
+                mod.run_atomic_tool(fail_tool_cmd, str(out_obj))
+            self.assertIn("FAILED (3):", str(ctx.exception))
+            self.assertIn("stdout:\ntool-out\n", str(ctx.exception))
+            self.assertIn("stderr:\ntool-err\n", str(ctx.exception))
+            self.assertEqual(out_obj.read_bytes(), b"ORIGINAL-OBJ")
+            self.assertEqual([p.name for p in root.iterdir()], ["unit.o"])
+
+            # 2. run_atomic_tool: empty output cleans up 0-byte temp file.
+            empty_tool_cmd = [
+                sys.executable,
+                "-c",
+                (
+                    "import pathlib, sys; "
+                    "out = sys.argv[sys.argv.index('-o') + 1]; "
+                    "pathlib.Path(out).write_bytes(b'')"
+                ),
+            ]
+            with self.assertRaises(RuntimeError) as ctx:
+                mod.run_atomic_tool(empty_tool_cmd, str(out_obj))
+            self.assertIn("Tool produced missing or empty output:", str(ctx.exception))
+            self.assertEqual(out_obj.read_bytes(), b"ORIGINAL-OBJ")
+            self.assertEqual([p.name for p in root.iterdir()], ["unit.o"])
+
+            # 3. archive_atomic: non-zero exit and empty archive clean up temp file.
+            out_ar = root / "libc.a"
+            out_ar.write_bytes(b"ORIGINAL-AR")
+            fake_ar = root / "fake-ar.py"
+            _write_file(
+                fake_ar,
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import pathlib, sys\n"
+                    "pathlib.Path(sys.argv[2]).write_bytes(b'')\n"
+                ).encode("utf-8"),
+                executable=True,
+            )
+            with mock.patch.object(mod, "LLVM_AR", str(fake_ar)):
+                with self.assertRaises(RuntimeError) as ctx:
+                    mod.archive_atomic(str(out_ar), [str(out_obj)])
+            self.assertIn("llvm-ar produced missing or empty archive:", str(ctx.exception))
+            self.assertEqual(out_ar.read_bytes(), b"ORIGINAL-AR")
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["fake-ar.py", "libc.a", "unit.o"])
+
+            # 4. save_digest_manifest, copy_file_if_newer, write_text_if_changed clean up on error.
+            manifest = root / "digests.json"
+            manifest.write_text('{"keep": "1"}\n', encoding="utf-8")
+            with mock.patch.object(mod.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    mod.save_digest_manifest(str(manifest), {"new": "2"})
+            self.assertEqual(manifest.read_text(encoding="utf-8"), '{"keep": "1"}\n')
+
+            dst_copy = root / "copied.txt"
+            dst_copy.write_text("old-copy", encoding="utf-8")
+            with mock.patch.object(mod.os, "replace", side_effect=OSError("replace failed")):
+                with self.assertRaises(OSError):
+                    mod.copy_file_if_newer(str(out_obj), str(dst_copy), force=True)
+            self.assertEqual(dst_copy.read_text(encoding="utf-8"), "old-copy")
+
+            dst_text = root / "multilib.yaml"
+            dst_text.write_text("old-yaml", encoding="utf-8")
+            with mock.patch.object(mod.os, "replace", side_effect=OSError("replace failed")):
+                with self.assertRaises(OSError):
+                    mod.write_text_if_changed(str(dst_text), "new-yaml", force=True)
+            self.assertEqual(dst_text.read_text(encoding="utf-8"), "old-yaml")
+
+            leftover_tmps = [p.name for p in root.iterdir() if ".tmp." in p.name]
+            self.assertEqual(leftover_tmps, [])
+
+    def test_cli_util_edit_invalidates_c_runtime_cache_and_make_stamp(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rustauto-cli-util-crt-") as td:
+            ws = Path(td)
+            _prepare_mock_workspace(ws)
+            _write_file(ws / "build/toolchain/bin/rustc", b"#!/bin/sh\n", executable=True)
+
+            subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "record", "--root", str(ws)],
+                check=True,
+                capture_output=True,
+            )
+
+            cli_util_path = ws / "scripts/cli_util.py"
+            cli_util_path.write_text(
+                cli_util_path.read_text(encoding="utf-8") + "\n# invalidate c-runtime\n",
+                encoding="utf-8",
+            )
+
+            rest = subprocess.run(
+                [sys.executable, str(ws / "scripts/cache-stamps.py"), "restore", "--root", str(ws)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(rest.returncode, 0, msg=rest.stderr)
+            self.assertIn("invalidated: c-runtime, install-toolchain", rest.stdout)
+            self.assertFalse((ws / "build/stamps/c-runtime.stamp").exists())
+
+            crt_out = _run_make_dry_run(ws, ["build-c-runtime"])
+            self.assertIn("python3 scripts/build-c-runtime.py", crt_out)
+
 
 if __name__ == "__main__":
     unittest.main()
