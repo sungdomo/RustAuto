@@ -1667,6 +1667,7 @@ pub fn analyze_elf_with_config(
                 if fi.has_svlcx
                     && !roots.contains(&fi.name)
                     && !effective_isrs.iter().any(|isr| isr.symbol == fi.name)
+                    && !discovered_traps.iter().any(|trap| trap.symbol == fi.name)
                 {
                     roots.push(fi.name.clone());
                 }

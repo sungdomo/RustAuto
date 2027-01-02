@@ -3210,3 +3210,68 @@ fn test_single_core_tricore_traps_with_isrs_combined_totals_and_overflow() {
         "expected system stack usage overflow error, got: {err}"
     );
 }
+
+#[test]
+fn test_single_core_svlcx_trap_handler_not_double_counted_as_auto_root() {
+    let mut eb = ElfBuilder::new(EM_TRICORE);
+    eb.text_base = 0x8000_1000;
+
+    let main_addr = eb.add_func("rust_main", &[0x00, 0x90]);
+    // Trap handler executes `svlcx` (0d 00 00 02) followed by `ret` (00 90).
+    let trap_svlcx_addr = eb.add_func("trap_svlcx_handler", &[0x0D, 0x00, 0x00, 0x02, 0x00, 0x90]);
+    // Non-trap function with `svlcx` should still be auto-discovered as an entry root.
+    let other_svlcx_addr = eb.add_func("standalone_svlcx", &[0x0D, 0x00, 0x00, 0x02, 0x00, 0x90]);
+
+    eb.add_stack_size(main_addr, 64);
+    eb.add_stack_size(trap_svlcx_addr, 128);
+    eb.add_stack_size(other_svlcx_addr, 32);
+
+    // Single-core .traptab: slot 4 J32 -> trap_svlcx_handler (128 B, 1 hw upper + 1 svlcx lower = 2 CSA).
+    let traptab_addr = 0x8000_0100u32;
+    let mut traptab = vec![0u8; 8 * 32];
+    traptab[4 * 32..4 * 32 + 4].copy_from_slice(&encode_tricore_rel24(
+        0x1D,
+        traptab_addr + 4 * 32,
+        trap_svlcx_addr,
+    ));
+    eb.add_raw_section(RawSection {
+        name: ".traptab".to_string(),
+        sh_type: SHT_PROGBITS,
+        sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+        sh_addr: traptab_addr,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: traptab,
+    });
+
+    let elf = eb.build();
+    let rep = analyze_elf_with_config(&elf, &AnalyzerConfig::default()).unwrap();
+
+    assert!(rep.cores.is_empty(), "expected single-core mode");
+    assert_eq!(rep.traps.len(), 1);
+    assert_eq!(rep.traps[0].symbol, "trap_svlcx_handler");
+    assert_eq!(rep.traps[0].worst_stack_bytes, 128);
+    assert_eq!(rep.traps[0].worst_csa_frames, 2);
+
+    // trap_svlcx_handler must not be auto-added to entries, while standalone_svlcx still is.
+    let entry_names: Vec<&str> = rep.entries.iter().map(|e| e.entry.as_str()).collect();
+    assert!(
+        entry_names.contains(&"rust_main"),
+        "expected rust_main in entries: {entry_names:?}"
+    );
+    assert!(
+        entry_names.contains(&"standalone_svlcx"),
+        "expected standalone_svlcx in entries: {entry_names:?}"
+    );
+    assert!(
+        !entry_names.contains(&"trap_svlcx_handler"),
+        "discovered trap handler must be excluded from auto-roots: {entry_names:?}"
+    );
+
+    // Worst entry is rust_main (64 B, 0 CSA) / standalone_svlcx (32 B, 1 CSA):
+    // system_worst_stack_bytes = max(64, 32) + 128 = 192 (NOT 128 + 128 = 256).
+    // system_worst_csa_frames = max(0, 1) + 2 = 3 (NOT 1 + 2 with trap double-counted as entry).
+    assert_eq!(rep.system_worst_stack_bytes, 64 + 128);
+    assert_eq!(rep.system_worst_csa_frames, 1 + 2);
+}
