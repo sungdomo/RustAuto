@@ -325,6 +325,24 @@ static int block_fits_aligned(HeapBlock *cand, size_t alignment, size_t need,
   return 1;
 }
 
+static HeapBlock *probe_bin_aligned(unsigned bin, size_t alignment, size_t need,
+                                    unsigned max_probes,
+                                    uintptr_t *out_aligned) {
+  if ((g_nonempty_mask & ((uint32_t)1u << bin)) == 0u)
+    return NULL;
+  FreeNode *node = g_free_bins[bin];
+  for (unsigned probes = 0u; node && probes < max_probes;
+       node = node->next, ++probes) {
+    HeapBlock *cand = payload_to_block(node);
+    uintptr_t p_aligned = 0u;
+    if (block_fits_aligned(cand, alignment, need, &p_aligned)) {
+      *out_aligned = p_aligned;
+      return cand;
+    }
+  }
+  return NULL;
+}
+
 static void *memalign_unlocked(size_t alignment, size_t size) {
   if (size == 0u)
     return NULL;
@@ -341,20 +359,60 @@ static void *memalign_unlocked(size_t alignment, size_t size) {
 
   heap_init();
   unsigned start_bin = size_to_bin(need);
-  uint32_t mask = g_nonempty_mask & (~(uint32_t)0u << start_bin);
+  size_t total_need = need + pad;
+  unsigned fit_bin = size_to_bin(total_need);
+  unsigned guaranteed_bin;
+  if (total_need <= ((size_t)8u << fit_bin))
+    guaranteed_bin = fit_bin;
+  else if (fit_bin < HEAP_NUM_BINS - 1u)
+    guaranteed_bin = fit_bin + 1u;
+  else
+    guaranteed_bin = HEAP_NUM_BINS;
+
   HeapBlock *best = NULL;
   uintptr_t best_aligned = 0u;
 
-  while (mask != 0u && !best) {
-    unsigned bin = ctz32(mask);
-    mask &= mask - 1u;
-    for (FreeNode *node = g_free_bins[bin]; node; node = node->next) {
-      HeapBlock *cand = payload_to_block(node);
+  /* 1. Bounded O(1) probe in the minimum payload bin. */
+  best = probe_bin_aligned(start_bin, alignment, need, HEAP_SAME_BIN_PROBE,
+                           &best_aligned);
+
+  /* 2. Bounded O(1) probe in the padded-size bin if it is below guaranteed_bin. */
+  if (!best && fit_bin > start_bin && fit_bin < guaranteed_bin) {
+    best = probe_bin_aligned(fit_bin, alignment, need, HEAP_SAME_BIN_PROBE,
+                             &best_aligned);
+  }
+
+  /* 3. O(1) bitmask jump to the smallest non-empty guaranteed-fit bin. */
+  uint32_t higher = 0u;
+  if (!best && guaranteed_bin < HEAP_NUM_BINS) {
+    higher = g_nonempty_mask & (~(uint32_t)0u << guaranteed_bin);
+    if (higher != 0u) {
+      unsigned hbin = ctz32(higher);
+      HeapBlock *cand = payload_to_block(g_free_bins[hbin]);
       uintptr_t p_aligned = 0u;
       if (block_fits_aligned(cand, alignment, need, &p_aligned)) {
         best = cand;
         best_aligned = p_aligned;
-        break;
+      }
+    }
+  }
+
+  /* 4. Last-resort scan of lower bins only when no guaranteed bin is non-empty. */
+  if (!best && higher == 0u) {
+    uint32_t mask = g_nonempty_mask & (~(uint32_t)0u << start_bin);
+    if (guaranteed_bin < HEAP_NUM_BINS)
+      mask &= (((uint32_t)1u << guaranteed_bin) - 1u);
+    while (mask != 0u && !best) {
+      unsigned bin = ctz32(mask);
+      mask &= mask - 1u;
+      for (FreeNode *node = g_free_bins[bin]; node; node = node->next) {
+        HeapBlock *cand = payload_to_block(node);
+        uintptr_t p_aligned = 0u;
+        if (block_fits_aligned(cand, alignment, need, &p_aligned)) {
+          best = cand;
+          best_aligned = p_aligned;
+          break;
+        }
       }
     }
   }
