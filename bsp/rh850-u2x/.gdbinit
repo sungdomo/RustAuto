@@ -1,3 +1,8 @@
+# GENERATED FILE -- DO NOT EDIT DIRECTLY.
+# Template:   bsp/common/gdb/bsp_gdbinit.gdb.in
+# Parameters: bsp/common/gdb/targets.json
+# Regenerate: python3 scripts/gen-bsp-gdbinit.py
+
 # RustAuto GDB Starter Init — Renesas RH850/U2x (G3M / G4MH)
 #
 # Quick start with Renesas E2 / Segger J-Link GDB Server on port 2331:

@@ -866,7 +866,7 @@ class TestReleasePackaging(unittest.TestCase):
             (pkg_dir / "targets").mkdir(parents=True, exist_ok=True)
             (pkg_dir / "patches").mkdir(parents=True, exist_ok=True)
             (pkg_dir / "patches" / "rust-1.101-rustauto.patch").write_text("", encoding="utf-8")
-            for demo in ("cargo-nostd-demo", "cargo-std-demo", "cargo-c-ffi-demo"):
+            for demo in ("cargo-nostd-demo", "cargo-std-demo", "cargo-c-ffi-demo", "cargo-multicore-demo"):
                 demo_dir = pkg_dir / "examples" / demo
                 demo_dir.mkdir(parents=True, exist_ok=True)
                 (demo_dir / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "rustauto"\n', encoding="utf-8")
@@ -949,6 +949,10 @@ class TestReleasePackaging(unittest.TestCase):
                 '  printf "  [ 1] .bss NOBITS d0000000 001000\\n"\n'
                 'else\n'
                 '  printf "  [ 1] .bss NOBITS 70000000 001000\\n"\n'
+                '  if [[ "${MOCK_MISSING_MULTICORE_SECTION:-0}" != "1" ]]; then\n'
+                '    printf "  [ 2] .dlmu_bss_tc0 NOBITS 90000000 001000\\n"\n'
+                '    printf "  [ 3] .shared_bss NOBITS fe800000 001000\\n"\n'
+                '  fi\n'
                 'fi\n',
             )
             _make_executable(
@@ -998,22 +1002,32 @@ class TestReleasePackaging(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, msg=f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}")
 
-            # Verify 16 clippy + 16 build invocations with 16 distinct isolated CARGO_TARGET_DIR paths
+            # Verify 22 clippy + 22 build invocations with 22 distinct isolated CARGO_TARGET_DIR paths
             cargo_lines = cargo_log.read_text(encoding="utf-8").splitlines()
             clippy_lines = [line for line in cargo_lines if line.startswith("clippy ")]
             build_lines = [line for line in cargo_lines if line.startswith("build ")]
-            self.assertEqual(len(clippy_lines), 16)
-            self.assertEqual(len(build_lines), 16)
+            self.assertEqual(len(clippy_lines), 22)
+            self.assertEqual(len(build_lines), 22)
             target_dirs = {line.split()[3] for line in build_lines}
-            self.assertEqual(len(target_dirs), 16, "each (demo, target) build must use an isolated CARGO_TARGET_DIR")
+            self.assertEqual(len(target_dirs), 22, "each (demo, target) build must use an isolated CARGO_TARGET_DIR")
 
-            # Verify readelf -S ran for both tricore-tc18-unknown-none-eabi demos and llvm-dwarfdump --verify ran 16 times
+            # Verify readelf -S ran 8 times (3 TC18 builds + 6 cargo-multicore-demo builds with 1 overlap)
+            # and llvm-dwarfdump --verify ran 22 times
             readelf_lines = readelf_log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(readelf_lines), 2)
-            self.assertTrue(all("tricore-tc18-unknown-none-eabi" in line for line in readelf_lines))
+            self.assertEqual(len(readelf_lines), 8)
+            tc18_readelf = [line for line in readelf_lines if "tricore-tc18-unknown-none-eabi" in line]
+            multicore_readelf = [line for line in readelf_lines if "cargo-multicore-demo" in line]
+            self.assertEqual(len(tc18_readelf), 3)
+            self.assertEqual(len(multicore_readelf), 6)
+            self.assertTrue(
+                all(
+                    "tricore-tc18-unknown-none-eabi" in line or "cargo-multicore-demo" in line
+                    for line in readelf_lines
+                )
+            )
 
             dwarf_lines = dwarf_log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(dwarf_lines), 16)
+            self.assertEqual(len(dwarf_lines), 22)
             self.assertTrue(all(line.startswith("--verify ") for line in dwarf_lines))
 
             # Verify exactly 2 shell --verify runs (upgrade version, --prefix);
@@ -1034,6 +1048,18 @@ class TestReleasePackaging(unittest.TestCase):
                 capture_output=True,
             )
             self.assertNotEqual(res_bad_readelf.returncode, 0)
+
+            # Verify missing multicore ELF sections fail test-release-tarball.sh
+            missing_mc_env = env.copy()
+            missing_mc_env["MOCK_MISSING_MULTICORE_SECTION"] = "1"
+            res_missing_mc = subprocess.run(
+                ["bash", str(TEST_RELEASE_TARBALL), str(tarball)],
+                env=missing_mc_env,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(res_missing_mc.returncode, 0)
 
             # Verify llvm-dwarfdump --verify failure fails test-release-tarball.sh
             bad_dwarf_env = env.copy()
@@ -1388,6 +1414,10 @@ class TestReleasePackaging(unittest.TestCase):
                 (pkg_root / "SBOM.spdx.json").read_bytes(),
                 (pkg_root / "toolchain/SBOM.spdx.json").read_bytes(),
             )
+            mc_toolchain = pkg_root / "examples/cargo-multicore-demo/rust-toolchain.toml"
+            self.assertTrue(mc_toolchain.is_file(), "cargo-multicore-demo must be packaged in full release archive")
+            self.assertIn('channel = "rustauto-0.5.0"', mc_toolchain.read_text(encoding="utf-8"))
+            self.assertFalse((pkg_root / "examples/cargo-multicore-demo/target").exists())
 
             # 2. Missing install-toolchain.stamp -> falls back to install-toolchain.sh --prefix.
             stamp_path.unlink()

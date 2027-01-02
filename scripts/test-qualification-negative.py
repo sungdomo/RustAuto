@@ -118,6 +118,7 @@ def _expect_fail(
     cwd: Path | None = None,
     forbid_output: Path | None = None,
     forbid_substr: str | None = None,
+    expected_returncode: int | None = None,
 ) -> CaseResult:
     proc = cli_util.run_captured(cmd, env=env, cwd=cwd)
     combined = (proc.stderr + "\n" + proc.stdout).strip()
@@ -129,6 +130,18 @@ def _expect_fail(
             passed=False,
             returncode=proc.returncode,
             detail="Expected non-zero exit code, got 0",
+        )
+    if expected_returncode is not None and proc.returncode != expected_returncode:
+        return CaseResult(
+            case_id=case_id,
+            category=category,
+            description=description,
+            passed=False,
+            returncode=proc.returncode,
+            detail=(
+                f"Expected exit code {expected_returncode}, got {proc.returncode}: "
+                f"{combined[:240]}"
+            ),
         )
     if forbid_output is not None and forbid_output.exists():
         return CaseResult(
@@ -166,6 +179,7 @@ def run_host_cases(
     safety = str(bins["rustauto-safety-check"])
     stack = str(bins["rustauto-stack-analyzer"])
     cov = str(bins["cargo-rustauto-cov"])
+    qkit = str(SCRIPT_DIR / "run-qkit.py")
     dummy_rs = tmp / "dummy.rs"
     dummy_rs.write_text("#![no_std]\npub fn f() -> u32 { 1 }\n", encoding="utf-8")
     dummy_cpp = tmp / "dummy.cpp"
@@ -714,6 +728,87 @@ def run_host_cases(
                 ],
             ),
             {"forbid_substr": "panicked at"},
+        ),
+        (
+            (
+                "NEG-QKIT-01",
+                "qkit",
+                "Reject unqualified --opt-levels 3 in run-qkit.py without emitting TQR",
+                [
+                    sys.executable,
+                    qkit,
+                    "--out-dir",
+                    str(tmp / "qkit_opt3"),
+                    "--opt-levels",
+                    "3",
+                ],
+            ),
+            {
+                "expected_returncode": 2,
+                "forbid_output": tmp / "qkit_opt3" / "TQR.json",
+                "forbid_substr": "Traceback",
+            },
+        ),
+        (
+            (
+                "NEG-QKIT-02",
+                "qkit",
+                "Reject unqualified --opt-levels 3 --with-clang in run-qkit.py without emitting TQR",
+                [
+                    sys.executable,
+                    qkit,
+                    "--out-dir",
+                    str(tmp / "qkit_opt3_clang"),
+                    "--opt-levels",
+                    "3",
+                    "--with-clang",
+                ],
+            ),
+            {
+                "expected_returncode": 2,
+                "forbid_output": tmp / "qkit_opt3_clang" / "TQR.json",
+                "forbid_substr": "Traceback",
+            },
+        ),
+        (
+            (
+                "NEG-QKIT-03",
+                "qkit",
+                "Reject unqualified --target x86_64-unknown-linux-gnu in run-qkit.py without emitting TQR",
+                [
+                    sys.executable,
+                    qkit,
+                    "--out-dir",
+                    str(tmp / "qkit_bad_target"),
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                ],
+            ),
+            {
+                "expected_returncode": 2,
+                "forbid_output": tmp / "qkit_bad_target" / "TQR.json",
+                "forbid_substr": "Traceback",
+            },
+        ),
+        (
+            (
+                "NEG-QKIT-04",
+                "qkit",
+                "Reject duplicate --opt-levels 2,2 in run-qkit.py without FileExistsError",
+                [
+                    sys.executable,
+                    qkit,
+                    "--out-dir",
+                    str(tmp / "qkit_dup_opt"),
+                    "--opt-levels",
+                    "2,2",
+                ],
+            ),
+            {
+                "expected_returncode": 2,
+                "forbid_output": tmp / "qkit_dup_opt" / "TQR.json",
+                "forbid_substr": "FileExistsError",
+            },
         ),
     ]
     tasks: list[Callable[[], CaseResult]] = [
