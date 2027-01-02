@@ -458,23 +458,40 @@ fn format_human_report(report: &AnalysisReport) -> String {
             None => "-".to_string(),
         };
         for c in &report.cores {
-            let _ = writeln!(
-                out,
-                "  core={} ustack={}/{} B ({}) istack={}/{} B ({}) csa={}/{} ({}) entries=[{}] isrs=[{}] traps=[{}]",
-                c.name,
-                c.worst_ustack_bytes,
-                fmt_b(c.effective_ustack_budget_bytes),
-                if c.ustack_passed() { "pass" } else { "fail" },
-                c.worst_istack_bytes,
-                fmt_b(c.effective_istack_budget_bytes),
-                if c.istack_passed() { "pass" } else { "fail" },
-                c.worst_csa_frames,
-                fmt_b(c.effective_csa_budget_frames),
-                if c.csa_passed() { "pass" } else { "fail" },
-                c.entries.join(", "),
-                c.isrs.join(", "),
-                c.traps.join(", "),
-            );
+            if c.unified_stack {
+                let _ = writeln!(
+                    out,
+                    "  core={} stack={}/{} B ({}) [user={} B, isr={} B, trap={} B] entries=[{}] isrs=[{}] traps=[{}]",
+                    c.name,
+                    c.worst_total_stack_bytes(),
+                    fmt_b(c.effective_ustack_budget_bytes),
+                    if c.ustack_passed() { "pass" } else { "fail" },
+                    c.worst_ustack_bytes,
+                    c.worst_isr_stack_bytes,
+                    c.worst_trap_stack_bytes,
+                    c.entries.join(", "),
+                    c.isrs.join(", "),
+                    c.traps.join(", "),
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  core={} ustack={}/{} B ({}) istack={}/{} B ({}) csa={}/{} ({}) entries=[{}] isrs=[{}] traps=[{}]",
+                    c.name,
+                    c.worst_ustack_bytes,
+                    fmt_b(c.effective_ustack_budget_bytes),
+                    if c.ustack_passed() { "pass" } else { "fail" },
+                    c.worst_istack_bytes,
+                    fmt_b(c.effective_istack_budget_bytes),
+                    if c.istack_passed() { "pass" } else { "fail" },
+                    c.worst_csa_frames,
+                    fmt_b(c.effective_csa_budget_frames),
+                    if c.csa_passed() { "pass" } else { "fail" },
+                    c.entries.join(", "),
+                    c.isrs.join(", "),
+                    c.traps.join(", "),
+                );
+            }
         }
     }
 
@@ -678,7 +695,22 @@ fn main() {
     }
     if !report.cores.is_empty() {
         for c in &report.cores {
-            if let Some(limit) = c.effective_ustack_budget_bytes
+            if c.unified_stack {
+                if let Some(limit) = c.effective_ustack_budget_bytes
+                    && c.worst_total_stack_bytes() > limit
+                {
+                    eprintln!(
+                        "stack budget exceeded for {}: {} B > {} B (user={} B, isr={} B, trap={} B)",
+                        c.name,
+                        c.worst_total_stack_bytes(),
+                        limit,
+                        c.worst_ustack_bytes,
+                        c.worst_isr_stack_bytes,
+                        c.worst_trap_stack_bytes
+                    );
+                    failed = true;
+                }
+            } else if let Some(limit) = c.effective_ustack_budget_bytes
                 && c.worst_ustack_bytes > limit
             {
                 eprintln!(

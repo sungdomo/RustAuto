@@ -356,6 +356,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             "      \"name\": {},\n",
             escape_json_string(&c.name)
         ));
+        s.push_str(&format!("      \"unified_stack\": {},\n", c.unified_stack));
         s.push_str("      \"entries\": [");
         for (j, n) in c.entries.iter().enumerate() {
             if j > 0 {
@@ -395,6 +396,10 @@ pub fn render_json(report: &AnalysisReport) -> String {
         s.push_str(&format!(
             "      \"worst_trap_stack_bytes\": {},\n",
             c.worst_trap_stack_bytes
+        ));
+        s.push_str(&format!(
+            "      \"worst_total_stack_bytes\": {},\n",
+            c.worst_total_stack_bytes()
         ));
         s.push_str(&format!(
             "      \"worst_user_csa_frames\": {},\n",
@@ -651,7 +656,7 @@ pub fn render_csv(report: &AnalysisReport) -> String {
         out.push_str(&format!(
             "core,{},,,{},{},,,{},{},,false,false,false,false,{},\n",
             csv_escape(&c.name),
-            c.worst_ustack_bytes.max(c.worst_istack_bytes),
+            c.worst_total_stack_bytes(),
             c.worst_csa_frames,
             ub,
             cb,
@@ -866,9 +871,37 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
         });
     }
 
-    // Per-core budget violations and audit summaries (TriCore multi-core / split-stack).
+    // Per-core budget violations and audit summaries (TriCore split-stack and RH850 unified-stack).
     for c in &report.cores {
-        if let Some(limit) = c.effective_ustack_budget_bytes
+        if c.unified_stack {
+            if let Some(limit) = c.effective_ustack_budget_bytes
+                && c.worst_total_stack_bytes() > limit
+            {
+                results.push(SarifResult {
+                    rule_id: "RUSTAUTO-STACK-008",
+                    level: "error",
+                    message: format!(
+                        "Core '{}' stack budget exceeded: {} B > {} B (user={} B, isr={} B, trap={} B)",
+                        c.name,
+                        c.worst_total_stack_bytes(),
+                        limit,
+                        c.worst_ustack_bytes,
+                        c.worst_isr_stack_bytes,
+                        c.worst_trap_stack_bytes
+                    ),
+                    symbol: c.entries.first().cloned(),
+                    props: vec![
+                        ("core".into(), escape_json_string(&c.name)),
+                        ("core_id".into(), c.core_id.to_string()),
+                        (
+                            "worst_total_stack_bytes".into(),
+                            c.worst_total_stack_bytes().to_string(),
+                        ),
+                        ("stack_budget_bytes".into(), limit.to_string()),
+                    ],
+                });
+            }
+        } else if let Some(limit) = c.effective_ustack_budget_bytes
             && c.worst_ustack_bytes > limit
         {
             results.push(SarifResult {
@@ -940,10 +973,19 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
                 ],
             });
         }
-        results.push(SarifResult {
-            rule_id: "RUSTAUTO-STACK-011",
-            level: "note",
-            message: format!(
+        let summary_msg = if c.unified_stack {
+            format!(
+                "Core '{}' stack={} B (budget={}, user={} B, isr={} B, trap={} B) status={}",
+                c.name,
+                c.worst_total_stack_bytes(),
+                fmt_opt_u64(c.effective_ustack_budget_bytes),
+                c.worst_ustack_bytes,
+                c.worst_isr_stack_bytes,
+                c.worst_trap_stack_bytes,
+                if c.budget_passed() { "pass" } else { "fail" },
+            )
+        } else {
+            format!(
                 "Core '{}' ustack={} B (budget={}) istack={} B (budget={}) csa={} (budget={}) status={}",
                 c.name,
                 c.worst_ustack_bytes,
@@ -953,7 +995,12 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
                 c.worst_csa_frames,
                 fmt_opt_u64(c.effective_csa_budget_frames),
                 if c.budget_passed() { "pass" } else { "fail" },
-            ),
+            )
+        };
+        results.push(SarifResult {
+            rule_id: "RUSTAUTO-STACK-011",
+            level: "note",
+            message: summary_msg,
             symbol: c.entries.first().cloned(),
             props: vec![
                 ("record_type".into(), "\"core\"".into()),
