@@ -2675,3 +2675,207 @@ fn clang_safety_check_tracks_stack_protector_modes() {
             .contains(&"-fstack-protector-strong".to_string())
     );
 }
+
+#[test]
+fn audit_dir_cache_path_uses_hidden_shared_sidecar() {
+    assert_eq!(
+        audit_dir_cache_path(Path::new("/tmp/build/safety-audit")),
+        PathBuf::from("/tmp/build/safety-audit/.audit.cache.json")
+    );
+}
+
+#[test]
+fn write_audit_manifest_to_dir_with_cache_handles_concurrent_writers() {
+    let td = PrivateTempDir::new("rustauto-targets-test-audit-dir-concurrent")
+        .expect("create test temp dir");
+    let manifest_dir = td.path().join("safety-audit");
+    let cache_path = audit_dir_cache_path(&manifest_dir);
+    let cache_lock_path = manifest_dir.join(".audit.cache.json.lock");
+    let fake_cc = write_temp_str(&td, "fake-cc.sh", "#!/bin/sh\necho fake-cc 1.0\n");
+
+    let handles: Vec<_> = (0..6)
+        .map(|i| {
+            let dir = manifest_dir.clone();
+            let cc = fake_cc.to_string_lossy().into_owned();
+            std::thread::spawn(move || {
+                let report = ValidationReport {
+                    outcome: ValidationOutcome::Passed,
+                    compiler_kind: CompilerKind::ClangC,
+                    target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+                    safety_profile: SafetyProfile::Release,
+                    effective_profile: "release",
+                    validated_flags: vec![format!("-DWORKER={i}")],
+                    active_opt_outs: Vec::new(),
+                    warnings: Vec::new(),
+                    errors: Vec::new(),
+                };
+                write_audit_manifest_to_dir_with_cache(&dir, &cc, &report, true)
+            })
+        })
+        .collect();
+
+    let mut written_paths = BTreeSet::new();
+    for h in handles {
+        let p = h.join().expect("thread join").expect("manifest write");
+        written_paths.insert(p);
+    }
+    assert_eq!(
+        written_paths.len(),
+        6,
+        "expected 6 distinct content-addressed manifest files, got: {written_paths:?}"
+    );
+
+    let mut seen_workers = BTreeSet::new();
+    let mut json_files = Vec::new();
+    for entry in fs::read_dir(&manifest_dir).expect("read manifest dir") {
+        let path = entry.expect("dir entry").path();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        assert!(
+            !name.ends_with(".lock"),
+            "unexpected leftover lock file: {name}"
+        );
+        if name.starts_with('.') {
+            assert_eq!(name, ".audit.cache.json", "unexpected dotfile: {name}");
+            continue;
+        }
+        assert!(
+            name.starts_with("clang-") && name.ends_with(".json"),
+            "unexpected manifest filename: {name}"
+        );
+        let raw = fs::read_to_string(&path).expect("read manifest");
+        let parsed = parse_json(&raw).expect("valid manifest json");
+        let obj = parsed.as_object().expect("json object");
+        assert_eq!(
+            obj.get("schema_version").and_then(JsonValue::as_str),
+            Some("1")
+        );
+        let flags = obj
+            .get("validated_flags")
+            .and_then(JsonValue::as_array)
+            .expect("validated_flags array");
+        for f in flags {
+            if let Some(s) = f.as_str() {
+                seen_workers.insert(s.to_string());
+            }
+        }
+        json_files.push(path);
+    }
+
+    assert_eq!(json_files.len(), 6);
+    for i in 0..6 {
+        let flag = format!("-DWORKER={i}");
+        assert!(
+            seen_workers.contains(&flag),
+            "missing worker record {flag} in {seen_workers:?}"
+        );
+    }
+
+    // Re-writing an identical invocation hashes to the same filename and does not add a 7th file.
+    let duplicate_report = ValidationReport {
+        outcome: ValidationOutcome::Passed,
+        compiler_kind: CompilerKind::ClangC,
+        target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+        safety_profile: SafetyProfile::Release,
+        effective_profile: "release",
+        validated_flags: vec!["-DWORKER=0".to_string()],
+        active_opt_outs: Vec::new(),
+        warnings: Vec::new(),
+        errors: Vec::new(),
+    };
+    let dup_path = write_audit_manifest_to_dir_with_cache(
+        &manifest_dir,
+        &fake_cc.to_string_lossy(),
+        &duplicate_report,
+        true,
+    )
+    .expect("duplicate manifest write");
+    assert!(written_paths.contains(&dup_path));
+
+    let cache_text = fs::read_to_string(&cache_path).expect("read shared cache");
+    let parsed_cache = parse_json(&cache_text).expect("valid cache json");
+    assert!(parsed_cache.as_object().is_some());
+    assert!(!cache_lock_path.exists());
+}
+
+#[test]
+fn write_audit_manifest_to_dir_preserves_compilers_opt_outs_failures_and_cache_opt_out() {
+    let td =
+        PrivateTempDir::new("rustauto-targets-test-audit-dir-mixed").expect("create test temp dir");
+    let manifest_dir = td.path().join("mixed-audit");
+    let fake_rustc = write_temp_str(&td, "rustc", "#!/bin/sh\necho rustc 1.101.0\n");
+    let fake_clang = write_temp_str(&td, "clang", "#!/bin/sh\necho clang 22.1.8\n");
+
+    let rust_report = ValidationReport {
+        outcome: ValidationOutcome::Passed,
+        compiler_kind: CompilerKind::Rustc,
+        target: Some("tricore-tc18-unknown-none-eabi".to_string()),
+        safety_profile: SafetyProfile::Release,
+        effective_profile: "release",
+        validated_flags: vec!["-C panic=abort".to_string()],
+        active_opt_outs: vec!["RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS=1".to_string()],
+        warnings: Vec::new(),
+        errors: Vec::new(),
+    };
+    let clang_fail_report = ValidationReport {
+        outcome: ValidationOutcome::Passed,
+        compiler_kind: CompilerKind::ClangC,
+        target: Some("tricore-unknown-none-eabi".to_string()),
+        safety_profile: SafetyProfile::Release,
+        effective_profile: "release",
+        validated_flags: vec!["-O3".to_string()],
+        active_opt_outs: Vec::new(),
+        warnings: Vec::new(),
+        errors: vec!["disallowed optimization level -O3".to_string()],
+    };
+
+    let rust_path = write_audit_manifest_to_dir_with_cache(
+        &manifest_dir,
+        &fake_rustc.to_string_lossy(),
+        &rust_report,
+        false,
+    )
+    .expect("write rustc manifest");
+    let clang_path = write_audit_manifest_to_dir_with_cache(
+        &manifest_dir,
+        &fake_clang.to_string_lossy(),
+        &clang_fail_report,
+        false,
+    )
+    .expect("write clang manifest");
+
+    assert!(
+        rust_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with("rustc-") && n.ends_with(".json"))
+    );
+    assert!(
+        clang_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with("clang-") && n.ends_with(".json"))
+    );
+    assert!(
+        !audit_dir_cache_path(&manifest_dir).exists(),
+        "use_cache=false must not create .audit.cache.json"
+    );
+
+    let rust_doc = parse_json(&fs::read_to_string(&rust_path).unwrap()).unwrap();
+    assert_eq!(
+        rust_doc
+            .as_object()
+            .unwrap()
+            .get("verdict")
+            .and_then(JsonValue::as_str),
+        Some("pass")
+    );
+    let clang_doc = parse_json(&fs::read_to_string(&clang_path).unwrap()).unwrap();
+    assert_eq!(
+        clang_doc
+            .as_object()
+            .unwrap()
+            .get("verdict")
+            .and_then(JsonValue::as_str),
+        Some("fail")
+    );
+}

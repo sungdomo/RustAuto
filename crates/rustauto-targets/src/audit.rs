@@ -43,6 +43,7 @@ pub(super) fn query_compiler_version(compiler: &str) -> String {
 }
 
 const AUDIT_CACHE_SCHEMA_VERSION: &str = "1";
+const AUDIT_MANIFEST_HASH_PREFIX_LEN: usize = 16;
 
 /// Derive the metadata-keyed sidecar cache path adjacent to an audit manifest file.
 pub fn audit_cache_path(manifest_path: &Path) -> PathBuf {
@@ -51,6 +52,11 @@ pub fn audit_cache_path(manifest_path: &Path) -> PathBuf {
         .and_then(|s| s.to_str())
         .unwrap_or("audit.json");
     manifest_path.with_file_name(format!(".{file_name}.cache.json"))
+}
+
+/// Derive the shared metadata-keyed sidecar cache path inside an audit manifest directory.
+pub fn audit_dir_cache_path(manifest_dir: &Path) -> PathBuf {
+    manifest_dir.join(".audit.cache.json")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -672,4 +678,63 @@ pub fn write_audit_manifest(
     report: &ValidationReport,
 ) -> Result<(), String> {
     write_audit_manifest_with_cache(path, compiler, report, audit_cache_enabled_from_env())
+}
+
+/// Write a deterministic content-addressed ISO 26262-8 build audit manifest JSON file
+/// (`<compiler_kind>-<sha256_prefix>.json`) inside `dir` atomically, optionally reusing
+/// cached binary digests and compiler version metadata in `.audit.cache.json`.
+pub fn write_audit_manifest_to_dir_with_cache(
+    dir: &Path,
+    compiler: &str,
+    report: &ValidationReport,
+    use_cache: bool,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|err| {
+        format!(
+            "failed to create audit manifest directory '{}': {err}",
+            dir.display()
+        )
+    })?;
+
+    let cache_path = use_cache.then(|| audit_dir_cache_path(dir));
+    let (compiler_sha256, tool_sha256, compiler_version) =
+        resolve_audit_metadata(compiler, cache_path.as_deref());
+    let json_text = build_audit_manifest_json_with_metadata(
+        compiler,
+        report,
+        compiler_sha256,
+        tool_sha256,
+        compiler_version,
+    )
+    .to_json_pretty();
+
+    let digest = sha256::sha256_bytes(json_text.as_bytes());
+    let hash_prefix = &digest[..AUDIT_MANIFEST_HASH_PREFIX_LEN];
+    let manifest_path = dir.join(format!(
+        "{}-{hash_prefix}.json",
+        report.compiler_kind.as_str()
+    ));
+
+    if let Ok(existing) = fs::read(&manifest_path)
+        && existing == json_text.as_bytes()
+    {
+        return Ok(manifest_path);
+    }
+
+    crate::temp_fs::write_atomic_file(&manifest_path, json_text.as_bytes()).map_err(|err| {
+        format!(
+            "failed to write audit manifest '{}': {err}",
+            manifest_path.display()
+        )
+    })?;
+    Ok(manifest_path)
+}
+
+/// Write a deterministic content-addressed ISO 26262-8 build audit manifest JSON file inside `dir`.
+pub fn write_audit_manifest_to_dir(
+    dir: &Path,
+    compiler: &str,
+    report: &ValidationReport,
+) -> Result<PathBuf, String> {
+    write_audit_manifest_to_dir_with_cache(dir, compiler, report, audit_cache_enabled_from_env())
 }
