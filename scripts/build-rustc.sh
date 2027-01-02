@@ -127,15 +127,20 @@ run_x_py() {
 }
 
 cd "${RUST_DIR}"
-run_x_py build --stage 1 compiler/rustc library/std library/proc_macro clippy rustfmt rust-analyzer-proc-macro-srv \
+# Rust 1.101.0 bootstrap's Sysroot::run(stage1) wipes stage1/ on every x.py
+# invocation. Build the stage-1 compiler and tools (staged under
+# stage1-tools-bin/) in Phase 1, then build library/std and
+# library/proc_macro once for host + all 4 embedded targets in Phase 2 so
+# host libstd/libproc_macro are neither compiled twice nor wiped.
+run_x_py build --stage 1 compiler/rustc clippy rustfmt rust-analyzer-proc-macro-srv \
   --target x86_64-unknown-linux-gnu \
   --warnings=warn \
   --set rust.backtrace=false \
   --set rust.debuginfo-level-std=0 \
   --set build.optimized-compiler-builtins=false
 
-run_x_py build --stage 1 library/std \
-  --target tricore-tc162-unknown-rustauto-eabi,tricore-tc18-unknown-rustauto-eabi,rh850-g3m-unknown-rustauto-eabi,rh850-g4mh-unknown-rustauto-eabi \
+run_x_py build --stage 1 library/std library/proc_macro \
+  --target x86_64-unknown-linux-gnu,tricore-tc162-unknown-rustauto-eabi,tricore-tc18-unknown-rustauto-eabi,rh850-g3m-unknown-rustauto-eabi,rh850-g4mh-unknown-rustauto-eabi \
   --warnings=warn \
   --set rust.backtrace=false \
   --set rust.debuginfo-level-std=0 \

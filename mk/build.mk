@@ -56,12 +56,12 @@ $(STAMP_DIR)/sysroot.stamp: $(SYSROOT_RLIBS)
 
 build-sysroot: $(STAMP_DIR)/sysroot.stamp $(STAGE1_RUST_LLD) ## Build no_std core/compiler_builtins/alloc sysroots
 
-build-std-sysroot: ## Build std sysroots for rustauto-eabi targets
+build-std-sysroot: ## Build std sysroots for host and rustauto-eabi targets
 	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; run 'make bootstrap-compiler' first." >&2; exit 1)
-	cd upstream/rust && CARGO_INCREMENTAL="$${CARGO_INCREMENTAL:-0}" BOOTSTRAP_SKIP_TARGET_SANITY=1 python3 x.py build --stage 1 library/std \
-		--target tricore-tc162-unknown-rustauto-eabi,tricore-tc18-unknown-rustauto-eabi,rh850-g3m-unknown-rustauto-eabi,rh850-g4mh-unknown-rustauto-eabi \
+	cd upstream/rust && CARGO_INCREMENTAL="$${CARGO_INCREMENTAL:-0}" BOOTSTRAP_SKIP_TARGET_SANITY=1 python3 x.py build --stage 1 library/std library/proc_macro \
+		--target x86_64-unknown-linux-gnu,tricore-tc162-unknown-rustauto-eabi,tricore-tc18-unknown-rustauto-eabi,rh850-g3m-unknown-rustauto-eabi,rh850-g4mh-unknown-rustauto-eabi \
 		--warnings=warn --set rust.backtrace=false --set rust.debuginfo-level-std=0 --set build.optimized-compiler-builtins=false
-	@echo "Target std + panic_unwind sysroots built for all 4 *-unknown-rustauto-eabi targets."
+	@echo "Host + target std/proc_macro/panic_unwind sysroots built for x86_64 and all 4 *-unknown-rustauto-eabi targets."
 
 $(ATOMIC64_RLIBS): build/sysroot/%/librustauto_atomic64.rlib: build/sysroot/%/libcore.rlib build/sysroot/%/libcompiler_builtins.rlib $(RUSTC_STAGE1) $(ATOMIC64_SRCS) $(FORCE_PREREQ)
 	@mkdir -p $(@D)

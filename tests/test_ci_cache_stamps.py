@@ -1984,7 +1984,7 @@ class TestCiCacheStamps(unittest.TestCase):
             "rh850-g4mh-unknown-rustauto-eabi"
         )
         fake_x_py = (
-            "import json, os, pathlib, sys\n"
+            "import json, os, pathlib, shutil, sys\n"
             "log_path = pathlib.Path(os.environ['FAKE_XPY_LOG'])\n"
             "records = json.loads(log_path.read_text(encoding='utf-8')) if log_path.exists() else []\n"
             "records.append({\n"
@@ -1995,23 +1995,31 @@ class TestCiCacheStamps(unittest.TestCase):
             "})\n"
             "log_path.write_text(json.dumps(records), encoding='utf-8')\n"
             "stage1 = pathlib.Path('build/x86_64-unknown-linux-gnu/stage1')\n"
-            "for tool in ('clippy-driver', 'cargo-clippy', 'rustfmt', 'cargo-fmt'):\n"
-            "    p = stage1 / 'bin' / tool\n"
+            "shutil.rmtree(stage1, ignore_errors=True)\n"
+            "stage1.mkdir(parents=True, exist_ok=True)\n"
+            "stage1_tools_bin = pathlib.Path('build/x86_64-unknown-linux-gnu/stage1-tools-bin')\n"
+            "requested_tools = []\n"
+            "if 'clippy' in sys.argv:\n"
+            "    requested_tools.extend(('clippy-driver', 'cargo-clippy'))\n"
+            "if 'rustfmt' in sys.argv:\n"
+            "    requested_tools.extend(('rustfmt', 'cargo-fmt'))\n"
+            "if 'rust-analyzer-proc-macro-srv' in sys.argv:\n"
+            "    requested_tools.append('rust-analyzer-proc-macro-srv')\n"
+            "for tool in requested_tools:\n"
+            "    p = stage1_tools_bin / tool\n"
             "    p.parent.mkdir(parents=True, exist_ok=True)\n"
             "    p.write_text('#!/bin/sh\\n', encoding='utf-8')\n"
             "    p.chmod(0o755)\n"
-            "srv = stage1 / 'libexec/rust-analyzer-proc-macro-srv'\n"
-            "srv.parent.mkdir(parents=True, exist_ok=True)\n"
-            "srv.write_text('#!/bin/sh\\n', encoding='utf-8')\n"
-            "srv.chmod(0o755)\n"
             "targets = []\n"
             "if '--target' in sys.argv:\n"
             "    targets = sys.argv[sys.argv.index('--target') + 1].split(',')\n"
             "for tgt in targets:\n"
             "    lib = stage1 / 'lib/rustlib' / tgt / 'lib'\n"
-            "    lib.mkdir(parents=True, exist_ok=True)\n"
-            "    (lib / 'libstd-stub.rlib').write_bytes(b'std')\n"
+            "    if 'library/std' in sys.argv:\n"
+            "        lib.mkdir(parents=True, exist_ok=True)\n"
+            "        (lib / 'libstd-stub.rlib').write_bytes(b'std')\n"
             "    if 'library/proc_macro' in sys.argv and tgt == 'x86_64-unknown-linux-gnu':\n"
+            "        lib.mkdir(parents=True, exist_ok=True)\n"
             "        (lib / 'libproc_macro-stub.rlib').write_bytes(b'pm')\n"
         ).encode("utf-8")
 
@@ -2107,12 +2115,18 @@ class TestCiCacheStamps(unittest.TestCase):
             phase1_argv = records[0]["argv"]
             phase2_argv = records[1]["argv"]
             self.assertIn("compiler/rustc", phase1_argv)
-            self.assertIn("library/proc_macro", phase1_argv)
+            self.assertIn("clippy", phase1_argv)
+            self.assertIn("rustfmt", phase1_argv)
+            self.assertIn("rust-analyzer-proc-macro-srv", phase1_argv)
+            self.assertNotIn("library/std", phase1_argv)
+            self.assertNotIn("library/proc_macro", phase1_argv)
             self.assertEqual(phase1_argv[phase1_argv.index("--target") + 1], "x86_64-unknown-linux-gnu")
             self.assertIn("library/std", phase2_argv)
-            self.assertNotIn("library/proc_macro", phase2_argv)
-            self.assertEqual(phase2_argv[phase2_argv.index("--target") + 1], embedded_targets)
-            self.assertNotIn("x86_64-unknown-linux-gnu", phase2_argv)
+            self.assertIn("library/proc_macro", phase2_argv)
+            self.assertEqual(
+                phase2_argv[phase2_argv.index("--target") + 1],
+                f"x86_64-unknown-linux-gnu,{embedded_targets}",
+            )
             self.assertTrue(stats_marker.is_file(), msg="sccache --show-stats must run when sccache is active")
             self.assertIn("Compile requests 42", proc.stdout)
             self.assertTrue(
@@ -2219,16 +2233,14 @@ class TestCiCacheStamps(unittest.TestCase):
                 self.assertEqual(rec["RUSTC_WRAPPER"], "sccache")
             self.assertTrue(stats_marker.is_file())
 
-        # 5. mk/build.mk build-std-sysroot stays aligned with deduplicated targets and CARGO_INCREMENTAL=0.
+        # 5. mk/build.mk build-std-sysroot keeps host + embedded targets and CARGO_INCREMENTAL=0.
         with tempfile.TemporaryDirectory(prefix="rustauto-std-sysroot-mk-") as td:
             ws = Path(td)
             _prepare_mock_workspace(ws)
             std_out = _run_make_dry_run(ws, ["build-std-sysroot"])
             self.assertIn('CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"', std_out)
-            self.assertIn("python3 x.py build --stage 1 library/std", std_out)
-            self.assertIn(f"--target {embedded_targets}", std_out)
-            self.assertNotIn("library/proc_macro", std_out)
-            self.assertNotIn("x86_64-unknown-linux-gnu,", std_out)
+            self.assertIn("python3 x.py build --stage 1 library/std library/proc_macro", std_out)
+            self.assertIn(f"--target x86_64-unknown-linux-gnu,{embedded_targets}", std_out)
             self.assertNotIn("RUSTC_WRAPPER", std_out)
 
     def test_build_c_runtime_atomic_writes_clean_up_temp_files_on_failure(self) -> None:
