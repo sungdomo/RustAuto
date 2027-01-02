@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "MCTargetDesc/RH850MCTargetDesc.h"
+#include "RustAutoAsmParser.h"
 #include "TargetInfo/RH850TargetInfo.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
@@ -12,7 +13,6 @@
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCParser/AsmLexer.h"
-#include "llvm/MC/MCParser/MCParsedAsmOperand.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
@@ -25,6 +25,7 @@
 #include <memory>
 
 using namespace llvm;
+using namespace llvm::rustauto;
 
 namespace {
 
@@ -37,59 +38,26 @@ static constexpr MCPhysReg RH850Gprs[32] = {
     RH850::R30, RH850::R31,
 };
 
-class RH850Operand : public MCParsedAsmOperand {
-  enum KindTy { k_Token, k_Register, k_Expr, k_Mem, k_Range } Kind;
-  std::string Tok;
-  MCRegister Reg;
-  const MCExpr *Expr = nullptr;
-  MCRegister BaseReg;
-  const MCExpr *OffsetExpr = nullptr;
+class RH850Operand : public RustAutoAsmOperandBase {
+  static constexpr KindTy k_Range = k_Target;
   int64_t RangeStart = 0;
   int64_t RangeEnd = 0;
-  SMLoc Start, End;
 
 public:
-  RH850Operand(StringRef T, SMLoc S, SMLoc E)
-      : Kind(k_Token), Tok(T.str()), Start(S), End(E) {}
-  RH850Operand(MCRegister R, SMLoc S, SMLoc E)
-      : Kind(k_Register), Reg(R), Start(S), End(E) {}
-  RH850Operand(const MCExpr *E, SMLoc S, SMLoc EndLoc)
-      : Kind(k_Expr), Expr(E), Start(S), End(EndLoc) {}
-  RH850Operand(MCRegister Base, const MCExpr *Off, SMLoc S, SMLoc EndLoc)
-      : Kind(k_Mem), BaseReg(Base), OffsetExpr(Off), Start(S), End(EndLoc) {}
+  using RustAutoAsmOperandBase::RustAutoAsmOperandBase;
   RH850Operand(int64_t RS, int64_t RE, SMLoc S, SMLoc EndLoc)
-      : Kind(k_Range), RangeStart(RS), RangeEnd(RE), Start(S), End(EndLoc) {}
+      : RustAutoAsmOperandBase(k_Range, S, EndLoc), RangeStart(RS),
+        RangeEnd(RE) {}
 
-  bool isToken() const override { return Kind == k_Token; }
-  bool isImm() const override { return Kind == k_Expr; }
-  bool isReg() const override { return Kind == k_Register; }
-  MCRegister getReg() const override { return Reg; }
-  bool isMem() const override { return Kind == k_Mem; }
   bool isRange() const { return Kind == k_Range; }
-  StringRef getToken() const { return Tok; }
-  const MCExpr *getExpr() const { return Expr; }
-  MCRegister getMemBase() const { return BaseReg; }
-  const MCExpr *getMemOffset() const { return OffsetExpr; }
   int64_t getRangeStart() const { return RangeStart; }
   int64_t getRangeEnd() const { return RangeEnd; }
-  SMLoc getStartLoc() const override { return Start; }
-  SMLoc getEndLoc() const override { return End; }
 
-  bool evalConstImm(int64_t &Val) const {
-    return Kind == k_Expr && Expr->evaluateAsAbsolute(Val);
-  }
-
-  void print(raw_ostream &OS, const MCAsmInfo &) const override {
-    if (Kind == k_Token)
-      OS << "Tok(" << Tok << ")";
-    else if (Kind == k_Register)
-      OS << "Reg(" << Reg.id() << ")";
-    else if (Kind == k_Expr)
-      OS << "Expr";
-    else if (Kind == k_Range)
+  void print(raw_ostream &OS, const MCAsmInfo &MAI) const override {
+    if (isRange())
       OS << "Range(" << RangeStart << "-" << RangeEnd << ")";
     else
-      OS << "Mem(Reg=" << BaseReg.id() << ")";
+      RustAutoAsmOperandBase::print(OS, MAI);
   }
 };
 
@@ -220,12 +188,6 @@ static MCRegister parseRH850RegisterName(StringRef Name) {
   return MCRegister();
 }
 
-enum class MatchResult {
-  Matched,
-  NoMatch,
-  Error,
-};
-
 struct AlignedMemDesc {
   unsigned Opc;
   unsigned AlignMask;
@@ -243,41 +205,24 @@ struct VecLaneMemDesc {
   unsigned AlignMask;
 };
 
-static const RH850Operand &getOperand(const OperandVector &Operands,
-                                      size_t Idx) {
-  return static_cast<const RH850Operand &>(*Operands[Idx]);
-}
-
-static MCOperand regOp(MCRegister R) { return MCOperand::createReg(R); }
-static MCOperand regOp(const RH850Operand &Op) {
-  return MCOperand::createReg(Op.getReg());
-}
-static MCOperand baseOp(const RH850Operand &Op) {
-  return MCOperand::createReg(Op.getMemBase());
-}
-static MCOperand immOp(int64_t V) { return MCOperand::createImm(V); }
-static MCOperand exprOp(const RH850Operand &Op) {
-  return MCOperand::createExpr(Op.getExpr());
-}
-
 static bool hasZeroOffset(const RH850Operand &MemOp) {
   int64_t Off = 0;
   return MemOp.getMemOffset()->evaluateAsAbsolute(Off) && Off == 0;
 }
 
-template <typename... Ops>
-static MatchResult emitInst(MCInst &Inst, unsigned Opc, Ops &&...Operands) {
-  Inst.setOpcode(Opc);
-  (Inst.addOperand(std::forward<Ops>(Operands)), ...);
-  return MatchResult::Matched;
-}
+class RH850AsmParser
+    : public RustAutoAsmParserBase<RH850AsmParser, RH850Operand> {
+  friend class RustAutoAsmParserBase<RH850AsmParser, RH850Operand>;
 
-class RH850AsmParser : public MCTargetAsmParser {
-  MCAsmParser &Parser;
+  static constexpr const char *targetName() { return "RH850"; }
+  static MCRegister parseRegisterName(StringRef Name) {
+    return parseRH850RegisterName(Name);
+  }
 
-  MatchResult error(SMLoc Loc, const Twine &Msg) {
-    Parser.Error(Loc, Msg);
-    return MatchResult::Error;
+  bool parseInstructionOperand(OperandVector &Operands, StringRef Mnemonic) {
+    bool AllowRange = (Mnemonic == "pushsp" || Mnemonic == "popsp" ||
+                       Mnemonic == "ldm.mp" || Mnemonic == "stm.mp");
+    return parseOperand(Operands, AllowRange);
   }
 
   bool checkVecRegs(SMLoc IDLoc, StringRef Mnemonic,
@@ -357,7 +302,7 @@ class RH850AsmParser : public MCTargetAsmParser {
   MatchResult matchCmpf(SMLoc IDLoc, StringRef Mnemonic,
                         const OperandVector &Operands, MCInst &Inst);
 
-  MatchResult match1Op(StringRef Mnemonic, MCInst &Inst);
+  MatchResult match1Op(SMLoc /*IDLoc*/, StringRef Mnemonic, MCInst &Inst);
   MatchResult match2Op(SMLoc IDLoc, StringRef Mnemonic,
                        const OperandVector &Operands, MCInst &Inst);
   MatchResult match3Op(SMLoc IDLoc, StringRef Mnemonic,
@@ -367,60 +312,13 @@ class RH850AsmParser : public MCTargetAsmParser {
   MatchResult match5Op(SMLoc IDLoc, StringRef Mnemonic,
                        const OperandVector &Operands, MCInst &Inst);
 
-  bool matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
-                               OperandVector &Operands, MCStreamer &Out,
-                               uint64_t &ErrorInfo,
-                               bool MatchingInlineAsm) override;
-
-  bool parseRegister(MCRegister &Reg, SMLoc &StartLoc, SMLoc &EndLoc) override;
-  ParseStatus tryParseRegister(MCRegister &Reg, SMLoc &StartLoc,
-                               SMLoc &EndLoc) override;
-
-  bool parseInstruction(ParseInstructionInfo &Info, StringRef Name,
-                        SMLoc NameLoc, OperandVector &Operands) override;
-
   bool parseOperand(OperandVector &Operands, bool AllowRange = false);
 
-  ParseStatus parseDirective(AsmToken DirectiveID) override {
-    return ParseStatus::NoMatch;
-  }
-
-  void convertToMapAndConstraints(unsigned Kind,
-                                  const OperandVector &Operands) override {}
-
 public:
-  RH850AsmParser(const MCSubtargetInfo &STI, MCAsmParser &Parser,
-                 const MCInstrInfo &MII, const MCTargetOptions &Options)
-      : MCTargetAsmParser(Options, STI, MII), Parser(Parser) {
-    MCAsmParserExtension::Initialize(Parser);
-  }
+  using RustAutoAsmParserBase::RustAutoAsmParserBase;
 };
 
 } // end anonymous namespace
-
-ParseStatus RH850AsmParser::tryParseRegister(MCRegister &Reg, SMLoc &StartLoc,
-                                             SMLoc &EndLoc) {
-  const AsmToken &Tok = Parser.getTok();
-  if (Tok.isNot(AsmToken::Identifier))
-    return ParseStatus::NoMatch;
-  MCRegister Candidate = parseRH850RegisterName(Tok.getIdentifier());
-  if (!Candidate)
-    return ParseStatus::NoMatch;
-  StartLoc = Tok.getLoc();
-  EndLoc = Tok.getEndLoc();
-  Reg = Candidate;
-  Parser.Lex();
-  return ParseStatus::Success;
-}
-
-bool RH850AsmParser::parseRegister(MCRegister &Reg, SMLoc &StartLoc,
-                                   SMLoc &EndLoc) {
-  if (tryParseRegister(Reg, StartLoc, EndLoc).isSuccess())
-    return false;
-  StartLoc = Parser.getTok().getLoc();
-  EndLoc = Parser.getTok().getEndLoc();
-  return Parser.Error(StartLoc, "expected RH850 register");
-}
 
 bool RH850AsmParser::parseOperand(OperandVector &Operands, bool AllowRange) {
   SMLoc S = Parser.getTok().getLoc();
@@ -504,31 +402,6 @@ bool RH850AsmParser::parseOperand(OperandVector &Operands, bool AllowRange) {
   return false;
 }
 
-bool RH850AsmParser::parseInstruction(ParseInstructionInfo &Info,
-                                      StringRef Name, SMLoc NameLoc,
-                                      OperandVector &Operands) {
-  std::string Lower = Name.lower();
-  Operands.push_back(std::make_unique<RH850Operand>(Lower, NameLoc, NameLoc));
-
-  bool AllowRange = (Lower == "pushsp" || Lower == "popsp" ||
-                     Lower == "ldm.mp" || Lower == "stm.mp");
-  if (Parser.getLexer().isNot(AsmToken::EndOfStatement)) {
-    if (parseOperand(Operands, AllowRange))
-      return true;
-    while (Parser.getLexer().is(AsmToken::Comma)) {
-      Parser.Lex(); // consume ','
-      if (parseOperand(Operands, AllowRange))
-        return true;
-    }
-  }
-
-  if (Parser.getLexer().isNot(AsmToken::EndOfStatement))
-    return Parser.Error(Parser.getTok().getLoc(),
-                        "unexpected token in RH850 instruction");
-  Parser.Lex(); // consume EndOfStatement
-  return false;
-}
-
 MatchResult RH850AsmParser::matchLdsr(const OperandVector &Operands,
                                       MCInst &Inst) {
   int64_t RegID = 0, SelID = 0;
@@ -579,7 +452,8 @@ MatchResult RH850AsmParser::matchCmpf(SMLoc IDLoc, StringRef Mnemonic,
   return emitInst(Inst, RH850::CMPF_D32, immOp(FC), regOp(P2), regOp(P3));
 }
 
-MatchResult RH850AsmParser::match1Op(StringRef Mnemonic, MCInst &Inst) {
+MatchResult RH850AsmParser::match1Op(SMLoc /*IDLoc*/, StringRef Mnemonic,
+                                     MCInst &Inst) {
   unsigned Opc = StringSwitch<unsigned>(Mnemonic)
                      .Case("nop", RH850::NOP16)
                      .Case("syncm", RH850::SYNCM)
@@ -1492,38 +1366,6 @@ MatchResult RH850AsmParser::match5Op(SMLoc IDLoc, StringRef Mnemonic,
     return matchCmpf(IDLoc, Mnemonic, Operands, Inst);
 
   return MatchResult::NoMatch;
-}
-
-bool RH850AsmParser::matchAndEmitInstruction(
-    SMLoc IDLoc, unsigned &Opcode, OperandVector &Operands, MCStreamer &Out,
-    uint64_t &ErrorInfo, bool MatchingInlineAsm) {
-  if (Operands.empty() || !Operands[0]->isToken())
-    return Parser.Error(IDLoc, "invalid RH850 instruction");
-
-  StringRef Mnemonic = getOperand(Operands, 0).getToken();
-  MCInst Inst;
-  MatchResult Res = [&] {
-    switch (Operands.size()) {
-    case 1: return match1Op(Mnemonic, Inst);
-    case 2: return match2Op(IDLoc, Mnemonic, Operands, Inst);
-    case 3: return match3Op(IDLoc, Mnemonic, Operands, Inst);
-    case 4: return match4Op(IDLoc, Mnemonic, Operands, Inst);
-    case 5: return match5Op(IDLoc, Mnemonic, Operands, Inst);
-    default: return MatchResult::NoMatch;
-    }
-  }();
-
-  if (Res == MatchResult::Error)
-    return true;
-  if (Res == MatchResult::NoMatch)
-    return Parser.Error(IDLoc,
-                        Operands.size() == 1
-                            ? "unsupported RH850 mnemonic: " + Mnemonic
-                            : "unsupported RH850 instruction or operands: " +
-                                  Mnemonic);
-
-  Out.emitInstruction(Inst, getSTI());
-  return false;
 }
 
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void
