@@ -1969,3 +1969,186 @@ fn missing_linked_resource_does_not_disclose_canonical_host_path() {
         "IMPORT_REPORT.md must not disclose canonical host path: {report}"
     );
 }
+
+#[test]
+fn flag_translator_validates_linker_map_and_prefix_flags() {
+    let valid = flags::translate_vendor_flags(
+        VendorIde::HighTec,
+        &svec(&[
+            "-O2",
+            "-std=c11",
+            "-std=gnu++17",
+            "-Wno-unused-parameter",
+            "-Wno-c++11-extensions",
+            "-Wl,-Map=app.map",
+            "-Wl,--Map=firmware.map",
+            "-Map=output/app.map",
+            "-Wl,-Map=./nested/app.map",
+        ]),
+    );
+    assert!(
+        valid.unmapped.is_empty(),
+        "unexpected unmapped: {:?}",
+        valid.unmapped
+    );
+    assert!(valid.compile_flags.contains(&"-O2".to_string()));
+    assert!(valid.compile_flags.contains(&"-std=c11".to_string()));
+    assert!(valid.compile_flags.contains(&"-std=gnu++17".to_string()));
+    assert!(
+        valid
+            .compile_flags
+            .contains(&"-Wno-unused-parameter".to_string())
+    );
+    assert!(
+        valid
+            .compile_flags
+            .contains(&"-Wno-c++11-extensions".to_string())
+    );
+    assert!(valid.link_flags.contains(&"-Wl,-Map=app.map".to_string()));
+    assert!(
+        valid
+            .link_flags
+            .contains(&"-Wl,--Map=firmware.map".to_string())
+    );
+    assert!(
+        valid
+            .link_flags
+            .contains(&"-Wl,-Map=output/app.map".to_string())
+    );
+    assert!(
+        valid
+            .link_flags
+            .contains(&"-Wl,-Map=nested/app.map".to_string())
+    );
+
+    let rejected_flags = [
+        "-Wl,-Map=out.map,--version",
+        "-Wl,-Map=out.map,",
+        "-Wl,-Map=out.map,,--gc-sections",
+        "-Map=../../canary.map,--version",
+        "-Map=../escape.map",
+        "-Wl,--Map=/tmp/out.map",
+        "-Map=@resp.txt",
+        "-Map=",
+        "-Wl,-Map=",
+        "-Wl,--Map=",
+        "-Map=C:\\out.map",
+        "-Map=C:/out.map",
+        "-Wl,-Map=-evil.map",
+        "-Wl,-Map=./-evil.map",
+        "-Wl,-Map=out//app.map",
+        "-Wl,-Map=out/",
+        "-Wl,-Map=.",
+        "-Wl,-Map=out/.",
+        "-Wl,-Map=out\x00.map",
+        "\"-Wl,-Map=out map.map\"",
+        "-std=",
+        "-Wno-",
+        "-std=c99,--version",
+        "-std=c99;id",
+        "-Wno-unused=bad",
+        "-Wno-unused$(id)",
+    ];
+    let invalid = flags::translate_vendor_flags(VendorIde::HighTec, &svec(&rejected_flags));
+    assert!(
+        invalid.compile_flags.is_empty(),
+        "unexpected compile flags: {:?}",
+        invalid.compile_flags
+    );
+    assert!(
+        invalid.link_flags.is_empty(),
+        "unexpected link flags: {:?}",
+        invalid.link_flags
+    );
+    assert_eq!(invalid.unmapped.len(), rejected_flags.len());
+    for entry in &invalid.unmapped {
+        assert!(
+            entry.remediation.contains("Rejected"),
+            "expected rejection remediation for '{}', got: {}",
+            entry.vendor_flag,
+            entry.remediation
+        );
+    }
+}
+
+#[test]
+fn hightec_import_omits_unsafe_map_and_prefix_flags_from_cmake() {
+    let tmp = PrivateTempDir::new_with_suffix("rustauto_import", "map_guard").unwrap();
+    let src = tmp.path().join("vendor_proj");
+    let dest = tmp.path().join("out_proj");
+    fs::create_dir_all(src.join("src")).unwrap();
+    fs::write(src.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::write(
+        src.join(".project"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription><name>MapGuardApp</name><natures><nature>com.rt.hightec.nature</nature></natures></projectDescription>"#,
+    )
+    .unwrap();
+    fs::write(
+        src.join(".cproject"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<cproject>
+  <storageModule moduleId="org.eclipse.cdt.core.settings">
+    <cconfiguration id="ht.release">
+      <storageModule moduleId="cdtBuildSystem">
+        <configuration name="Release" id="ht.release">
+          <sourceEntries><entry kind="sourcePath" name="src"/></sourceEntries>
+          <toolChain id="com.rt.hightec.toolchain">
+            <option id="cpu" superClass="com.rt.hightec.cpu" value="TC397XP"/>
+            <tool id="cc">
+              <option id="flags" superClass="com.rt.hightec.otherFlags" value="-O2 -std=c11 -std=c11,--bad -Wno-unused-parameter -Wno-bad;flag -Wl,-Map=app.map -Wl,-Map=out.map,--version -Map=../../canary.map,--version -Wl,--Map=/tmp/out.map -Map=@resp.txt"/>
+            </tool>
+          </toolChain>
+        </configuration>
+      </storageModule>
+    </cconfiguration>
+  </storageModule>
+</cproject>"#,
+    )
+    .unwrap();
+
+    let cfg = CliConfig {
+        project_dir: dest.clone(),
+        package_name: None,
+        target: None,
+        template: TemplateKind::CmakeCpp,
+        board: None,
+        cpu: None,
+        cores: None,
+        prefix: None,
+        allow_missing_prefix: true,
+        rustup_toolchain: None,
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: Some(src),
+        ide: VendorIde::HighTec,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    scaffold_project(&cfg).expect("HighTec import should succeed while skipping unsafe flags");
+
+    let cmake = fs::read_to_string(dest.join("CMakeLists.txt")).unwrap();
+    assert!(cmake.contains("\"-O2\""), "{cmake}");
+    assert!(cmake.contains("\"-std=c11\""), "{cmake}");
+    assert!(cmake.contains("\"-Wno-unused-parameter\""), "{cmake}");
+    assert!(cmake.contains("\"-Wl,-Map=app.map\""), "{cmake}");
+    assert!(!cmake.contains("out.map,--version"), "{cmake}");
+    assert!(!cmake.contains("canary.map"), "{cmake}");
+    assert!(!cmake.contains("/tmp/out.map"), "{cmake}");
+    assert!(!cmake.contains("@resp.txt"), "{cmake}");
+    assert!(!cmake.contains("-std=c11,--bad"), "{cmake}");
+    assert!(!cmake.contains("-Wno-bad"), "{cmake}");
+
+    let report = fs::read_to_string(dest.join("IMPORT_REPORT.md")).unwrap();
+    assert!(report.contains("-Wl,-Map=out.map,--version"), "{report}");
+    assert!(
+        report.contains("-Map=../../canary.map,--version"),
+        "{report}"
+    );
+    assert!(report.contains("-Wl,--Map=/tmp/out.map"), "{report}");
+    assert!(report.contains("-Map=@resp.txt"), "{report}");
+    assert!(report.contains("-std=c11,--bad"), "{report}");
+    assert!(report.contains("-Wno-bad;flag"), "{report}");
+}
