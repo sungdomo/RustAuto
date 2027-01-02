@@ -221,6 +221,15 @@ void RH850FrameLowering::determineCalleeSaves(MachineFunction &MF,
                                               RegScavenger *RS) const {
   TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
   MachineFrameInfo &MFI = MF.getFrameInfo();
+  bool HasWRCSR = false;
+  for (MCRegister Reg : RH850::WRRegClass) {
+    if (SavedRegs.test(Reg)) {
+      HasWRCSR = true;
+      break;
+    }
+  }
+  if (HasWRCSR && ST.getRegisterInfo()->canRealignStack(MF))
+    MFI.ensureMaxAlignment(Align(16));
   const bool HasNonTailCalls =
       MFI.hasCalls() && hasNonTailCalls(MF, ST.getInstrInfo());
   if (HasNonTailCalls)
@@ -305,6 +314,38 @@ static void emitRH850StackAdjustment(MachineBasicBlock &MBB,
   BuildMI(MBB, MBBI, DL, TII->get(RH850::ADD16_rr), RH850::R3)
       .addReg(RH850::R3)
       .addReg(RH850::R1);
+}
+
+bool RH850FrameLowering::assignCalleeSavedSpillSlots(
+    MachineFunction &MF, const TargetRegisterInfo *TRI,
+    std::vector<CalleeSavedInfo> &CSI) const {
+  if (CSI.empty() || !TRI->canRealignStack(MF))
+    return false;
+  bool HasWRCSR = false;
+  for (const CalleeSavedInfo &CS : CSI) {
+    if (!CS.isSpilledToReg() && RH850::WRRegClass.contains(CS.getReg())) {
+      HasWRCSR = true;
+      break;
+    }
+  }
+  if (!HasWRCSR)
+    return false;
+
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  for (CalleeSavedInfo &CS : CSI) {
+    if (CS.isSpilledToReg())
+      continue;
+    MCRegister Reg = CS.getReg();
+    const TargetRegisterClass *RC = TRI->getMinimalPhysRegClass(Reg);
+    unsigned Size = TRI->getSpillSize(*RC);
+    Align Alignment = RH850::WRRegClass.contains(Reg)
+                          ? Align(16)
+                          : std::min(TRI->getSpillAlign(*RC), getStackAlign());
+    int FrameIdx = MFI.CreateStackObject(Size, Alignment, true);
+    MFI.setIsCalleeSavedObjectIndex(FrameIdx, true);
+    CS.setFrameIdx(FrameIdx);
+  }
+  return true;
 }
 
 bool RH850FrameLowering::spillCalleeSavedRegisters(
@@ -481,8 +522,10 @@ static void emitISRPrologueSaves(MachineFunction &MF, MachineBasicBlock &MBB,
   SmallVector<MachineInstr *, 128> WRSpills;
   if (FIs.FXSRFI >= 0) {
     for (auto It = MBB.begin(); It != InsertPos; ++It) {
+      unsigned Opc = It->getOpcode();
       if (It->getFlag(MachineInstr::FrameSetup) &&
-          It->getOpcode() == RH850::STV_W)
+          (Opc == RH850::STV_QW || Opc == RH850::STV_DW ||
+           Opc == RH850::STV_W))
         WRSpills.push_back(&*It);
     }
   }
@@ -539,9 +582,11 @@ emitISREpilogueRestores(MachineFunction &MF, MachineBasicBlock &MBB,
   if (FIs.FXSRFI >= 0) {
     SmallVector<MachineInstr *, 128> WRReloads;
     for (auto It = InsertPos; It != TermIt; ++It) {
+      unsigned Opc = It->getOpcode();
       if (It->getFlag(MachineInstr::FrameDestroy) &&
-          (It->getOpcode() == RH850::LDV_W ||
-           It->getOpcode() == RH850::LDV_W_LANE))
+          (Opc == RH850::LDV_QW || Opc == RH850::LDV_DW ||
+           Opc == RH850::LDV_DW_LANE || Opc == RH850::LDV_W ||
+           Opc == RH850::LDV_W_LANE))
         WRReloads.push_back(&*It);
     }
 
@@ -678,16 +723,8 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
                    MCCFIInstruction::cfiDefCfaOffset(
                        nullptr, static_cast<int>(TotalStack)));
   }
-  if (UseFP) {
-    BuildMI(MBB, MBBI, DL, TII->get(RH850::MOV16_rr), RH850::R29)
-        .addReg(RH850::R3);
-    if (NeedsCFI)
-      emitRH850CFI(MF, MBB, MBBI, DL, TII,
-                   MCCFIInstruction::createDefCfaRegister(
-                       nullptr, TRI->getDwarfRegNum(RH850::R29, true)));
-  }
-
-  // Advance past PEI FrameSetup CSR spills so R1 is saved before ISR transfers.
+  // Advance past PEI FrameSetup CSR spills so R1 and R29 are saved before
+  // frame pointer setup, stack realignment, and ISR transfers.
   MachineBasicBlock::iterator AfterCSR = MBBI;
   while (AfterCSR != MBB.end() &&
          (AfterCSR->getFlag(MachineInstr::FrameSetup) ||
@@ -702,6 +739,14 @@ void RH850FrameLowering::emitPrologue(MachineFunction &MF,
           MF, MBB, AfterCSR, DL, TII,
           MCCFIInstruction::createOffset(nullptr, Entry.DwarfReg, Offset));
     }
+  }
+  if (UseFP) {
+    BuildMI(MBB, AfterCSR, DL, TII->get(RH850::MOV16_rr), RH850::R29)
+        .addReg(RH850::R3);
+    if (NeedsCFI)
+      emitRH850CFI(MF, MBB, AfterCSR, DL, TII,
+                   MCCFIInstruction::createDefCfaRegister(
+                       nullptr, TRI->getDwarfRegNum(RH850::R29, true)));
   }
   if (NeedsRealign) {
     emitRH850StackRealign(MBB, AfterCSR, DL, TII, MFI.getMaxAlign());

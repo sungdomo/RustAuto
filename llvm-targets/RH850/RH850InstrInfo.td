@@ -2564,6 +2564,25 @@ def LDV_DW : InstRH48<(outs WR:$wreg3),
   let Inst{4-0}   = reg1;
 }
 
+def LDV_DW_LANE : InstRH48<(outs WR:$wreg3),
+                           (ins WR:$wreg3_in, uimm2:$imm2, GPR:$reg1, simm16:$disp),
+                           "ldv.dw $imm2, $disp[$reg1], $wreg3", []> {
+  bits<2>  imm2;
+  bits<5>  reg1;
+  bits<5>  wreg3;
+  bits<16> disp;
+  let isCodeGenOnly = 1;
+  let Constraints = "$wreg3 = $wreg3_in";
+  let Inst{47-35} = disp{15-3};
+  let Inst{34-32} = 0b000;
+  let Inst{31-27} = wreg3;
+  let Inst{26-23} = 0b0110;
+  let Inst{22-21} = imm2;
+  let Inst{20-16} = 0b11101;
+  let Inst{15-5}  = 0b00000111101;
+  let Inst{4-0}   = reg1;
+}
+
 def LDV_W : InstRH48<(outs WR:$wreg3),
                      (ins uimm4:$imm4, GPR:$reg1, simm16:$disp),
                      "ldv.w $imm4, $disp[$reg1], $wreg3", []> {
