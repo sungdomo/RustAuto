@@ -80,6 +80,13 @@ pub struct BitMaskField {
     pub directive_span: Span,
 }
 
+/// Parsed positional `MaxAxisPoints` field on an `AXIS_PTS` block with its source span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaxAxisPointsField {
+    pub value: u32,
+    pub span: Span,
+}
+
 /// Parsed `/include "<path>"` directive with its source line number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncludeDirective {
@@ -101,6 +108,7 @@ pub struct A2lBlock {
     pub symbol_link: Option<SymbolLink>,
     pub matrix_dim: Option<MatrixDimField>,
     pub bit_mask: Option<BitMaskField>,
+    pub max_axis_points: Option<MaxAxisPointsField>,
 }
 
 /// Read-only metadata extracted from `/begin RECORD_LAYOUT ... /end RECORD_LAYOUT`.
@@ -441,6 +449,7 @@ fn parse_measurement(
             symbol_link: fields.symbol_link,
             matrix_dim: fields.matrix_dim,
             bit_mask: fields.bit_mask,
+            max_axis_points: None,
         },
         i,
     ))
@@ -496,6 +505,7 @@ fn parse_characteristic(
             symbol_link: fields.symbol_link,
             matrix_dim: fields.matrix_dim,
             bit_mask: fields.bit_mask,
+            max_axis_points: None,
         },
         i,
     ))
@@ -523,6 +533,17 @@ fn parse_axis_pts(
     let deposit_tok = &tokens[start_idx + 4];
     let deposit_layout = Some(deposit_tok.raw.clone());
     let deposit_layout_span = Some(deposit_tok.span);
+    let max_pts_tok = &tokens[start_idx + 7];
+    let max_pts_val = parse_u32_literal(&max_pts_tok.raw).map_err(|e| {
+        format!(
+            "line {}: invalid AXIS_PTS '{}' MaxAxisPoints '{}': {e}",
+            max_pts_tok.line, name, max_pts_tok.raw
+        )
+    })?;
+    let max_axis_points = Some(MaxAxisPointsField {
+        value: max_pts_val,
+        span: max_pts_tok.span,
+    });
 
     let mut fields = OptionalFields {
         address: Some(AddressField {
@@ -551,6 +572,7 @@ fn parse_axis_pts(
             symbol_link: fields.symbol_link,
             matrix_dim: fields.matrix_dim,
             bit_mask: fields.bit_mask,
+            max_axis_points,
         },
         i,
     ))

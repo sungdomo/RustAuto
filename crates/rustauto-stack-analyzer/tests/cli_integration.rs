@@ -734,3 +734,262 @@ fn test_cli_formatted_summary_output_with_and_without_budgets() {
         "stdout={stdout_fail}"
     );
 }
+
+fn encode_tricore_rel24(op: u8, pc: u32, target: u32) -> [u8; 4] {
+    let disp = (target.wrapping_sub(pc) as i32) >> 1;
+    let disp_u = (disp as u32) & 0x00FF_FFFF;
+    let word = ((disp_u & 0xFFFF) << 16) | (((disp_u >> 16) & 0xFF) << 8) | (op as u32);
+    word.to_le_bytes()
+}
+
+fn encode_tricore_abs24(opcode: u8, target: u32) -> [u8; 4] {
+    let seg = (target >> 28) & 0xF;
+    let off = (target >> 1) & 0xF_FFFF;
+    let d24 = (seg << 20) | off;
+    let b1 = ((d24 >> 16) & 0xFF) as u8;
+    let b2 = (d24 & 0xFF) as u8;
+    let b3 = ((d24 >> 8) & 0xFF) as u8;
+    [opcode, b1, b2, b3]
+}
+
+#[test]
+fn cli_single_core_tricore_traps_enforce_budgets_and_render_sarif_csv() {
+    let mut eb = ElfBuilder::new(EM_TRICORE);
+    eb.text_base = 0x8000_1000;
+
+    let main_addr = eb.add_func("rust_main", &[0x00, 0x90]);
+    let isr_addr = eb.add_func("isr_low", &[0x00, 0x90]);
+    let trap_bus_addr = 0x8000_1004u32;
+    let trap_helper_addr = trap_bus_addr + 6;
+    let mut trap_bus_code = encode_tricore_rel24(0x6D, trap_bus_addr, trap_helper_addr).to_vec();
+    trap_bus_code.extend_from_slice(&[0x00, 0x90]);
+    assert_eq!(
+        eb.add_func("trap_bus_handler", &trap_bus_code),
+        trap_bus_addr
+    );
+    assert_eq!(eb.add_func("trap_helper", &[0x00, 0x90]), trap_helper_addr);
+
+    eb.add_stack_size(main_addr, 64);
+    eb.add_stack_size(isr_addr, 32);
+    eb.add_stack_size(trap_bus_addr, 80);
+    eb.add_stack_size(trap_helper_addr, 48);
+
+    let traptab_addr = 0x8000_0100u32;
+    let mut traptab = vec![0u8; 8 * 32];
+    traptab[4 * 32..4 * 32 + 4].copy_from_slice(&encode_tricore_abs24(0x9D, trap_bus_addr));
+    eb.add_raw_section(common::RawSection {
+        name: ".traptab".to_string(),
+        sh_type: rustauto_elf::SHT_PROGBITS,
+        sh_flags: rustauto_elf::test_support::SHF_ALLOC | rustauto_elf::SHF_EXECINSTR,
+        sh_addr: traptab_addr,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: traptab,
+    });
+
+    let elf = eb.build();
+    let elf_path = temp_file_path("single_core_traps_cli", "elf");
+    let sarif_path = temp_file_path("single_core_traps_cli", "sarif");
+    let csv_path = temp_file_path("single_core_traps_cli", "csv");
+    fs::write(&elf_path, &elf).unwrap();
+
+    // 1. No ISRs, traps push system totals (192 B, 2 CSA) over budget (160 B, 1 CSA).
+    let out_trap_only = Command::new(bin_path())
+        .arg(&elf_path)
+        .arg("--max-stack")
+        .arg("160")
+        .arg("--max-csa")
+        .arg("1")
+        .arg("--sarif")
+        .arg(&sarif_path)
+        .arg("--csv")
+        .arg(&csv_path)
+        .output()
+        .unwrap();
+    assert_eq!(out_trap_only.status.code(), Some(1));
+    let stderr_trap = String::from_utf8_lossy(&out_trap_only.stderr);
+    assert!(
+        stderr_trap
+            .contains("system stack budget exceeded (entries + trap handlers): 192 B > 160 B"),
+        "stderr={stderr_trap}"
+    );
+    assert!(
+        stderr_trap.contains("system CSA budget exceeded (entries + trap handlers): 2 > 1"),
+        "stderr={stderr_trap}"
+    );
+
+    let sarif = fs::read_to_string(&sarif_path).unwrap();
+    assert!(
+        sarif.contains("\"ruleId\": \"RUSTAUTO-STACK-005\""),
+        "sarif={sarif}"
+    );
+    assert!(
+        sarif.contains("\"ruleId\": \"RUSTAUTO-STACK-006\""),
+        "sarif={sarif}"
+    );
+    assert!(sarif.contains("entries + trap handlers"), "sarif={sarif}");
+
+    let csv = fs::read_to_string(&csv_path).unwrap();
+    let trap_row = csv
+        .lines()
+        .find(|l| l.starts_with("trap,trap_bus_handler,"))
+        .expect("missing trap CSV row");
+    assert!(
+        trap_row.ends_with(",fail,trap_bus_handler -> trap_helper"),
+        "trap_row={trap_row}"
+    );
+
+    // 2. With ISR + trap: system totals (224 B, 3 CSA) exceed budget (200 B, 2 CSA).
+    let out_isr_trap = Command::new(bin_path())
+        .arg(&elf_path)
+        .arg("--isr")
+        .arg("isr_low:2")
+        .arg("--max-stack")
+        .arg("200")
+        .arg("--max-csa")
+        .arg("2")
+        .output()
+        .unwrap();
+    assert_eq!(out_isr_trap.status.code(), Some(1));
+    let stderr_isr_trap = String::from_utf8_lossy(&out_isr_trap.stderr);
+    assert!(
+        stderr_isr_trap.contains(
+            "system stack budget exceeded (entries + ISR preemption + trap handlers): 224 B > 200 B"
+        ),
+        "stderr={stderr_isr_trap}"
+    );
+    assert!(
+        stderr_isr_trap.contains(
+            "system CSA budget exceeded (entries + ISR preemption + trap handlers): 3 > 2"
+        ),
+        "stderr={stderr_isr_trap}"
+    );
+
+    // 3. Sufficient budgets pass cleanly with exit code 0.
+    let out_pass = Command::new(bin_path())
+        .arg(&elf_path)
+        .arg("--isr")
+        .arg("isr_low:2")
+        .arg("--max-stack")
+        .arg("224")
+        .arg("--max-csa")
+        .arg("3")
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&elf_path);
+    let _ = fs::remove_file(&sarif_path);
+    let _ = fs::remove_file(&csv_path);
+    assert_eq!(
+        out_pass.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_pass.stderr)
+    );
+}
+
+#[test]
+fn cli_rh850_multicore_pe_vectors_and_unified_stack_budget() {
+    let mut eb = ElfBuilder::new(EM_V800);
+    eb.text_base = 0x0000_2000;
+    eb.stack_sec_size = Some(400);
+
+    let m0 = eb.add_func("rust_main", &[0x7F, 0x00]);
+    let m1 = eb.add_func("rust_main_pe1", &[0x7F, 0x00]);
+    let trap1 = eb.add_func("syserr_handler", &[0x7F, 0x00]);
+    let isr0 = eb.add_func("can_isr", &[0x7F, 0x00]);
+    let isr1 = eb.add_func("timer_isr", &[0x7F, 0x00]);
+    eb.add_stack_size(m0, 160);
+    eb.add_stack_size(m1, 128);
+    eb.add_stack_size(trap1, 64);
+    eb.add_stack_size(isr0, 120);
+    eb.add_stack_size(isr1, 120);
+
+    // .vectortable slot 1 -> jr disp22 syserr_handler
+    let vtab_addr = 0x0000_0000u32;
+    let mut vtab = vec![0u8; 32 * 16];
+    let disp = (trap1 as i64 - (vtab_addr + 16) as i64) as u32 & 0x3F_FFFE;
+    let hw0: u16 = 0x0780 | ((disp >> 16) as u16 & 0x3F);
+    let hw1: u16 = (disp & 0xFFFF) as u16;
+    vtab[16..18].copy_from_slice(&hw0.to_le_bytes());
+    vtab[18..20].copy_from_slice(&hw1.to_le_bytes());
+    eb.add_raw_section(common::RawSection {
+        name: ".vectortable".to_string(),
+        sh_type: rustauto_elf::SHT_PROGBITS,
+        sh_flags: 0x2 | rustauto_elf::SHF_EXECINSTR,
+        sh_addr: vtab_addr,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: vtab,
+    });
+
+    // .eiint_table: ch 2 -> can_isr, ch 7 -> timer_isr
+    let mut eiint = vec![0u8; 16 * 4];
+    eiint[2 * 4..2 * 4 + 4].copy_from_slice(&isr0.to_le_bytes());
+    eiint[7 * 4..7 * 4 + 4].copy_from_slice(&isr1.to_le_bytes());
+    eb.add_raw_section(common::RawSection {
+        name: ".eiint_table".to_string(),
+        sh_type: rustauto_elf::SHT_PROGBITS,
+        sh_flags: 0x2,
+        sh_addr: 0x0000_0400,
+        sh_link: 0,
+        sh_info: 0,
+        sh_entsize: 0,
+        data: eiint,
+    });
+
+    let elf_path = temp_file_path("rh850_multipe", "elf");
+    let cfg_path = temp_file_path("rh850_multipe", "json");
+    fs::write(&elf_path, eb.build()).unwrap();
+    fs::write(
+        &cfg_path,
+        r#"{
+            "isr_cores": {
+                "can_isr": "pe0",
+                "timer_isr": "pe1"
+            }
+        }"#,
+    )
+    .unwrap();
+
+    // Without config: pe0 = 160 + 240 + 64 = 464 > 400 -> exit 1
+    let out_fail = Command::new(bin_path()).arg(&elf_path).output().unwrap();
+    assert_eq!(out_fail.status.code(), Some(1));
+    let stdout_fail = String::from_utf8_lossy(&out_fail.stdout);
+    let stderr_fail = String::from_utf8_lossy(&out_fail.stderr);
+    assert!(
+        stdout_fail.contains("core=pe0 stack=464/400 B (fail)"),
+        "stdout={stdout_fail}"
+    );
+    assert!(
+        stderr_fail.contains("stack budget exceeded for pe0: 464 B > 400 B"),
+        "stderr={stderr_fail}"
+    );
+
+    // With config binding ISRs per PE: pe0 = 344 <= 400, pe1 = 312 <= 400 -> exit 0
+    let out_pass = Command::new(bin_path())
+        .arg(&elf_path)
+        .arg("--config")
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&elf_path);
+    let _ = fs::remove_file(&cfg_path);
+
+    assert_eq!(
+        out_pass.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out_pass.stderr)
+    );
+    let stdout_pass = String::from_utf8_lossy(&out_pass.stdout);
+    assert!(
+        stdout_pass.contains("core=pe0 stack=344/400 B (pass)"),
+        "stdout={stdout_pass}"
+    );
+    assert!(
+        stdout_pass.contains("core=pe1 stack=312/400 B (pass)"),
+        "stdout={stdout_pass}"
+    );
+}

@@ -131,6 +131,25 @@ bool TriCoreFrameLowering::hasReservedCallFrame(
   return !MF.getFrameInfo().hasVarSizedObjects();
 }
 
+bool TriCoreFrameLowering::enableShrinkWrapping(
+    const MachineFunction &MF) const {
+  if (getTriCoreInterruptKind(MF) != TriCoreIntKind::None)
+    return false;
+  if (ST.getRegisterInfo()->hasStackRealignment(MF))
+    return false;
+  return true;
+}
+
+int TriCoreFrameLowering::getInitialCFAOffset(
+    const MachineFunction &MF) const {
+  return 0;
+}
+
+Register TriCoreFrameLowering::getInitialCFARegister(
+    const MachineFunction &MF) const {
+  return TriCore::A10;
+}
+
 void TriCoreFrameLowering::determineCalleeSaves(MachineFunction &MF,
                                                 BitVector &SavedRegs,
                                                 RegScavenger *RS) const {
@@ -273,12 +292,7 @@ void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
       MBBI != MBB.end() && (MBBI->getOpcode() == TriCore::RET16 ||
                             MBBI->getOpcode() == TriCore::RFE16 ||
                             MBBI->getOpcode() == TriCore::RFH32);
-  bool NeedRestoreCFIState = false;
   if (!HardwareRestoresSP && (UseFP || StackSize != 0)) {
-    if (NeedsCFI && std::next(MBB.getIterator()) != MF.end()) {
-      emitCFI(MBBI, DL, MCCFIInstruction::createRememberState(nullptr));
-      NeedRestoreCFIState = true;
-    }
     if (UseFP) {
       BuildMI(MBB, MBBI, DL, TII->get(TriCore::MOV_AA16), TriCore::A10)
           .addReg(TriCore::A14);
@@ -307,9 +321,6 @@ void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
       MBBI->eraseFromParent();
     }
   }
-
-  if (NeedRestoreCFIState)
-    emitCFI(MBB.end(), DL, MCCFIInstruction::createRestoreState(nullptr));
 }
 
 MachineBasicBlock::iterator

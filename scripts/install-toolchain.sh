@@ -62,6 +62,10 @@ HELPER_SCRIPTS=(
   clang-tidy-report.py
   clippy-report.py
   run-qkit.py
+  verify-traceability.py
+  test-fls-validation.py
+  test-core-alloc.py
+  audit-target-libs.py
 )
 
 HELPER_MODULES=(
@@ -76,6 +80,15 @@ SHARE_ASSET_DIRS=(
   bsp
   cmake
   qualification
+)
+
+VALIDATION_SOURCE_FILES=(
+  val_fls_suite.rs
+  val_fls_panic_abort.rs
+  val_fls_stack_canary.rs
+  val_compiler_builtins.rs
+  val_core_alloc_suite.rs
+  nostd_test_harness.rs
 )
 
 COMPANION_CRATES=(
@@ -845,20 +858,24 @@ stage_archive_extras() {
   mkdir -p "${dest_dir}/scripts"
   for helper in "${HELPER_SCRIPTS[@]}"; do
     if [[ ! -x "${dest_dir}/scripts/${helper}" ]]; then
+      rm -f "${dest_dir}/scripts/${helper}"
       cp -pf "${ROOT_DIR}/scripts/${helper}" "${dest_dir}/scripts/${helper}"
     fi
   done
   for helper_mod in "${HELPER_MODULES[@]}"; do
     if [[ ! -f "${dest_dir}/scripts/${helper_mod}" ]]; then
       mkdir -p "$(dirname "${dest_dir}/scripts/${helper_mod}")"
+      rm -f "${dest_dir}/scripts/${helper_mod}"
       cp -pf "${ROOT_DIR}/scripts/${helper_mod}" "${dest_dir}/scripts/${helper_mod}"
     fi
   done
 
   if [[ -f "${BUILD_METADATA_FILE}" && ! -f "${dest_dir}/BUILD_METADATA.txt" ]]; then
+    rm -f "${dest_dir}/BUILD_METADATA.txt"
     cp -pf "${BUILD_METADATA_FILE}" "${dest_dir}/BUILD_METADATA.txt"
   fi
   if [[ -f "${ROOT_DIR}/SBOM.spdx.json" && ! -f "${dest_dir}/SBOM.spdx.json" ]]; then
+    rm -f "${dest_dir}/SBOM.spdx.json"
     cp -pf "${ROOT_DIR}/SBOM.spdx.json" "${dest_dir}/SBOM.spdx.json"
   fi
 
@@ -870,6 +887,20 @@ stage_archive_extras() {
       find "${share_dir}/${asset_dir}" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
     fi
   done
+  local val_file val_src_dir=""
+  if [[ -d "${ROOT_DIR}/validation" ]]; then
+    val_src_dir="${ROOT_DIR}/validation"
+  elif [[ -d "${ROOT_DIR}/tests/validation" ]]; then
+    val_src_dir="${ROOT_DIR}/tests/validation"
+  fi
+  if [[ -n "${val_src_dir}" ]]; then
+    mkdir -p "${share_dir}/validation"
+    for val_file in "${VALIDATION_SOURCE_FILES[@]}"; do
+      if [[ ! -f "${share_dir}/validation/${val_file}" && -f "${val_src_dir}/${val_file}" ]]; then
+        cp -pf "${val_src_dir}/${val_file}" "${share_dir}/validation/${val_file}"
+      fi
+    done
+  fi
   for companion_crate in "${COMPANION_CRATES[@]}"; do
     if [[ ! -d "${share_dir}/crates/${companion_crate}" && -d "${ROOT_DIR}/crates/${companion_crate}" ]]; then
       cp -a "${ROOT_DIR}/crates/${companion_crate}" "${share_dir}/crates/${companion_crate}"
@@ -962,7 +993,15 @@ install_from_archive() {
     mkdir -p "${parent_dir}"
 
     STAGE_DIR="$(mktemp -d "${parent_dir}/.rustauto-stage.XXXXXX")"
-    cp -a "${PREBUILT_DIR}/." "${STAGE_DIR}/"
+    if [[ "${RUSTAUTO_STAGE_HARDLINK:-0}" == "1" ]]; then
+      if ! cp -al "${PREBUILT_DIR}/." "${STAGE_DIR}/" 2>/dev/null; then
+        rm -rf "${STAGE_DIR}"
+        STAGE_DIR="$(mktemp -d "${parent_dir}/.rustauto-stage.XXXXXX")"
+        cp -a "${PREBUILT_DIR}/." "${STAGE_DIR}/"
+      fi
+    else
+      cp -a "${PREBUILT_DIR}/." "${STAGE_DIR}/"
+    fi
 
     stage_archive_extras "${STAGE_DIR}"
 
@@ -1495,6 +1534,15 @@ EOF
     if [[ -d "${ROOT_DIR}/${asset_dir}" ]]; then
       sync_dir_incremental "${ROOT_DIR}/${asset_dir}" "${share_dir}/${asset_dir}" 1
     fi
+  done
+  mkdir -p "${share_dir}/validation"
+  local val_file
+  for val_file in "${VALIDATION_SOURCE_FILES[@]}"; do
+    if [[ ! -f "${ROOT_DIR}/tests/validation/${val_file}" ]]; then
+      echo "ERROR: required validation source ${ROOT_DIR}/tests/validation/${val_file} not found." >&2
+      exit 1
+    fi
+    copy_if_newer "${ROOT_DIR}/tests/validation/${val_file}" "${share_dir}/validation/${val_file}"
   done
   for companion_crate in "${COMPANION_CRATES[@]}"; do
     if [[ -d "${ROOT_DIR}/crates/${companion_crate}" ]]; then
