@@ -387,6 +387,15 @@ class TestCheckDocs(unittest.TestCase):
         self.assertIn("IDE_SETUP.md", err2)
         self.assertIn("e2studio", err2)
 
+    def test_negative_env_prefixed_clang_example_missing_stack_size_flag_fails(self) -> None:
+        rc, err = self._run_main_with_override(
+            "CLI_REFERENCE_DOC",
+            lambda s: s.replace("-fstack-size-section ", "", 1),
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("CLI_REFERENCE.md", err)
+        self.assertIn("-fstack-size-section", err)
+
 
 if __name__ == "__main__":
     unittest.main()

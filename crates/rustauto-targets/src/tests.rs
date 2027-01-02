@@ -2879,3 +2879,65 @@ fn write_audit_manifest_to_dir_preserves_compilers_opt_outs_failures_and_cache_o
         Some("fail")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn write_audit_manifest_to_dir_replaces_symlink_with_regular_file() {
+    use std::os::unix::fs::symlink;
+
+    let td =
+        PrivateTempDir::new("rustauto-targets-test-audit-dir-symlink").expect("create test dir");
+    let manifest_dir = td.path().join("audit-dir");
+    let fake_cc = write_temp_str(&td, "clang", "#!/bin/sh\necho clang 22.1.8\n");
+    let report = ValidationReport {
+        outcome: ValidationOutcome::Passed,
+        compiler_kind: CompilerKind::ClangC,
+        target: Some("tricore-tc18-unknown-none-eabi".to_string()),
+        safety_profile: SafetyProfile::Release,
+        effective_profile: "release",
+        validated_flags: vec!["-O2".to_string()],
+        active_opt_outs: Vec::new(),
+        warnings: Vec::new(),
+        errors: Vec::new(),
+    };
+
+    let manifest_path = write_audit_manifest_to_dir_with_cache(
+        &manifest_dir,
+        &fake_cc.to_string_lossy(),
+        &report,
+        false,
+    )
+    .expect("initial manifest write");
+    let expected_bytes = fs::read(&manifest_path).expect("read initial manifest");
+
+    // Replace the content-addressed manifest with a symlink to an external file
+    // holding identical bytes; the fast-path guard must still replace the symlink
+    // with a regular file rather than leaving a symlink in place.
+    let external_target = td.path().join("external-manifest.json");
+    fs::write(&external_target, &expected_bytes).expect("write external target");
+    fs::remove_file(&manifest_path).expect("remove initial manifest");
+    symlink(&external_target, &manifest_path).expect("create symlink at manifest path");
+    assert!(
+        fs::symlink_metadata(&manifest_path)
+            .expect("stat symlink")
+            .file_type()
+            .is_symlink()
+    );
+
+    let rewritten_path = write_audit_manifest_to_dir_with_cache(
+        &manifest_dir,
+        &fake_cc.to_string_lossy(),
+        &report,
+        false,
+    )
+    .expect("rewrite manifest over symlink");
+    assert_eq!(rewritten_path, manifest_path);
+
+    let meta = fs::symlink_metadata(&manifest_path).expect("stat rewritten manifest");
+    assert!(
+        !meta.file_type().is_symlink() && meta.file_type().is_file(),
+        "manifest path must be replaced with a regular file"
+    );
+    assert_eq!(fs::read(&manifest_path).unwrap(), expected_bytes);
+    assert_eq!(fs::read(&external_target).unwrap(), expected_bytes);
+}

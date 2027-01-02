@@ -715,7 +715,10 @@ pub fn write_audit_manifest_to_dir_with_cache(
         report.compiler_kind.as_str()
     ));
 
-    if let Ok(existing) = fs::read(&manifest_path)
+    if let Ok(meta) = fs::symlink_metadata(&manifest_path)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
+        && let Ok(existing) = fs::read(&manifest_path)
         && existing == json_text.as_bytes()
     {
         return Ok(manifest_path);
