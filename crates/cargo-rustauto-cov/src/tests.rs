@@ -5209,8 +5209,12 @@ fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_n
     // - Line 32: [32, 1, 5, true, false, false] (wrapped has_count=false, IsRegionEntry=false) -> UNMAPPED
     // - Line 33: [33, 1, 0, true, false, false] (covered line closing at col 1 with wrapped(5)) -> COVERED (5)
     // - Line 34: [34, 1, 0, false, false, false] (wrapped(0)) -> UNCOVERED (0)
+    // - Line 35: StartOfSkippedRegion [35, 1, 0, false, true, false] followed by counted region
+    //            [35, 12, 0, true, true, false] -> MAPPED & UNCOVERED (0)
+    // - Line 36: StartOfSkippedRegion [36, 1, 0, false, true, false] followed by counted region
+    //            [36, 12, 3, true, true, false] -> MAPPED & COVERED (3)
     //
-    // Total mapped lines = 12 (covered: 10, 11, 16, 30, 33 = 5; uncovered: 12, 13, 14, 15, 20, 21, 34 = 7).
+    // Total mapped lines = 14 (covered: 10, 11, 16, 30, 33, 36 = 6; uncovered: 12, 13, 14, 15, 20, 21, 34, 35 = 8).
     let llvm_json = r#"{
       "type": "llvm.coverage.json.export",
       "version": "3.1.0",
@@ -5228,7 +5232,11 @@ fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_n
             [31, 1, 0, false, true, false],
             [32, 1, 5, true, false, false],
             [33, 1, 0, true, false, false],
-            [34, 1, 0, false, false, false]
+            [34, 1, 0, false, false, false],
+            [35, 1, 0, false, true, false],
+            [35, 12, 0, true, true, false],
+            [36, 1, 0, false, true, false],
+            [36, 12, 3, true, true, false]
           ],
           "branches": [
             [11, 4, 11, 18, 5, 0, 0, 0, 2]
@@ -5237,13 +5245,13 @@ fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_n
             [11, 4, 11, 18, 0, 0, 0, 0, 4, [true, false]]
           ],
           "summary": {
-            "lines": { "count": 12, "covered": 5, "percent": 41.67 },
+            "lines": { "count": 14, "covered": 6, "percent": 42.86 },
             "branches": { "count": 0, "covered": 0, "notcovered": 0, "percent": 0.0 },
             "mcdc": { "count": 0, "covered": 0, "notcovered": 0, "percent": 0.0 }
           }
         }],
         "totals": {
-          "lines": { "count": 12, "covered": 5, "percent": 41.67 },
+          "lines": { "count": 14, "covered": 6, "percent": 42.86 },
           "branches": { "count": 0, "covered": 0, "notcovered": 0, "percent": 0.0 },
           "mcdc": { "count": 0, "covered": 0, "notcovered": 0, "percent": 0.0 }
         }
@@ -5253,7 +5261,7 @@ fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_n
     let raw_summary = CoverageSummary {
         region_pct: Some(50.0),
         function_pct: Some(100.0),
-        line_pct: Some(41.67),
+        line_pct: Some(42.86),
         branch_pct: None,
         mcdc_pct: None,
     };
@@ -5288,9 +5296,14 @@ fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_n
         "err={err}"
     );
 
-    // 2. Covered lines closing at col 1 (line 16 with has_count=false, and line 33 with
-    //    has_count=true, count=0, is_region_entry=false) are COVERED via wrapped(5).
-    for (id, line) in [("W-COVERED-16", 16), ("W-COVERED-33", 33)] {
+    // 2. Covered lines closing at col 1 (line 16 with has_count=false, line 33 with
+    //    has_count=true, count=0, is_region_entry=false) and line 36 (StartOfSkippedRegion
+    //    followed by a covered counted region) are COVERED.
+    for (id, line) in [
+        ("W-COVERED-16", 16),
+        ("W-COVERED-33", 33),
+        ("W-COVERED-36", 36),
+    ] {
         let err = reconcile_waivers_against_llvm_json(
             &[make_line(id, line, line)],
             llvm_json,
@@ -5318,19 +5331,20 @@ fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_n
     );
 
     // 4. Dead `if`-block interior + closing brace (12..=15), uncovered closing line at col 1
-    //    (20..=21), and line 34 are all uncovered (7 lines -> 100%).
+    //    (20..=21), line 34, and line 35 (StartOfSkippedRegion followed by uncovered counted
+    //    region) are all uncovered (8 lines -> 100%).
     let (adj, rep) = reconcile_waivers_against_llvm_json(
         &[
             make_line("W-DEAD-IF", 12, 15),
             make_line("W-UNCOV-CLOSE", 20, 21),
-            make_line("W-UNCOV-34", 34, 34),
+            make_line("W-UNCOV-34-35", 34, 35),
         ],
         llvm_json,
         &raw_summary,
         &[],
     )
     .unwrap();
-    assert_eq!(rep.waived_counts.lines, 7);
+    assert_eq!(rep.waived_counts.lines, 8);
     assert_eq!(adj.line_pct, Some(100.0));
 
     // 5. Span mixing covered and uncovered lines (11..=15) must fail closed.
@@ -5370,11 +5384,11 @@ fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_n
         "err={err}"
     );
 
-    // 7. Accounting overflow (totals says 10 covered of 12, but 4 uncovered lines waived -> 14 > 12)
+    // 7. Accounting overflow (totals says 12 covered of 14, but 4 uncovered lines waived -> 16 > 14)
     //    must fail closed instead of silently clamping via .min(raw_total).
     let inconsistent_json = llvm_json.replace(
-        "\"lines\": { \"count\": 12, \"covered\": 5, \"percent\": 41.67 }",
-        "\"lines\": { \"count\": 12, \"covered\": 10, \"percent\": 83.33 }",
+        "\"lines\": { \"count\": 14, \"covered\": 6, \"percent\": 42.86 }",
+        "\"lines\": { \"count\": 14, \"covered\": 12, \"percent\": 85.71 }",
     );
     let err = reconcile_waivers_against_llvm_json(
         &[make_line("W-OVERFLOW", 12, 15)],

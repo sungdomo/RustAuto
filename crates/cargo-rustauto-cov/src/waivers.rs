@@ -705,8 +705,11 @@ fn expand_segment_line_hits(segments: &[JsonValue]) -> Result<BTreeMap<u64, u64>
         let start_of_skipped_region = line_segs
             .first()
             .is_some_and(|first| !first.has_count && first.is_region_entry);
-        let mapped =
-            !start_of_skipped_region && (wrapped.is_some_and(|w| w.has_count) || has_region_start);
+        let mapped = (!start_of_skipped_region
+            && (wrapped.is_some_and(|w| w.has_count) || has_region_start))
+            || line_segs
+                .iter()
+                .any(|seg| seg.is_region_entry && seg.has_count);
 
         if mapped {
             let mut execution_count = wrapped.filter(|w| w.has_count).map_or(0, |w| w.count);
