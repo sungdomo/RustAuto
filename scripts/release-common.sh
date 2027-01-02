@@ -19,6 +19,16 @@ STD_TARGETS=(
   rh850-g4mh-unknown-rustauto-eabi
 )
 
+BUNDLED_NOSTD_CARGO_DEMOS=(
+  cargo-nostd-demo
+  cargo-c-ffi-demo
+  cargo-multicore-demo
+)
+
+BUNDLED_STD_CARGO_DEMOS=(
+  cargo-std-demo
+)
+
 TOOLCHAIN_BINARIES=(
   rustc
   cargo
@@ -107,6 +117,31 @@ verify_helper_scripts() {
         echo "ERROR: ${context} missing helper module ${scripts_dir}/${script}" >&2
       else
         echo "ERROR: missing required helper module ${scripts_dir}/${script}." >&2
+      fi
+      return 1
+    fi
+  done
+}
+
+verify_bundled_cargo_demos() {
+  local examples_dir="$1"
+  local context="${2:-}"
+  local demo
+
+  for demo in "${BUNDLED_NOSTD_CARGO_DEMOS[@]}" "${BUNDLED_STD_CARGO_DEMOS[@]}"; do
+    if [[ ! -f "${examples_dir}/${demo}/Cargo.toml" ]]; then
+      if [[ -n "${context}" ]]; then
+        echo "ERROR: ${context} missing bundled Cargo demo ${examples_dir}/${demo}/Cargo.toml" >&2
+      else
+        echo "ERROR: missing bundled Cargo demo ${examples_dir}/${demo}/Cargo.toml." >&2
+      fi
+      return 1
+    fi
+    if [[ ! -f "${examples_dir}/${demo}/rust-toolchain.toml" ]]; then
+      if [[ -n "${context}" ]]; then
+        echo "ERROR: ${context} missing toolchain pin ${examples_dir}/${demo}/rust-toolchain.toml" >&2
+      else
+        echo "ERROR: missing toolchain pin ${examples_dir}/${demo}/rust-toolchain.toml." >&2
       fi
       return 1
     fi

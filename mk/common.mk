@@ -80,6 +80,7 @@ C_RUNTIME_SRCS := $(shell find runtime/c -type f 2>/dev/null) $(BSP_COMMON_SRCS)
 COMPILER_RT_SRCS := $(if $(wildcard upstream/llvm-project/compiler-rt/lib/builtins),$(shell find upstream/llvm-project/compiler-rt/lib/builtins -maxdepth 1 -type f 2>/dev/null))
 C_RUNTIME_TOOLS := build/llvm-rustc/bin/clang build/llvm-rustc/bin/clang++ build/llvm-rustc/bin/llvm-mc build/llvm-rustc/bin/llvm-ar
 SAFETY_TOOLS_SRCS := Cargo.toml Cargo.lock \
+	bsp/common/gdb/python_loader_and_connect.gdb.in \
 	bsp/common/ld/targets.json \
 	bsp/rh850-u2x/memory.x \
 	crates/rustauto-targets/Cargo.toml \
