@@ -170,16 +170,23 @@ DEFAULT_U2B_REGIONS: tuple[tuple[str, str, int, int], ...] = (
     ("CLUSTER1_RAM", "rwx", 0xFE100000, 384 * 1024),
 )
 
-# Preset overrides for RH850 derivatives (CFLASH size, CLUSTER_RAM size)
-CPU_PRESETS: dict[str, tuple[int, int]] = {
-    "u2b6": (6 * 1024 * 1024, 384 * 1024),
-    "u2b10": (10 * 1024 * 1024, 512 * 1024),
-    "u2b24": (24 * 1024 * 1024, 512 * 1024),
-    "r7f702544": (24 * 1024 * 1024, 512 * 1024),
-    "r7f701587": (4 * 1024 * 1024, 256 * 1024),
-    "g4mh": (6 * 1024 * 1024, 384 * 1024),
-    "g3m": (4 * 1024 * 1024, 256 * 1024),
-    "rh850": (6 * 1024 * 1024, 384 * 1024),
+# Default RH850/F1x (G3M/G3KH) memory regions
+DEFAULT_F1X_REGIONS: tuple[tuple[str, str, int, int], ...] = (
+    ("CFLASH", "rx", 0x00000000, 4 * 1024 * 1024),
+    ("LOCAL_RAM", "rwx", 0xFEDD8000, 160 * 1024),
+    ("CLUSTER_RAM", "rwx", 0xFEE00000, 256 * 1024),
+)
+
+# Preset overrides for RH850 derivatives (base region table, CFLASH size, CLUSTER_RAM size)
+CPU_PRESETS: dict[str, tuple[tuple[tuple[str, str, int, int], ...], int, int]] = {
+    "u2b6": (DEFAULT_U2B_REGIONS, 6 * 1024 * 1024, 384 * 1024),
+    "u2b10": (DEFAULT_U2B_REGIONS, 10 * 1024 * 1024, 512 * 1024),
+    "u2b24": (DEFAULT_U2B_REGIONS, 24 * 1024 * 1024, 512 * 1024),
+    "r7f702544": (DEFAULT_U2B_REGIONS, 24 * 1024 * 1024, 512 * 1024),
+    "r7f701587": (DEFAULT_F1X_REGIONS, 4 * 1024 * 1024, 256 * 1024),
+    "g4mh": (DEFAULT_U2B_REGIONS, 6 * 1024 * 1024, 384 * 1024),
+    "g3m": (DEFAULT_F1X_REGIONS, 4 * 1024 * 1024, 256 * 1024),
+    "rh850": (DEFAULT_U2B_REGIONS, 6 * 1024 * 1024, 384 * 1024),
 }
 
 # Canonical mapping from CC-RH section names (lowercased) to RustAuto LLD section roles
@@ -710,7 +717,11 @@ def _apply_cpu_spec(
     model.cpu_spec = spec
     key = spec.lower()
     if key in CPU_PRESETS:
-        cflash_len, cram_len = CPU_PRESETS[key]
+        base_regions, cflash_len, cram_len = CPU_PRESETS[key]
+        model.regions = [
+            MemoryRegion(name, flags, origin, length)
+            for name, flags, origin, length in base_regions
+        ]
         for reg in model.regions:
             if reg.name == "CFLASH":
                 reg.length = cflash_len
@@ -766,12 +777,14 @@ def _apply_cpu_spec(
                 if reg is not None:
                     reg.origin = lo
                     reg.length = length
-            elif kind_upper in ("RAM", "LOCAL_RAM", "LRAM") and lo == 0xFDE00000:
+            elif kind_upper in ("LOCAL_RAM", "LRAM"):
                 reg = model.region_by_name("LOCAL_RAM")
                 if reg is not None:
                     reg.origin = lo
                     reg.length = length
-            elif kind_upper in ("CRAM", "CLUSTER_RAM") or (kind_upper == "RAM" and lo == 0xFE000000):
+            elif kind_upper in ("CRAM", "CLUSTER_RAM") or (
+                kind_upper == "RAM" and lo in (0xFE000000, 0xFEE00000)
+            ):
                 reg = model.region_by_name("CLUSTER_RAM")
                 if reg is not None:
                     reg.origin = lo
@@ -2758,17 +2771,18 @@ def emit_gnu_ld(model: RlinkModel, source_name: str = "<rlink>") -> str:
     lines.append("{")
 
     # .opbt
-    lines.extend(
-        [
-            f"  .opbt : ALIGN({_align_val('opbt', 4)})",
-            "  {",
-            *_fsym_starts("opbt"),
-            "    KEEP(*(.opbt .option_bytes OPBT))",
-            *_fsym_ends("opbt"),
-            "  } > OPBT_AREA",
-            "",
-        ]
-    )
+    if model.region_by_name("OPBT_AREA") is not None:
+        lines.extend(
+            [
+                f"  .opbt : ALIGN({_align_val('opbt', 4)})",
+                "  {",
+                *_fsym_starts("opbt"),
+                "    KEEP(*(.opbt .option_bytes OPBT))",
+                *_fsym_ends("opbt"),
+                "  } > OPBT_AREA",
+                "",
+            ]
+        )
 
     # Unified ROM group planner: partition ROM groups by read-only region and sort by anchor address
     rom_groups_by_region: dict[str, list[_RomGroup]] = {}

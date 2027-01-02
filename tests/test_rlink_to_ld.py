@@ -1533,6 +1533,78 @@ class TestRlinkToLd(unittest.TestCase):
             8192,
         )
 
+    def test_f1x_cpu_presets_emit_f1x_regions_and_accept_f1x_ram(self) -> None:
+        for preset in ("r7f701587", "g3m"):
+            with self.subTest(preset=preset):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(RLINK_SCRIPT),
+                        "-cpu",
+                        preset,
+                        "-start=.text/00000000,.data/FEDD8000,.shared_data/FEE00000",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                ld_out = proc.stdout
+                self.assertIn("CFLASH       (rx ) : ORIGIN = 0x00000000, LENGTH = 4M", ld_out)
+                self.assertIn("LOCAL_RAM    (rwx) : ORIGIN = 0xFEDD8000, LENGTH = 160K", ld_out)
+                self.assertIn("CLUSTER_RAM  (rwx) : ORIGIN = 0xFEE00000, LENGTH = 256K", ld_out)
+                self.assertIn(".data 0xFEDD8000 : ALIGN(4)", ld_out)
+                self.assertIn(".shared_data 0xFEE00000 : ALIGN(4)", ld_out)
+                self.assertIn("PROVIDE(__gp = ORIGIN(LOCAL_RAM) + 0x8000);", ld_out)
+                self.assertIn("PROVIDE(__ep = ORIGIN(LOCAL_RAM));", ld_out)
+                for forbidden in (
+                    "0xFDE00000",
+                    "0xFE000000",
+                    "0xFF320080",
+                    "OPBT_AREA",
+                    ".opbt :",
+                    "PE0_LRAM",
+                    "CLUSTER1_RAM",
+                ):
+                    self.assertNotIn(forbidden, ld_out)
+
+    def test_f1x_preset_with_explicit_range_overrides_and_optional_opbt(self) -> None:
+        sub = (
+            "-cpu=g3m\n"
+            "-cpu=ROM=00000000-001FFFFF,RAM=FEDD8000-FEDF7FFF,RAM=FEE00000-FEE1FFFF\n"
+            "-start=.text/00000000,.data/FEDD8000,.bss/FEE00000\n"
+        )
+        model = self.mod.parse_rlink_sub(sub, source_name="f1x_override.sub")
+        ld_out = self.mod.emit_gnu_ld(model, "f1x_override.sub")
+        self.assertIn("CFLASH       (rx ) : ORIGIN = 0x00000000, LENGTH = 2M", ld_out)
+        self.assertIn("LOCAL_RAM    (rwx) : ORIGIN = 0xFEDD8000, LENGTH = 128K", ld_out)
+        self.assertIn("CLUSTER_RAM  (rwx) : ORIGIN = 0xFEE00000, LENGTH = 128K", ld_out)
+        self.assertIn("} > CLUSTER_RAM", ld_out)
+        self.assertNotIn("OPBT_AREA", ld_out)
+        self.assertNotIn("PE0_LRAM", ld_out)
+
+        # Explicit OPBT_AREA range re-enables .opbt emission on F1x
+        sub_with_opbt = (
+            "-cpu=g3m\n"
+            "-cpu=OPBT_AREA=FF320080-FF32009F\n"
+            "-start=.text/00000000,.data/FEDD8000\n"
+        )
+        model_opbt = self.mod.parse_rlink_sub(sub_with_opbt, source_name="f1x_opbt.sub")
+        ld_opbt = self.mod.emit_gnu_ld(model_opbt, "f1x_opbt.sub")
+        self.assertIn("OPBT_AREA    (rwx) : ORIGIN = 0xFF320080, LENGTH = 32", ld_opbt)
+        self.assertIn("} > OPBT_AREA", ld_opbt)
+
+        # U2B presets and default (no -cpu) remain unchanged
+        for sub_u2b in ("-start=.text/00000000\n", "-cpu=u2b6\n-start=.text/00000000\n", "-cpu=g4mh\n-start=.text/00000000\n"):
+            ld_u2b = self.mod.emit_gnu_ld(
+                self.mod.parse_rlink_sub(sub_u2b, source_name="u2b.sub"),
+                "u2b.sub",
+            )
+            self.assertIn("OPBT_AREA    (rx ) : ORIGIN = 0xFF320080, LENGTH = 32", ld_u2b)
+            self.assertIn("LOCAL_RAM    (rwx) : ORIGIN = 0xFDE00000, LENGTH = 64K", ld_u2b)
+            self.assertIn("CLUSTER_RAM  (rwx) : ORIGIN = 0xFE000000, LENGTH = 384K", ld_u2b)
+            self.assertIn("} > OPBT_AREA", ld_u2b)
+
 
 if __name__ == "__main__":
     unittest.main()
