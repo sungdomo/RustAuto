@@ -516,17 +516,15 @@ MachineBasicBlock *TriCoreTargetLowering::EmitInstrWithCustomInserter(
     Register ValReg = MI.getOperand(1).getReg();
     Register MaskReg = MI.getOperand(2).getReg();
 
-    Register AddrReg = MRI.createVirtualRegister(&TriCore::AddrRegsRegClass);
     Register PairIn = MRI.createVirtualRegister(&TriCore::ExtRegsRegClass);
 
-    BuildMI(*BB, MI, DL, TII.get(TriCore::MOV_A32_rd), AddrReg).addReg(PtrReg);
     BuildMI(*BB, MI, DL, TII.get(TargetOpcode::REG_SEQUENCE), PairIn)
         .addReg(ValReg)
         .addImm(TriCore::subreg_even)
         .addReg(MaskReg)
         .addImm(TriCore::subreg_odd);
     BuildMI(*BB, MI, DL, TII.get(TriCore::LDMST32))
-        .addReg(AddrReg)
+        .addReg(PtrReg)
         .addImm(0)
         .addReg(PairIn);
 
@@ -540,18 +538,16 @@ MachineBasicBlock *TriCoreTargetLowering::EmitInstrWithCustomInserter(
     Register ValReg = MI.getOperand(2).getReg();
     Register MaskReg = MI.getOperand(3).getReg();
 
-    Register AddrReg = MRI.createVirtualRegister(&TriCore::AddrRegsRegClass);
     Register PairIn = MRI.createVirtualRegister(&TriCore::ExtRegsRegClass);
     Register PairOut = MRI.createVirtualRegister(&TriCore::ExtRegsRegClass);
 
-    BuildMI(*BB, MI, DL, TII.get(TriCore::MOV_A32_rd), AddrReg).addReg(PtrReg);
     BuildMI(*BB, MI, DL, TII.get(TargetOpcode::REG_SEQUENCE), PairIn)
         .addReg(ValReg)
         .addImm(TriCore::subreg_even)
         .addReg(MaskReg)
         .addImm(TriCore::subreg_odd);
     BuildMI(*BB, MI, DL, TII.get(TriCore::SWAPMSK32_w), PairOut)
-        .addReg(AddrReg)
+        .addReg(PtrReg)
         .addImm(0)
         .addReg(PairIn);
     BuildMI(*BB, MI, DL, TII.get(TargetOpcode::COPY), OldReg)
@@ -569,18 +565,16 @@ MachineBasicBlock *TriCoreTargetLowering::EmitInstrWithCustomInserter(
   Register CmpReg = MI.getOperand(2).getReg();
   Register SwapReg = MI.getOperand(3).getReg();
 
-  Register AddrReg = MRI.createVirtualRegister(&TriCore::AddrRegsRegClass);
   Register PairIn = MRI.createVirtualRegister(&TriCore::ExtRegsRegClass);
   Register PairOut = MRI.createVirtualRegister(&TriCore::ExtRegsRegClass);
 
-  BuildMI(*BB, MI, DL, TII.get(TriCore::MOV_A32_rd), AddrReg).addReg(PtrReg);
   BuildMI(*BB, MI, DL, TII.get(TargetOpcode::REG_SEQUENCE), PairIn)
       .addReg(SwapReg)
       .addImm(TriCore::subreg_even)
       .addReg(CmpReg)
       .addImm(TriCore::subreg_odd);
   BuildMI(*BB, MI, DL, TII.get(TriCore::CMPSWAP32_w), PairOut)
-      .addReg(AddrReg)
+      .addReg(PtrReg)
       .addImm(0)
       .addReg(PairIn);
   BuildMI(*BB, MI, DL, TII.get(TargetOpcode::COPY), OldReg)
