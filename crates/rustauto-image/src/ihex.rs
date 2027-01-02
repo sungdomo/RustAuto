@@ -29,7 +29,7 @@ const HEX_DECODE: [u8; 256] = {
 pub struct IhexOptions {
     /// Maximum data payload bytes per `00` record (`1..=255`, default `16`).
     pub record_width: usize,
-    /// Emit a `05` (Start Linear Address) record when `image.entry != 0`.
+    /// Emit a `05` (Start Linear Address) record when `image.entry()` is `Some(_)`.
     pub emit_start_address: bool,
 }
 
@@ -70,7 +70,7 @@ fn push_record(out: &mut Vec<u8>, addr16: u16, rec_type: u8, payload: &[u8]) {
 fn estimate_ihex_capacity(image: &FlashImage, opts: &IhexOptions) -> usize {
     // EOF record `:00000001FF\n` (12 bytes) plus optional `05` record (20 bytes).
     let mut cap: usize = 12;
-    if opts.emit_start_address && image.entry() != 0 {
+    if opts.emit_start_address && image.entry().is_some() {
         cap = cap.saturating_add(20);
     }
     for region in image.regions() {
@@ -133,8 +133,10 @@ pub fn encode_ihex(image: &FlashImage, opts: &IhexOptions) -> Result<String, Str
         }
     }
 
-    if opts.emit_start_address && image.entry() != 0 {
-        push_record(&mut out, 0x0000, 0x05, &image.entry().to_be_bytes());
+    if opts.emit_start_address
+        && let Some(entry) = image.entry()
+    {
+        push_record(&mut out, 0x0000, 0x05, &entry.to_be_bytes());
     }
 
     // EOF record
@@ -324,7 +326,7 @@ mod tests {
         let data: Vec<u8> = (0..300).map(|i| (i & 0xFF) as u8).collect();
         let img = FlashImage::from_regions(
             44,
-            0x8000_FFF0,
+            Some(0x8000_FFF0),
             vec![Region {
                 start: 0x8000_FFF0,
                 data: data.clone(),
@@ -416,5 +418,42 @@ mod tests {
         // Bad checksum.
         let err = decode_ihex(":01000000AA00\n:00000001FF\n").unwrap_err();
         assert!(err.contains("checksum mismatch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn encode_ihex_handles_zero_and_absent_entries() {
+        let zero_entry = FlashImage::from_regions(
+            36,
+            Some(0x0000_0000),
+            vec![Region {
+                start: 0x0000_0000,
+                data: vec![0x01, 0x02, 0x03, 0x04],
+            }],
+        )
+        .unwrap();
+        let hex_with_start = encode_ihex(&zero_entry, &IhexOptions::default()).unwrap();
+        assert!(
+            hex_with_start.contains(":0400000500000000F7\n"),
+            "{hex_with_start}"
+        );
+        assert_eq!(
+            decode_ihex(&hex_with_start).unwrap().start_address,
+            Some(0x0000_0000)
+        );
+
+        let hex_suppressed = encode_ihex(
+            &zero_entry,
+            &IhexOptions {
+                record_width: DEFAULT_IHEX_WIDTH,
+                emit_start_address: false,
+            },
+        )
+        .unwrap();
+        assert!(!hex_suppressed.contains("0500000000"), "{hex_suppressed}");
+        assert_eq!(decode_ihex(&hex_suppressed).unwrap().start_address, None);
+
+        let no_entry = FlashImage::from_bin(0x0000_0000, &[0x01, 0x02, 0x03, 0x04]).unwrap();
+        let hex_no_entry = encode_ihex(&no_entry, &IhexOptions::default()).unwrap();
+        assert_eq!(decode_ihex(&hex_no_entry).unwrap().start_address, None);
     }
 }
