@@ -2374,6 +2374,57 @@ fn collect_headers_recursive(
     Ok(())
 }
 
+fn format_shell_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':' | b'=')
+        })
+    {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+fn push_safe_lsl_include_dir(out: &mut Vec<PathBuf>, candidate: &Path) -> Result<(), String> {
+    let Ok(meta) = fs::symlink_metadata(candidate) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    let canon = fs::canonicalize(candidate).map_err(|e| {
+        format!(
+            "failed to canonicalize LSL include directory '{}': {e}",
+            candidate.display()
+        )
+    })?;
+    validate_no_control_chars_path("LSL include directory", &canon)?;
+    if !out.contains(&canon) {
+        out.push(canon);
+    }
+    Ok(())
+}
+
+fn collect_lsl_include_dirs(
+    src_script_dir: Option<&Path>,
+    canon_source_root: &Path,
+    approved_external_roots: &[PathBuf],
+    assets: &ResolvedAssets,
+) -> Result<Vec<PathBuf>, String> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = src_script_dir {
+        push_safe_lsl_include_dir(&mut dirs, dir)?;
+    }
+    push_safe_lsl_include_dir(&mut dirs, canon_source_root)?;
+    for ext_root in approved_external_roots {
+        push_safe_lsl_include_dir(&mut dirs, ext_root)?;
+    }
+    let bundled_lsl_dir = assets.bsp_dir.join("common").join("lsl");
+    push_safe_lsl_include_dir(&mut dirs, &bundled_lsl_dir)?;
+    Ok(dirs)
+}
+
 /// Locates `scripts/lsl-to-ld.py` or `scripts/rlink-to-ld.py` across the
 /// toolchain prefix, repository root, or cmake sibling directory.
 pub fn locate_linker_translator_script(
@@ -2537,7 +2588,26 @@ pub fn process_linker_script(
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| format!("scripts/{script_name}"));
-            let exact_cmd = format!("python3 {display_script} {copied_rel} -o {out_ld_rel}");
+            let lsl_include_dirs = if info.kind == LinkerScriptKind::TaskingLsl {
+                collect_lsl_include_dirs(
+                    canon_src.parent(),
+                    &canon_root,
+                    &prepared.project.approved_external_roots,
+                    assets,
+                )?
+            } else {
+                Vec::new()
+            };
+            let include_flags = lsl_include_dirs
+                .iter()
+                .map(|dir| format!("-I {}", format_shell_arg(&dir.display().to_string())))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let exact_cmd = if include_flags.is_empty() {
+                format!("python3 {display_script} {copied_rel} -o {out_ld_rel}")
+            } else {
+                format!("python3 {display_script} {copied_rel} -o {out_ld_rel} {include_flags}")
+            };
             info.translation_command = Some(exact_cmd.clone());
 
             if dry_run {
@@ -2551,6 +2621,9 @@ pub fn process_linker_script(
                 let out_abs = dest_root.join(&out_ld_rel);
                 let mut cmd = Command::new("python3");
                 cmd.arg(&script).arg(&in_abs).arg("-o").arg(&out_abs);
+                for inc_dir in &lsl_include_dirs {
+                    cmd.arg("-I").arg(inc_dir);
+                }
                 if info.kind == LinkerScriptKind::RenesasSub
                     && prepared.target.arch == Architecture::Rh850
                 {

@@ -1,5 +1,5 @@
-; RUN: %llc -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -O2 -filetype=asm %s -o - | %FileCheck %s
-; RUN: %llc -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -mattr=+ccrh -O2 -filetype=asm %s -o - | %FileCheck %s --check-prefix=CCRH
+; RUN: %llc -verify-cfiinstrs -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -O2 -filetype=asm %s -o - | %FileCheck %s
+; RUN: %llc -verify-cfiinstrs -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -mattr=+ccrh -O2 -filetype=asm %s -o - | %FileCheck %s --check-prefix=CCRH
 
 declare void @callee(i32)
 declare i32 @callee_ret(i32)
@@ -25,7 +25,7 @@ define i32 @cfi_test(i32 %x) uwtable {
 ; CHECK: .cfi_endproc
 
 ; Multi-exit function with a mid-function return and large local stack (> 124 B):
-; mid-function epilogue brackets CFA updates with .cfi_remember_state/.cfi_restore_state.
+; CFIInstrInserter restores the active CFA offset and saved lp at the second exit block.
 define i32 @cfi_multi_exit(i32 %cond, i32 %x) uwtable {
 entry:
   %buf = alloca [64 x i32], align 4
@@ -47,11 +47,22 @@ slow:
 ; CHECK-LABEL: cfi_multi_exit:
 ; CHECK: .cfi_startproc
 ; CHECK: prepare {{{.*}}lp}, 0
-; CHECK: .cfi_def_cfa_offset
-; CHECK: .cfi_remember_state
-; CHECK: addi {{[0-9]+}}, r3, r3
-; CHECK-NEXT: .cfi_def_cfa_offset
-; CHECK: .cfi_restore_state
+; CHECK: .cfi_def_cfa_offset 4
+; CHECK: .cfi_offset 31, -4
+; CHECK: addi -256, r3, r3
+; CHECK-NEXT: .cfi_def_cfa_offset 260
+; CHECK-NOT: .cfi_remember_state
+; CHECK: addi 256, r3, r3
+; CHECK-NEXT: .cfi_def_cfa_offset 4
+; CHECK: dispose 0, {lp}
+; CHECK-NEXT: .cfi_def_cfa_offset 0
+; CHECK-NEXT: .cfi_restore 31
+; CHECK-NOT: .cfi_restore_state
+; CHECK: .cfi_def_cfa_offset 260
+; CHECK-NEXT: .cfi_offset 31, -4
+; CHECK: addi 256, r3, r3
+; CHECK-NEXT: .cfi_def_cfa_offset 4
+; CHECK: dispose 0, {lp}, [lp]
 ; CHECK: .cfi_endproc
 
 ; Dynamic-alloca frame using r29 as frame pointer:

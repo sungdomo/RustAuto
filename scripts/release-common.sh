@@ -68,6 +68,10 @@ HELPER_SCRIPTS=(
   clang-tidy-report.py
   clippy-report.py
   run-qkit.py
+  verify-traceability.py
+  test-fls-validation.py
+  test-core-alloc.py
+  audit-target-libs.py
 )
 
 HELPER_MODULES=(
@@ -233,6 +237,12 @@ verify_share_assets() {
   for req_file in \
     bsp/common/tricore_startup.inc \
     bsp/common/rh850_startup.inc \
+    bsp/common/lsl/arch_tricore.lsl \
+    bsp/common/lsl/tc27x.lsl \
+    bsp/common/lsl/tc3xx.lsl \
+    bsp/common/lsl/tc37x.lsl \
+    bsp/common/lsl/tc39x.lsl \
+    bsp/common/lsl/tc4dx.lsl \
     bsp/tricore-tc3xx/start.s \
     bsp/tricore-tc3xx/memory.x \
     bsp/tricore-tc4xx/start.s \
@@ -242,6 +252,12 @@ verify_share_assets() {
     cmake/tricore-rustauto.cmake \
     cmake/rh850-rustauto.cmake \
     qualification/SAFETY_MANUAL.md \
+    validation/val_fls_suite.rs \
+    validation/val_fls_panic_abort.rs \
+    validation/val_fls_stack_canary.rs \
+    validation/val_compiler_builtins.rs \
+    validation/val_core_alloc_suite.rs \
+    validation/nostd_test_harness.rs \
     crates/rustauto-cc/Cargo.toml \
     crates/rustauto-bmhd/Cargo.toml \
     crates/rustauto-profile/Cargo.toml \

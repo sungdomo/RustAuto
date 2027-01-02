@@ -1122,6 +1122,14 @@ fn build_detects_rustauto_cov_mode_mcdc_and_emits_rerun_directive() {
         "missing rerun-if-env-changed=RUSTAUTO_HOME in:\n{directives}"
     );
     assert!(
+        directives.contains("cargo:rerun-if-env-changed=RUSTAUTO_AUDIT_MANIFEST\n"),
+        "missing rerun-if-env-changed=RUSTAUTO_AUDIT_MANIFEST in:\n{directives}"
+    );
+    assert!(
+        directives.contains("cargo:rerun-if-env-changed=RUSTAUTO_AUDIT_MANIFEST_DIR\n"),
+        "missing rerun-if-env-changed=RUSTAUTO_AUDIT_MANIFEST_DIR in:\n{directives}"
+    );
+    assert!(
         directives.contains("cargo:rerun-if-env-changed=RUSTAUTO_COV_MODE\n"),
         "missing rerun-if-env-changed=RUSTAUTO_COV_MODE in:\n{directives}"
     );

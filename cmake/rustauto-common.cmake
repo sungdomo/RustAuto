@@ -6,7 +6,7 @@ include_guard()
 function(rustauto_init_toolchain)
   set(options "")
   set(oneValueArgs TARGET_NAME TARGET_TRIPLE DEFAULT_CPU DEFAULT_ABI)
-  set(multiValueArgs ALLOWED_CPUS ALLOWED_ABIS)
+  set(multiValueArgs ALLOWED_CPUS ALLOWED_ABIS ALLOWED_BOARDS)
   cmake_parse_arguments(_ra "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
   if(_ra_UNPARSED_ARGUMENTS)
@@ -113,6 +113,26 @@ function(rustauto_init_toolchain)
     )
   endif()
 
+  if(NOT _ra_ALLOWED_BOARDS)
+    if("${_ra_TARGET_NAME}" STREQUAL "TriCore")
+      set(_ra_ALLOWED_BOARDS qemu silicon ram-hil)
+    elseif("${_ra_TARGET_NAME}" STREQUAL "RH850")
+      set(_ra_ALLOWED_BOARDS iss silicon ram-hil)
+    else()
+      set(_ra_ALLOWED_BOARDS qemu iss silicon ram-hil)
+    endif()
+  endif()
+  string(JOIN ", " _ra_allowed_boards_str ${_ra_ALLOWED_BOARDS})
+  set(RUSTAUTO_BOARD "" CACHE STRING "${_ra_TARGET_NAME} board mode (${_ra_allowed_boards_str}; empty = default sysroot)")
+  set_property(CACHE RUSTAUTO_BOARD PROPERTY STRINGS "" ${_ra_ALLOWED_BOARDS})
+
+  if(NOT "${RUSTAUTO_BOARD}" STREQUAL "" AND NOT "${RUSTAUTO_BOARD}" IN_LIST _ra_ALLOWED_BOARDS)
+    message(FATAL_ERROR
+      "Unsupported RUSTAUTO_BOARD='${RUSTAUTO_BOARD}' for ${_ra_TARGET_NAME}. "
+      "Supported values: ${_ra_allowed_boards_str}."
+    )
+  endif()
+
   option(
     RUSTAUTO_ENABLE_AUTOSAR_HEADERS
     "Add opt-in RustAuto AUTOSAR Classic headers (include/autosar) to C/C++ compiler include paths"
@@ -129,6 +149,7 @@ function(rustauto_init_toolchain)
     RUSTAUTO_CPU
     RUSTAUTO_SAFETY_CHECK
     RUSTAUTO_ABI
+    RUSTAUTO_BOARD
     RUSTAUTO_ENABLE_AUTOSAR_HEADERS
     RUSTAUTO_PRINT_MEMORY_USAGE
     RUSTAUTO_STACK_ANALYZER
@@ -588,4 +609,315 @@ function(rustauto_resolve_multilib_dir out_dir)
   endif()
 
   set(${out_dir} "${_dir}" PARENT_SCOPE)
+endfunction()
+
+function(_rustauto_write_if_changed OUT_PATH CONTENT)
+  set(_existing "")
+  if(EXISTS "${OUT_PATH}")
+    file(READ "${OUT_PATH}" _existing)
+  endif()
+  if(NOT EXISTS "${OUT_PATH}" OR NOT "${_existing}" STREQUAL "${CONTENT}")
+    file(WRITE "${OUT_PATH}" "${CONTENT}")
+  endif()
+endfunction()
+
+# Attach BSP linker script (-T), startup assembly (start.s / start_ram.s / start_qemu.s),
+# and silicon boot header (AURIX BMHD or RH850 OPBT) to an executable target based on
+# RUSTAUTO_BOARD (or explicit BOARD override).
+#
+# When RUSTAUTO_BOARD is empty and BOARD is not specified, this function is a no-op so
+# existing CMake projects retain default sysroot linking behavior.
+#
+# Usage:
+#   rustauto_configure_board(my_firmware.elf
+#     [BOARD <qemu|iss|silicon|ram-hil>]
+#     [BSP_DIR <path/to/bsp>]
+#     [SKIP_LINKER_SCRIPT]
+#     [SKIP_STARTUP]
+#     [SKIP_BOOT_HEADER]
+#   )
+function(rustauto_configure_board TARGET_NAME)
+  set(options SKIP_LINKER_SCRIPT SKIP_STARTUP SKIP_BOOT_HEADER)
+  set(oneValueArgs BOARD BSP_DIR)
+  set(multiValueArgs "")
+  cmake_parse_arguments(RACB "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+  if(RACB_UNPARSED_ARGUMENTS)
+    message(FATAL_ERROR
+      "rustauto_configure_board(${TARGET_NAME}): unexpected or unrecognized argument(s): ${RACB_UNPARSED_ARGUMENTS}"
+    )
+  endif()
+  if(RACB_KEYWORDS_MISSING_VALUES)
+    message(FATAL_ERROR
+      "rustauto_configure_board(${TARGET_NAME}): missing value(s) for keyword(s): ${RACB_KEYWORDS_MISSING_VALUES}"
+    )
+  endif()
+  if(NOT TARGET "${TARGET_NAME}")
+    message(FATAL_ERROR
+      "rustauto_configure_board(): target '${TARGET_NAME}' does not exist."
+    )
+  endif()
+
+  if(DEFINED RACB_BOARD AND NOT "${RACB_BOARD}" STREQUAL "")
+    set(_board "${RACB_BOARD}")
+  elseif(DEFINED RUSTAUTO_BOARD AND NOT "${RUSTAUTO_BOARD}" STREQUAL "")
+    set(_board "${RUSTAUTO_BOARD}")
+  else()
+    # Keep default sysroot linking behavior when RUSTAUTO_BOARD is unset.
+    return()
+  endif()
+
+  set(_proc "${CMAKE_SYSTEM_PROCESSOR}")
+  set(_cpu "${RUSTAUTO_CPU}")
+  set(_abi "eabi")
+  if(DEFINED RUSTAUTO_ABI AND NOT "${RUSTAUTO_ABI}" STREQUAL "")
+    set(_abi "${RUSTAUTO_ABI}")
+  endif()
+
+  set(_bsp_subdir "")
+  set(_linker_script "")
+  set(_start_asm "")
+  set(_boot_header "")
+
+  if("${_proc}" STREQUAL "tricore")
+    set(_allowed_boards qemu silicon ram-hil)
+    if(NOT "${_board}" IN_LIST _allowed_boards)
+      message(FATAL_ERROR
+        "rustauto_configure_board(${TARGET_NAME}): unsupported RUSTAUTO_BOARD='${_board}' for TriCore. "
+        "Supported values: qemu, silicon, ram-hil."
+      )
+    endif()
+    if("${_cpu}" STREQUAL "tc27x" OR "${_cpu}" STREQUAL "tc37x" OR "${_cpu}" STREQUAL "tc39x")
+      set(_bsp_subdir "tricore-tc3xx")
+      if("${_board}" STREQUAL "qemu")
+        set(_linker_script "qemu-testboard.x")
+        set(_start_asm "start_qemu.s")
+      elseif("${_board}" STREQUAL "silicon")
+        set(_linker_script "memory.x")
+        set(_start_asm "start.s")
+        set(_boot_header "tc3xx_bmhd")
+      elseif("${_board}" STREQUAL "ram-hil")
+        set(_linker_script "memory.x")
+        set(_start_asm "start.s")
+      endif()
+    elseif("${_cpu}" STREQUAL "tc49x" OR "${_cpu}" STREQUAL "tc4dx")
+      set(_bsp_subdir "tricore-tc4xx")
+      if("${_board}" STREQUAL "qemu")
+        set(_linker_script "memory.x")
+        set(_start_asm "start.s")
+      elseif("${_board}" STREQUAL "silicon")
+        set(_linker_script "memory.x")
+        set(_start_asm "start.s")
+        set(_boot_header "tc4xx_bmhd")
+      elseif("${_board}" STREQUAL "ram-hil")
+        set(_linker_script "ram-hil.x")
+        set(_start_asm "start_ram.s")
+      endif()
+    else()
+      message(FATAL_ERROR
+        "rustauto_configure_board(${TARGET_NAME}): unsupported TriCore RUSTAUTO_CPU='${_cpu}'."
+      )
+    endif()
+  elseif("${_proc}" STREQUAL "rh850")
+    set(_allowed_boards iss silicon ram-hil)
+    if(NOT "${_board}" IN_LIST _allowed_boards)
+      message(FATAL_ERROR
+        "rustauto_configure_board(${TARGET_NAME}): unsupported RUSTAUTO_BOARD='${_board}' for RH850. "
+        "Supported values: iss, silicon, ram-hil."
+      )
+    endif()
+    set(_bsp_subdir "rh850-u2x")
+    if("${_board}" STREQUAL "iss")
+      set(_linker_script "memory.x")
+      set(_start_asm "start.s")
+    elseif("${_board}" STREQUAL "silicon")
+      set(_linker_script "memory.x")
+      set(_start_asm "start.s")
+      set(_boot_header "rh850_opbt")
+    elseif("${_board}" STREQUAL "ram-hil")
+      set(_linker_script "ram-hil-u2b.x")
+      set(_start_asm "start_ram.s")
+    endif()
+  else()
+    message(FATAL_ERROR
+      "rustauto_configure_board(${TARGET_NAME}): unsupported CMAKE_SYSTEM_PROCESSOR='${_proc}'. "
+      "Expected 'tricore' or 'rh850'."
+    )
+  endif()
+
+  set(_bsp_dir "")
+  if(RACB_BSP_DIR)
+    get_filename_component(_bsp_dir "${RACB_BSP_DIR}" ABSOLUTE)
+  else()
+    set(_bsp_candidates "")
+    if(DEFINED RUSTAUTO_TOOLCHAIN_DIR AND NOT "${RUSTAUTO_TOOLCHAIN_DIR}" STREQUAL "")
+      list(APPEND _bsp_candidates "${RUSTAUTO_TOOLCHAIN_DIR}/share/rustauto/bsp")
+    endif()
+    list(APPEND _bsp_candidates
+      "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../bsp"
+      "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../share/rustauto/bsp"
+    )
+    foreach(_cand IN LISTS _bsp_candidates)
+      if(IS_DIRECTORY "${_cand}/${_bsp_subdir}")
+        get_filename_component(_bsp_dir "${_cand}" ABSOLUTE)
+        break()
+      endif()
+    endforeach()
+  endif()
+
+  if("${_bsp_dir}" STREQUAL "" OR NOT IS_DIRECTORY "${_bsp_dir}/${_bsp_subdir}")
+    message(FATAL_ERROR
+      "rustauto_configure_board(${TARGET_NAME}): could not locate BSP directory '${_bsp_subdir}'. "
+      "Ensure RUSTAUTO_TOOLCHAIN_DIR contains share/rustauto/bsp or pass BSP_DIR <dir>."
+    )
+  endif()
+
+  set(_linker_script_path "${_bsp_dir}/${_bsp_subdir}/${_linker_script}")
+  set(_start_asm_path "${_bsp_dir}/${_bsp_subdir}/${_start_asm}")
+
+  if(NOT RACB_SKIP_LINKER_SCRIPT)
+    if(NOT EXISTS "${_linker_script_path}")
+      message(FATAL_ERROR
+        "rustauto_configure_board(${TARGET_NAME}): BSP linker script not found at '${_linker_script_path}'."
+      )
+    endif()
+    target_link_options("${TARGET_NAME}" PRIVATE "-T${_linker_script_path}")
+    set_property(TARGET "${TARGET_NAME}" APPEND PROPERTY LINK_DEPENDS "${_linker_script_path}")
+  endif()
+
+  string(REGEX REPLACE "[^A-Za-z0-9_.-]" "_" _safe_target "${TARGET_NAME}")
+  set(_board_dir "${CMAKE_CURRENT_BINARY_DIR}/rustauto_board/${_safe_target}")
+  file(MAKE_DIRECTORY "${_board_dir}")
+
+  set(_board_c_sources "")
+  set(_use_cxx FALSE)
+  if(NOT CMAKE_C_COMPILER_LOADED AND CMAKE_CXX_COMPILER_LOADED)
+    set(_use_cxx TRUE)
+  endif()
+
+  if(NOT RACB_SKIP_STARTUP)
+    if(NOT EXISTS "${_start_asm_path}")
+      message(FATAL_ERROR
+        "rustauto_configure_board(${TARGET_NAME}): BSP startup assembly not found at '${_start_asm_path}'."
+      )
+    endif()
+
+    get_filename_component(_bsp_parent_dir "${_bsp_dir}" DIRECTORY)
+    set(_start_obj "${_board_dir}/rustauto_board_start.o")
+    set(_ra_effective_triple "${CMAKE_C_COMPILER_TARGET}")
+    if("${_ra_effective_triple}" STREQUAL "")
+      if("${_proc}" STREQUAL "tricore")
+        set(_ra_effective_triple "tricore-unknown-none-eabi")
+      else()
+        set(_ra_effective_triple "rh850-unknown-none-${_abi}")
+      endif()
+    endif()
+
+    set(_ra_llvm_mc "")
+    if(DEFINED RUSTAUTO_TOOLCHAIN_DIR AND NOT "${RUSTAUTO_TOOLCHAIN_DIR}" STREQUAL "")
+      set(_mc_cand "${RUSTAUTO_TOOLCHAIN_DIR}/bin/llvm-mc")
+      if(EXISTS "${_mc_cand}" AND NOT IS_DIRECTORY "${_mc_cand}")
+        set(_ra_llvm_mc "${_mc_cand}")
+      endif()
+    endif()
+
+    if(NOT "${_ra_llvm_mc}" STREQUAL "")
+      set(_asm_cmd
+        "${_ra_llvm_mc}"
+        "-triple=${_ra_effective_triple}"
+        "-mcpu=${_cpu}"
+        "-I" "${_bsp_parent_dir}"
+        "-I" "${_bsp_dir}/common"
+        "-filetype=obj"
+      )
+      if("${_abi}" STREQUAL "ccrh")
+        list(APPEND _asm_cmd "-defsym=RH850_CCRH=1")
+      endif()
+      list(APPEND _asm_cmd "${_start_asm_path}" "-o" "${_start_obj}")
+    else()
+      set(_asm_compiler "${CMAKE_C_COMPILER}")
+      if("${_asm_compiler}" STREQUAL "")
+        set(_asm_compiler "${CMAKE_CXX_COMPILER}")
+      endif()
+      set(_asm_cmd
+        "${_asm_compiler}"
+        "--target=${_ra_effective_triple}"
+        "-mcpu=${_cpu}"
+        "-I" "${_bsp_parent_dir}"
+        "-I" "${_bsp_dir}/common"
+      )
+      if("${_abi}" STREQUAL "ccrh")
+        list(APPEND _asm_cmd "-mabi=ccrh" "-Wa,-defsym,RH850_CCRH=1")
+      endif()
+      list(APPEND _asm_cmd "-c" "${_start_asm_path}" "-o" "${_start_obj}")
+    endif()
+
+    file(GLOB _bsp_common_incs "${_bsp_dir}/common/*.inc")
+    add_custom_command(
+      OUTPUT "${_start_obj}"
+      COMMAND ${_asm_cmd}
+      DEPENDS "${_start_asm_path}" ${_bsp_common_incs}
+      COMMENT "Assembling RustAuto BSP startup ${_bsp_subdir}/${_start_asm} for ${TARGET_NAME} (${_board})"
+      VERBATIM
+    )
+
+    set(_start_target "${_safe_target}_rustauto_board_start")
+    add_custom_target("${_start_target}" DEPENDS "${_start_obj}")
+    add_dependencies("${TARGET_NAME}" "${_start_target}")
+    target_link_options("${TARGET_NAME}" PRIVATE "-nostartfiles")
+    target_link_libraries("${TARGET_NAME}" PRIVATE "${_start_obj}")
+    set_property(TARGET "${TARGET_NAME}" APPEND PROPERTY LINK_DEPENDS "${_start_obj}")
+
+    if(_use_cxx)
+      set(_entry_src "${_board_dir}/rustauto_board_entry.cpp")
+      set(_entry_content
+"extern int main(int argc, char **argv);\n\nextern \"C\" __attribute__((weak)) int rust_main(void) {\n  return main(0, static_cast<char **>(0));\n}\n"
+      )
+    else()
+      set(_entry_src "${_board_dir}/rustauto_board_entry.c")
+      set(_entry_content
+"extern int main(int argc, char **argv);\n\n__attribute__((weak)) int rust_main(void) {\n  return main(0, (char **)0);\n}\n"
+      )
+    endif()
+    _rustauto_write_if_changed("${_entry_src}" "${_entry_content}")
+    list(APPEND _board_c_sources "${_entry_src}")
+  endif()
+
+  if(NOT RACB_SKIP_BOOT_HEADER AND NOT "${_boot_header}" STREQUAL "")
+    if(_use_cxx)
+      set(_boot_src "${_board_dir}/rustauto_boot_header.cpp")
+      set(_extern_c_prefix "extern \"C\" ")
+    else()
+      set(_boot_src "${_board_dir}/rustauto_boot_header.c")
+      set(_extern_c_prefix "")
+    endif()
+
+    if("${_boot_header}" STREQUAL "tc3xx_bmhd")
+      # AURIX TC3xx UCB_BMHD0_ORIG & COPY (512 bytes each, BMI=0x00FE, BMHDID=0xB359,
+      # STAD=0x80000000, IEEE 802.3 CRC-32=0x1E9D71CA, ~CRC=0xE1628E35, UNLOCKED=0x43211234).
+      set(_boot_content
+"#include <stdint.h>\n\ntypedef struct {\n  uint16_t bmi;\n  uint16_t bmhdid;\n  uint32_t stad;\n  uint32_t crcbmhd;\n  uint32_t crcbmhd_n;\n  uint8_t reserved0[480];\n  uint32_t confirmation;\n  uint8_t reserved1[12];\n} RustAutoTc3xxBmhd;\n\ntypedef char rustauto_tc3xx_bmhd_size_check[(sizeof(RustAutoTc3xxBmhd) == 512u) ? 1 : -1];\n\n${_extern_c_prefix}const RustAutoTc3xxBmhd __attribute__((section(\".bmhd_0\"), used, aligned(4)))\nRUSTAUTO_BMHD0_ORIG = {\n  0x00FEu,\n  0xB359u,\n  0x80000000u,\n  0x1E9D71CAu,\n  0xE1628E35u,\n  {0},\n  0x43211234u,\n  {0}\n};\n\n${_extern_c_prefix}const RustAutoTc3xxBmhd __attribute__((section(\".bmhd_0_copy\"), used, aligned(4)))\nRUSTAUTO_BMHD0_COPY = {\n  0x00FEu,\n  0xB359u,\n  0x80000000u,\n  0x1E9D71CAu,\n  0xE1628E35u,\n  {0},\n  0x43211234u,\n  {0}\n};\n"
+      )
+    elseif("${_boot_header}" STREQUAL "tc4xx_bmhd")
+      # AURIX TC4xx DMU UCB_RTC_BMHD0_ORIG (SAL=0xAE404800, CRC=0xEDFCDA6C, ~CRC=0x12032593)
+      # and COPY (SAL=0xAE405000, CRC=0xF9C9FFE2, ~CRC=0x0636001D), 512 bytes each.
+      set(_boot_content
+"#include <stdint.h>\n\ntypedef struct {\n  uint32_t sal;\n  uint16_t bmi;\n  uint16_t bmhdid;\n  uint32_t stad;\n  uint32_t crcbmhd;\n  uint32_t crcbmhd_n;\n  uint8_t reserved0[476];\n  uint32_t confirmation;\n  uint8_t reserved1[12];\n} RustAutoTc4xxBmhd;\n\ntypedef char rustauto_tc4xx_bmhd_size_check[(sizeof(RustAutoTc4xxBmhd) == 512u) ? 1 : -1];\n\n${_extern_c_prefix}const RustAutoTc4xxBmhd __attribute__((section(\".bmhd_0\"), used, aligned(4)))\nRUSTAUTO_BMHD0_ORIG = {\n  0xAE404800u,\n  0x000Fu,\n  0xB359u,\n  0x80000000u,\n  0xEDFCDA6Cu,\n  0x12032593u,\n  {0},\n  0x43211234u,\n  {0}\n};\n\n${_extern_c_prefix}const RustAutoTc4xxBmhd __attribute__((section(\".bmhd_0_copy\"), used, aligned(4)))\nRUSTAUTO_BMHD0_COPY = {\n  0xAE405000u,\n  0x000Fu,\n  0xB359u,\n  0x80000000u,\n  0xF9C9FFE2u,\n  0x0636001Du,\n  {0},\n  0x43211234u,\n  {0}\n};\n"
+      )
+    elseif("${_boot_header}" STREQUAL "rh850_opbt")
+      # Renesas RH850/U2x Option Bytes (OPBT0..OPBT7, 32 bytes at 0xFF320080, OCD enabled).
+      set(_boot_content
+"#include <stdint.h>\n\ntypedef struct {\n  uint32_t words[8];\n} RustAutoRh850Opbt;\n\ntypedef char rustauto_rh850_opbt_size_check[(sizeof(RustAutoRh850Opbt) == 32u) ? 1 : -1];\n\n${_extern_c_prefix}const RustAutoRh850Opbt __attribute__((section(\".opbt\"), used, aligned(4)))\nRUSTAUTO_RH850_OPBT = {\n  {\n    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,\n    0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu\n  }\n};\n"
+      )
+    endif()
+
+    _rustauto_write_if_changed("${_boot_src}" "${_boot_content}")
+    list(APPEND _board_c_sources "${_boot_src}")
+  endif()
+
+  if(_board_c_sources)
+    set(_board_obj_lib "${_safe_target}_rustauto_board")
+    add_library("${_board_obj_lib}" OBJECT ${_board_c_sources})
+    target_link_libraries("${TARGET_NAME}" PRIVATE "${_board_obj_lib}")
+  endif()
 endfunction()

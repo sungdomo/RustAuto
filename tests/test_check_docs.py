@@ -271,12 +271,16 @@ class TestCheckDocs(unittest.TestCase):
         self.assertEqual(
             scripts,
             [
+                "audit-target-libs.py",
                 "cargo-stack-check.sh",
                 "clang-tidy-report.py",
                 "clippy-report.py",
                 "lsl-to-ld.py",
                 "rlink-to-ld.py",
                 "run-qkit.py",
+                "test-core-alloc.py",
+                "test-fls-validation.py",
+                "verify-traceability.py",
                 "verify-tricore-flash-elf.py",
             ],
         )
@@ -386,6 +390,15 @@ class TestCheckDocs(unittest.TestCase):
         self.assertNotEqual(rc2, 0)
         self.assertIn("IDE_SETUP.md", err2)
         self.assertIn("e2studio", err2)
+
+    def test_negative_env_prefixed_clang_example_missing_stack_size_flag_fails(self) -> None:
+        rc, err = self._run_main_with_override(
+            "CLI_REFERENCE_DOC",
+            lambda s: s.replace("-fstack-size-section ", "", 1),
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("CLI_REFERENCE.md", err)
+        self.assertIn("-fstack-size-section", err)
 
 
 if __name__ == "__main__":
