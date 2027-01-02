@@ -35,17 +35,20 @@ fn cli_help_version_and_usage_errors() {
 #[test]
 fn cli_generates_deterministic_hex_srec_bin_with_gap_fill_and_crc() {
     let code: Vec<u8> = (0u8..32).collect();
+    let crc_slot = [0xFFu8; 4];
     let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
     b.entry(0x8000_0000)
-        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
-    let text_idx = b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_00FC, &crc_slot));
+    b.add_text_section(".text", 0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+    let crc_idx = b.add_text_section(".crc", 0x8000_00FC, SHF_ALLOC, &crc_slot);
     b.add_symbol(SymbolSpec {
         name: "__app_crc32".to_string(),
         st_value: 0x8000_00FC,
         st_size: 4,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: text_idx,
+        st_shndx: crc_idx,
     });
     let elf = b.build();
 
@@ -314,7 +317,7 @@ fn cli_merges_hex_elf_srec_and_bin_deterministically_with_crc32_and_crc16() {
     let boot_payload = [0xB0, 0x07, 0x10, 0xAD, 0x01, 0x02, 0x03, 0x04];
     let boot_hex = FlashImage::from_regions(
         0,
-        0x8000_0000,
+        Some(0x8000_0000),
         vec![Region {
             start: 0x8000_0000,
             data: boot_payload.to_vec(),
@@ -328,22 +331,25 @@ fn cli_merges_hex_elf_srec_and_bin_deterministically_with_crc32_and_crc16() {
 
     // 2. Application ELF32 at 0x8000_0100 with symbol __app_crc32 at 0x8000_01FC
     let app_payload: Vec<u8> = (0x10u8..0x30u8).collect();
+    let crc_slot = [0xFFu8; 4];
     let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
     b.entry(0x8000_0100)
-        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0100, &app_payload));
-    let text_idx = b.add_text_section(
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0100, &app_payload))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_01FC, &crc_slot));
+    b.add_text_section(
         ".text",
         0x8000_0100,
         SHF_ALLOC | SHF_EXECINSTR,
         &app_payload,
     );
+    let crc_idx = b.add_text_section(".crc", 0x8000_01FC, SHF_ALLOC, &crc_slot);
     b.add_symbol(SymbolSpec {
         name: "__app_crc32".to_string(),
         st_value: 0x8000_01FC,
         st_size: 4,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: text_idx,
+        st_shndx: crc_idx,
     });
     let app_path = td.path().join("app.elf");
     fs::write(&app_path, b.build()).unwrap();
@@ -358,7 +364,7 @@ fn cli_merges_hex_elf_srec_and_bin_deterministically_with_crc32_and_crc16() {
     let patch_payload = [0xDE, 0xAD, 0xC0, 0xDE];
     let patch_srec = FlashImage::from_regions(
         0,
-        0,
+        Some(0x8000_0300),
         vec![Region {
             start: 0x8000_0300,
             data: patch_payload.to_vec(),
@@ -456,7 +462,7 @@ fn cli_merges_hex_elf_srec_and_bin_deterministically_with_crc32_and_crc16() {
         decode_ihex(&hex_text).unwrap().regions,
         decode_srec(&srec_text).unwrap().regions,
     ] {
-        let img = FlashImage::from_regions(0, 0x8000_0000, decoded_regions).unwrap();
+        let img = FlashImage::from_regions(0, Some(0x8000_0000), decoded_regions).unwrap();
         assert_eq!(
             img.read_range(
                 rustauto_image::AddressRange::parse("0x80000000..0x80000008").unwrap(),
@@ -571,15 +577,17 @@ fn cli_rejects_ambiguous_crc_symbol_and_overlapping_crc_targets() {
     let make_elf = |base: u32, sym_addr: u32| -> Vec<u8> {
         let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
         b.entry(base)
-            .add_phdr(ProgramHeaderSpec::load_bytes(base, &[0xAA; 16]));
-        let idx = b.add_text_section(".text", base, SHF_ALLOC | SHF_EXECINSTR, &[0xAA; 16]);
+            .add_phdr(ProgramHeaderSpec::load_bytes(base, &[0xAA; 16]))
+            .add_phdr(ProgramHeaderSpec::load_bytes(sym_addr, &[0xFF; 4]));
+        b.add_text_section(".text", base, SHF_ALLOC | SHF_EXECINSTR, &[0xAA; 16]);
+        let crc_idx = b.add_text_section(".crc", sym_addr, SHF_ALLOC, &[0xFF; 4]);
         b.add_symbol(SymbolSpec {
             name: "__dup_crc".to_string(),
             st_value: sym_addr,
             st_size: 4,
             st_info: (STB_GLOBAL << 4) | 1,
             st_other: 0,
-            st_shndx: idx,
+            st_shndx: crc_idx,
         });
         b.build()
     };
@@ -970,19 +978,25 @@ fn cli_end_to_end_transforms_hash_and_external_signer_stdin_and_file() {
 
     let td = PrivateTempDir::new("rustauto-image-secure-boot").unwrap();
 
-    // Build an ELF with unaligned code at 0x8000_0010 and symbols for patch/hash/sign.
+    // Build an ELF with unaligned code at 0x8000_0010 and loadable slots for patch/hash/sign.
     let code: Vec<u8> = (0x10u8..0x30).collect();
+    let hdr_slot = [0xFFu8; 4];
+    let trailer_slot = [0xFFu8; 96];
     let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
     b.entry(0x8000_0010)
-        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0010, &code));
-    let idx = b.add_text_section(".text", 0x8000_0010, SHF_ALLOC | SHF_EXECINSTR, &code);
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &hdr_slot))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0010, &code))
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_00A0, &trailer_slot));
+    let hdr_idx = b.add_text_section(".fw_hdr", 0x8000_0000, SHF_ALLOC, &hdr_slot);
+    b.add_text_section(".text", 0x8000_0010, SHF_ALLOC | SHF_EXECINSTR, &code);
+    let trailer_idx = b.add_text_section(".fw_trailer", 0x8000_00A0, SHF_ALLOC, &trailer_slot);
     b.add_symbol(SymbolSpec {
         name: "__fw_version".to_string(),
         st_value: 0x8000_0000,
         st_size: 4,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: idx,
+        st_shndx: hdr_idx,
     });
     b.add_symbol(SymbolSpec {
         name: "__fw_sha256".to_string(),
@@ -990,7 +1004,7 @@ fn cli_end_to_end_transforms_hash_and_external_signer_stdin_and_file() {
         st_size: 32,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: idx,
+        st_shndx: trailer_idx,
     });
     b.add_symbol(SymbolSpec {
         name: "__fw_sig".to_string(),
@@ -998,7 +1012,7 @@ fn cli_end_to_end_transforms_hash_and_external_signer_stdin_and_file() {
         st_size: 64,
         st_info: (STB_GLOBAL << 4) | 1,
         st_other: 0,
-        st_shndx: idx,
+        st_shndx: trailer_idx,
     });
     let elf_path = td.path().join("app.elf");
     fs::write(&elf_path, b.build()).unwrap();
@@ -1243,7 +1257,7 @@ fn cli_remapped_symbol_targets_validate_window_overlaps_and_chained_boundaries()
         ("__app_crc32", 0x8000_007C, 4),
         ("__app_sha256", 0x8000_0080, 32),
         ("__app_sig", 0x8000_00A0, 64),
-        ("__straddle", 0x8000_00FE, 4),
+        ("__straddle", 0x8000_007E, 4),
     ] {
         b.add_symbol(SymbolSpec {
             name: name.to_string(),
@@ -1491,7 +1505,8 @@ fn cli_diff_compares_across_formats_with_ignore_range_fill_byte_and_json() {
 
 #[test]
 fn cli_verify_validates_manifest_crc_sha256_and_external_signatures() {
-    let code: Vec<u8> = (0u8..64).collect();
+    let mut code: Vec<u8> = (0u8..64).collect();
+    code.resize(0xC0, 0xFF);
     let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
     b.entry(0x8000_0000)
         .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &code));
@@ -1525,7 +1540,6 @@ fn cli_verify_validates_manifest_crc_sha256_and_external_signatures() {
     let td = PrivateTempDir::new("rustauto-image-cli-verify").unwrap();
     let elf_path = td.path().join("app.elf");
     let hex_out = td.path().join("release.hex");
-    let sha_sidecar = td.path().join("release.sha256");
     let signer_script = td.path().join("sign_echo.py");
     let verifier_script = td.path().join("verify_echo.py");
     let manifest_path = td.path().join("build.json");
@@ -1579,7 +1593,7 @@ sys.exit(0)
         "algo": "sha256",
         "range": "0x80000000..0x80000080",
         "symbol": "__app_sha256",
-        "out": "{}"
+        "out": "release.sha256"
       }}
     ],
     "signatures": [
@@ -1597,14 +1611,14 @@ sys.exit(0)
     ]
   }}
 }}"#,
-        sha_sidecar.display(),
         signer_script.display(),
         verifier_script.display(),
     );
     fs::write(&manifest_path, &manifest_json).unwrap();
 
-    // Build the signed image using the manifest.
+    // Build the signed image using the manifest (cwd = td.path() so relative hashes[0].out lands beside build.json).
     let build_out = Command::new(BIN)
+        .current_dir(td.path())
         .arg(&elf_path)
         .args([
             "--manifest",
@@ -1620,13 +1634,33 @@ sys.exit(0)
         String::from_utf8_lossy(&build_out.stderr)
     );
 
-    // 1. Verify unmodified image with the same manifest + ELF symbols -> exit 0.
+    // 0. Without --allow-manifest-verifiers, manifest verify_cmd must fail closed.
+    let denied_out = Command::new(BIN)
+        .args([
+            "verify",
+            &hex_out.display().to_string(),
+            "--manifest",
+            &manifest_path.display().to_string(),
+            "--elf",
+            &elf_path.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(denied_out.status.code(), Some(1));
+    let denied_stderr = String::from_utf8_lossy(&denied_out.stderr);
+    assert!(
+        denied_stderr.contains("--allow-manifest-verifiers"),
+        "{denied_stderr}"
+    );
+
+    // 1. Verify unmodified image with the same manifest + ELF symbols + --allow-manifest-verifiers -> exit 0.
     let ok_out = Command::new(BIN)
         .args([
             "verify",
             &hex_out.display().to_string(),
             "--manifest",
             &manifest_path.display().to_string(),
+            "--allow-manifest-verifiers",
             "--elf",
             &elf_path.display().to_string(),
             "--json",
@@ -1670,6 +1704,7 @@ sys.exit(0)
             &corrupted_hex.display().to_string(),
             "--manifest",
             &manifest_path.display().to_string(),
+            "--allow-manifest-verifiers",
             "--elf",
             &elf_path.display().to_string(),
         ])
@@ -2340,4 +2375,86 @@ fn cli_a2l_include_graph_errors_and_collision_guards_write_no_outputs() {
         assert!(!sym_a2l.exists());
         assert_eq!(fs::read_to_string(&outside_victim).unwrap(), "DO_NOT_TOUCH");
     }
+}
+
+#[test]
+fn cli_json_reports_zero_entry_for_rh850_elf_and_null_for_raw_bin() {
+    let td = PrivateTempDir::new("rustauto-image-optional-entry").unwrap();
+
+    // 1. RH850 ELF32 with entry 0x0000_0000 reports "entry":"0x00000000" and emits type 05 record.
+    let rh850_code = [0x00, 0x00, 0x60, 0x00, 0x7F, 0x00, 0x01, 0x02];
+    let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+    b.entry(0x0000_0000)
+        .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &rh850_code));
+    b.add_text_section(".text", 0x0000_0000, SHF_ALLOC | SHF_EXECINSTR, &rh850_code);
+    let elf_path = td.path().join("rh850.elf");
+    fs::write(&elf_path, b.build()).unwrap();
+
+    let rh850_hex = td.path().join("rh850.hex");
+    let rh850_out = Command::new(BIN)
+        .args([
+            &elf_path.display().to_string(),
+            "--hex",
+            &rh850_hex.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rh850_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rh850_out.stderr)
+    );
+    let rh850_stdout = String::from_utf8_lossy(&rh850_out.stdout);
+    assert!(
+        rh850_stdout.contains("\"entry\":\"0x00000000\""),
+        "{rh850_stdout}"
+    );
+    let decoded_rh850 = decode_ihex(&fs::read_to_string(&rh850_hex).unwrap()).unwrap();
+    assert_eq!(decoded_rh850.start_address, Some(0x0000_0000));
+
+    // --no-start-address still suppresses the type 05 record for RH850.
+    let rh850_no_start_hex = td.path().join("rh850_no_start.hex");
+    let no_start_out = Command::new(BIN)
+        .args([
+            &elf_path.display().to_string(),
+            "--no-start-address",
+            "--hex",
+            &rh850_no_start_hex.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        no_start_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&no_start_out.stderr)
+    );
+    let decoded_no_start = decode_ihex(&fs::read_to_string(&rh850_no_start_hex).unwrap()).unwrap();
+    assert_eq!(decoded_no_start.start_address, None);
+
+    // 2. Raw binary input reports "entry":null and omits the Intel HEX type 05 record.
+    let bin_path = td.path().join("cal.bin");
+    fs::write(&bin_path, [0xCA, 0xFE, 0xBA, 0xBE]).unwrap();
+    let bin_spec = format!("{}@0x00010000", bin_path.display());
+    let bin_hex = td.path().join("cal.hex");
+    let bin_out = Command::new(BIN)
+        .args([
+            "--input",
+            &bin_spec,
+            "--hex",
+            &bin_hex.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bin_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bin_out.stderr)
+    );
+    let bin_stdout = String::from_utf8_lossy(&bin_out.stdout);
+    assert!(bin_stdout.contains("\"entry\":null"), "{bin_stdout}");
+    let decoded_bin = decode_ihex(&fs::read_to_string(&bin_hex).unwrap()).unwrap();
+    assert_eq!(decoded_bin.start_address, None);
 }

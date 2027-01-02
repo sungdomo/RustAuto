@@ -850,7 +850,8 @@ Audits CRC-32 / CRC-16 checksums, FIPS 180-4 SHA-256 digests (embedded and/or si
 | `<IMAGE>` | Primary flash image to verify (`.elf`, `.hex`/`.ihex`, `.srec`/`.mot`/`.s19`/`.s28`/`.s37`, or `<PATH>@<ADDR>`) |
 | `--input <SPEC>` | Add an additional image input to merge before verification (repeatable) |
 | `--elf <PATH>` | Optional ELF32 symbol source for resolving `symbol=<NAME>` targets (repeatable) |
-| `--manifest <PATH>` | Load `fill_byte`, `remaps`, `crc`/`crcs`, `hashes` (resolving relative `out` paths against the manifest directory), and `signatures` (fails closed if any declared signature omits `verify_cmd`) from a JSON build manifest |
+| `--manifest <PATH>` | Load `fill_byte`, `remaps`, `crc`/`crcs`, `hashes` (confining `out` paths to the manifest directory without `..` traversal or symlinks), and `signatures` (fails closed if any declared signature omits `verify_cmd` or if `--allow-manifest-verifiers` is not passed) from a JSON build manifest |
+| `--allow-manifest-verifiers` | Allow external verifier commands declared in manifest `image.signatures[*].verify_cmd` (disabled by default for security) |
 | `--remap <SPEC>` | Record address remap for translating ELF32 symbol targets (repeatable) |
 | `--fill-byte <BYTE>` | Default fill byte for unpopulated gaps in verified ranges (default: `0xFF`) |
 | `--crc <SPEC>` | Verify a CRC-32 or CRC-16 block (repeatable; same `key=value` syntax as forward build) |

@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <fenv.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -415,6 +416,61 @@ int main(void) {
         fpclassify(f_zero) != FP_ZERO || fpclassify(f_sub) != FP_SUBNORMAL ||
         fpclassify(f_norm) != FP_NORMAL)
       return fail(60);
+  }
+
+  /* <stdatomic.h> */
+  {
+    _Static_assert(sizeof(atomic_uint) == sizeof(unsigned int),
+                   "atomic_uint size mismatch");
+    _Static_assert(sizeof(_Atomic uint64_t) == sizeof(uint64_t),
+                   "_Atomic uint64_t size mismatch");
+    _Static_assert(_Alignof(_Atomic uint64_t) == 8u,
+                   "_Atomic uint64_t must be 8-byte aligned for C++17 ABI parity");
+
+    atomic_uint a32 = ATOMIC_VAR_INIT(0u);
+    atomic_init(&a32, 10u);
+    if (atomic_load(&a32) != 10u)
+      return fail(64);
+    atomic_store_explicit(&a32, 20u, memory_order_release);
+    if (atomic_exchange(&a32, 30u) != 20u || atomic_load(&a32) != 30u)
+      return fail(65);
+    unsigned int exp32 = 1u;
+    if (atomic_compare_exchange_strong(&a32, &exp32, 40u) || exp32 != 30u)
+      return fail(66);
+    if (!atomic_compare_exchange_strong(&a32, &exp32, 40u) ||
+        atomic_fetch_add(&a32, 5u) != 40u || atomic_fetch_sub(&a32, 3u) != 45u ||
+        atomic_fetch_or(&a32, 0x100u) != 42u ||
+        atomic_fetch_and(&a32, 0xFFu) != (42u | 0x100u) ||
+        atomic_fetch_xor(&a32, 0x0Fu) != 42u ||
+        atomic_load(&a32) != (42u ^ 0x0Fu))
+      return fail(67);
+
+    _Atomic uint64_t a64 = ATOMIC_VAR_INIT(0x00000000FFFFFFF0ULL);
+    if (atomic_fetch_add(&a64, 0x20ULL) != 0x00000000FFFFFFF0ULL ||
+        atomic_load(&a64) != 0x0000000100000010ULL)
+      return fail(68);
+    if (atomic_fetch_sub(&a64, 0x10ULL) != 0x0000000100000010ULL ||
+        atomic_exchange(&a64, 0x1122334455667788ULL) != 0x0000000100000000ULL)
+      return fail(69);
+    uint64_t exp64 = 0ULL;
+    if (atomic_compare_exchange_strong(&a64, &exp64, 9ULL) ||
+        exp64 != 0x1122334455667788ULL ||
+        !atomic_compare_exchange_strong(&a64, &exp64, 0xF0F0000000000F0FULL))
+      return fail(70);
+    if (atomic_fetch_or(&a64, 0x0000FFFF00000000ULL) != 0xF0F0000000000F0FULL ||
+        atomic_fetch_and(&a64, 0x00FFFFFF0000FFFFULL) != 0xF0F0FFFF00000F0FULL ||
+        atomic_fetch_xor(&a64, 0x00000000000000FFULL) != 0x00F0FFFF00000F0FULL ||
+        atomic_load(&a64) != 0x00F0FFFF00000FF0ULL)
+      return fail(71);
+
+    atomic_flag fl = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&fl) || !atomic_flag_test_and_set(&fl))
+      return fail(72);
+    atomic_flag_clear(&fl);
+    if (atomic_flag_test_and_set_explicit(&fl, memory_order_acq_rel))
+      return fail(73);
+    atomic_thread_fence(memory_order_seq_cst);
+    atomic_signal_fence(memory_order_acq_rel);
   }
 
   return 0;

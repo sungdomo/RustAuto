@@ -1010,6 +1010,11 @@ fn parse_signature_entry(
             if s.trim().is_empty() {
                 return Err(format!("manifest '{prefix}.verify_cmd' must not be empty"));
             }
+            if s.contains('\0') {
+                return Err(format!(
+                    "manifest '{prefix}.verify_cmd' must not contain NUL bytes"
+                ));
+            }
             Some(s.to_string())
         }
     };
@@ -1031,6 +1036,11 @@ fn parse_signature_entry(
                         item.type_name()
                     )
                 })?;
+                if s.contains('\0') {
+                    return Err(format!(
+                        "manifest '{prefix}.verify_args[{arg_idx}]' must not contain NUL bytes"
+                    ));
+                }
                 verify_args.push(s.to_string());
             }
         }
@@ -1249,5 +1259,26 @@ mod tests {
         assert_eq!(a2l.output, PathBuf::from("build/ecu_synced.a2l"));
         assert!(a2l.sync_types);
         assert!(a2l.strict);
+    }
+
+    #[test]
+    fn rejects_nul_bytes_in_verify_cmd_and_verify_args() {
+        let err_cmd = ImageManifest::parse_json_str(
+            r#"{"image": {"signatures": [{"range": "0x0..0x10", "addr": "0x10", "cmd": "sign", "verify_cmd": "ver\u0000ify", "sig_len": 32}]}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            err_cmd.contains("verify_cmd") && err_cmd.contains("NUL"),
+            "{err_cmd}"
+        );
+
+        let err_arg = ImageManifest::parse_json_str(
+            r#"{"image": {"signatures": [{"range": "0x0..0x10", "addr": "0x10", "cmd": "sign", "verify_cmd": "verify", "verify_args": ["ok", "bad\u0000arg"], "sig_len": 32}]}}"#,
+        )
+        .unwrap_err();
+        assert!(
+            err_arg.contains("verify_args[1]") && err_arg.contains("NUL"),
+            "{err_arg}"
+        );
     }
 }

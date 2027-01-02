@@ -65,8 +65,8 @@ pub struct DiffSpan {
 /// Entry-point address mismatch recorded when [`DiffOptions::compare_entry`] is enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryDiff {
-    pub left: u32,
-    pub right: u32,
+    pub left: Option<u32>,
+    pub right: Option<u32>,
 }
 
 /// Complete deterministic result of comparing two [`FlashImage`] values.
@@ -505,7 +505,7 @@ mod tests {
     use super::*;
     use crate::{IhexOptions, SrecOptions, SrecVariant};
 
-    fn make_img(entry: u32, regions: Vec<(u32, Vec<u8>)>) -> FlashImage {
+    fn make_img(entry: Option<u32>, regions: Vec<(u32, Vec<u8>)>) -> FlashImage {
         let regs = regions
             .into_iter()
             .map(|(start, data)| Region { start, data })
@@ -516,7 +516,7 @@ mod tests {
     #[test]
     fn equal_images_across_hex_and_srec_formats_report_zero_diffs() {
         let base = make_img(
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 (0x8000_0000, (0u8..48).collect()),
                 (0x8000_0100, vec![0xDE, 0xAD, 0xBE, 0xEF]),
@@ -556,14 +556,14 @@ mod tests {
     #[test]
     fn reports_added_removed_and_modified_spans_with_exact_addresses() {
         let left = make_img(
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 (0x8000_0000, vec![0x01, 0x02, 0x03, 0x04]),
                 (0x8000_0010, vec![0xAA, 0xBB, 0xCC, 0xDD]),
             ],
         );
         let right = make_img(
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 (0x8000_0002, vec![0x03, 0xFF, 0x05, 0x06]),
                 (0x8000_0020, vec![0x11, 0x22]),
@@ -617,14 +617,14 @@ mod tests {
     #[test]
     fn supports_window_ignore_range_fill_byte_and_entry_comparison() {
         let left = make_img(
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![(
                 0x8000_0000,
                 vec![0x10, 0x20, 0xAA, 0xBB, 0x30, 0x40, 0xFF, 0xFF],
             )],
         );
         let right = make_img(
-            0x8000_0004,
+            Some(0x8000_0004),
             vec![
                 (0x8000_0000, vec![0x10, 0x20, 0xCC, 0xDD, 0x30, 0x40]),
                 (0x8000_0100, vec![0x99, 0x88]),
@@ -656,15 +656,36 @@ mod tests {
         assert_eq!(
             report_entry.entry_diff,
             Some(EntryDiff {
-                left: 0x8000_0000,
-                right: 0x8000_0004,
+                left: Some(0x8000_0000),
+                right: Some(0x8000_0004),
+            })
+        );
+
+        // Comparing an explicit 0x0000_0000 entry against an absent (None) entry reports a mismatch.
+        let zero_entry = make_img(Some(0x0000_0000), vec![(0x0000_0000, vec![0x10, 0x20])]);
+        let absent_entry = make_img(None, vec![(0x0000_0000, vec![0x10, 0x20])]);
+        let zero_vs_none = zero_entry
+            .diff(
+                &absent_entry,
+                &DiffOptions {
+                    compare_entry: true,
+                    ..DiffOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(!zero_vs_none.is_equal());
+        assert_eq!(
+            zero_vs_none.entry_diff,
+            Some(EntryDiff {
+                left: Some(0x0000_0000),
+                right: None,
             })
         );
     }
 
     #[test]
     fn rejects_oversized_diff_window() {
-        let img = make_img(0, vec![(0x8000_0000, vec![0x01, 0x02])]);
+        let img = make_img(None, vec![(0x8000_0000, vec![0x01, 0x02])]);
         let err = img
             .diff(
                 &img,

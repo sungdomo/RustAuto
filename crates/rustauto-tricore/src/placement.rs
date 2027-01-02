@@ -194,3 +194,229 @@ macro_rules! cal_overlay {
         )+
     };
 }
+
+/// Place one or more initialized `static` items into the `A0`-relative Small
+/// Data Area (`.sdata`, VMA in `DSPR0` with Flash LMA copied via `__copy_table`).
+#[macro_export]
+macro_rules! sda_a0_data {
+    ($($item:item)+) => {
+        $(
+            #[unsafe(link_section = ".sdata")]
+            $item
+        )+
+    };
+}
+
+/// Place one or more zero-initialized `static` items into the `A0`-relative
+/// Small Data Area BSS (`.sbss` in `DSPR0`, zeroed via `__clear_table`).
+#[macro_export]
+macro_rules! sda_a0_bss {
+    ($($item:item)+) => {
+        $(
+            #[unsafe(link_section = ".sbss")]
+            $item
+        )+
+    };
+}
+
+/// Place one or more read-only `static` items into the `A1`-relative Small
+/// Constant Area (`.sdata2` in `PFLASH`).
+#[macro_export]
+macro_rules! sda_a1_rodata {
+    ($($item:item)+) => {
+        $(
+            #[unsafe(link_section = ".sdata2")]
+            $item
+        )+
+    };
+}
+
+/// Place one or more initialized `static` items into the `A8`-relative Small
+/// Data Area (`.sdata3`, VMA in `DSPR0` with Flash LMA copied via `__copy_table`).
+#[macro_export]
+macro_rules! sda_a8_data {
+    ($($item:item)+) => {
+        $(
+            #[unsafe(link_section = ".sdata3")]
+            $item
+        )+
+    };
+}
+
+/// Place one or more zero-initialized `static` items into the `A8`-relative
+/// Small Data Area BSS (`.sbss3` in `DSPR0`, zeroed via `__clear_table`).
+#[macro_export]
+macro_rules! sda_a8_bss {
+    ($($item:item)+) => {
+        $(
+            #[unsafe(link_section = ".sbss3")]
+            $item
+        )+
+    };
+}
+
+/// Place one or more initialized `static` items into the `A9`-relative Small
+/// Data Area (`.sdata4`, VMA in `DSPR0` with Flash LMA copied via `__copy_table`).
+#[macro_export]
+macro_rules! sda_a9_data {
+    ($($item:item)+) => {
+        $(
+            #[unsafe(link_section = ".sdata4")]
+            $item
+        )+
+    };
+}
+
+/// Place one or more zero-initialized `static` items into the `A9`-relative
+/// Small Data Area BSS (`.sbss4` in `DSPR0`, zeroed via `__clear_table`).
+#[macro_export]
+macro_rules! sda_a9_bss {
+    ($($item:item)+) => {
+        $(
+            #[unsafe(link_section = ".sbss4")]
+            $item
+        )+
+    };
+}
+
+/// Place one or more AUTOSAR functions into `.text.autosar_code` or an
+/// 8-byte MPU-aligned safety partition section (`.autosar_code_qm`,
+/// `.autosar_code_asil_a`..`.autosar_code_asil_d`).
+///
+/// Matches the ELF section names emitted by `runtime/c/include/autosar/MemMap.h`.
+#[macro_export]
+macro_rules! autosar_code {
+    (qm, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_code_qm")] $item)+ };
+    (asil_a, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_code_asil_a")] $item)+ };
+    (asil_b, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_code_asil_b")] $item)+ };
+    (asil_c, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_code_asil_c")] $item)+ };
+    (asil_d, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_code_asil_d")] $item)+ };
+    ($($item:item)+) => { $(#[unsafe(link_section = ".text.autosar_code")] $item)+ };
+}
+
+/// Place one or more hot AUTOSAR functions into `.text_fast.autosar_code_fast`
+/// (mapped into `PSPR0` with Flash LMA on TriCore, matching `START_SEC_CODE_FAST`).
+#[macro_export]
+macro_rules! autosar_code_fast {
+    ($($item:item)+) => {
+        $(
+            #[unsafe(link_section = ".text_fast.autosar_code_fast")]
+            $item
+        )+
+    };
+}
+
+/// Place one or more AUTOSAR read-only `static` items into
+/// `.rodata.autosar_const` or an 8-byte MPU-aligned safety partition section
+/// (`.autosar_const_qm`, `.autosar_const_asil_a`..`.autosar_const_asil_d`).
+#[macro_export]
+macro_rules! autosar_const {
+    (qm, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_const_qm")] $item)+ };
+    (asil_a, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_const_asil_a")] $item)+ };
+    (asil_b, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_const_asil_b")] $item)+ };
+    (asil_c, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_const_asil_c")] $item)+ };
+    (asil_d, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_const_asil_d")] $item)+ };
+    ($($item:item)+) => { $(#[unsafe(link_section = ".rodata.autosar_const")] $item)+ };
+}
+
+/// Place one or more fast AUTOSAR read-only `static` items into
+/// `.srodata.autosar_const_fast` (mapped into `A1`-relative `.sdata2` on
+/// TriCore, matching `START_SEC_CONST_FAST`).
+#[macro_export]
+macro_rules! autosar_const_fast {
+    ($($item:item)+) => {
+        $(
+            #[unsafe(link_section = ".srodata.autosar_const_fast")]
+            $item
+        )+
+    };
+}
+
+/// Place one or more AUTOSAR calibration `static` items into `.cal_overlay`
+/// (matching `START_SEC_CALIB_*` in `MemMap.h`).
+#[macro_export]
+macro_rules! autosar_calib {
+    ($($item:item)+) => {
+        $(
+            #[unsafe(link_section = ".cal_overlay")]
+            $item
+        )+
+    };
+}
+
+/// Place one or more AUTOSAR initialized `static` items into
+/// `.data.autosar_data` or an 8-byte MPU-aligned safety partition section
+/// (`.autosar_data_qm`, `.autosar_data_asil_a`..`.autosar_data_asil_d`).
+#[macro_export]
+macro_rules! autosar_var_init {
+    (qm, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_data_qm")] $item)+ };
+    (asil_a, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_data_asil_a")] $item)+ };
+    (asil_b, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_data_asil_b")] $item)+ };
+    (asil_c, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_data_asil_c")] $item)+ };
+    (asil_d, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_data_asil_d")] $item)+ };
+    ($($item:item)+) => { $(#[unsafe(link_section = ".data.autosar_data")] $item)+ };
+}
+
+/// Place one or more AUTOSAR zero-initialized `static` items into
+/// `.bss.autosar_bss` or an 8-byte MPU-aligned safety partition section
+/// (`.autosar_bss_qm`, `.autosar_bss_asil_a`..`.autosar_bss_asil_d`).
+#[macro_export]
+macro_rules! autosar_var_cleared {
+    (qm, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_bss_qm")] $item)+ };
+    (asil_a, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_bss_asil_a")] $item)+ };
+    (asil_b, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_bss_asil_b")] $item)+ };
+    (asil_c, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_bss_asil_c")] $item)+ };
+    (asil_d, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_bss_asil_d")] $item)+ };
+    ($($item:item)+) => { $(#[unsafe(link_section = ".bss.autosar_bss")] $item)+ };
+}
+
+/// Place one or more AUTOSAR non-initialized `static` items into
+/// `.noinit.autosar_noinit` or an 8-byte MPU-aligned safety partition section
+/// (`.autosar_noinit_qm`, `.autosar_noinit_asil_a`..`.autosar_noinit_asil_d`).
+#[macro_export]
+macro_rules! autosar_var_no_init {
+    (qm, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_noinit_qm")] $item)+ };
+    (asil_a, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_noinit_asil_a")] $item)+ };
+    (asil_b, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_noinit_asil_b")] $item)+ };
+    (asil_c, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_noinit_asil_c")] $item)+ };
+    (asil_d, $($item:item)+) => { $(#[unsafe(link_section = ".autosar_noinit_asil_d")] $item)+ };
+    ($($item:item)+) => { $(#[unsafe(link_section = ".noinit.autosar_noinit")] $item)+ };
+}
+
+/// Place one or more fast AUTOSAR initialized `static` items into
+/// `.sdata.autosar_var_fast` (`A0`-relative `.sdata`, matching
+/// `START_SEC_VAR_FAST_INIT_*`).
+#[macro_export]
+macro_rules! autosar_var_fast_init {
+    ($($item:item)+) => {
+        $(
+            #[unsafe(link_section = ".sdata.autosar_var_fast")]
+            $item
+        )+
+    };
+}
+
+/// Place one or more fast AUTOSAR zero-initialized `static` items into
+/// `.sbss.autosar_var_fast` (`A0`-relative `.sbss`, matching
+/// `START_SEC_VAR_FAST_CLEARED_*`).
+#[macro_export]
+macro_rules! autosar_var_fast_cleared {
+    ($($item:item)+) => {
+        $(
+            #[unsafe(link_section = ".sbss.autosar_var_fast")]
+            $item
+        )+
+    };
+}
+
+/// Place one or more fast AUTOSAR non-initialized `static` items into
+/// `.noinit.autosar_var_fast` (matching `START_SEC_VAR_FAST_NO_INIT_*`).
+#[macro_export]
+macro_rules! autosar_var_fast_no_init {
+    ($($item:item)+) => {
+        $(
+            #[unsafe(link_section = ".noinit.autosar_var_fast")]
+            $item
+        )+
+    };
+}

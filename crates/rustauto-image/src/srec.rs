@@ -219,10 +219,9 @@ pub fn encode_srec(image: &FlashImage, opts: &SrecOptions) -> Result<String, Str
         }
     }
 
-    let term_addr = if u64::from(image.entry()) <= max_addr {
-        image.entry()
-    } else {
-        0
+    let term_addr = match image.entry() {
+        Some(entry) if u64::from(entry) <= max_addr => entry,
+        _ => 0,
     };
     let term_buf = encode_addr(term_addr, opts.variant);
     push_srec_line(
@@ -433,7 +432,7 @@ mod tests {
         let data: Vec<u8> = (0..250).map(|i| (i & 0xFF) as u8).collect();
         let img = FlashImage::from_regions(
             44,
-            0xFFFF_FF06,
+            Some(0xFFFF_FF06),
             vec![Region {
                 start: 0xFFFF_FF06,
                 data: data.clone(),

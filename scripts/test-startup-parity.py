@@ -692,10 +692,10 @@ def verify_static_contracts(root: Path) -> None:
                 re.M,
             ), f"{spec['path']}: missing __CRAM_NOINIT_BEGIN = __NOINIT_BEGIN;"
             assert re.search(
-                r"^\s*__CRAM_NOINIT_END\s*=\s*__SHARED_NOINIT_END\s*;",
+                r"^\s*__CRAM_NOINIT_END\s*=\s*__AUTOSAR_NOINIT_ASIL_D_END\s*;",
                 cleaned,
                 re.M,
-            ), f"{spec['path']}: missing __CRAM_NOINIT_END = __SHARED_NOINIT_END;"
+            ), f"{spec['path']}: missing __CRAM_NOINIT_END = __AUTOSAR_NOINIT_ASIL_D_END;"
             shared_bss_m = re.search(
                 r"\.shared_bss\s*\(\s*NOLOAD\s*\)\s*:\s*ALIGN\s*\([^)]*\)\s*\{([^}]*)\}",
                 cleaned,
@@ -1204,6 +1204,8 @@ def verify_static_contracts(root: Path) -> None:
         ".macro rh850_zero_cluster1_ram_ecc",
         ".macro rh850_init_base_regs",
         ".macro rh850_copy_data",
+        ".macro rh850_copy_autosar_data",
+        ".macro rh850_zero_autosar_bss",
         ".macro rh850_init_shared_ram",
         ".macro rh850_run_init_array",
         "mov r0, r1",
@@ -1223,11 +1225,29 @@ def verify_static_contracts(root: Path) -> None:
         "__SHARED_DATA_END",
         "__SHARED_BSS_BEGIN",
         "__SHARED_BSS_END",
+        "__AUTOSAR_DATA_QM_LMA",
+        "__AUTOSAR_DATA_ASIL_D_LMA",
+        "__AUTOSAR_BSS_QM_BEGIN",
+        "__AUTOSAR_BSS_ASIL_D_END",
         "__init_array_start",
         "__init_array_end",
         "jarl [r6], r31",
     ):
         assert required in rh_startup_txt, f"bsp/common/rh850_startup.inc missing: {required}"
+
+    shared_macro_m = re.search(
+        r"^\.macro\s+rh850_init_shared_ram\b(.*?)^\.endm\b",
+        rh_startup_txt,
+        re.M | re.S,
+    )
+    assert shared_macro_m is not None, "bsp/common/rh850_startup.inc: missing rh850_init_shared_ram macro"
+    shared_macro = shared_macro_m.group(1)
+    assert "rh850_copy_autosar_data" in shared_macro, (
+        "bsp/common/rh850_startup.inc: rh850_init_shared_ram must invoke rh850_copy_autosar_data"
+    )
+    assert "rh850_zero_autosar_bss" in shared_macro, (
+        "bsp/common/rh850_startup.inc: rh850_init_shared_ram must invoke rh850_zero_autosar_bss"
+    )
 
     # Verify Cluster RAM ECC zeroing gates on RESF (0xFF980800) with explicit retention-safe allowlist
     # (only SWRESF/WDTA0RF bits 0..1; any other bit such as PORF/LVD/DeepSTOP fails safe to full ECC zeroing).
@@ -1311,6 +1331,9 @@ def verify_static_contracts(root: Path) -> None:
             assert "__SHARED_BSS_BEGIN" in src and "__SHARED_BSS_END" in src, (
                 f"{rel_path}: missing RAM-HIL .shared_bss zeroing"
             )
+            assert "rh850_zero_autosar_bss" in src, (
+                f"{rel_path}: missing RAM-HIL .autosar_bss_* zeroing via rh850_zero_autosar_bss"
+            )
             assert "mov __EIINT_TABLE, r6" in src and "ldsr r6, 4, 1" in src, (
                 f"{rel_path}: RAM-HIL startup must load __EIINT_TABLE into INTBP (SR4, 1)"
             )
@@ -1319,6 +1342,9 @@ def verify_static_contracts(root: Path) -> None:
             )
             assert "rh850_init_base_regs" in src, (
                 f"{rel_path}: RAM-HIL startup must initialize all base regs via rh850_init_base_regs"
+            )
+            assert src.index("rh850_zero_autosar_bss") < src.index("rh850_init_base_regs"), (
+                f"{rel_path}: rh850_zero_autosar_bss must run before rh850_init_base_regs"
             )
             assert "rh850_run_init_array" in src, (
                 f"{rel_path}: RAM-HIL startup must invoke rh850_run_init_array"
@@ -1750,7 +1776,19 @@ def run_self_test() -> None:
             (
                 "drop_rh850_cram_noinit_symbols",
                 "bsp/rh850-u2x/memory.x",
-                "  __CRAM_NOINIT_BEGIN = __NOINIT_BEGIN;\n  __CRAM_NOINIT_END   = __SHARED_NOINIT_END;\n",
+                "  __CRAM_NOINIT_BEGIN = __NOINIT_BEGIN;\n  __CRAM_NOINIT_END   = __AUTOSAR_NOINIT_ASIL_D_END;\n",
+                "",
+            ),
+            (
+                "drop_rh850_autosar_data_copy",
+                "bsp/common/rh850_startup.inc",
+                "\trh850_copy_autosar_data\n",
+                "",
+            ),
+            (
+                "drop_rh850_ram_hil_autosar_bss_zero",
+                "bsp/rh850-u2x/start_ram.s",
+                "\trh850_zero_autosar_bss\n",
                 "",
             ),
             (

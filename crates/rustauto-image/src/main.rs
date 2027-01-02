@@ -13,7 +13,7 @@ use rustauto_targets::cli::{
 };
 use std::collections::BTreeSet;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -149,6 +149,7 @@ struct VerifyCliConfig {
     inputs: Vec<InputSpec>,
     elf_paths: Vec<PathBuf>,
     manifest_path: Option<PathBuf>,
+    allow_manifest_verifiers: bool,
     remaps: Vec<RemapSpec>,
     fill_byte: Option<u8>,
     crc_range: Option<AddressRange>,
@@ -793,6 +794,8 @@ Inputs:
 Options:
   --manifest <PATH>            Load CRC, hash, signature (verify_cmd), fill_byte, and remap
                                settings from a JSON build manifest.
+  --allow-manifest-verifiers   Allow external verifier commands declared in manifest
+                               image.signatures[*].verify_cmd (disabled by default for security).
   --remap <SPEC>               Record address remap for ELF symbol translation (repeatable).
   --fill-byte <BYTE>           Default fill byte for unpopulated gaps (default: 0xFF).
   --crc <SPEC>                 Verify a CRC block (repeatable):
@@ -913,6 +916,7 @@ fn parse_verify_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut inputs: Vec<InputSpec> = Vec::new();
     let mut elf_paths: Vec<PathBuf> = Vec::new();
     let mut manifest_path: Option<PathBuf> = None;
+    let mut allow_manifest_verifiers = false;
     let mut remaps: Vec<RemapSpec> = Vec::new();
     let mut fill_byte: Option<u8> = None;
     let mut crc_range: Option<AddressRange> = None;
@@ -964,6 +968,13 @@ fn parse_verify_args(args: &[String]) -> Result<ParseOutcome, String> {
                     return Err("--manifest path must not be empty".to_string());
                 }
                 manifest_path = Some(PathBuf::from(val));
+            }
+            ArgToken::Flag {
+                name: "--allow-manifest-verifiers",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--allow-manifest-verifiers", inline_value)?;
+                allow_manifest_verifiers = true;
             }
             ArgToken::Flag {
                 name: "--remap",
@@ -1093,6 +1104,7 @@ fn parse_verify_args(args: &[String]) -> Result<ParseOutcome, String> {
         inputs,
         elf_paths,
         manifest_path,
+        allow_manifest_verifiers,
         remaps,
         fill_byte,
         crc_range,
@@ -2108,16 +2120,30 @@ fn format_diff_span_json(span: &DiffSpan) -> String {
     )
 }
 
+fn format_optional_entry_json(entry: Option<u32>) -> String {
+    match entry {
+        Some(addr) => format!("\"0x{addr:08x}\""),
+        None => "null".to_string(),
+    }
+}
+
+fn format_optional_entry_text(entry: Option<u32>) -> String {
+    match entry {
+        Some(addr) => format!("0x{addr:08x}"),
+        None => "none".to_string(),
+    }
+}
+
 fn format_diff_side_json(spec: &InputSpec, img: &FlashImage) -> String {
     let base_field = match spec.format.base_addr() {
         Some(addr) => format!(",\"base_addr\":\"0x{addr:08x}\""),
         None => String::new(),
     };
     format!(
-        "{{\"path\":\"{}\",\"format\":\"{}\"{base_field},\"entry\":\"0x{:08x}\",\"regions\":{},\"bytes\":{}}}",
+        "{{\"path\":\"{}\",\"format\":\"{}\"{base_field},\"entry\":{},\"regions\":{},\"bytes\":{}}}",
         json_escape(&spec.path.display().to_string()),
         spec.format.as_str(),
-        img.entry(),
+        format_optional_entry_json(img.entry()),
         img.regions().len(),
         img.total_bytes(),
     )
@@ -2132,8 +2158,9 @@ fn emit_diff_report(
     if cfg.json {
         let entry_diff_json = match report.entry_diff {
             Some(ed) => format!(
-                "{{\"left\":\"0x{:08x}\",\"right\":\"0x{:08x}\"}}",
-                ed.left, ed.right
+                "{{\"left\":{},\"right\":{}}}",
+                format_optional_entry_json(ed.left),
+                format_optional_entry_json(ed.right),
             ),
             None => "null".to_string(),
         };
@@ -2172,7 +2199,11 @@ fn emit_diff_report(
         report.equal_bytes
     );
     if let Some(ed) = report.entry_diff {
-        println!("  entry: left=0x{:08x} right=0x{:08x}", ed.left, ed.right);
+        println!(
+            "  entry: left={} right={}",
+            format_optional_entry_text(ed.left),
+            format_optional_entry_text(ed.right),
+        );
     }
     for span in &report.spans {
         let len = span.range.len();
@@ -2221,20 +2252,111 @@ fn run_diff(cfg: &DiffCliConfig) -> Result<bool, String> {
     Ok(report.is_equal())
 }
 
-fn resolve_manifest_path(manifest_path: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        return path.to_path_buf();
+fn canonical_manifest_root(manifest_path: &Path) -> Result<PathBuf, String> {
+    let manifest_canonical = fs::canonicalize(manifest_path).map_err(|e| {
+        format!(
+            "failed to resolve manifest {}: {e}",
+            manifest_path.display()
+        )
+    })?;
+    manifest_canonical
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            format!(
+                "failed to determine parent directory for manifest {}",
+                manifest_path.display()
+            )
+        })
+}
+
+fn validate_manifest_relative_components<'a>(
+    rel_path: &'a Path,
+    field: &str,
+) -> Result<Vec<&'a OsStr>, String> {
+    if rel_path.is_absolute() {
+        return Err(format!(
+            "manifest '{field}' '{}' must be a relative path within the manifest directory",
+            rel_path.display()
+        ));
     }
-    match manifest_path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir.join(path),
-        _ => path.to_path_buf(),
+    let mut segs = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "manifest '{field}' '{}' must be a relative path within the manifest directory",
+                    rel_path.display()
+                ));
+            }
+            Component::ParentDir => {
+                return Err(format!(
+                    "manifest '{field}' '{}' must not contain parent directory traversal ('..')",
+                    rel_path.display()
+                ));
+            }
+            Component::CurDir => {}
+            Component::Normal(seg) => segs.push(seg),
+        }
     }
+    if segs.is_empty() {
+        return Err(format!(
+            "manifest '{field}' '{}' must name a file within the manifest directory",
+            rel_path.display()
+        ));
+    }
+    Ok(segs)
+}
+
+fn resolve_confined_manifest_input(
+    manifest_root: &Path,
+    rel_path: &Path,
+    field: &str,
+) -> Result<PathBuf, String> {
+    let segs = validate_manifest_relative_components(rel_path, field)?;
+    let mut cur = manifest_root.to_path_buf();
+    for (idx, seg) in segs.iter().enumerate() {
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur).map_err(|e| {
+            format!(
+                "failed to resolve manifest '{field}' '{}': {e}",
+                rel_path.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "manifest '{field}' '{}' must not traverse or target a symbolic link",
+                rel_path.display()
+            ));
+        }
+        if idx + 1 == segs.len() && !meta.file_type().is_file() {
+            return Err(format!(
+                "manifest '{field}' '{}' must be a regular file",
+                rel_path.display()
+            ));
+        }
+    }
+
+    let target_canonical = fs::canonicalize(&cur).map_err(|e| {
+        format!(
+            "failed to resolve manifest '{field}' '{}': {e}",
+            rel_path.display()
+        )
+    })?;
+    if !target_canonical.starts_with(manifest_root) {
+        return Err(format!(
+            "manifest '{field}' '{}' escapes the manifest directory '{}'",
+            rel_path.display(),
+            manifest_root.display()
+        ));
+    }
+    Ok(target_canonical)
 }
 
 fn apply_verify_manifest(
     cfg: &mut VerifyCliConfig,
     manifest: &ImageManifest,
-    manifest_path: &Path,
+    manifest_root: &Path,
 ) -> Result<(), String> {
     if cfg.fill_byte.is_none() {
         cfg.fill_byte = manifest.fill_byte;
@@ -2286,16 +2408,20 @@ fn apply_verify_manifest(
 
     if !manifest.hashes.is_empty() {
         let mut combined = Vec::with_capacity(manifest.hashes.len() + cfg.hash_specs.len());
-        for mh in &manifest.hashes {
+        for (idx, mh) in manifest.hashes.iter().enumerate() {
             let target = if let Some(addr) = mh.addr {
                 Some(CrcTarget::Address(addr))
             } else {
                 mh.symbol.clone().map(CrcTarget::Symbol)
             };
-            let out_path = mh
-                .out_path
-                .as_ref()
-                .map(|p| resolve_manifest_path(manifest_path, p));
+            let out_path = match &mh.out_path {
+                Some(p) => Some(resolve_confined_manifest_input(
+                    manifest_root,
+                    p,
+                    &format!("image.hashes[{idx}].out"),
+                )?),
+                None => None,
+            };
             combined.push(HashSpec {
                 algo: mh.algo,
                 range: mh.range,
@@ -2316,6 +2442,12 @@ fn apply_verify_manifest(
                     "manifest 'image.signatures[{idx}]' is missing 'verify_cmd'; cannot verify declared signature without a verifier command"
                 ));
             };
+            if !cfg.allow_manifest_verifiers {
+                return Err(
+                    "manifest 'image.signatures' defines external verifier command(s), which are disabled by default for security; pass --allow-manifest-verifiers to opt in"
+                        .to_string(),
+                );
+            }
             let target = if let Some(addr) = ms.addr {
                 CrcTarget::Address(addr)
             } else if let Some(ref sym) = ms.symbol {
@@ -2437,7 +2569,8 @@ fn run_verify(cfg: &VerifyCliConfig) -> Result<bool, String> {
     let mut effective = cfg.clone();
     if let Some(ref manifest_path) = cfg.manifest_path {
         let manifest = ImageManifest::from_file(manifest_path)?;
-        apply_verify_manifest(&mut effective, &manifest, manifest_path)?;
+        let manifest_root = canonical_manifest_root(manifest_path)?;
+        apply_verify_manifest(&mut effective, &manifest, &manifest_root)?;
     }
     let cfg = &effective;
 
@@ -2953,10 +3086,14 @@ fn run(cfg: &CliConfig) -> Result<(), String> {
         let patches_json: Vec<String> = patch_results.iter().map(format_patch_json).collect();
         let hashes_json: Vec<String> = hash_results.iter().map(format_hash_json).collect();
         let signatures_json: Vec<String> = sign_results.iter().map(format_sign_json).collect();
+        let entry_json = match image.entry() {
+            Some(addr) => format!("\"0x{addr:08x}\""),
+            None => "null".to_string(),
+        };
         println!(
-            "{{\"tool\":\"{TOOL_NAME}\",\"arch\":\"{}\",\"entry\":\"0x{:08x}\",\"inputs\":[{}],\"regions\":{},\"total_bytes\":{},\"remaps\":[{}],\"align\":{},\"patches\":[{}],\"crc\":{},\"crcs\":[{}],\"hashes\":[{}],\"signatures\":[{}],\"outputs\":[{}]{a2l_json_field}}}",
+            "{{\"tool\":\"{TOOL_NAME}\",\"arch\":\"{}\",\"entry\":{},\"inputs\":[{}],\"regions\":{},\"total_bytes\":{},\"remaps\":[{}],\"align\":{},\"patches\":[{}],\"crc\":{},\"crcs\":[{}],\"hashes\":[{}],\"signatures\":[{}],\"outputs\":[{}]{a2l_json_field}}}",
             image.arch_label(),
-            image.entry(),
+            entry_json,
             inputs_json.join(","),
             image.regions().len(),
             image.total_bytes(),
@@ -3686,7 +3823,7 @@ mod tests {
             ("__app_crc32", 0x8000_007C, 4),
             ("__app_sha256", 0x8000_0080, 32),
             ("__app_sig", 0x8000_00A0, 64),
-            ("__straddle", 0x8000_00FE, 4),
+            ("__straddle", 0x8000_007E, 4),
         ] {
             b.add_symbol(SymbolSpec {
                 name: name.to_string(),
@@ -3895,52 +4032,90 @@ mod tests {
     }
 
     #[test]
-    fn apply_verify_manifest_fails_closed_without_verify_cmd_and_resolves_hash_out() {
+    fn apply_verify_manifest_confines_hash_out_and_gates_verify_cmd() {
+        use rustauto_targets::temp_fs::PrivateTempDir;
+
+        let tmp = PrivateTempDir::new("rustauto-image-verify-manifest").unwrap();
+        let mdir = tmp.path().join("build");
+        let digests = mdir.join("digests");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&digests).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let digest_file = digests.join("fw.sha256");
+        fs::write(&digest_file, [0u8; 32]).unwrap();
+        let outside_file = outside.join("secret.sha256");
+        fs::write(&outside_file, [0u8; 32]).unwrap();
+
+        let manifest_file = mdir.join("manifest.json");
+        fs::write(&manifest_file, "{}").unwrap();
+        let manifest_root = canonical_manifest_root(&manifest_file).unwrap();
+
         let ParseOutcome::Verify(mut cfg) = parse_args(&to_vec(&[
             "verify",
             "release.hex",
             "--manifest",
-            "build/manifest.json",
+            manifest_file.to_str().unwrap(),
         ]))
         .unwrap() else {
             panic!("expected Verify outcome");
         };
 
-        // Manifest with a relative and absolute hash sidecar path.
+        // Relative hash sidecar path confined inside manifest_root resolves cleanly.
         let manifest_with_hashes = ImageManifest::parse_json_str(
             r#"{
   "schema_version": 1,
   "image": {
     "hashes": [
-      { "algo": "sha256", "range": "0x80000000..0x80000040", "out": "digests/fw.sha256" },
-      { "algo": "sha256", "range": "0x80000000..0x80000040", "out": "/abs/fw.sha256" }
+      { "algo": "sha256", "range": "0x80000000..0x80000040", "out": "digests/fw.sha256" }
     ]
   }
 }"#,
         )
         .unwrap();
-        apply_verify_manifest(
-            &mut cfg,
-            &manifest_with_hashes,
-            Path::new("build/manifest.json"),
-        )
-        .unwrap();
-        assert_eq!(cfg.hash_specs.len(), 2);
+        apply_verify_manifest(&mut cfg, &manifest_with_hashes, &manifest_root).unwrap();
+        assert_eq!(cfg.hash_specs.len(), 1);
         assert_eq!(
             cfg.hash_specs[0].out_path,
-            Some(PathBuf::from("build/digests/fw.sha256"))
+            Some(fs::canonicalize(&digest_file).unwrap())
         );
-        assert_eq!(
-            cfg.hash_specs[1].out_path,
-            Some(PathBuf::from("/abs/fw.sha256"))
-        );
+
+        // Absolute and parent-traversal hash sidecar paths must be rejected.
+        for (bad_out, expected_err) in [
+            (outside_file.display().to_string(), "relative path"),
+            (
+                "../outside/secret.sha256".to_string(),
+                "parent directory traversal",
+            ),
+        ] {
+            let ParseOutcome::Verify(mut bad_cfg) = parse_args(&to_vec(&[
+                "verify",
+                "release.hex",
+                "--manifest",
+                manifest_file.to_str().unwrap(),
+            ]))
+            .unwrap() else {
+                panic!("expected Verify outcome");
+            };
+            let bad_manifest = ImageManifest::parse_json_str(&format!(
+                r#"{{"schema_version":1,"image":{{"hashes":[{{"algo":"sha256","range":"0x80000000..0x80000040","out":"{}"}}]}}}}"#,
+                bad_out.replace('\\', "\\\\")
+            ))
+            .unwrap();
+            let err =
+                apply_verify_manifest(&mut bad_cfg, &bad_manifest, &manifest_root).unwrap_err();
+            assert!(
+                err.contains(expected_err),
+                "bad_out={bad_out}: expected '{expected_err}', got '{err}'"
+            );
+        }
 
         // Manifest with a signature lacking verify_cmd must fail closed even when CRCs exist.
         let ParseOutcome::Verify(mut sig_cfg) = parse_args(&to_vec(&[
             "verify",
             "release.hex",
             "--manifest",
-            "build/manifest.json",
+            manifest_file.to_str().unwrap(),
         ]))
         .unwrap() else {
             panic!("expected Verify outcome");
@@ -3964,14 +4139,56 @@ mod tests {
 }"#,
         )
         .unwrap();
-        let err = apply_verify_manifest(
-            &mut sig_cfg,
-            &manifest_missing_verify_cmd,
-            Path::new("build/manifest.json"),
-        )
-        .unwrap_err();
+        let err = apply_verify_manifest(&mut sig_cfg, &manifest_missing_verify_cmd, &manifest_root)
+            .unwrap_err();
         assert!(err.contains("image.signatures[0]"), "{err}");
         assert!(err.contains("verify_cmd"), "{err}");
+
+        // Manifest with verify_cmd requires explicit --allow-manifest-verifiers opt-in.
+        let manifest_with_verify_cmd = ImageManifest::parse_json_str(
+            r#"{
+  "schema_version": 1,
+  "image": {
+    "signatures": [
+      {
+        "range": "0x80000000..0x80000040",
+        "addr": "0x80000060",
+        "cmd": "signer",
+        "verify_cmd": "verifier",
+        "verify_args": ["--check"],
+        "sig_len": 64
+      }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        let ParseOutcome::Verify(mut denied_cfg) = parse_args(&to_vec(&[
+            "verify",
+            "release.hex",
+            "--manifest",
+            manifest_file.to_str().unwrap(),
+        ]))
+        .unwrap() else {
+            panic!("expected Verify outcome");
+        };
+        let err = apply_verify_manifest(&mut denied_cfg, &manifest_with_verify_cmd, &manifest_root)
+            .unwrap_err();
+        assert!(err.contains("--allow-manifest-verifiers"), "{err}");
+
+        let ParseOutcome::Verify(mut allowed_cfg) = parse_args(&to_vec(&[
+            "verify",
+            "release.hex",
+            "--manifest",
+            manifest_file.to_str().unwrap(),
+            "--allow-manifest-verifiers",
+        ]))
+        .unwrap() else {
+            panic!("expected Verify outcome");
+        };
+        apply_verify_manifest(&mut allowed_cfg, &manifest_with_verify_cmd, &manifest_root).unwrap();
+        assert_eq!(allowed_cfg.sign_specs.len(), 1);
+        assert_eq!(allowed_cfg.sign_specs[0].cmd, "verifier");
     }
 
     #[cfg(unix)]

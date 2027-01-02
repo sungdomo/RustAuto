@@ -195,7 +195,7 @@ pub fn verify_crc_blocks(
 
         let width = block.profile.width_bytes() as u64;
         let target_addr =
-            image.resolve_target_addr(&block.target, &resolved_symbols, width, "CRC")?;
+            image.resolve_target_addr_for_verify(&block.target, &resolved_symbols, width, "CRC")?;
         let target_end = u64::from(target_addr) + width;
         if target_end > 0x1_0000_0000 {
             return Err(format!(
@@ -306,7 +306,7 @@ pub fn verify_hash_blocks(
         if let Some(target) = &block.target {
             let width = block.algo.digest_len() as u64;
             let target_addr =
-                image.resolve_target_addr(target, &resolved_symbols, width, "hash")?;
+                image.resolve_target_addr_for_verify(target, &resolved_symbols, width, "hash")?;
             let target_end = u64::from(target_addr) + width;
             if target_end > 0x1_0000_0000 {
                 return Err(format!(
@@ -450,8 +450,12 @@ pub fn verify_sign_blocks(
             ));
         }
         let width = block.sig_len as u64;
-        let target_addr =
-            image.resolve_target_addr(&block.target, &resolved_symbols, width, "signature")?;
+        let target_addr = image.resolve_target_addr_for_verify(
+            &block.target,
+            &resolved_symbols,
+            width,
+            "signature",
+        )?;
         let target_end = u64::from(target_addr) + width;
         if target_end > 0x1_0000_0000 {
             return Err(format!(
@@ -675,7 +679,7 @@ mod tests {
     fn make_base_image() -> FlashImage {
         FlashImage::from_regions(
             0,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: (0u8..64).collect(),
@@ -900,7 +904,7 @@ sys.exit(0)
         let sig_bytes = vec![0xA5u8; sig_len];
         let img = FlashImage::from_regions(
             0,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 Region {
                     start: 0x8000_0000,
@@ -941,5 +945,121 @@ sys.exit(0)
         let results = img.verify_sign_blocks(&[], &[cfg]).unwrap();
         assert_eq!(results.len(), 1);
         assert!(results[0].passed, "{:?}", results[0]);
+    }
+
+    #[test]
+    fn unpopulated_symbol_targets_report_structured_failures_instead_of_write_span_error() {
+        use rustauto_elf::test_support::{Elf32Builder, ProgramHeaderSpec, SymbolSpec};
+        use rustauto_elf::{EM_TRICORE, ET_EXEC, SHF_ALLOC, SHF_EXECINSTR, STB_GLOBAL};
+
+        // Sidecar ELF defines loadable symbols at 0x8000_0040..0x8000_0084 inside a 160-byte PT_LOAD,
+        // while the flash image under verification only populates 0x8000_0000..0x8000_0040.
+        let elf_payload = vec![0xFFu8; 160];
+        let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        b.entry(0x8000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x8000_0000, &elf_payload));
+        let text_idx = b.add_text_section(
+            ".text",
+            0x8000_0000,
+            SHF_ALLOC | SHF_EXECINSTR,
+            &elf_payload,
+        );
+        for (name, addr, size) in [
+            ("__crc_slot", 0x8000_0040u32, 4u32),
+            ("__hash_slot", 0x8000_0044u32, 32u32),
+            ("__sig_slot", 0x8000_0064u32, 32u32),
+        ] {
+            b.add_symbol(SymbolSpec {
+                name: name.to_string(),
+                st_value: addr,
+                st_size: size,
+                st_info: (STB_GLOBAL << 4) | 1,
+                st_other: 0,
+                st_shndx: text_idx,
+            });
+        }
+        let elf_bytes = b.build();
+        let elf_sources = [ElfSource {
+            source: "app.elf",
+            bytes: &elf_bytes,
+        }];
+
+        let img = make_base_image();
+        let range = AddressRange::new(0x8000_0000, 0x8000_0040).unwrap();
+
+        let crc_res = img
+            .verify_crc_blocks(
+                &elf_sources,
+                &[CrcBlockConfig {
+                    range,
+                    target: CrcTarget::Symbol("__crc_slot".to_string()),
+                    profile: CrcProfile::Crc32(Crc32Profile::Ieee),
+                    endianness: CrcEndianness::Little,
+                    fill_byte: 0xFF,
+                }],
+            )
+            .expect("verify_crc_blocks should return structured failure, not Err");
+        assert_eq!(crc_res.len(), 1);
+        assert!(!crc_res[0].passed);
+        assert!(
+            crc_res[0]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("not populated"),
+            "{:?}",
+            crc_res[0]
+        );
+
+        let hash_res = img
+            .verify_hash_blocks(
+                &elf_sources,
+                &[HashBlockConfig {
+                    algo: HashAlgo::Sha256,
+                    range,
+                    target: Some(CrcTarget::Symbol("__hash_slot".to_string())),
+                    out_path: None,
+                    fill_byte: 0xFF,
+                }],
+            )
+            .expect("verify_hash_blocks should return structured failure, not Err");
+        assert_eq!(hash_res.len(), 1);
+        assert!(!hash_res[0].passed);
+        assert!(
+            hash_res[0]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("not populated"),
+            "{:?}",
+            hash_res[0]
+        );
+
+        let sign_res = img
+            .verify_sign_blocks(
+                &elf_sources,
+                &[VerifySignBlockConfig {
+                    range,
+                    target: CrcTarget::Symbol("__sig_slot".to_string()),
+                    cmd: "python3".to_string(),
+                    args: vec![],
+                    sig_len: SHA256_LEN,
+                    input_mode: SignInputMode::Digest,
+                    handoff: SignHandoff::Stdin,
+                    fill_byte: 0xFF,
+                }],
+            )
+            .expect("verify_sign_blocks should return structured failure, not Err");
+        assert_eq!(sign_res.len(), 1);
+        assert!(!sign_res[0].passed);
+        assert!(
+            sign_res[0]
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("not populated"),
+            "{:?}",
+            sign_res[0]
+        );
     }
 }

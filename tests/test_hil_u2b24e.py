@@ -409,6 +409,22 @@ class TestHilU2b24eRamValidation(unittest.TestCase):
         dc.writeRegister.assert_called_once_with(
             ic.IConnectDebug.fRealTime, "PC", 0xFE000000
         )
+        # All RAM writes (mailbox zero + segment load) and PC setup must happen
+        # before arming the _halt breakpoint so writeMemory cannot clobber a
+        # RAM software breakpoint.
+        self.assertEqual(
+            [call[0] for call in dc.mock_calls],
+            [
+                "resetAndStop",
+                "writeMemory",
+                "writeMemory",
+                "writeRegister",
+                "setBP",
+                "runUntilFunction",
+                "deleteBP",
+                "readMemory",
+            ],
+        )
 
     def test_run_serial_protocol_happy_path_and_errors(self) -> None:
         import zlib
@@ -497,6 +513,302 @@ class TestHilU2b24eRamValidation(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("requires --flash", proc.stderr)
+
+
+class TestHilU2b24eFlashRunners(unittest.TestCase):
+    @staticmethod
+    def _base_mailbox(status: int = 1, size: int = 64) -> bytes:
+        header = struct.pack(
+            "<11I", 0x52483835, 1, 0, 55, 1, 0, 0, 0, 0, 0x1234, status
+        )
+        return header + (b"\x00" * (size - len(header)))
+
+    def test_run_winidea_flash_happy_path_wine_path_and_mailbox_size(self) -> None:
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS_DIR))
+        import hil_common
+
+        passing_mb = self._base_mailbox(status=1, size=hil_u2b24e.MAILBOX_SIZE)
+        pkg, ic, cm, dc = _make_fake_isystem(passing_mb)
+        loader = mock.MagicMock(name="CLoaderController")
+        ic.CLoaderController = mock.MagicMock(return_value=loader)
+
+        elf_path = "/tmp/u2b24e_flash_test.elf"
+        with mock.patch.dict(sys.modules, {"isystem": pkg, "isystem.connect": ic}):
+            with mock.patch.object(
+                hil_common, "to_wine_path", wraps=hil_common.to_wine_path
+            ) as mock_wine:
+                ok = hil_u2b24e.run_winidea_flash(
+                    "ws.xjrf",
+                    elf_path,
+                    "base",
+                    {"_halt": 0x00000100, "HIL_MAILBOX": 0xFDE00000},
+                )
+
+        self.assertTrue(ok)
+        cm.connectMRU.assert_called_once_with("ws.xjrf")
+        self.assertEqual(dc.resetAndStop.call_count, 2)
+        mock_wine.assert_called_once_with(elf_path)
+        loader.downloadFile.assert_called_once_with(hil_common.to_wine_path(elf_path))
+        dc.writeMemory.assert_called_once_with(
+            ic.IConnectDebug.fRealTime,
+            0,
+            0xFDE00000,
+            hil_u2b24e.MAILBOX_SIZE,
+            [0] * hil_u2b24e.MAILBOX_SIZE,
+        )
+        dc.setBP.assert_called_once_with(0x00000100)
+        dc.runUntilFunction.assert_called_once_with("_halt")
+        dc.deleteBP.assert_called_once_with(0x00000100)
+        dc.readMemory.assert_called_once_with(
+            ic.IConnectDebug.fRealTime, 0, 0xFDE00000, hil_u2b24e.MAILBOX_SIZE
+        )
+
+        # Verify MAILBOX_SIZE constant is respected dynamically (not hardcoded 64)
+        custom_size = 80
+        custom_mb = self._base_mailbox(status=1, size=custom_size)
+        pkg2, ic2, _cm2, dc2 = _make_fake_isystem(custom_mb)
+        with mock.patch.dict(sys.modules, {"isystem": pkg2, "isystem.connect": ic2}):
+            with mock.patch.object(hil_u2b24e, "MAILBOX_SIZE", custom_size):
+                ok2 = hil_u2b24e.run_winidea_flash(
+                    "ws.xjrf", elf_path, "base", {"_halt": 0x00000100}
+                )
+        self.assertTrue(ok2)
+        dc2.download.assert_called_once_with()
+        dc2.writeMemory.assert_called_once_with(
+            ic2.IConnectDebug.fRealTime,
+            0,
+            hil_u2b24e.MAILBOX_ADDR,
+            custom_size,
+            [0] * custom_size,
+        )
+        dc2.readMemory.assert_called_once_with(
+            ic2.IConnectDebug.fRealTime, 0, hil_u2b24e.MAILBOX_ADDR, custom_size
+        )
+
+    def test_run_winidea_flash_without_halt_and_loader_fallback(self) -> None:
+        pkg, ic, _cm, dc = _make_fake_isystem(b"")
+
+        class DownloadOnlyLoader:
+            def __init__(self) -> None:
+                self.download = mock.MagicMock()
+
+        loader = DownloadOnlyLoader()
+        ic.CLoaderController = mock.MagicMock(return_value=loader)
+
+        with mock.patch.dict(sys.modules, {"isystem": pkg, "isystem.connect": ic}):
+            ok = hil_u2b24e.run_winidea_flash("ws.xjrf", "/tmp/fw.elf", "base", {})
+
+        self.assertTrue(ok)
+        loader.download.assert_called_once_with()
+        dc.run.assert_called_once_with()
+        dc.setBP.assert_not_called()
+        dc.readMemory.assert_not_called()
+
+    def test_run_gdb_flash_happy_path_and_no_halt(self) -> None:
+        passing_mb = self._base_mailbox(status=1, size=hil_u2b24e.MAILBOX_SIZE)
+        failing_mb = self._base_mailbox(status=0, size=hil_u2b24e.MAILBOX_SIZE)
+        captured: dict[str, object] = {}
+
+        def make_fake_run(mb_bytes: bytes | None):
+            def _fake_run(cmd, **_kwargs):
+                captured["cmd"] = list(cmd)
+                script_idx = cmd.index("-x") + 1
+                script_text = Path(cmd[script_idx]).read_text(encoding="utf-8")
+                captured["script"] = script_text
+                if mb_bytes is not None:
+                    for line in script_text.splitlines():
+                        if line.startswith("dump binary memory "):
+                            out_path = line.split()[3]
+                            Path(out_path).write_bytes(mb_bytes)
+                            break
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+            return _fake_run
+
+        with mock.patch.object(hil_u2b24e, "resolve_gdb_bin", return_value="/usr/bin/fake-gdb"):
+            with mock.patch.object(
+                hil_u2b24e.subprocess, "run", side_effect=make_fake_run(passing_mb)
+            ):
+                ok = hil_u2b24e.run_gdb_flash(
+                    "/tmp/flash.elf",
+                    "127.0.0.1:2331",
+                    "base",
+                    {"_halt": 0x00000100, "HIL_MAILBOX": 0xFDE00000},
+                )
+            self.assertTrue(ok)
+            self.assertEqual(captured["cmd"][0], "/usr/bin/fake-gdb")
+            self.assertEqual(captured["cmd"][-1], "/tmp/flash.elf")
+            script = str(captured["script"])
+            self.assertIn("target remote 127.0.0.1:2331\n", script)
+            self.assertIn("\nload\ncompare-sections\n", script)
+            self.assertIn("\nbreak *0x00000100\ncontinue\n", script)
+            self.assertTrue(script.endswith("\ndetach\nquit\n"))
+
+            with mock.patch.object(
+                hil_u2b24e.subprocess, "run", side_effect=make_fake_run(failing_mb)
+            ):
+                ok_fail = hil_u2b24e.run_gdb_flash(
+                    "/tmp/flash.elf",
+                    "127.0.0.1:2331",
+                    "base",
+                    {"_halt": 0x00000100, "HIL_MAILBOX": 0xFDE00000},
+                )
+            self.assertFalse(ok_fail)
+
+            # Without _halt, no mailbox dump is required and monitor reset is emitted
+            with mock.patch.object(
+                hil_u2b24e.subprocess, "run", side_effect=make_fake_run(None)
+            ):
+                ok_no_halt = hil_u2b24e.run_gdb_flash(
+                    "/tmp/flash.elf",
+                    "127.0.0.1:2331",
+                    "base",
+                    {},
+                )
+            self.assertTrue(ok_no_halt)
+            self.assertIn("\nmonitor reset\ndetach\nquit\n", str(captured["script"]))
+
+    def test_run_gdb_flash_and_ram_error_messages(self) -> None:
+        # Invalid target rejected before resolve_gdb_bin
+        with mock.patch.object(
+            hil_u2b24e,
+            "resolve_gdb_bin",
+            side_effect=AssertionError("resolve_gdb_bin must not be called"),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                hil_u2b24e.run_gdb_flash("/tmp/flash.elf", "|sh -c id", "base", {})
+            self.assertIn("[hil-u2b24e] Invalid --gdb-target:", str(ctx.exception))
+
+        with mock.patch.object(hil_u2b24e, "resolve_gdb_bin", return_value="/usr/bin/fake-gdb"):
+            # GDB flash timeout error preserves "GDB flash" label
+            with mock.patch.object(
+                hil_u2b24e.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["fake-gdb"], timeout=7),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    hil_u2b24e.run_gdb_flash(
+                        "/tmp/flash.elf",
+                        "127.0.0.1:2331",
+                        "base",
+                        {"_halt": 0x00000100},
+                        timeout_s=7,
+                    )
+            self.assertEqual(
+                str(ctx.exception),
+                "[hil-u2b24e] GDB flash timed out after 7s connecting to 127.0.0.1:2331 "
+                "for /tmp/flash.elf",
+            )
+
+            # GDB flash non-zero exit error preserves "GDB flash" label
+            with mock.patch.object(
+                hil_u2b24e.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    ["fake-gdb"], 2, stdout="flash out", stderr="flash err"
+                ),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    hil_u2b24e.run_gdb_flash(
+                        "/tmp/flash.elf",
+                        "127.0.0.1:2331",
+                        "base",
+                        {"_halt": 0x00000100},
+                    )
+            self.assertEqual(
+                str(ctx.exception),
+                "[hil-u2b24e] GDB flash (/usr/bin/fake-gdb) failed with exit code 2 "
+                "for /tmp/flash.elf on 127.0.0.1:2331:\n"
+                "STDOUT:\nflash out\nSTDERR:\nflash err",
+            )
+
+            # Missing mailbox dump preserves verbatim error message
+            with mock.patch.object(
+                hil_u2b24e.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    ["fake-gdb"], 0, stdout="no dump", stderr=""
+                ),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    hil_u2b24e.run_gdb_flash(
+                        "/tmp/flash.elf",
+                        "127.0.0.1:2331",
+                        "base",
+                        {"_halt": 0x00000100},
+                    )
+            self.assertIn("[hil-u2b24e] GDB did not produce mailbox dump ", str(ctx.exception))
+
+            # Truncated mailbox dump preserves verbatim error message
+            def _write_short_dump(cmd, **_kwargs):
+                script_idx = cmd.index("-x") + 1
+                script_text = Path(cmd[script_idx]).read_text(encoding="utf-8")
+                for line in script_text.splitlines():
+                    if line.startswith("dump binary memory "):
+                        Path(line.split()[3]).write_bytes(b"\x00" * 12)
+                        break
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(hil_u2b24e.subprocess, "run", side_effect=_write_short_dump):
+                with self.assertRaises(SystemExit) as ctx:
+                    hil_u2b24e.run_gdb_flash(
+                        "/tmp/flash.elf",
+                        "127.0.0.1:2331",
+                        "base",
+                        {"_halt": 0x00000100},
+                    )
+            self.assertEqual(
+                str(ctx.exception),
+                f"[hil-u2b24e] Expected {hil_u2b24e.MAILBOX_SIZE}B mailbox dump, got 12B",
+            )
+
+            # RAM run_gdb timeout & exit errors preserve "GDB" label
+            valid_segs = [(0xFE000000, b"\x00" * 16, 16)]
+            valid_syms = {"_halt": 0xFE000008, "HIL_MAILBOX": 0xFDE00000}
+            with mock.patch.object(
+                hil_u2b24e.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["fake-gdb"], timeout=5),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    hil_u2b24e.run_gdb(
+                        "/tmp/ram.elf",
+                        "127.0.0.1:2331",
+                        "base",
+                        0xFE000000,
+                        valid_segs,
+                        valid_syms,
+                        timeout_s=5,
+                    )
+            self.assertEqual(
+                str(ctx.exception),
+                "[hil-u2b24e] GDB timed out after 5s connecting to 127.0.0.1:2331 "
+                "for /tmp/ram.elf",
+            )
+
+            with mock.patch.object(
+                hil_u2b24e.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    ["fake-gdb"], 3, stdout="ram out", stderr="ram err"
+                ),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    hil_u2b24e.run_gdb(
+                        "/tmp/ram.elf",
+                        "127.0.0.1:2331",
+                        "base",
+                        0xFE000000,
+                        valid_segs,
+                        valid_syms,
+                    )
+            self.assertEqual(
+                str(ctx.exception),
+                "[hil-u2b24e] GDB (/usr/bin/fake-gdb) failed with exit code 3 "
+                "for /tmp/ram.elf on 127.0.0.1:2331:\n"
+                "STDOUT:\nram out\nSTDERR:\nram err",
+            )
 
 
 if __name__ == "__main__":
