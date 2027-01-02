@@ -1730,24 +1730,24 @@ def SWAPMSK32_w : InstTC32<(outs ExtRegs:$ed_out),
 
 multiclass TriCoreLoadPats<PatFrags LoadOp, Instruction Inst,
                            Instruction BolInst> {
-  def : Pat<(i32 (LoadOp DataRegs:$ptr)),
-            (Inst (MOV_A16_rd DataRegs:$ptr), 0)>;
+  def : Pat<(i32 (LoadOp AddrRegs:$ptr)),
+            (Inst AddrRegs:$ptr, 0)>;
   let AddedComplexity = 1 in
-  def : Pat<(i32 (LoadOp (add DataRegs:$ptr, simm10_imm:$off))),
-            (Inst (MOV_A16_rd DataRegs:$ptr), simm10_imm:$off)>;
-  def : Pat<(i32 (LoadOp (add DataRegs:$ptr, simm16_imm:$off))),
-            (BolInst (MOV_A16_rd DataRegs:$ptr), simm16_imm:$off)>;
+  def : Pat<(i32 (LoadOp (add AddrRegs:$ptr, simm10_imm:$off))),
+            (Inst AddrRegs:$ptr, simm10_imm:$off)>;
+  def : Pat<(i32 (LoadOp (add AddrRegs:$ptr, simm16_imm:$off))),
+            (BolInst AddrRegs:$ptr, simm16_imm:$off)>;
 }
 
 multiclass TriCoreStorePats<PatFrag StoreOp, Instruction Inst,
                             Instruction BolInst> {
-  def : Pat<(StoreOp (i32 DataRegs:$val), DataRegs:$ptr),
-            (Inst (MOV_A16_rd DataRegs:$ptr), 0, DataRegs:$val)>;
+  def : Pat<(StoreOp (i32 DataRegs:$val), AddrRegs:$ptr),
+            (Inst AddrRegs:$ptr, 0, DataRegs:$val)>;
   let AddedComplexity = 1 in
-  def : Pat<(StoreOp (i32 DataRegs:$val), (add DataRegs:$ptr, simm10_imm:$off)),
-            (Inst (MOV_A16_rd DataRegs:$ptr), simm10_imm:$off, DataRegs:$val)>;
-  def : Pat<(StoreOp (i32 DataRegs:$val), (add DataRegs:$ptr, simm16_imm:$off)),
-            (BolInst (MOV_A16_rd DataRegs:$ptr), simm16_imm:$off, DataRegs:$val)>;
+  def : Pat<(StoreOp (i32 DataRegs:$val), (add AddrRegs:$ptr, simm10_imm:$off)),
+            (Inst AddrRegs:$ptr, simm10_imm:$off, DataRegs:$val)>;
+  def : Pat<(StoreOp (i32 DataRegs:$val), (add AddrRegs:$ptr, simm16_imm:$off)),
+            (BolInst AddrRegs:$ptr, simm16_imm:$off, DataRegs:$val)>;
 }
 
 defm : TriCoreLoadPats<load, LD32_w, LD32_w_bol>;
@@ -1807,55 +1807,55 @@ def CMPSWAP32_w : InstTC32<(outs ExtRegs:$ed_out),
 }
 } // mayLoad = 1, mayStore = 1, hasSideEffects = 1
 
-def : Pat<(i32 (atomic_swap_i32 DataRegs:$ptr, DataRegs:$val)),
-          (SWAP32_w (MOV_A32_rd DataRegs:$ptr), 0, DataRegs:$val)>;
+def : Pat<(i32 (atomic_swap_i32 AddrRegs:$ptr, DataRegs:$val)),
+          (SWAP32_w AddrRegs:$ptr, 0, DataRegs:$val)>;
 
 let isPseudo = 1, usesCustomInserter = 1, mayLoad = 1, mayStore = 1,
     hasSideEffects = 1 in {
 def ATOMIC_CMP_SWAP_W32_PSEUDO
     : InstTC16<(outs DataRegs:$old),
-               (ins DataRegs:$ptr, DataRegs:$cmp, DataRegs:$swap),
+               (ins AddrRegs:$ptr, DataRegs:$cmp, DataRegs:$swap),
                "# ATOMIC_CMP_SWAP_W32 $old, $ptr, $cmp, $swap",
                [(set (i32 DataRegs:$old),
-                     (atomic_cmp_swap_i32 DataRegs:$ptr, DataRegs:$cmp,
+                     (atomic_cmp_swap_i32 AddrRegs:$ptr, DataRegs:$cmp,
                                           DataRegs:$swap))]> {
   let Inst{15-0} = 0;
 }
 
 def LDMST_PSEUDO
-    : InstTC16<(outs), (ins DataRegs:$ptr, DataRegs:$val, DataRegs:$mask),
+    : InstTC16<(outs), (ins AddrRegs:$ptr, DataRegs:$val, DataRegs:$mask),
                "# LDMST_PSEUDO $ptr, $val, $mask",
-               [(int_tricore_ldmst DataRegs:$ptr, DataRegs:$val,
+               [(int_tricore_ldmst AddrRegs:$ptr, DataRegs:$val,
                                    DataRegs:$mask)]> {
   let Inst{15-0} = 0;
 }
 
 def SWAPMSKW_PSEUDO
     : InstTC16<(outs DataRegs:$old),
-               (ins DataRegs:$ptr, DataRegs:$val, DataRegs:$mask),
+               (ins AddrRegs:$ptr, DataRegs:$val, DataRegs:$mask),
                "# SWAPMSKW_PSEUDO $old, $ptr, $val, $mask",
                [(set (i32 DataRegs:$old),
-                     (int_tricore_swapmskw DataRegs:$ptr, DataRegs:$val,
+                     (int_tricore_swapmskw AddrRegs:$ptr, DataRegs:$val,
                                            DataRegs:$mask))]> {
   let Inst{15-0} = 0;
 }
 }
 
 let Predicates = [OptForSize], AddedComplexity = 2 in {
-def : Pat<(i32 (load DataRegs:$ptr)),
-          (LD16_w (MOV_A16_rd DataRegs:$ptr))>;
-def : Pat<(i32 (zextloadi8 DataRegs:$ptr)),
-          (LD16_bu (MOV_A16_rd DataRegs:$ptr))>;
-def : Pat<(i32 (extloadi8 DataRegs:$ptr)),
-          (LD16_bu (MOV_A16_rd DataRegs:$ptr))>;
-def : Pat<(i32 (sextloadi16 DataRegs:$ptr)),
-          (LD16_h (MOV_A16_rd DataRegs:$ptr))>;
-def : Pat<(store (i32 DataRegs:$val), DataRegs:$ptr),
-          (ST16_w (MOV_A16_rd DataRegs:$ptr), DataRegs:$val)>;
-def : Pat<(truncstorei8 (i32 DataRegs:$val), DataRegs:$ptr),
-          (ST16_b (MOV_A16_rd DataRegs:$ptr), DataRegs:$val)>;
-def : Pat<(truncstorei16 (i32 DataRegs:$val), DataRegs:$ptr),
-          (ST16_h (MOV_A16_rd DataRegs:$ptr), DataRegs:$val)>;
+def : Pat<(i32 (load AddrRegs:$ptr)),
+          (LD16_w AddrRegs:$ptr)>;
+def : Pat<(i32 (zextloadi8 AddrRegs:$ptr)),
+          (LD16_bu AddrRegs:$ptr)>;
+def : Pat<(i32 (extloadi8 AddrRegs:$ptr)),
+          (LD16_bu AddrRegs:$ptr)>;
+def : Pat<(i32 (sextloadi16 AddrRegs:$ptr)),
+          (LD16_h AddrRegs:$ptr)>;
+def : Pat<(store (i32 DataRegs:$val), AddrRegs:$ptr),
+          (ST16_w AddrRegs:$ptr, DataRegs:$val)>;
+def : Pat<(truncstorei8 (i32 DataRegs:$val), AddrRegs:$ptr),
+          (ST16_b AddrRegs:$ptr, DataRegs:$val)>;
+def : Pat<(truncstorei16 (i32 DataRegs:$val), AddrRegs:$ptr),
+          (ST16_h AddrRegs:$ptr, DataRegs:$val)>;
 }
 
 def DSYNC : InstTC32<(outs), (ins), "dsync", [(atomic_fence timm, timm)]> {
@@ -1994,19 +1994,13 @@ def CALL32 : InstTC32<(outs), (ins calltarget24:$disp), "call $disp", []> {
   let isCall = 1;
 }
 
-def CALLI32_a : InstTC32<(outs), (ins AddrRegs:$rs1), "calli $rs1", []> {
+def CALLI32_a : InstTC32<(outs), (ins AddrRegs:$rs1), "calli $rs1",
+                         [(TriCoreCallInd (i32 AddrRegs:$rs1))]> {
   bits<4> rs1;
   let Inst{7-0}   = 0x2D;
   let Inst{11-8}  = rs1;
   let Inst{31-12} = 0x00000;
   let isCall = 1;
-}
-
-let isPseudo = 1, isCall = 1 in
-def CALLI32_d : InstTC32<(outs), (ins DataRegs:$rs1),
-                         "# CALLI32_d $rs1",
-                         [(TriCoreCallInd (i32 DataRegs:$rs1))]> {
-  let Inst{31-0} = 0;
 }
 
 let isPseudo = 1, isCall = 1, isReturn = 1, isTerminator = 1, isBarrier = 1 in {
@@ -2796,10 +2790,10 @@ def GE_A32_rr : InstTC32_RR<0x01, 0x43, "ge.a", [], DataRegs, AddrRegs>;
 
 multiclass TriCoreIndexedLoadPats<PatFrags LoadOp, Instruction Inst> {
   let AddedComplexity = 4 in {
-  def : Pat<(i32 (LoadOp (add DataRegs:$base, DataRegs:$idx))),
-            (Inst (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, 0), 0)>;
-  def : Pat<(i32 (LoadOp (add DataRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n)))),
-            (Inst (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, uimm2_imm:$n), 0)>;
+  def : Pat<(i32 (LoadOp (add AddrRegs:$base, DataRegs:$idx))),
+            (Inst (ADDSC_A32 AddrRegs:$base, DataRegs:$idx, 0), 0)>;
+  def : Pat<(i32 (LoadOp (add AddrRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n)))),
+            (Inst (ADDSC_A32 AddrRegs:$base, DataRegs:$idx, uimm2_imm:$n), 0)>;
   }
   let AddedComplexity = 5 in {
   def : Pat<(i32 (LoadOp (add fi_base:$fi, DataRegs:$idx))),
@@ -2816,10 +2810,10 @@ multiclass TriCoreIndexedLoadPats<PatFrags LoadOp, Instruction Inst> {
 
 multiclass TriCoreIndexedStorePats<PatFrag StoreOp, Instruction Inst> {
   let AddedComplexity = 4 in {
-  def : Pat<(StoreOp (i32 DataRegs:$val), (add DataRegs:$base, DataRegs:$idx)),
-            (Inst (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, 0), 0, DataRegs:$val)>;
-  def : Pat<(StoreOp (i32 DataRegs:$val), (add DataRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n))),
-            (Inst (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, uimm2_imm:$n), 0, DataRegs:$val)>;
+  def : Pat<(StoreOp (i32 DataRegs:$val), (add AddrRegs:$base, DataRegs:$idx)),
+            (Inst (ADDSC_A32 AddrRegs:$base, DataRegs:$idx, 0), 0, DataRegs:$val)>;
+  def : Pat<(StoreOp (i32 DataRegs:$val), (add AddrRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n))),
+            (Inst (ADDSC_A32 AddrRegs:$base, DataRegs:$idx, uimm2_imm:$n), 0, DataRegs:$val)>;
   }
   let AddedComplexity = 5 in {
   def : Pat<(StoreOp (i32 DataRegs:$val), (add fi_base:$fi, DataRegs:$idx)),
@@ -3287,29 +3281,29 @@ def : Pat<(f32 (bitconvert (i32 DataRegs:$src))),
 def : Pat<(i32 (bitconvert (f32 DataRegs:$src))),
           (COPY_TO_REGCLASS DataRegs:$src, DataRegs)>;
 
-def : Pat<(f32 (load DataRegs:$ptr)),
-          (LD32_w (MOV_A16_rd DataRegs:$ptr), 0)>;
+def : Pat<(f32 (load AddrRegs:$ptr)),
+          (LD32_w AddrRegs:$ptr, 0)>;
 let AddedComplexity = 1 in
-def : Pat<(f32 (load (add DataRegs:$ptr, simm10_imm:$off))),
-          (LD32_w (MOV_A16_rd DataRegs:$ptr), simm10_imm:$off)>;
-def : Pat<(f32 (load (add DataRegs:$ptr, simm16_imm:$off))),
-          (LD32_w_bol (MOV_A16_rd DataRegs:$ptr), simm16_imm:$off)>;
-def : Pat<(store (f32 DataRegs:$val), DataRegs:$ptr),
-          (ST32_w (MOV_A16_rd DataRegs:$ptr), 0, DataRegs:$val)>;
+def : Pat<(f32 (load (add AddrRegs:$ptr, simm10_imm:$off))),
+          (LD32_w AddrRegs:$ptr, simm10_imm:$off)>;
+def : Pat<(f32 (load (add AddrRegs:$ptr, simm16_imm:$off))),
+          (LD32_w_bol AddrRegs:$ptr, simm16_imm:$off)>;
+def : Pat<(store (f32 DataRegs:$val), AddrRegs:$ptr),
+          (ST32_w AddrRegs:$ptr, 0, DataRegs:$val)>;
 let AddedComplexity = 1 in
-def : Pat<(store (f32 DataRegs:$val), (add DataRegs:$ptr, simm10_imm:$off)),
-          (ST32_w (MOV_A16_rd DataRegs:$ptr), simm10_imm:$off, DataRegs:$val)>;
-def : Pat<(store (f32 DataRegs:$val), (add DataRegs:$ptr, simm16_imm:$off)),
-          (ST32_w_bol (MOV_A16_rd DataRegs:$ptr), simm16_imm:$off, DataRegs:$val)>;
+def : Pat<(store (f32 DataRegs:$val), (add AddrRegs:$ptr, simm10_imm:$off)),
+          (ST32_w AddrRegs:$ptr, simm10_imm:$off, DataRegs:$val)>;
+def : Pat<(store (f32 DataRegs:$val), (add AddrRegs:$ptr, simm16_imm:$off)),
+          (ST32_w_bol AddrRegs:$ptr, simm16_imm:$off, DataRegs:$val)>;
 let AddedComplexity = 4 in {
-def : Pat<(f32 (load (add DataRegs:$base, DataRegs:$idx))),
-          (LD32_w (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, 0), 0)>;
-def : Pat<(f32 (load (add DataRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n)))),
-          (LD32_w (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, uimm2_imm:$n), 0)>;
-def : Pat<(store (f32 DataRegs:$val), (add DataRegs:$base, DataRegs:$idx)),
-          (ST32_w (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, 0), 0, DataRegs:$val)>;
-def : Pat<(store (f32 DataRegs:$val), (add DataRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n))),
-          (ST32_w (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, uimm2_imm:$n), 0, DataRegs:$val)>;
+def : Pat<(f32 (load (add AddrRegs:$base, DataRegs:$idx))),
+          (LD32_w (ADDSC_A32 AddrRegs:$base, DataRegs:$idx, 0), 0)>;
+def : Pat<(f32 (load (add AddrRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n)))),
+          (LD32_w (ADDSC_A32 AddrRegs:$base, DataRegs:$idx, uimm2_imm:$n), 0)>;
+def : Pat<(store (f32 DataRegs:$val), (add AddrRegs:$base, DataRegs:$idx)),
+          (ST32_w (ADDSC_A32 AddrRegs:$base, DataRegs:$idx, 0), 0, DataRegs:$val)>;
+def : Pat<(store (f32 DataRegs:$val), (add AddrRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n))),
+          (ST32_w (ADDSC_A32 AddrRegs:$base, DataRegs:$idx, uimm2_imm:$n), 0, DataRegs:$val)>;
 }
 let AddedComplexity = 5 in {
 def : Pat<(f32 (load (add fi_base:$fi, DataRegs:$idx))),
@@ -3323,10 +3317,10 @@ def : Pat<(store (f32 DataRegs:$val), (add fi_base:$fi, (shl DataRegs:$idx, uimm
 }
 
 let Predicates = [HasFPU, OptForSize], AddedComplexity = 2 in {
-def : Pat<(f32 (load DataRegs:$ptr)),
-          (LD16_w (MOV_A16_rd DataRegs:$ptr))>;
-def : Pat<(store (f32 DataRegs:$val), DataRegs:$ptr),
-          (ST16_w (MOV_A16_rd DataRegs:$ptr), DataRegs:$val)>;
+def : Pat<(f32 (load AddrRegs:$ptr)),
+          (LD16_w AddrRegs:$ptr)>;
+def : Pat<(store (f32 DataRegs:$val), AddrRegs:$ptr),
+          (ST16_w AddrRegs:$ptr, DataRegs:$val)>;
 }
 
 def : Pat<(f32 (select (i32 DataRegs:$cond), (f32 DataRegs:$tval),
@@ -3481,23 +3475,23 @@ def DFTOF : InstTC18_DF_Unary<0x28, "dftof", DataRegs, ExtRegs,
 def FTODF : InstTC18_DF_Unary<0x29, "ftodf", ExtRegs, DataRegs,
     [(set (f64 ExtRegs:$rd), (fpextend (f32 DataRegs:$rs1)))]>;
 
-def : Pat<(f64 (load DataRegs:$ptr)),
-          (LD32_d (MOV_A16_rd DataRegs:$ptr), 0)>;
-def : Pat<(f64 (load (add DataRegs:$ptr, simm10_imm:$off))),
-          (LD32_d (MOV_A16_rd DataRegs:$ptr), simm10_imm:$off)>;
-def : Pat<(store (f64 ExtRegs:$val), DataRegs:$ptr),
-          (ST32_d (MOV_A16_rd DataRegs:$ptr), 0, ExtRegs:$val)>;
-def : Pat<(store (f64 ExtRegs:$val), (add DataRegs:$ptr, simm10_imm:$off)),
-          (ST32_d (MOV_A16_rd DataRegs:$ptr), simm10_imm:$off, ExtRegs:$val)>;
+def : Pat<(f64 (load AddrRegs:$ptr)),
+          (LD32_d AddrRegs:$ptr, 0)>;
+def : Pat<(f64 (load (add AddrRegs:$ptr, simm10_imm:$off))),
+          (LD32_d AddrRegs:$ptr, simm10_imm:$off)>;
+def : Pat<(store (f64 ExtRegs:$val), AddrRegs:$ptr),
+          (ST32_d AddrRegs:$ptr, 0, ExtRegs:$val)>;
+def : Pat<(store (f64 ExtRegs:$val), (add AddrRegs:$ptr, simm10_imm:$off)),
+          (ST32_d AddrRegs:$ptr, simm10_imm:$off, ExtRegs:$val)>;
 let AddedComplexity = 4 in {
-def : Pat<(f64 (load (add DataRegs:$base, DataRegs:$idx))),
-          (LD32_d (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, 0), 0)>;
-def : Pat<(f64 (load (add DataRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n)))),
-          (LD32_d (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, uimm2_imm:$n), 0)>;
-def : Pat<(store (f64 ExtRegs:$val), (add DataRegs:$base, DataRegs:$idx)),
-          (ST32_d (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, 0), 0, ExtRegs:$val)>;
-def : Pat<(store (f64 ExtRegs:$val), (add DataRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n))),
-          (ST32_d (ADDSC_A32 (MOV_A16_rd DataRegs:$base), DataRegs:$idx, uimm2_imm:$n), 0, ExtRegs:$val)>;
+def : Pat<(f64 (load (add AddrRegs:$base, DataRegs:$idx))),
+          (LD32_d (ADDSC_A32 AddrRegs:$base, DataRegs:$idx, 0), 0)>;
+def : Pat<(f64 (load (add AddrRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n)))),
+          (LD32_d (ADDSC_A32 AddrRegs:$base, DataRegs:$idx, uimm2_imm:$n), 0)>;
+def : Pat<(store (f64 ExtRegs:$val), (add AddrRegs:$base, DataRegs:$idx)),
+          (ST32_d (ADDSC_A32 AddrRegs:$base, DataRegs:$idx, 0), 0, ExtRegs:$val)>;
+def : Pat<(store (f64 ExtRegs:$val), (add AddrRegs:$base, (shl DataRegs:$idx, uimm2_imm:$n))),
+          (ST32_d (ADDSC_A32 AddrRegs:$base, DataRegs:$idx, uimm2_imm:$n), 0, ExtRegs:$val)>;
 }
 let AddedComplexity = 5 in {
 def : Pat<(f64 (load (add fi_base:$fi, DataRegs:$idx))),
@@ -3585,8 +3579,8 @@ def : Pat<(TriCoreCall tglobaladdr:$disp), (CALL32 tglobaladdr:$disp)>;
 def : Pat<(TriCoreCall texternalsym:$disp), (CALL32 texternalsym:$disp)>;
 def : Pat<(TriCoreTailCall texternalsym:$disp),
           (TAIL_CALL32 texternalsym:$disp)>;
-def : Pat<(brind (i32 DataRegs:$ptr)),
-          (JI16_a (MOV_A32_rd DataRegs:$ptr))>;
+def : Pat<(brind (i32 AddrRegs:$ptr)),
+          (JI16_a AddrRegs:$ptr)>;
 
 //===----------------------------------------------------------------------===//
 // TriCore Target Intrinsic Patterns
@@ -3642,7 +3636,7 @@ def : Pat<(int_tricore_rslcx), (RSLCX32)>;
 def : Pat<(int_tricore_bisr uimm8_timm:$imm8), (BISR16 uimm8_timm:$imm8)>;
 def : Pat<(int_tricore_syscall uimm9_timm:$tin), (SYSCALL32 uimm9_timm:$tin)>;
 
-def : Pat<(int_tricore_swap DataRegs:$ptr, DataRegs:$val),
-          (SWAP32_w (MOV_A32_rd DataRegs:$ptr), 0, DataRegs:$val)>;
-def : Pat<(int_tricore_cmpswap DataRegs:$ptr, DataRegs:$val, DataRegs:$cmp),
-          (ATOMIC_CMP_SWAP_W32_PSEUDO DataRegs:$ptr, DataRegs:$cmp, DataRegs:$val)>;
+def : Pat<(int_tricore_swap AddrRegs:$ptr, DataRegs:$val),
+          (SWAP32_w AddrRegs:$ptr, 0, DataRegs:$val)>;
+def : Pat<(int_tricore_cmpswap AddrRegs:$ptr, DataRegs:$val, DataRegs:$cmp),
+          (ATOMIC_CMP_SWAP_W32_PSEUDO AddrRegs:$ptr, DataRegs:$cmp, DataRegs:$val)>;

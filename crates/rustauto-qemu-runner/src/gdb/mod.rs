@@ -1,6 +1,6 @@
 use crate::{SEGGER_RTT_DROPPED_SYMBOL, SEGGER_RTT_SYMBOL, wait_child_with_timeout};
 use rustauto_elf::{
-    PT_LOAD, find_symbol_value_elf32, find_symbol_values_elf32, parse_elf32, validate_for_arch,
+    find_symbol_value_elf32, find_symbol_values_elf32, parse_elf32, validate_for_arch,
 };
 use rustauto_targets::Architecture;
 use rustauto_targets::self_test::is_executable_file;
@@ -31,10 +31,7 @@ use script::{decode_rtt_dump, validate_gdb_path};
 pub(super) const MAX_RTT_UP_BUFFERS: usize = 64;
 const GDB_TIMEOUT_DIAG_GRACE_MS: u64 = 2000;
 pub const HIL_MAILBOX_SIZE: usize = 64;
-/// Maximum allowed `p_memsz` for a single `PT_LOAD` segment (64 MiB).
-pub const MAX_LOAD_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum allowed cumulative `p_memsz` across all `PT_LOAD` segments (64 MiB).
-pub const MAX_TOTAL_LOAD_BYTES: usize = 64 * 1024 * 1024;
+pub use rustauto_elf::{MAX_LOAD_SEGMENT_BYTES, MAX_TOTAL_LOAD_BYTES};
 
 const MAILBOX_MAGIC_BASE: u32 = 0x5248_3835; // "RH85"
 const MAILBOX_MAGIC_EXT: u32 = 0x5248_4558; // "RHEX"
@@ -297,78 +294,7 @@ pub fn resolve_gdb_bin(explicit: Option<&str>, arch: Architecture) -> Result<Str
 /// Extracts all non-empty `PT_LOAD` segments from an ELF32 image, zero-padding each
 /// segment up to `p_memsz`, while enforcing per-segment and cumulative size limits.
 pub fn extract_load_segments(elf_bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, String> {
-    let (_hdr, phdrs) = parse_elf32(elf_bytes)?;
-    let mut validated: Vec<(u32, &[u8], usize)> = Vec::new();
-    let mut total_memsz: usize = 0;
-
-    for (idx, ph) in phdrs.iter().enumerate() {
-        if ph.p_type != PT_LOAD {
-            continue;
-        }
-        if ph.p_memsz < ph.p_filesz {
-            return Err(format!("PT_LOAD segment {idx} has p_memsz < p_filesz"));
-        }
-        if ph.p_memsz == 0 {
-            continue;
-        }
-        let memsz = ph.p_memsz as usize;
-        if memsz > MAX_LOAD_SEGMENT_BYTES {
-            return Err(format!(
-                "PT_LOAD segment {idx} p_memsz ({memsz} bytes) exceeds per-segment limit ({MAX_LOAD_SEGMENT_BYTES} bytes)"
-            ));
-        }
-        total_memsz = total_memsz.checked_add(memsz).ok_or_else(|| {
-            format!(
-                "PT_LOAD segment {idx} cumulative p_memsz overflow (limit {MAX_TOTAL_LOAD_BYTES} bytes)"
-            )
-        })?;
-        if total_memsz > MAX_TOTAL_LOAD_BYTES {
-            return Err(format!(
-                "PT_LOAD segment {idx} cumulative p_memsz ({total_memsz} bytes) exceeds total limit ({MAX_TOTAL_LOAD_BYTES} bytes)"
-            ));
-        }
-        let last_offset = ph.p_memsz - 1;
-        if ph.p_paddr.checked_add(last_offset).is_none() {
-            return Err(format!(
-                "PT_LOAD segment {idx} physical address wraps 32-bit space (p_paddr=0x{:08x}, p_memsz=0x{:x})",
-                ph.p_paddr, ph.p_memsz
-            ));
-        }
-        if ph.p_vaddr.checked_add(last_offset).is_none() {
-            return Err(format!(
-                "PT_LOAD segment {idx} virtual address wraps 32-bit space (p_vaddr=0x{:08x}, p_memsz=0x{:x})",
-                ph.p_vaddr, ph.p_memsz
-            ));
-        }
-        let off = ph.p_offset as usize;
-        let filesz = ph.p_filesz as usize;
-        let end = off
-            .checked_add(filesz)
-            .ok_or_else(|| format!("PT_LOAD segment {idx} offset overflow"))?;
-        let payload = elf_bytes
-            .get(off..end)
-            .ok_or_else(|| format!("PT_LOAD segment {idx} extends past EOF"))?;
-        let load_addr = if ph.p_paddr != 0 {
-            ph.p_paddr
-        } else {
-            ph.p_vaddr
-        };
-        validated.push((load_addr, payload, memsz));
-    }
-
-    let mut segments = Vec::with_capacity(validated.len());
-    for (idx, (load_addr, payload, memsz)) in validated.into_iter().enumerate() {
-        let mut data = Vec::new();
-        data.try_reserve_exact(memsz).map_err(|e| {
-            format!("failed to allocate {memsz} bytes for PT_LOAD segment {idx}: {e}")
-        })?;
-        data.extend_from_slice(payload);
-        if memsz > payload.len() {
-            data.resize(memsz, 0);
-        }
-        segments.push((load_addr, data));
-    }
-    Ok(segments)
+    rustauto_elf::extract_elf32_load_segments(elf_bytes)
 }
 
 fn parse_gdb_port(port_str: &str) -> Result<u16, String> {
