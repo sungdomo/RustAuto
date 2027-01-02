@@ -1069,6 +1069,105 @@ class TestElf32Util(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 mod.verify_flash_elf(elf_p, dis_p, obj_bad)
 
+    def test_verify_tricore_flash_elf_optimize_and_cli_errors(self) -> None:
+        script = SCRIPTS_DIR / "verify-tricore-flash-elf.py"
+        spec = importlib.util.spec_from_file_location("verify_tricore_flash_elf_opt", script)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. Self-test must pass under python -O (asserts stripped)
+        proc_opt = subprocess.run(
+            [sys.executable, "-O", str(script), "--self-test"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_opt.returncode, 0, msg=proc_opt.stderr + proc_opt.stdout)
+        self.assertIn("verify-tricore-flash-elf.py --self-test PASS", proc_opt.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            elf_bytes, dis_text = mod._build_synthetic_elf()
+            elf_p = td / "good.elf"
+            dis_p = td / "good.dis"
+            elf_p.write_bytes(elf_bytes)
+            dis_p.write_text(dis_text, encoding="utf-8")
+
+            # 2. Truncated .copy_sec / .clear_sec raise VerificationError, not struct.error
+            for sec_name, bad_size, expected_msg in (
+                (".copy_sec", 10, "multiple of 12"),
+                (".clear_sec", 6, "multiple of 8"),
+            ):
+                raw = bytearray(elf_bytes)
+                parsed = elf32_util.parse_elf32_bytes(bytes(raw))
+                sec_idx = next(i for i, s in enumerate(parsed.section_headers()) if s.name == sec_name)
+                shdr_off = parsed.e_shoff + sec_idx * parsed.e_shentsize
+                struct.pack_into("<I", raw, shdr_off + 20, bad_size)  # sh_size
+                trunc_p = td / f"trunc_{sec_name.lstrip('.')}.elf"
+                trunc_p.write_bytes(bytes(raw))
+                with self.assertRaises(mod.VerificationError) as ctx:
+                    mod.verify_flash_elf(trunc_p, dis_p, require_bmhd=True)
+                self.assertIsInstance(ctx.exception, AssertionError)
+                self.assertIn(expected_msg, str(ctx.exception))
+
+            # 3. CLI failures report ERROR: on stderr with exit code 1 and no Traceback
+            bad_elf_bytes, bad_dis_text = mod._build_synthetic_elf(corrupt="bad_bmhd_crc")
+            corrupt_elf_p = td / "corrupt.elf"
+            corrupt_dis_p = td / "corrupt.dis"
+            corrupt_elf_p.write_bytes(bad_elf_bytes)
+            corrupt_dis_p.write_text(bad_dis_text, encoding="utf-8")
+
+            bad_json_p = td / "bad_manifest.json"
+            bad_json_p.write_text("{malformed json", encoding="utf-8")
+
+            cli_failure_cases = [
+                (
+                    "corrupt ELF under -O",
+                    [
+                        sys.executable,
+                        "-O",
+                        str(script),
+                        "--elf",
+                        str(corrupt_elf_p),
+                        "--dis",
+                        str(corrupt_dis_p),
+                        "--require-bmhd",
+                    ],
+                ),
+                (
+                    "missing file path",
+                    [
+                        sys.executable,
+                        str(script),
+                        "--elf",
+                        str(td / "does_not_exist.elf"),
+                        "--dis",
+                        str(dis_p),
+                    ],
+                ),
+                (
+                    "malformed JSON crc-manifest",
+                    [
+                        sys.executable,
+                        str(script),
+                        "--elf",
+                        str(elf_p),
+                        "--dis",
+                        str(dis_p),
+                        "--crc-manifest",
+                        str(bad_json_p),
+                    ],
+                ),
+            ]
+            for label, cmd in cli_failure_cases:
+                with self.subTest(case=label):
+                    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                    self.assertEqual(proc.returncode, 1, msg=proc.stderr + proc.stdout)
+                    self.assertIn("ERROR:", proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertNotIn("Traceback", proc.stdout)
+
     def test_symbol_bindings_constants_and_filters(self) -> None:
         self.assertEqual(elf32_util.STB_LOCAL, 0)
         self.assertEqual(elf32_util.STB_GLOBAL, 1)
