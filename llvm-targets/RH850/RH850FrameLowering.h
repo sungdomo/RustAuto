@@ -45,6 +45,8 @@ public:
   bool enableShrinkWrapping(const MachineFunction &MF) const override;
   bool canUseAsPrologue(const MachineBasicBlock &MBB) const override;
   bool canUseAsEpilogue(const MachineBasicBlock &MBB) const override;
+  int getInitialCFAOffset(const MachineFunction &MF) const override;
+  Register getInitialCFARegister(const MachineFunction &MF) const override;
 
 protected:
   bool hasFPImpl(const MachineFunction &MF) const override;

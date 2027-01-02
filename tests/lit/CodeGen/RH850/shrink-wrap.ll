@@ -1,5 +1,5 @@
-; RUN: %llc -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -O2 -filetype=asm %s -o - | %FileCheck %s
-; RUN: %llc -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -mattr=+ccrh -O2 -filetype=asm %s -o - | %FileCheck %s --check-prefix=CCRH
+; RUN: %llc -verify-cfiinstrs -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -O2 -filetype=asm %s -o - | %FileCheck %s
+; RUN: %llc -verify-cfiinstrs -mtriple=rh850-unknown-none-eabi -mcpu=rh850g4mh -mattr=+ccrh -O2 -filetype=asm %s -o - | %FileCheck %s --check-prefix=CCRH
 
 declare i32 @callee(i32)
 declare void @use_ptr(ptr)
@@ -27,7 +27,12 @@ slow:
 ; CHECK: cmp 0, r6
 ; CHECK: {{be|bne}}
 ; CHECK: prepare {{{.*}}lp}, 0
+; CHECK: .cfi_def_cfa_offset 8
 ; CHECK: dispose 0, {{{.*}}lp}, [lp]
+; CHECK: .cfi_def_cfa_offset 0
+; CHECK: .cfi_restore 20
+; CHECK: .cfi_restore 31
+; CHECK: jmp [r31]
 ; CHECK: .cfi_endproc
 
 ; 2. PSW liveness guard: slow path uses a large frame (> 124 B, requiring ADDI32_ri
@@ -69,7 +74,11 @@ slow_exit:
 ; CHECK-NOT: addi {{[0-9]+}}, r3, r3
 ; CHECK-NEXT: {{be|bne|blt|bge|bgt|ble}}
 ; CHECK: addi 256, r3, r3
+; CHECK-NEXT: .cfi_def_cfa_offset 4
 ; CHECK: dispose 0, {lp}, [lp]
+; CHECK: .cfi_def_cfa_offset 0
+; CHECK: .cfi_restore 31
+; CHECK: jmp [r31]
 
 ; 3. Excluded: interrupt handler keeps entry prologue and EIRET exit.
 define void @isr_early_return(i32 %flag, i32 %x) "interrupt"="ei" {
@@ -162,10 +171,14 @@ merge:
 ; CHECK-NOT: prepare
 ; CHECK: cmp 0, r6
 ; CHECK: prepare {lp}, 0
+; CHECK: .cfi_def_cfa_offset 4
+; CHECK: .cfi_offset 31, -4
 ; CHECK: jarl callee, r31
-; CHECK: .cfi_remember_state
+; CHECK-NOT: .cfi_remember_state
 ; CHECK: dispose 0, {lp}
 ; CHECK-NOT: [lp]
-; CHECK: .cfi_restore_state
+; CHECK-NEXT: .cfi_def_cfa_offset 0
+; CHECK-NEXT: .cfi_restore 31
+; CHECK-NOT: .cfi_restore_state
 ; CHECK: jmp [r31]
 ; CHECK: .cfi_endproc

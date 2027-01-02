@@ -1,5 +1,5 @@
-; RUN: %llc -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -O2 -filetype=asm %s -o - | %FileCheck %s
-; RUN: %llc -mtriple=tricore-unknown-none-eabi -mcpu=tc49x -O2 -filetype=asm %s -o - | %FileCheck %s
+; RUN: %llc -verify-cfiinstrs -mtriple=tricore-unknown-none-eabi -mcpu=tc37x -O2 -filetype=asm %s -o - | %FileCheck %s
+; RUN: %llc -verify-cfiinstrs -mtriple=tricore-unknown-none-eabi -mcpu=tc49x -O2 -filetype=asm %s -o - | %FileCheck %s
 
 declare void @use_ptr(ptr)
 declare i32 @callee(i32)
@@ -25,8 +25,11 @@ slow:
 ; CHECK: .cfi_startproc
 ; CHECK-NOT: sub.a a10
 ; CHECK: {{jz|jnz|jeq|jne}}
-; CHECK: sub.a a10, {{[0-9]+}}
-; CHECK: .cfi_def_cfa_offset
+; CHECK: sub.a a10, [[SMALL_SZ:[0-9]+]]
+; CHECK-NEXT: .cfi_def_cfa_offset [[SMALL_SZ]]
+; CHECK: ret
+; CHECK: .cfi_def_cfa_offset 0
+; CHECK: ret
 ; CHECK: .cfi_endproc
 
 ; 2. Large frame early-return guard: LEA32/LEA32_bol is sunk into the slow path.
@@ -50,15 +53,18 @@ slow:
 ; CHECK: .cfi_startproc
 ; CHECK-NOT: lea a10, [a10]-
 ; CHECK: {{jz|jnz|jeq|jne}}
-; CHECK: lea a10, [a10]-{{[0-9]+}}
-; CHECK: .cfi_def_cfa_offset
+; CHECK: lea a10, [a10]-[[LARGE_SZ:[0-9]+]]
+; CHECK-NEXT: .cfi_def_cfa_offset [[LARGE_SZ]]
+; CHECK: ret
+; CHECK: .cfi_def_cfa_offset 0
+; CHECK: ret
 ; CHECK: .cfi_endproc
 
 @global_sink = external global i32
 
 ; 3. Non-return epilogue block (diamond merge) with uwtable:
-;    SP must be restored explicitly before leaving the slow block, bracketed by
-;    .cfi_remember_state / .cfi_restore_state.
+;    SP must be restored explicitly before leaving the slow block, leaving
+;    CFA offset at 0 on entry to merge without bogus .cfi_restore_state.
 define void @shrink_wrap_non_return_epilogue(i32 %flag, i32 %x) uwtable {
 entry:
   %buf = alloca [16 x i32], align 4
@@ -81,10 +87,11 @@ merge:
 ; CHECK: {{jz|jnz|jeq|jne}}
 ; CHECK: sub.a a10, [[SZ:[0-9]+]]
 ; CHECK-NEXT: .cfi_def_cfa_offset [[SZ]]
-; CHECK: .cfi_remember_state
+; CHECK-NOT: .cfi_remember_state
 ; CHECK: lea a10, [a10][[SZ]]
 ; CHECK-NEXT: .cfi_def_cfa_offset 0
-; CHECK: .cfi_restore_state
+; CHECK-NOT: .cfi_restore_state
+; CHECK: ret
 ; CHECK: .cfi_endproc
 
 ; 4. Excluded: ISR keeps entry prologue before branch.

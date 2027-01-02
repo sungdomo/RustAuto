@@ -140,6 +140,16 @@ bool TriCoreFrameLowering::enableShrinkWrapping(
   return true;
 }
 
+int TriCoreFrameLowering::getInitialCFAOffset(
+    const MachineFunction &MF) const {
+  return 0;
+}
+
+Register TriCoreFrameLowering::getInitialCFARegister(
+    const MachineFunction &MF) const {
+  return TriCore::A10;
+}
+
 void TriCoreFrameLowering::determineCalleeSaves(MachineFunction &MF,
                                                 BitVector &SavedRegs,
                                                 RegScavenger *RS) const {
@@ -282,15 +292,7 @@ void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
       MBBI != MBB.end() && (MBBI->getOpcode() == TriCore::RET16 ||
                             MBBI->getOpcode() == TriCore::RFE16 ||
                             MBBI->getOpcode() == TriCore::RFH32);
-  bool NeedRestoreCFIState = false;
   if (!HardwareRestoresSP && (UseFP || StackSize != 0)) {
-    if (NeedsCFI && MF.size() > 1) {
-      // Check MF.size() rather than block position because
-      // MachineBlockPlacement runs after PEI and can move an epilogue block
-      // earlier in the function.
-      emitCFI(MBBI, DL, MCCFIInstruction::createRememberState(nullptr));
-      NeedRestoreCFIState = true;
-    }
     if (UseFP) {
       BuildMI(MBB, MBBI, DL, TII->get(TriCore::MOV_AA16), TriCore::A10)
           .addReg(TriCore::A14);
@@ -319,9 +321,6 @@ void TriCoreFrameLowering::emitEpilogue(MachineFunction &MF,
       MBBI->eraseFromParent();
     }
   }
-
-  if (NeedRestoreCFIState)
-    emitCFI(MBB.end(), DL, MCCFIInstruction::createRestoreState(nullptr));
 }
 
 MachineBasicBlock::iterator

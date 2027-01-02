@@ -9,6 +9,7 @@
 #include "RH850MachineFunctionInfo.h"
 #include "RH850Subtarget.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -17,6 +18,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/MC/MCDwarf.h"
 #include "llvm/Support/Alignment.h"
+#include <optional>
 
 using namespace llvm;
 
@@ -211,32 +213,73 @@ bool RH850FrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
   return true;
 }
 
+// PSW is a reserved register, so LivePhysRegs / MBB::liveins do not track it.
+// Walk forward from StartIt across the CFG to determine whether PSW may be
+// read before it is redefined or clobbered.
+static bool isPSWLiveFrom(const MachineBasicBlock &StartMBB,
+                          MachineBasicBlock::const_iterator StartIt,
+                          const TargetRegisterInfo *TRI) {
+  auto scanRange = [TRI](MachineBasicBlock::const_iterator It,
+                         MachineBasicBlock::const_iterator End)
+      -> std::optional<bool> {
+    for (; It != End; ++It) {
+      const MachineInstr &MI = *It;
+      if (MI.isDebugInstr() || MI.isMetaInstruction())
+        continue;
+      if (MI.isInlineAsm() || MI.readsRegister(RH850::PSW, TRI))
+        return true;
+      if (MI.modifiesRegister(RH850::PSW, TRI))
+        return false;
+    }
+    return std::nullopt;
+  };
+
+  if (std::optional<bool> Res = scanRange(StartIt, StartMBB.end()))
+    return *Res;
+
+  SmallVector<const MachineBasicBlock *, 16> Worklist;
+  SmallPtrSet<const MachineBasicBlock *, 16> Visited;
+  if (StartIt == StartMBB.begin())
+    Visited.insert(&StartMBB);
+  for (const MachineBasicBlock *Succ : StartMBB.successors()) {
+    if (Visited.insert(Succ).second)
+      Worklist.push_back(Succ);
+  }
+
+  while (!Worklist.empty()) {
+    const MachineBasicBlock *MBB = Worklist.pop_back_val();
+    if (std::optional<bool> Res = scanRange(MBB->begin(), MBB->end())) {
+      if (*Res)
+        return true;
+      continue;
+    }
+    for (const MachineBasicBlock *Succ : MBB->successors()) {
+      if (Visited.insert(Succ).second)
+        Worklist.push_back(Succ);
+    }
+  }
+  return false;
+}
+
 bool RH850FrameLowering::canUseAsPrologue(const MachineBasicBlock &MBB) const {
   // Stack adjustments (ADDI32_ri / ADD16_rr) define PSW, so do not place the
-  // prologue at a block where PSW is live-in.
-  return !MBB.isLiveIn(RH850::PSW);
+  // prologue at a block where PSW is live on entry.
+  return !isPSWLiveFrom(MBB, MBB.begin(), ST.getRegisterInfo());
 }
 
 bool RH850FrameLowering::canUseAsEpilogue(const MachineBasicBlock &MBB) const {
   // Stack adjustments (ADDI32_ri / ADD16_rr) define PSW, so do not place the
   // epilogue before terminators if PSW is live at that insertion point.
-  for (const MachineInstr &MI : MBB.terminators()) {
-    bool DefsPSW = false;
-    for (const MachineOperand &MO : MI.operands()) {
-      if (!MO.isReg() || MO.getReg() != RH850::PSW)
-        continue;
-      if (!MO.isDef())
-        return false;
-      DefsPSW = true;
-    }
-    if (DefsPSW)
-      return true;
-  }
-  for (const MachineBasicBlock *Succ : MBB.successors()) {
-    if (Succ->isLiveIn(RH850::PSW))
-      return false;
-  }
-  return true;
+  return !isPSWLiveFrom(MBB, MBB.getFirstTerminator(), ST.getRegisterInfo());
+}
+
+int RH850FrameLowering::getInitialCFAOffset(const MachineFunction &MF) const {
+  return 0;
+}
+
+Register
+RH850FrameLowering::getInitialCFARegister(const MachineFunction &MF) const {
+  return RH850::R3;
 }
 
 bool RH850FrameLowering::hasFPImpl(const MachineFunction &MF) const {
@@ -809,15 +852,6 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
     const bool FoldDisposeRet =
         VarArgsSaveSize == 0 && IntKind == RH850IntKind::None &&
         TermIt != EpMBB->end() && TermIt->getOpcode() == RH850::RET_LP;
-    const bool HasCFIMutation = UseFP || SeparateLocalAdj || !FoldDisposeRet;
-    bool NeedRestoreCFIState = false;
-    if (NeedsCFI && HasCFIMutation && MF.size() > 1) {
-      // Check MF.size() rather than block position because MachineBlockPlacement
-      // runs after PEI and can move an epilogue block earlier in the function.
-      emitRH850CFI(MF, *EpMBB, DisposeIt, DL, TII,
-                   MCCFIInstruction::createRememberState(nullptr));
-      NeedRestoreCFIState = true;
-    }
     if (UseFP) {
       BuildMI(*EpMBB, DisposeIt, DL, TII->get(RH850::MOV16_rr), RH850::R3)
           .addReg(RH850::R29);
@@ -872,9 +906,6 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
       }
       emitInterruptReturn(*EpMBB);
     }
-    if (NeedRestoreCFIState)
-      emitRH850CFI(MF, *EpMBB, EpMBB->end(), DL, TII,
-                   MCCFIInstruction::createRestoreState(nullptr));
     return;
   }
 
@@ -901,13 +932,6 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
   if (NeedsCFI)
     RestoredCSRs = collectRH850CSRDwarfEntries(MF, TRI, IntKind);
   uint64_t TotalStack = StackSize + VarArgsSaveSize;
-  const bool HasCFIMutation = !RestoredCSRs.empty() || UseFP || TotalStack != 0;
-  bool NeedRestoreCFIState = false;
-  if (NeedsCFI && HasCFIMutation && MF.size() > 1) {
-    emitRH850CFI(MF, *EpMBB, RestoreCSRPos, EpDL, TII,
-                 MCCFIInstruction::createRememberState(nullptr));
-    NeedRestoreCFIState = true;
-  }
   if (UseFP) {
     BuildMI(*EpMBB, RestoreCSRPos, EpDL, TII->get(RH850::MOV16_rr), RH850::R3)
         .addReg(RH850::R29);
@@ -933,9 +957,6 @@ void RH850FrameLowering::emitEpilogue(MachineFunction &MF,
                    MCCFIInstruction::cfiDefCfaOffset(nullptr, 0));
   }
   emitInterruptReturn(*EpMBB);
-  if (NeedRestoreCFIState)
-    emitRH850CFI(MF, *EpMBB, EpMBB->end(), EpDL, TII,
-                 MCCFIInstruction::createRestoreState(nullptr));
 }
 
 MachineBasicBlock::iterator RH850FrameLowering::eliminateCallFramePseudoInstr(
