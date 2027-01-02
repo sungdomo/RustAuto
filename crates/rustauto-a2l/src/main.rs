@@ -87,7 +87,7 @@ Generate Options (--generate mode only):
   --symbol-prefix <PFX>   Include only symbols whose SYMBOL_LINK starts with
                           <PFX> (may be repeated).
   --project <NAME>        ASAP2 PROJECT identifier (default: RUSTAUTO_PROJECT).
-  --module <NAME>         ASAP2 MODULE identifier (default: ECU).
+  --module <NAME>         ASAP2 MODULE identifier (default: RUSTAUTO_ECU).
 
 Sync / Check Options:
   --strict                Exit 1 if any referenced symbol is missing or invalid

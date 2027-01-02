@@ -1276,54 +1276,20 @@ fn check_and_sync_type_metadata(
         }
     }
 
-    // 2b. MATRIX_DIM check / sync (full symmetry for arrays vs non-arrays)
-    match dwarf_type {
-        ResolvedType::Array { dimensions, .. } if !dimensions.is_empty() => {
-            let expected_str = dimensions
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(" ");
-            match block.matrix_dim {
-                Some(ref md_field) => {
-                    if md_field.dims != *dimensions {
-                        let actual_str = md_field
-                            .dims
-                            .iter()
-                            .map(u32::to_string)
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        if sync_types {
-                            edits.push(SpanEdit {
-                                span: md_field.span,
-                                replacement: expected_str,
-                            });
-                            report.updated_types += 1;
-                        } else {
-                            report.type_mismatches += 1;
-                            report.diagnostics.push(A2lDiagnostic {
-                                severity: DiagnosticSeverity::Error,
-                                kind: DiagnosticKind::MatrixDimMismatch,
-                                block_kind: block.kind,
-                                block_name: block.name.clone(),
-                                symbol: sym_expr.to_string(),
-                                file: file.cloned(),
-                                line: block.line,
-                                message: format!(
-                                    "{} '{}' declares MATRIX_DIM {actual_str}, but DWARF array dimensions for '{sym_expr}' are {expected_str}",
-                                    block.kind.as_str(),
-                                    block.name
-                                ),
-                            });
-                        }
-                    }
-                }
-                None => {
+    // 2b. MATRIX_DIM / MaxAxisPoints check & sync
+    // In ASAP2 1.71, AXIS_PTS encodes its 1D point count via the positional MaxAxisPoints
+    // parameter rather than MATRIX_DIM; MEASUREMENT and CHARACTERISTIC use MATRIX_DIM.
+    if block.kind == A2lBlockKind::AxisPts {
+        match dwarf_type {
+            ResolvedType::Array { dimensions, .. } if dimensions.len() == 1 => {
+                let expected_pts = dimensions[0];
+                if let Some(mp_field) = block.max_axis_points
+                    && mp_field.value != expected_pts
+                {
                     if sync_types {
-                        let indent = detect_block_indent(source, block.block_end_offset);
                         edits.push(SpanEdit {
-                            span: Span::new(block.block_end_offset, block.block_end_offset),
-                            replacement: format!("  MATRIX_DIM {expected_str}\n{indent}"),
+                            span: mp_field.span,
+                            replacement: expected_pts.to_string(),
                         });
                         report.updated_types += 1;
                     } else {
@@ -1337,49 +1303,175 @@ fn check_and_sync_type_metadata(
                             file: file.cloned(),
                             line: block.line,
                             message: format!(
-                                "{} '{}' is missing MATRIX_DIM {expected_str} for DWARF array '{sym_expr}'",
-                                block.kind.as_str(),
+                                "AXIS_PTS '{}' declares MaxAxisPoints {}, but DWARF 1D array '{sym_expr}' has {expected_pts} elements",
+                                block.name, mp_field.value
+                            ),
+                        });
+                    }
+                }
+                // If a legacy AXIS_PTS block also specifies MATRIX_DIM, still validate its values.
+                if let Some(ref md_field) = block.matrix_dim
+                    && md_field.dims != *dimensions
+                {
+                    let actual_str = md_field
+                        .dims
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let expected_str = expected_pts.to_string();
+                    if sync_types {
+                        edits.push(SpanEdit {
+                            span: md_field.span,
+                            replacement: expected_str,
+                        });
+                        report.updated_types += 1;
+                    } else {
+                        report.type_mismatches += 1;
+                        report.diagnostics.push(A2lDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            kind: DiagnosticKind::MatrixDimMismatch,
+                            block_kind: block.kind,
+                            block_name: block.name.clone(),
+                            symbol: sym_expr.to_string(),
+                            file: file.cloned(),
+                            line: block.line,
+                            message: format!(
+                                "AXIS_PTS '{}' declares MATRIX_DIM {actual_str}, but DWARF array dimensions for '{sym_expr}' are {expected_str}",
                                 block.name
                             ),
                         });
                     }
                 }
             }
-        }
-        ResolvedType::Array { .. } | ResolvedType::Unknown => {
-            // Incomplete/flexible DWARF array (unknown bounds) or unknown type:
-            // preserve any user-declared MATRIX_DIM.
-        }
-        _ => {
-            if let Some(ref md_field) = block.matrix_dim {
-                let actual_str = md_field
-                    .dims
+            ResolvedType::Array { dimensions, .. } if dimensions.len() > 1 => {
+                let expected_str = dimensions
                     .iter()
                     .map(u32::to_string)
                     .collect::<Vec<_>>()
                     .join(" ");
-                if sync_types {
-                    edits.push(SpanEdit {
-                        span: directive_removal_span(source, md_field.directive_span),
-                        replacement: String::new(),
-                    });
-                    report.updated_types += 1;
-                } else {
-                    report.type_mismatches += 1;
-                    report.diagnostics.push(A2lDiagnostic {
-                        severity: DiagnosticSeverity::Error,
-                        kind: DiagnosticKind::MatrixDimMismatch,
-                        block_kind: block.kind,
-                        block_name: block.name.clone(),
-                        symbol: sym_expr.to_string(),
-                        file: file.cloned(),
-                        line: block.line,
-                        message: format!(
-                            "{} '{}' declares extra MATRIX_DIM {actual_str}, but DWARF type for '{sym_expr}' is not an array",
-                            block.kind.as_str(),
-                            block.name
-                        ),
-                    });
+                report.type_mismatches += 1;
+                report.diagnostics.push(A2lDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    kind: DiagnosticKind::MatrixDimMismatch,
+                    block_kind: block.kind,
+                    block_name: block.name.clone(),
+                    symbol: sym_expr.to_string(),
+                    file: file.cloned(),
+                    line: block.line,
+                    message: format!(
+                        "AXIS_PTS '{}' references multi-dimensional DWARF array '{sym_expr}' ({expected_str}); AXIS_PTS requires a 1D array",
+                        block.name
+                    ),
+                });
+            }
+            _ => {}
+        }
+    } else {
+        match dwarf_type {
+            ResolvedType::Array { dimensions, .. } if !dimensions.is_empty() => {
+                let expected_str = dimensions
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                match block.matrix_dim {
+                    Some(ref md_field) => {
+                        if md_field.dims != *dimensions {
+                            let actual_str = md_field
+                                .dims
+                                .iter()
+                                .map(u32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            if sync_types {
+                                edits.push(SpanEdit {
+                                    span: md_field.span,
+                                    replacement: expected_str,
+                                });
+                                report.updated_types += 1;
+                            } else {
+                                report.type_mismatches += 1;
+                                report.diagnostics.push(A2lDiagnostic {
+                                    severity: DiagnosticSeverity::Error,
+                                    kind: DiagnosticKind::MatrixDimMismatch,
+                                    block_kind: block.kind,
+                                    block_name: block.name.clone(),
+                                    symbol: sym_expr.to_string(),
+                                    file: file.cloned(),
+                                    line: block.line,
+                                    message: format!(
+                                        "{} '{}' declares MATRIX_DIM {actual_str}, but DWARF array dimensions for '{sym_expr}' are {expected_str}",
+                                        block.kind.as_str(),
+                                        block.name
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    None => {
+                        if sync_types {
+                            let indent = detect_block_indent(source, block.block_end_offset);
+                            edits.push(SpanEdit {
+                                span: Span::new(block.block_end_offset, block.block_end_offset),
+                                replacement: format!("  MATRIX_DIM {expected_str}\n{indent}"),
+                            });
+                            report.updated_types += 1;
+                        } else {
+                            report.type_mismatches += 1;
+                            report.diagnostics.push(A2lDiagnostic {
+                                severity: DiagnosticSeverity::Error,
+                                kind: DiagnosticKind::MatrixDimMismatch,
+                                block_kind: block.kind,
+                                block_name: block.name.clone(),
+                                symbol: sym_expr.to_string(),
+                                file: file.cloned(),
+                                line: block.line,
+                                message: format!(
+                                    "{} '{}' is missing MATRIX_DIM {expected_str} for DWARF array '{sym_expr}'",
+                                    block.kind.as_str(),
+                                    block.name
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            ResolvedType::Array { .. } | ResolvedType::Unknown => {
+                // Incomplete/flexible DWARF array (unknown bounds) or unknown type:
+                // preserve any user-declared MATRIX_DIM.
+            }
+            _ => {
+                if let Some(ref md_field) = block.matrix_dim {
+                    let actual_str = md_field
+                        .dims
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if sync_types {
+                        edits.push(SpanEdit {
+                            span: directive_removal_span(source, md_field.directive_span),
+                            replacement: String::new(),
+                        });
+                        report.updated_types += 1;
+                    } else {
+                        report.type_mismatches += 1;
+                        report.diagnostics.push(A2lDiagnostic {
+                            severity: DiagnosticSeverity::Error,
+                            kind: DiagnosticKind::MatrixDimMismatch,
+                            block_kind: block.kind,
+                            block_name: block.name.clone(),
+                            symbol: sym_expr.to_string(),
+                            file: file.cloned(),
+                            line: block.line,
+                            message: format!(
+                                "{} '{}' declares extra MATRIX_DIM {actual_str}, but DWARF type for '{sym_expr}' is not an array",
+                                block.kind.as_str(),
+                                block.name
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -2006,6 +2098,10 @@ ASAP2_VERSION 1 71
         let elf = build_calibration_elf(EM_TRICORE);
         let a2l = r#"/begin PROJECT P ""
   /begin MODULE M ""
+    /begin RECORD_LAYOUT RL_ARRAY_U16
+      FNC_VALUES 1 UWORD ROW_DIR DIRECT
+    /end RECORD_LAYOUT
+
     /begin RECORD_LAYOUT RL_AXIS_U16
       AXIS_PTS_X 1 UWORD INDEX_INCR DIRECT
     /end RECORD_LAYOUT
@@ -2032,17 +2128,22 @@ ASAP2_VERSION 1 71
       SYMBOL_LINK "g_ecu.mode" 0
     /end MEASUREMENT
 
-    /begin AXIS_PTS ArrayMissingMatrixDim ""
-      0x80020000 ScalarWithExtras RL_AXIS_U16 0 NO_COMPU_METHOD 4 0 8000
+    /begin CHARACTERISTIC ArrayMissingMatrixDim ""
+      VAL_BLK 0x80020000 RL_ARRAY_U16 0 NO_COMPU_METHOD 0 8000
+      SYMBOL_LINK "g_axis_rpm" 0
+    /end CHARACTERISTIC
+
+    /begin AXIS_PTS AxisWrongMaxPts ""
+      0x80020000 ScalarWithExtras RL_AXIS_U16 0 NO_COMPU_METHOD 8 0 8000
       SYMBOL_LINK "g_axis_rpm" 0
     /end AXIS_PTS
   /end MODULE
 /end PROJECT
 "#;
 
-        // --check must fail on 4 violations (extra MATRIX_DIM on scalar, invalid BIT_MASK on float,
-        // missing BIT_MASK on bitfield, missing MATRIX_DIM on array) while preserving valid BIT_MASK 0xFF
-        // on plain integer ScalarWithExtras.
+        // --check must fail on 5 violations (extra MATRIX_DIM on scalar, invalid BIT_MASK on float,
+        // missing BIT_MASK on bitfield, missing MATRIX_DIM on array CHARACTERISTIC, and mismatched
+        // MaxAxisPoints on AXIS_PTS) while preserving valid BIT_MASK 0xFF on plain integer ScalarWithExtras.
         let chk = sync_a2l_str(
             &elf,
             a2l,
@@ -2054,12 +2155,13 @@ ASAP2_VERSION 1 71
         .unwrap();
         assert!(chk.report.has_errors());
         assert_eq!(
-            chk.report.type_mismatches, 4,
+            chk.report.type_mismatches, 5,
             "{:?}",
             chk.report.diagnostics
         );
 
-        // --sync-types inserts missing MATRIX_DIM/BIT_MASK, strips invalid ones, and preserves plain-int BIT_MASK
+        // --sync-types inserts missing MATRIX_DIM/BIT_MASK, strips invalid ones, updates AXIS_PTS
+        // MaxAxisPoints without inserting illegal MATRIX_DIM, and preserves plain-int BIT_MASK
         let synced = sync_a2l_str(
             &elf,
             a2l,
@@ -2076,7 +2178,7 @@ ASAP2_VERSION 1 71
             "{:?}",
             synced.report.diagnostics
         );
-        assert_eq!(synced.report.updated_types, 4);
+        assert_eq!(synced.report.updated_types, 5);
         assert!(synced.content.contains("/* preserve comment before */"));
         assert!(synced.content.contains("/* preserve inline comment */"));
         assert!(!synced.content.contains("MATRIX_DIM 2 2"));
@@ -2093,7 +2195,17 @@ ASAP2_VERSION 1 71
                 .content
                 .contains("  BIT_MASK 0xE\n    /end MEASUREMENT")
         );
-        assert!(synced.content.contains("  MATRIX_DIM 4\n    /end AXIS_PTS"));
+        assert!(
+            synced
+                .content
+                .contains("  MATRIX_DIM 4\n    /end CHARACTERISTIC")
+        );
+        assert!(
+            synced
+                .content
+                .contains("0x80020000 ScalarWithExtras RL_AXIS_U16 0 NO_COMPU_METHOD 4 0 8000")
+        );
+        assert!(!synced.content.contains("  MATRIX_DIM 4\n    /end AXIS_PTS"));
 
         // Re-running --check on synced output must pass with zero errors
         let recheck = sync_a2l_str(

@@ -1,10 +1,11 @@
 //! Direct DWARF-to-A2L (ASAP2 1.7) generator for linked TriCore and RH850 ELF32 binaries.
 //!
 //! Traverses DWARF v4/v5 global/static variables, flattens structs, unions, nested arrays,
-//! and bitfields with bounded recursion depth and cycle detection, classifies symbols into
-//! `MEASUREMENT`, `CHARACTERISTIC`, and `AXIS_PTS` blocks using ELF32 section flags, and
-//! emits deterministic ASAP2 1.7 documents with `MOD_COMMON`, `MOD_PAR` (`MEMORY_SEGMENT`),
-//! `COMPU_METHOD` (`NO_COMPU_METHOD`), and deduplicated `RECORD_LAYOUT` blocks.
+//! and bitfields with bounded recursion depth, cumulative block limits, and cycle detection,
+//! classifies symbols into `MEASUREMENT`, `CHARACTERISTIC`, and `AXIS_PTS` blocks using
+//! ELF32 section flags, and emits deterministic ASAP2 1.7 documents with `MOD_COMMON`,
+//! `MOD_PAR` (`MEMORY_SEGMENT`), built-in `NO_COMPU_METHOD` references, and deduplicated
+//! `RECORD_LAYOUT` blocks.
 
 use crate::sync::A2lDataType;
 use rustauto_elf::{
@@ -19,13 +20,15 @@ use std::fmt::Write as _;
 const DEFAULT_MAX_DEPTH: usize = 16;
 const HARD_MAX_DEPTH: usize = 64;
 const DEFAULT_MAX_ARRAY_EXPAND: usize = 256;
+const DEFAULT_MAX_TOTAL_BLOCKS: usize = 65_536;
+const HARD_MAX_TOTAL_BLOCKS: usize = 1_000_000;
 
 /// Configuration controlling direct DWARF-to-A2L generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct A2lGenerateOptions {
     /// ASAP2 `PROJECT` identifier (default: `RUSTAUTO_PROJECT`).
     pub project_name: String,
-    /// ASAP2 `MODULE` identifier (default: `ECU`).
+    /// ASAP2 `MODULE` identifier (default: `RUSTAUTO_ECU`).
     pub module_name: String,
     /// Section names explicitly classified as `CHARACTERISTIC` (even if `SHF_WRITE`).
     pub cal_sections: Vec<String>,
@@ -42,13 +45,16 @@ pub struct A2lGenerateOptions {
     pub max_depth: usize,
     /// Maximum element count when expanding arrays of structs or >3D/nested arrays.
     pub max_array_expand: usize,
+    /// Maximum cumulative number of generated A2L blocks across all symbols and ELF inputs
+    /// (default: `65_536`, clamped to `1_000_000` to guard against exponential DAG / nested-array expansion).
+    pub max_total_blocks: usize,
 }
 
 impl Default for A2lGenerateOptions {
     fn default() -> Self {
         Self {
             project_name: "RUSTAUTO_PROJECT".to_string(),
-            module_name: "ECU".to_string(),
+            module_name: "RUSTAUTO_ECU".to_string(),
             cal_sections: Vec::new(),
             axis_sections: Vec::new(),
             include_sections: Vec::new(),
@@ -56,6 +62,7 @@ impl Default for A2lGenerateOptions {
             memory_regions: Vec::new(),
             max_depth: DEFAULT_MAX_DEPTH,
             max_array_expand: DEFAULT_MAX_ARRAY_EXPAND,
+            max_total_blocks: DEFAULT_MAX_TOTAL_BLOCKS,
         }
     }
 }
@@ -230,10 +237,15 @@ pub fn generate_a2l_multi_elf(
 
     let memory_segments = build_memory_segments(&parsed_elves, &options.memory_regions);
     let max_depth = options.max_depth.min(HARD_MAX_DEPTH);
+    let max_total_blocks = options.max_total_blocks.min(HARD_MAX_TOTAL_BLOCKS);
+    let max_traversal_steps = max_total_blocks.saturating_mul(16).max(4_096);
 
     let mut collector = BlockCollector {
         options,
         max_depth,
+        max_total_blocks,
+        max_traversal_steps,
+        traversal_steps: 0,
         seen_symbol_links: BTreeSet::new(),
         raw_blocks: Vec::new(),
         skipped_symbols: 0,
@@ -271,7 +283,7 @@ pub fn generate_a2l_multi_elf(
                 role,
                 active_types: BTreeSet::new(),
             };
-            collector.flatten_type(&mut ctx, &base_expr, var.address, var.type_offset, None, 0);
+            collector.flatten_type(&mut ctx, &base_expr, var.address, var.type_offset, None, 0)?;
         }
     }
 
@@ -351,12 +363,26 @@ struct TraversalCtx<'a> {
 struct BlockCollector<'a> {
     options: &'a A2lGenerateOptions,
     max_depth: usize,
+    max_total_blocks: usize,
+    max_traversal_steps: usize,
+    traversal_steps: usize,
     seen_symbol_links: BTreeSet<String>,
     raw_blocks: Vec<GeneratedBlock>,
     skipped_symbols: usize,
 }
 
 impl BlockCollector<'_> {
+    fn check_traversal_budget(&mut self) -> Result<(), String> {
+        self.traversal_steps += 1;
+        if self.traversal_steps > self.max_traversal_steps {
+            return Err(format!(
+                "A2L generation exceeded maximum DWARF traversal budget ({} steps for max_total_blocks={}); use --section or --symbol-prefix to narrow scope",
+                self.max_traversal_steps, self.max_total_blocks
+            ));
+        }
+        Ok(())
+    }
+
     fn flatten_type(
         &mut self,
         ctx: &mut TraversalCtx<'_>,
@@ -365,64 +391,81 @@ impl BlockCollector<'_> {
         type_offset: Option<usize>,
         bitfield: Option<BitfieldInfo>,
         depth: usize,
-    ) {
+    ) -> Result<(), String> {
+        self.check_traversal_budget()?;
+
         if depth > self.max_depth {
             self.skipped_symbols += 1;
-            return;
+            return Ok(());
         }
 
         let Some(concrete_off) = ctx.dwarf.peel_type_qualifiers(type_offset) else {
             self.skipped_symbols += 1;
-            return;
+            return Ok(());
         };
 
         // Bitfields are always emitted as scalar leaves at their storage-unit address.
         if let Some(bf) = bitfield {
             let resolved = ctx.dwarf.resolve_type_at(Some(concrete_off));
             if let Some(dt) = A2lDataType::from_dwarf_type(&resolved) {
-                self.emit_leaf(ctx.role, expr, address, dt, Vec::new(), Some(bf.bit_mask));
+                self.emit_leaf(ctx.role, expr, address, dt, Vec::new(), Some(bf.bit_mask))?;
             } else {
                 self.skipped_symbols += 1;
             }
-            return;
+            return Ok(());
         }
 
         // Composite (struct / union / class): recursively flatten members with cycle guard.
         if let Some(members) = ctx.dwarf.composite_members(Some(concrete_off)) {
             if members.is_empty() || !ctx.active_types.insert(concrete_off) {
                 self.skipped_symbols += 1;
-                return;
+                return Ok(());
             }
             let members_owned = members.to_vec();
+            let mut result = Ok(());
             for member in &members_owned {
                 let Some(member_addr) = address.checked_add(member.byte_offset) else {
                     self.skipped_symbols += 1;
                     continue;
                 };
                 if member.name.is_empty() {
-                    // Anonymous nested struct/union: DWARF resolves inner members directly on parent.
-                    self.flatten_type(
-                        ctx,
-                        expr,
-                        member_addr,
-                        member.type_offset,
-                        member.bitfield,
-                        depth + 1,
-                    );
+                    // Only recurse into anonymous nested structs/unions; skip unnamed bitfield
+                    // padding (e.g. `uint32_t :31;`) and unnamed non-composite members so we
+                    // never emit a bogus leaf with the parent struct's SYMBOL_LINK.
+                    if member.bitfield.is_none()
+                        && ctx.dwarf.composite_members(member.type_offset).is_some()
+                    {
+                        if let Err(err) = self.flatten_type(
+                            ctx,
+                            expr,
+                            member_addr,
+                            member.type_offset,
+                            None,
+                            depth + 1,
+                        ) {
+                            result = Err(err);
+                            break;
+                        }
+                    } else {
+                        self.skipped_symbols += 1;
+                    }
                 } else {
                     let member_expr = format!("{expr}.{}", member.name);
-                    self.flatten_type(
+                    if let Err(err) = self.flatten_type(
                         ctx,
                         &member_expr,
                         member_addr,
                         member.type_offset,
                         member.bitfield,
                         depth + 1,
-                    );
+                    ) {
+                        result = Err(err);
+                        break;
+                    }
                 }
             }
             ctx.active_types.remove(&concrete_off);
-            return;
+            return result;
         }
 
         // Array: emit single block with MATRIX_DIM for 1D..3D scalar/pointer arrays;
@@ -431,12 +474,13 @@ impl BlockCollector<'_> {
             let dims = dims_slice.to_vec();
             if dims.is_empty() || dims.contains(&0) {
                 self.skipped_symbols += 1;
-                return;
+                return Ok(());
             }
             if !ctx.active_types.insert(concrete_off) {
                 self.skipped_symbols += 1;
-                return;
+                return Ok(());
             }
+            let mut result = Ok(());
             let elem_resolved = ctx.dwarf.resolve_type_at(elem_off);
             let is_direct_matrix = dims.len() <= 3
                 && matches!(
@@ -445,7 +489,7 @@ impl BlockCollector<'_> {
                 );
             if is_direct_matrix {
                 if let Some(dt) = A2lDataType::from_dwarf_type(&elem_resolved) {
-                    self.emit_leaf(ctx.role, expr, address, dt, dims, None);
+                    result = self.emit_leaf(ctx.role, expr, address, dt, dims, None);
                 } else {
                     self.skipped_symbols += 1;
                 }
@@ -480,15 +524,8 @@ impl BlockCollector<'_> {
                             continue;
                         };
                         let elem_expr = format!("{expr}[{idx}]");
-                        if dims.len() == 1 {
-                            self.flatten_type(
-                                ctx,
-                                &elem_expr,
-                                elem_addr,
-                                elem_off,
-                                None,
-                                depth + 1,
-                            );
+                        let step_res = if dims.len() == 1 {
+                            self.flatten_type(ctx, &elem_expr, elem_addr, elem_off, None, depth + 1)
                         } else {
                             self.expand_remaining_dims(
                                 ctx,
@@ -497,7 +534,11 @@ impl BlockCollector<'_> {
                                 (elem_off, elem_size),
                                 &dims[1..],
                                 depth + 1,
-                            );
+                            )
+                        };
+                        if let Err(err) = step_res {
+                            result = Err(err);
+                            break;
                         }
                     }
                 }
@@ -505,16 +546,17 @@ impl BlockCollector<'_> {
                 self.skipped_symbols += 1;
             }
             ctx.active_types.remove(&concrete_off);
-            return;
+            return result;
         }
 
         // Scalar or pointer leaf.
         let resolved = ctx.dwarf.resolve_type_at(Some(concrete_off));
         if let Some(dt) = A2lDataType::from_dwarf_type(&resolved) {
-            self.emit_leaf(ctx.role, expr, address, dt, Vec::new(), None);
+            self.emit_leaf(ctx.role, expr, address, dt, Vec::new(), None)?;
         } else {
             self.skipped_symbols += 1;
         }
+        Ok(())
     }
 
     fn expand_remaining_dims(
@@ -525,11 +567,13 @@ impl BlockCollector<'_> {
         elem: (Option<usize>, u32),
         dims: &[u32],
         depth: usize,
-    ) {
+    ) -> Result<(), String> {
+        self.check_traversal_budget()?;
+
         let (elem_off, elem_size) = elem;
         if depth > self.max_depth || dims.is_empty() {
             self.skipped_symbols += 1;
-            return;
+            return Ok(());
         }
         let elem_resolved = ctx.dwarf.resolve_type_at(elem_off);
         let is_direct_matrix = dims.len() <= 3
@@ -539,17 +583,17 @@ impl BlockCollector<'_> {
             );
         if is_direct_matrix {
             if let Some(dt) = A2lDataType::from_dwarf_type(&elem_resolved) {
-                self.emit_leaf(ctx.role, expr, address, dt, dims.to_vec(), None);
+                self.emit_leaf(ctx.role, expr, address, dt, dims.to_vec(), None)?;
             } else {
                 self.skipped_symbols += 1;
             }
-            return;
+            return Ok(());
         }
         let mut stride = u64::from(elem_size);
         for &d in &dims[1..] {
             let Some(next) = stride.checked_mul(u64::from(d)) else {
                 self.skipped_symbols += 1;
-                return;
+                return Ok(());
             };
             stride = next;
         }
@@ -568,11 +612,19 @@ impl BlockCollector<'_> {
             };
             let next_expr = format!("{expr}[{idx}]");
             if dims.len() == 1 {
-                self.flatten_type(ctx, &next_expr, elem_addr, elem_off, None, depth + 1);
+                self.flatten_type(ctx, &next_expr, elem_addr, elem_off, None, depth + 1)?;
             } else {
-                self.expand_remaining_dims(ctx, &next_expr, elem_addr, elem, &dims[1..], depth + 1);
+                self.expand_remaining_dims(
+                    ctx,
+                    &next_expr,
+                    elem_addr,
+                    elem,
+                    &dims[1..],
+                    depth + 1,
+                )?;
             }
         }
+        Ok(())
     }
 
     fn emit_leaf(
@@ -583,7 +635,7 @@ impl BlockCollector<'_> {
         datatype: A2lDataType,
         dimensions: Vec<u32>,
         bit_mask: Option<u64>,
-    ) {
+    ) -> Result<(), String> {
         if !self.options.symbol_prefixes.is_empty()
             && !self
                 .options
@@ -592,12 +644,12 @@ impl BlockCollector<'_> {
                 .any(|prefix| expr.starts_with(prefix.as_str()))
         {
             self.skipped_symbols += 1;
-            return;
+            return Ok(());
         }
 
         // First ELF wins for duplicate SYMBOL_LINK expressions.
         if !self.seen_symbol_links.insert(expr.to_string()) {
-            return;
+            return Ok(());
         }
 
         let kind = match role {
@@ -610,8 +662,15 @@ impl BlockCollector<'_> {
                     GeneratedBlockKind::Characteristic
                 }
             }
-            SectionRole::Skip => return,
+            SectionRole::Skip => return Ok(()),
         };
+
+        if self.raw_blocks.len() >= self.max_total_blocks {
+            return Err(format!(
+                "A2L generation exceeded maximum block limit ({}); use --section or --symbol-prefix to narrow scope",
+                self.max_total_blocks
+            ));
+        }
 
         self.raw_blocks.push(GeneratedBlock {
             kind,
@@ -623,6 +682,7 @@ impl BlockCollector<'_> {
             bit_mask,
             record_layout: None,
         });
+        Ok(())
     }
 }
 
@@ -828,6 +888,154 @@ fn build_memory_segments(
         .collect()
 }
 
+fn is_asap2_reserved_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "A2ML"
+            | "A2ML_VERSION"
+            | "ABSOLUTE"
+            | "ALIGNMENT_BYTE"
+            | "ALIGNMENT_FLOAT16_IEEE"
+            | "ALIGNMENT_FLOAT32_IEEE"
+            | "ALIGNMENT_FLOAT64_IEEE"
+            | "ALIGNMENT_INT64"
+            | "ALIGNMENT_LONG"
+            | "ALIGNMENT_WORD"
+            | "ANNOTATION"
+            | "ARRAY_SIZE"
+            | "ASAP2_VERSION"
+            | "ASCII"
+            | "AXIS_DESCR"
+            | "AXIS_PTS"
+            | "AXIS_PTS_X"
+            | "AXIS_PTS_Y"
+            | "AXIS_PTS_Z"
+            | "A_INT64"
+            | "A_UINT64"
+            | "BIT_MASK"
+            | "BLOB"
+            | "BYTE_ORDER"
+            | "CALIBRATION"
+            | "CALIBRATION_ACCESS"
+            | "CALIBRATION_VARIABLES"
+            | "CHARACTERISTIC"
+            | "CODE"
+            | "COLUMN_DIR"
+            | "COMPU_METHOD"
+            | "COMPU_TAB"
+            | "COMPU_VTAB"
+            | "COMPU_VTAB_RANGE"
+            | "CUBE_4"
+            | "CUBE_5"
+            | "CUBOID"
+            | "CURVE"
+            | "DATA"
+            | "DEPENDENT_CHARACTERISTIC"
+            | "DEPOSIT"
+            | "DIFFERENCE"
+            | "DIRECT"
+            | "DISCRETE"
+            | "DISPLAY_IDENTIFIER"
+            | "ECU"
+            | "ECU_ADDRESS"
+            | "ECU_ADDRESS_EXTENSION"
+            | "EEPROM"
+            | "EXCLUDED_FROM_FLASH"
+            | "EXTENDED_LIMITS"
+            | "EXTERN"
+            | "FIX_AXIS_PAR"
+            | "FIX_AXIS_PAR_DIST"
+            | "FIX_AXIS_PAR_LIST"
+            | "FLASH"
+            | "FLOAT16_IEEE"
+            | "FLOAT32_IEEE"
+            | "FLOAT64_IEEE"
+            | "FNC_VALUES"
+            | "FORM"
+            | "FORMAT"
+            | "FRAME"
+            | "FUNCTION"
+            | "GROUP"
+            | "GUARD_RAILS"
+            | "HEADER"
+            | "IDENTICAL"
+            | "IF_DATA"
+            | "INDEX_DECR"
+            | "INDEX_INCR"
+            | "INSTANCE"
+            | "INTERN"
+            | "LINEAR"
+            | "MAP"
+            | "MATRIX_DIM"
+            | "MAX_GRAD"
+            | "MEASUREMENT"
+            | "MEMORY_LAYOUT"
+            | "MEMORY_SEGMENT"
+            | "MOD_COMMON"
+            | "MOD_PAR"
+            | "MODULE"
+            | "MONOTONOUS"
+            | "MONOTONY"
+            | "MON_DECREASE"
+            | "MON_INCREASE"
+            | "MSB_FIRST"
+            | "MSB_FIRST_MSW_LAST"
+            | "MSB_LAST"
+            | "MSB_LAST_MSW_FIRST"
+            | "NOT_IN_MCD_SYSTEM"
+            | "NOT_MON"
+            | "NO_CALIBRATION"
+            | "NO_COMPU_METHOD"
+            | "NO_INPUT_QUANTITY"
+            | "NUMBER"
+            | "OFFLINE_CALIBRATION"
+            | "OFFLINE_DATA"
+            | "PHYS_UNIT"
+            | "PROJECT"
+            | "RAM"
+            | "RAT_FUNC"
+            | "READ_ONLY"
+            | "READ_WRITE"
+            | "RECORD_LAYOUT"
+            | "REF_MEMORY_SEGMENT"
+            | "REGISTER"
+            | "RESERVED"
+            | "ROM"
+            | "ROW_DIR"
+            | "SBYTE"
+            | "SERAM"
+            | "SLONG"
+            | "STEP_SIZE"
+            | "STRICT_DECREASE"
+            | "STRICT_INCREASE"
+            | "STRICT_MON"
+            | "STRUCTURE_COMPONENT"
+            | "SWORD"
+            | "SYMBOL_LINK"
+            | "TAB_INTP"
+            | "TAB_NOINTP"
+            | "TAB_VERB"
+            | "TRANSFORMER"
+            | "TYPEDEF_AXIS"
+            | "TYPEDEF_BLOB"
+            | "TYPEDEF_CHARACTERISTIC"
+            | "TYPEDEF_MEASUREMENT"
+            | "TYPEDEF_STRUCTURE"
+            | "UBYTE"
+            | "ULONG"
+            | "UNIT"
+            | "USER_RIGHTS"
+            | "UWORD"
+            | "VALUE"
+            | "VAL_BLK"
+            | "VARIABLES"
+            | "VARIANT_CODING"
+            | "VERSION"
+            | "VIRTUAL"
+            | "VIRTUAL_CHARACTERISTIC"
+    )
+}
+
 fn sanitize_ident(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_underscore = false;
@@ -846,7 +1054,7 @@ fn sanitize_ident(raw: &str) -> String {
     if out.is_empty() {
         return "SYM".to_string();
     }
-    if out.as_bytes()[0].is_ascii_digit() {
+    if out.as_bytes()[0].is_ascii_digit() || is_asap2_reserved_keyword(&out) {
         out.insert(0, '_');
     }
     out
@@ -941,11 +1149,6 @@ fn render_a2l(
         let _ = writeln!(out, "      /end MEMORY_SEGMENT");
     }
     let _ = writeln!(out, "    /end MOD_PAR");
-    let _ = writeln!(out);
-
-    let _ = writeln!(out, "    /begin COMPU_METHOD NO_COMPU_METHOD \"\"");
-    let _ = writeln!(out, "      IDENTICAL \"%6.3\" \"\"");
-    let _ = writeln!(out, "    /end COMPU_METHOD");
 
     for &(layout_kind, dt) in layouts {
         let layout_name = layout_kind.layout_name(dt);
@@ -1040,15 +1243,6 @@ fn render_a2l(
             "      0x{:08X} NO_INPUT_QUANTITY {deposit} 0 NO_COMPU_METHOD {max_pts} {lower} {upper}",
             blk.address
         );
-        if !blk.dimensions.is_empty() {
-            let dims = blk
-                .dimensions
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let _ = writeln!(out, "      MATRIX_DIM {dims}");
-        }
         let _ = writeln!(out, "      SYMBOL_LINK \"{escaped_sym}\" 0");
         let _ = writeln!(out, "    /end AXIS_PTS");
     }
@@ -1339,7 +1533,13 @@ mod tests {
             assert!(out1.content.contains("/begin MOD_COMMON"));
             assert!(out1.content.contains("/begin MOD_PAR"));
             assert!(out1.content.contains("/begin MEMORY_SEGMENT"));
-            assert!(out1.content.contains("/begin COMPU_METHOD NO_COMPU_METHOD"));
+            assert!(!out1.content.contains("/begin COMPU_METHOD NO_COMPU_METHOD"));
+            assert!(out1.content.contains("NO_COMPU_METHOD"));
+            assert!(
+                !out1
+                    .content
+                    .contains("MATRIX_DIM 4\n      SYMBOL_LINK \"k_rpm_axis\"")
+            );
             assert!(
                 out1.content
                     .contains("/begin RECORD_LAYOUT RL_SCALAR_FLOAT32_IEEE")
@@ -1487,5 +1687,422 @@ mod tests {
         let out = generate_a2l_str(&elf, &A2lGenerateOptions::default()).unwrap();
         assert_eq!(out.report.total_blocks, 0);
         assert!(out.report.skipped_symbols >= 1);
+    }
+
+    #[test]
+    fn skips_unnamed_bitfield_padding_while_flattening_anonymous_nested_structs_and_passes_check() {
+        let mut abbrev = Vec::new();
+        // 1: compile_unit
+        push_abbrev(&mut abbrev, 1, 0x11, true, &[(0x03, 0x0e)]);
+        // 2: base_type (name, byte_size, encoding)
+        push_abbrev(
+            &mut abbrev,
+            2,
+            0x24,
+            false,
+            &[(0x03, 0x0e), (0x0b, 0x0b), (0x3e, 0x0b)],
+        );
+        // 3: named structure_type (name, byte_size)
+        push_abbrev(&mut abbrev, 3, 0x13, true, &[(0x03, 0x0e), (0x0b, 0x0b)]);
+        // 4: anonymous structure_type (byte_size only)
+        push_abbrev(&mut abbrev, 4, 0x13, true, &[(0x0b, 0x0b)]);
+        // 5: named member (name, type, data_member_location)
+        push_abbrev(
+            &mut abbrev,
+            5,
+            0x0d,
+            false,
+            &[(0x03, 0x0e), (0x49, 0x13), (0x38, 0x0b)],
+        );
+        // 6: unnamed member (type, data_member_location) — for anonymous nested struct
+        push_abbrev(&mut abbrev, 6, 0x0d, false, &[(0x49, 0x13), (0x38, 0x0b)]);
+        // 7: named bitfield member (name, type, bit_size, data_bit_offset)
+        push_abbrev(
+            &mut abbrev,
+            7,
+            0x0d,
+            false,
+            &[(0x03, 0x0e), (0x49, 0x13), (0x0d, 0x0b), (0x6b, 0x0b)],
+        );
+        // 8: unnamed bitfield padding member (type, bit_size, data_bit_offset) — `uint32_t :31;`
+        push_abbrev(
+            &mut abbrev,
+            8,
+            0x0d,
+            false,
+            &[(0x49, 0x13), (0x0d, 0x0b), (0x6b, 0x0b)],
+        );
+        // 9: variable (name, type, location)
+        push_abbrev(
+            &mut abbrev,
+            9,
+            0x34,
+            false,
+            &[(0x03, 0x0e), (0x49, 0x13), (0x02, 0x18)],
+        );
+        abbrev.push(0);
+
+        let mut strtab = vec![0u8];
+        let mut cu = Vec::new();
+        let hdr = 11u32;
+
+        let s = push_str(&mut strtab, "padded.c");
+        push_uleb(&mut cu, 1);
+        cu.extend_from_slice(&s.to_le_bytes());
+
+        let u16_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "uint16_t");
+        push_uleb(&mut cu, 2);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(2);
+        cu.push(0x07);
+
+        let u32_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "uint32_t");
+        push_uleb(&mut cu, 2);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(4);
+        cu.push(0x07);
+
+        // Anonymous inner struct { uint16_t inner; }
+        let anon_off = hdr + cu.len() as u32;
+        push_uleb(&mut cu, 4);
+        cu.push(4);
+        let s = push_str(&mut strtab, "inner");
+        push_uleb(&mut cu, 5);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&u16_off.to_le_bytes());
+        cu.push(0);
+        cu.push(0);
+
+        // struct Padded { uint32_t flag: 1; uint32_t : 31; struct { uint16_t inner; }; }
+        let padded_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "Padded");
+        push_uleb(&mut cu, 3);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(8);
+        // named bitfield flag: 1 bit at bit 0
+        let s = push_str(&mut strtab, "flag");
+        push_uleb(&mut cu, 7);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&u32_off.to_le_bytes());
+        cu.push(1);
+        cu.push(0);
+        // unnamed bitfield padding: 31 bits at bit 1
+        push_uleb(&mut cu, 8);
+        cu.extend_from_slice(&u32_off.to_le_bytes());
+        cu.push(31);
+        cu.push(1);
+        // unnamed anonymous struct member at byte offset 4
+        push_uleb(&mut cu, 6);
+        cu.extend_from_slice(&anon_off.to_le_bytes());
+        cu.push(4);
+        cu.push(0);
+
+        let s = push_str(&mut strtab, "g_padded");
+        push_uleb(&mut cu, 9);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&padded_off.to_le_bytes());
+        push_expr_addr(&mut cu, 0x7000_0000);
+        cu.push(0);
+
+        let mut debug_info = Vec::new();
+        let unit_len = (2 + 4 + 1 + cu.len()) as u32;
+        debug_info.extend_from_slice(&unit_len.to_le_bytes());
+        debug_info.extend_from_slice(&4u16.to_le_bytes());
+        debug_info.extend_from_slice(&0u32.to_le_bytes());
+        debug_info.push(4);
+        debug_info.extend_from_slice(&cu);
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder.add_text_section(".data", 0x7000_0000, SHF_ALLOC | SHF_WRITE, &[0u8; 32]);
+        builder
+            .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+            .add_section(SectionSpec::progbits(".debug_str", &strtab));
+        let elf = builder.build();
+
+        let out = generate_a2l_str(&elf, &A2lGenerateOptions::default()).unwrap();
+        assert_eq!(out.report.total_blocks, 2);
+        assert!(out.content.contains("SYMBOL_LINK \"g_padded.flag\" 0"));
+        assert!(out.content.contains("SYMBOL_LINK \"g_padded.inner\" 0"));
+        assert!(
+            !out.content.contains("SYMBOL_LINK \"g_padded\" 0"),
+            "unnamed bitfield padding must not emit parent struct SYMBOL_LINK:\n{}",
+            out.content
+        );
+
+        let check_opts = A2lSyncOptions {
+            check_only: true,
+            strict: true,
+            validate_types: true,
+            sync_types: false,
+        };
+        let checked = sync_a2l_multi_elf(&[&elf], &out.content, &check_opts).unwrap();
+        assert!(
+            checked.report.diagnostics.is_empty(),
+            "round-trip check failed: {:?}",
+            checked.report.diagnostics
+        );
+    }
+
+    #[test]
+    fn enforces_max_total_blocks_on_exponential_dag_and_nested_arrays() {
+        // Build a 20-level binary struct DAG (2^20 = 1,048,576 leaves) without cycles.
+        let mut abbrev = Vec::new();
+        push_abbrev(&mut abbrev, 1, 0x11, true, &[(0x03, 0x0e)]);
+        push_abbrev(
+            &mut abbrev,
+            2,
+            0x24,
+            false,
+            &[(0x03, 0x0e), (0x0b, 0x0b), (0x3e, 0x0b)],
+        );
+        push_abbrev(&mut abbrev, 3, 0x13, true, &[(0x03, 0x0e), (0x0b, 0x0b)]);
+        push_abbrev(
+            &mut abbrev,
+            4,
+            0x0d,
+            false,
+            &[(0x03, 0x0e), (0x49, 0x13), (0x38, 0x0b)],
+        );
+        push_abbrev(
+            &mut abbrev,
+            5,
+            0x34,
+            false,
+            &[(0x03, 0x0e), (0x49, 0x13), (0x02, 0x18)],
+        );
+        push_abbrev(&mut abbrev, 6, 0x01, true, &[(0x49, 0x13)]);
+        push_abbrev(&mut abbrev, 7, 0x21, false, &[(0x37, 0x0b)]);
+        abbrev.push(0);
+
+        let mut strtab = vec![0u8];
+        let mut cu = Vec::new();
+        let hdr = 11u32;
+
+        let s = push_str(&mut strtab, "dag.c");
+        push_uleb(&mut cu, 1);
+        cu.extend_from_slice(&s.to_le_bytes());
+
+        let u32_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "uint32_t");
+        push_uleb(&mut cu, 2);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(4);
+        cu.push(0x07);
+
+        let mut child_off = u32_off;
+        for level in 0..20u32 {
+            let off = hdr + cu.len() as u32;
+            let s = push_str(&mut strtab, &format!("Dag{level}"));
+            push_uleb(&mut cu, 3);
+            cu.extend_from_slice(&s.to_le_bytes());
+            cu.push(8);
+            for (field, byte_off) in [("a", 0u8), ("b", 4u8)] {
+                let s = push_str(&mut strtab, field);
+                push_uleb(&mut cu, 4);
+                cu.extend_from_slice(&s.to_le_bytes());
+                cu.extend_from_slice(&child_off.to_le_bytes());
+                cu.push(byte_off);
+            }
+            cu.push(0);
+            child_off = off;
+        }
+
+        let s = push_str(&mut strtab, "g_dag");
+        push_uleb(&mut cu, 5);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.extend_from_slice(&child_off.to_le_bytes());
+        push_expr_addr(&mut cu, 0x7000_0000);
+        cu.push(0);
+
+        let mut debug_info = Vec::new();
+        let unit_len = (2 + 4 + 1 + cu.len()) as u32;
+        debug_info.extend_from_slice(&unit_len.to_le_bytes());
+        debug_info.extend_from_slice(&4u16.to_le_bytes());
+        debug_info.extend_from_slice(&0u32.to_le_bytes());
+        debug_info.push(4);
+        debug_info.extend_from_slice(&cu);
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder.add_text_section(".data", 0x7000_0000, SHF_ALLOC | SHF_WRITE, &[0u8; 64]);
+        builder
+            .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+            .add_section(SectionSpec::progbits(".debug_str", &strtab));
+        let dag_elf = builder.build();
+
+        // 1. Emitted blocks exceed max_total_blocks -> fails fast instead of OOM/hang
+        let opts = A2lGenerateOptions {
+            max_depth: 32,
+            max_total_blocks: 64,
+            ..A2lGenerateOptions::default()
+        };
+        let err = generate_a2l_str(&dag_elf, &opts).unwrap_err();
+        assert!(
+            err.contains("maximum block limit (64)"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Filtered-out DAG (0 emitted blocks) hits traversal budget -> fails fast instead of hanging
+        let filtered_opts = A2lGenerateOptions {
+            max_depth: 32,
+            max_total_blocks: 64,
+            symbol_prefixes: vec!["no_match_".to_string()],
+            ..A2lGenerateOptions::default()
+        };
+        let err_budget = generate_a2l_str(&dag_elf, &filtered_opts).unwrap_err();
+        assert!(
+            err_budget.contains("maximum DWARF traversal budget"),
+            "unexpected error: {err_budget}"
+        );
+
+        // 3. Nested 4D array of structs/scalars (16*16*16 = 4096 blocks, each dim <= max_array_expand)
+        let mut cu_arr = Vec::new();
+        let s = push_str(&mut strtab, "nested_arr.c");
+        push_uleb(&mut cu_arr, 1);
+        cu_arr.extend_from_slice(&s.to_le_bytes());
+        let u32_off2 = hdr + cu_arr.len() as u32;
+        let s = push_str(&mut strtab, "uint32_t");
+        push_uleb(&mut cu_arr, 2);
+        cu_arr.extend_from_slice(&s.to_le_bytes());
+        cu_arr.push(4);
+        cu_arr.push(0x07);
+        // 5D array [16][16][16][2][2] -> expands first two dims (16*16 = 256 3D leaves) > 64
+        let arr_off = hdr + cu_arr.len() as u32;
+        push_uleb(&mut cu_arr, 6);
+        cu_arr.extend_from_slice(&u32_off2.to_le_bytes());
+        for dim in [16u8, 16, 2, 2, 2] {
+            push_uleb(&mut cu_arr, 7);
+            cu_arr.push(dim);
+        }
+        cu_arr.push(0);
+        let s = push_str(&mut strtab, "g_big_arr");
+        push_uleb(&mut cu_arr, 5);
+        cu_arr.extend_from_slice(&s.to_le_bytes());
+        cu_arr.extend_from_slice(&arr_off.to_le_bytes());
+        push_expr_addr(&mut cu_arr, 0x7000_0000);
+        cu_arr.push(0);
+
+        let mut debug_info_arr = Vec::new();
+        let unit_len_arr = (2 + 4 + 1 + cu_arr.len()) as u32;
+        debug_info_arr.extend_from_slice(&unit_len_arr.to_le_bytes());
+        debug_info_arr.extend_from_slice(&4u16.to_le_bytes());
+        debug_info_arr.extend_from_slice(&0u32.to_le_bytes());
+        debug_info_arr.push(4);
+        debug_info_arr.extend_from_slice(&cu_arr);
+
+        let mut builder_arr = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder_arr.add_text_section(".data", 0x7000_0000, SHF_ALLOC | SHF_WRITE, &[0u8; 64]);
+        builder_arr
+            .add_section(SectionSpec::progbits(".debug_info", &debug_info_arr))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+            .add_section(SectionSpec::progbits(".debug_str", &strtab));
+        let arr_elf = builder_arr.build();
+
+        let err_arr = generate_a2l_str(&arr_elf, &opts).unwrap_err();
+        assert!(
+            err_arr.contains("maximum block limit (64)"),
+            "unexpected error: {err_arr}"
+        );
+    }
+
+    #[test]
+    fn sanitizes_asap2_reserved_keywords_and_passes_roundtrip_check() {
+        assert_eq!(sanitize_ident("VALUE"), "_VALUE");
+        assert_eq!(sanitize_ident("DATA"), "_DATA");
+        assert_eq!(sanitize_ident("MEASUREMENT"), "_MEASUREMENT");
+        assert_eq!(sanitize_ident("NO_COMPU_METHOD"), "_NO_COMPU_METHOD");
+        assert_eq!(sanitize_ident("UBYTE"), "_UBYTE");
+        assert_eq!(sanitize_ident("ECU"), "_ECU");
+        assert_eq!(sanitize_ident("g_motor_rpm"), "g_motor_rpm");
+
+        let mut abbrev = Vec::new();
+        push_abbrev(&mut abbrev, 1, 0x11, true, &[(0x03, 0x0e)]);
+        push_abbrev(
+            &mut abbrev,
+            2,
+            0x24,
+            false,
+            &[(0x03, 0x0e), (0x0b, 0x0b), (0x3e, 0x0b)],
+        );
+        push_abbrev(
+            &mut abbrev,
+            3,
+            0x34,
+            false,
+            &[(0x03, 0x0e), (0x49, 0x13), (0x02, 0x18)],
+        );
+        abbrev.push(0);
+
+        let mut strtab = vec![0u8];
+        let mut cu = Vec::new();
+        let hdr = 11u32;
+
+        let s = push_str(&mut strtab, "kw.c");
+        push_uleb(&mut cu, 1);
+        cu.extend_from_slice(&s.to_le_bytes());
+
+        let u32_off = hdr + cu.len() as u32;
+        let s = push_str(&mut strtab, "uint32_t");
+        push_uleb(&mut cu, 2);
+        cu.extend_from_slice(&s.to_le_bytes());
+        cu.push(4);
+        cu.push(0x07);
+
+        for (idx, name) in ["VALUE", "DATA", "MEASUREMENT", "NO_COMPU_METHOD"]
+            .iter()
+            .enumerate()
+        {
+            let s = push_str(&mut strtab, name);
+            push_uleb(&mut cu, 3);
+            cu.extend_from_slice(&s.to_le_bytes());
+            cu.extend_from_slice(&u32_off.to_le_bytes());
+            push_expr_addr(&mut cu, 0x7000_0000 + (idx as u32) * 4);
+        }
+        cu.push(0);
+
+        let mut debug_info = Vec::new();
+        let unit_len = (2 + 4 + 1 + cu.len()) as u32;
+        debug_info.extend_from_slice(&unit_len.to_le_bytes());
+        debug_info.extend_from_slice(&4u16.to_le_bytes());
+        debug_info.extend_from_slice(&0u32.to_le_bytes());
+        debug_info.push(4);
+        debug_info.extend_from_slice(&cu);
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder.add_text_section(".data", 0x7000_0000, SHF_ALLOC | SHF_WRITE, &[0u8; 32]);
+        builder
+            .add_section(SectionSpec::progbits(".debug_info", &debug_info))
+            .add_section(SectionSpec::progbits(".debug_abbrev", &abbrev))
+            .add_section(SectionSpec::progbits(".debug_str", &strtab));
+        let elf = builder.build();
+
+        let out = generate_a2l_str(&elf, &A2lGenerateOptions::default()).unwrap();
+        assert!(out.content.contains("/begin MEASUREMENT _VALUE \"VALUE\""));
+        assert!(out.content.contains("/begin MEASUREMENT _DATA \"DATA\""));
+        assert!(
+            out.content
+                .contains("/begin MEASUREMENT _MEASUREMENT \"MEASUREMENT\"")
+        );
+        assert!(
+            out.content
+                .contains("/begin MEASUREMENT _NO_COMPU_METHOD \"NO_COMPU_METHOD\"")
+        );
+        assert!(out.content.contains("SYMBOL_LINK \"VALUE\" 0"));
+
+        let check_opts = A2lSyncOptions {
+            check_only: true,
+            strict: true,
+            validate_types: true,
+            sync_types: false,
+        };
+        let checked = sync_a2l_multi_elf(&[&elf], &out.content, &check_opts).unwrap();
+        assert!(
+            checked.report.diagnostics.is_empty(),
+            "round-trip check failed: {:?}",
+            checked.report.diagnostics
+        );
     }
 }
