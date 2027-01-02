@@ -4821,13 +4821,14 @@ fn parse_waiver_manifest_validates_fields_approval_dates_expiration_and_unknown_
         "err={err}"
     );
 
-    // Duplicate ID across two manifest files
+    // Duplicate ID across two manifest files (omit expires_on so live wall clock cannot expire fixture)
     let _tmp_guard = PrivateTempDir::new("rustauto_cov_dup_waiver_test").unwrap();
     let tmp = _tmp_guard.path();
     let f1 = tmp.join("a.json");
     let f2 = tmp.join("b.json");
-    fs::write(&f1, valid_json).unwrap();
-    fs::write(&f2, valid_json).unwrap();
+    let non_expiring_json = valid_json.replace("          \"expires_on\": \"2027-12-31\",\n", "");
+    fs::write(&f1, &non_expiring_json).unwrap();
+    fs::write(&f2, &non_expiring_json).unwrap();
     let err = load_waiver_manifests(&[f1, f2]).unwrap_err();
     assert!(
         err.contains("duplicate waiver id") && err.contains("WAIVER-001"),
@@ -4873,8 +4874,8 @@ fn reconcile_waivers_adjusts_mcdc_branch_and_line_coverage_and_passes_gate() {
               "segments": [
                 [10, 1, 4, true, true, false],
                 [11, 1, 4, true, true, false],
-                [12, 1, 0, true, true, false],
-                [13, 1, 0, false, false, false]
+                [11, 20, 0, true, true, false],
+                [12, 20, 0, false, false, false]
               ],
               "branches": [
                 [10, 8, 10, 21, 3, 1, 0, 0, 4],
@@ -5192,11 +5193,24 @@ fn reconcile_waivers_fails_closed_on_already_covered_missing_ambiguous_and_dupli
 
 #[test]
 fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_no_clamping() {
-    // Line 10: covered (count 5)
-    // Line 11: wrapped covered (count 5) at col 1..20 + uncovered branch body starting at col 20 -> COVERED (max=5)
-    // Lines 12, 13, 14: interior lines of uncovered region (count 0) with NO segments of their own!
-    // Line 15: closing brace / continuation at col 1 with count 5 -> COVERED
-    // Line 16: region end at col 1 (has_count=false) -> unmapped
+    // Follows LLVM 22 `LineCoverageStats` (`CoverageMapping.cpp`):
+    // - Line 10: [10, 1, 5, true, true, false]  -> COVERED (5)
+    // - Line 11: wrapped(5) + [11, 20, 0, true, true, false] -> COVERED (max(5, 0) = 5)
+    // - Lines 12, 13, 14: interior of wrapped(0) -> UNCOVERED (0)
+    // - Line 15: dead `if`-block closing brace [15, 5, 5, true, false, false]
+    //            (IsRegionEntry=false, so only wrapped(0) counts) -> UNCOVERED (0)
+    // - Line 16: covered line closing at col 1 [16, 1, 0, false, false, false]
+    //            (wrapped(5), IsRegionEntry=false) -> COVERED (5)
+    // - Line 20: [20, 1, 0, true, true, false] -> UNCOVERED (0)
+    // - Line 21: uncovered closing line at col 1 [21, 1, 0, false, false, false]
+    //            (wrapped(0), IsRegionEntry=false) -> UNCOVERED (0)
+    // - Line 30: [30, 1, 5, true, true, false] -> COVERED (5)
+    // - Line 31: StartOfSkippedRegion [31, 1, 0, false, true, false] -> UNMAPPED
+    // - Line 32: [32, 1, 5, true, false, false] (wrapped has_count=false, IsRegionEntry=false) -> UNMAPPED
+    // - Line 33: [33, 1, 0, true, false, false] (covered line closing at col 1 with wrapped(5)) -> COVERED (5)
+    // - Line 34: [34, 1, 0, false, false, false] (wrapped(0)) -> UNCOVERED (0)
+    //
+    // Total mapped lines = 12 (covered: 10, 11, 16, 30, 33 = 5; uncovered: 12, 13, 14, 15, 20, 21, 34 = 7).
     let llvm_json = r#"{
       "type": "llvm.coverage.json.export",
       "version": "3.1.0",
@@ -5206,8 +5220,15 @@ fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_n
           "segments": [
             [10, 1, 5, true, true, false],
             [11, 20, 0, true, true, false],
-            [15, 1, 5, true, false, false],
-            [16, 1, 0, false, false, false]
+            [15, 5, 5, true, false, false],
+            [16, 1, 0, false, false, false],
+            [20, 1, 0, true, true, false],
+            [21, 1, 0, false, false, false],
+            [30, 1, 5, true, true, false],
+            [31, 1, 0, false, true, false],
+            [32, 1, 5, true, false, false],
+            [33, 1, 0, true, false, false],
+            [34, 1, 0, false, false, false]
           ],
           "branches": [
             [11, 4, 11, 18, 5, 0, 0, 0, 2]
@@ -5216,13 +5237,13 @@ fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_n
             [11, 4, 11, 18, 0, 0, 0, 0, 4, [true, false]]
           ],
           "summary": {
-            "lines": { "count": 6, "covered": 3, "percent": 50.0 },
+            "lines": { "count": 12, "covered": 5, "percent": 41.67 },
             "branches": { "count": 0, "covered": 0, "notcovered": 0, "percent": 0.0 },
             "mcdc": { "count": 0, "covered": 0, "notcovered": 0, "percent": 0.0 }
           }
         }],
         "totals": {
-          "lines": { "count": 6, "covered": 3, "percent": 50.0 },
+          "lines": { "count": 12, "covered": 5, "percent": 41.67 },
           "branches": { "count": 0, "covered": 0, "notcovered": 0, "percent": 0.0 },
           "mcdc": { "count": 0, "covered": 0, "notcovered": 0, "percent": 0.0 }
         }
@@ -5232,7 +5253,7 @@ fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_n
     let raw_summary = CoverageSummary {
         region_pct: Some(50.0),
         function_pct: Some(100.0),
-        line_pct: Some(50.0),
+        line_pct: Some(41.67),
         branch_pct: None,
         mcdc_pct: None,
     };
@@ -5267,20 +5288,54 @@ fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_n
         "err={err}"
     );
 
-    // 2. Interior multi-line uncovered lines 12..=14 are all discovered and credited (3 lines -> 100%).
+    // 2. Covered lines closing at col 1 (line 16 with has_count=false, and line 33 with
+    //    has_count=true, count=0, is_region_entry=false) are COVERED via wrapped(5).
+    for (id, line) in [("W-COVERED-16", 16), ("W-COVERED-33", 33)] {
+        let err = reconcile_waivers_against_llvm_json(
+            &[make_line(id, line, line)],
+            llvm_json,
+            &raw_summary,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(id) && err.contains("already covered"),
+            "err={err}"
+        );
+    }
+
+    // 3. StartOfSkippedRegion (line 31) is unmapped (neither covered nor uncovered).
+    let err = reconcile_waivers_against_llvm_json(
+        &[make_line("W-SKIPPED-31", 31, 31)],
+        llvm_json,
+        &raw_summary,
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("W-SKIPPED-31") && err.contains("not found"),
+        "err={err}"
+    );
+
+    // 4. Dead `if`-block interior + closing brace (12..=15), uncovered closing line at col 1
+    //    (20..=21), and line 34 are all uncovered (7 lines -> 100%).
     let (adj, rep) = reconcile_waivers_against_llvm_json(
-        &[make_line("W-INTERIOR", 12, 14)],
+        &[
+            make_line("W-DEAD-IF", 12, 15),
+            make_line("W-UNCOV-CLOSE", 20, 21),
+            make_line("W-UNCOV-34", 34, 34),
+        ],
         llvm_json,
         &raw_summary,
         &[],
     )
     .unwrap();
-    assert_eq!(rep.waived_counts.lines, 3);
+    assert_eq!(rep.waived_counts.lines, 7);
     assert_eq!(adj.line_pct, Some(100.0));
 
-    // 3. Span mixing covered and uncovered lines (11..=14) must fail closed.
+    // 5. Span mixing covered and uncovered lines (11..=15) must fail closed.
     let err = reconcile_waivers_against_llvm_json(
-        &[make_line("W-MIXED", 11, 14)],
+        &[make_line("W-MIXED", 11, 15)],
         llvm_json,
         &raw_summary,
         &[],
@@ -5291,8 +5346,7 @@ fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_n
         "err={err}"
     );
 
-    // 4. Loose span (12..=16 when line 15 is covered, or 12..=14 padded to 12..=14 vs unmapped)
-    //    Non-branch/non-mcdc RegionKind entries in branches (kind=2) and mcdc_records (kind=4)
+    // 6. Non-branch/non-mcdc RegionKind entries in branches (kind=2) and mcdc_records (kind=4)
     //    must be ignored.
     let bad_kind_mcdc = WaiverEntry {
         id: "W-WRONG-KIND".to_string(),
@@ -5316,14 +5370,14 @@ fn reconcile_line_waivers_handles_multiline_segments_prevents_double_count_and_n
         "err={err}"
     );
 
-    // 5. Accounting overflow (totals says 5 covered of 6, but 3 uncovered lines waived -> 8 > 6)
+    // 7. Accounting overflow (totals says 10 covered of 12, but 4 uncovered lines waived -> 14 > 12)
     //    must fail closed instead of silently clamping via .min(raw_total).
     let inconsistent_json = llvm_json.replace(
-        "\"lines\": { \"count\": 6, \"covered\": 3, \"percent\": 50.0 }",
-        "\"lines\": { \"count\": 6, \"covered\": 5, \"percent\": 83.33 }",
+        "\"lines\": { \"count\": 12, \"covered\": 5, \"percent\": 41.67 }",
+        "\"lines\": { \"count\": 12, \"covered\": 10, \"percent\": 83.33 }",
     );
     let err = reconcile_waivers_against_llvm_json(
-        &[make_line("W-OVERFLOW", 12, 14)],
+        &[make_line("W-OVERFLOW", 12, 15)],
         &inconsistent_json,
         &raw_summary,
         &[],

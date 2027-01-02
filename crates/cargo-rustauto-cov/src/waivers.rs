@@ -625,11 +625,18 @@ struct SegmentData {
     col: u64,
     count: u64,
     has_count: bool,
+    is_region_entry: bool,
     is_gap: bool,
 }
 
-/// Expand LLVM `segments` into per-line executable hit counts following LLVM's
-/// `LineCoverageStats` wrapped-segment state machine.
+impl SegmentData {
+    fn is_start_of_region(self) -> bool {
+        !self.is_gap && self.has_count && self.is_region_entry
+    }
+}
+
+/// Expand LLVM `segments` into per-line executable hit counts following LLVM 22's
+/// `LineCoverageStats` (`llvm/lib/ProfileData/Coverage/CoverageMapping.cpp`).
 fn expand_segment_line_hits(segments: &[JsonValue]) -> Result<BTreeMap<u64, u64>, String> {
     let mut parsed: Vec<SegmentData> = Vec::with_capacity(segments.len());
     for seg in segments {
@@ -648,11 +655,17 @@ fn expand_segment_line_hits(segments: &[JsonValue]) -> Result<BTreeMap<u64, u64>
         if line == 0 {
             continue;
         }
+        let has_count = json_flag_truthy(&arr[3]);
         parsed.push(SegmentData {
             line,
             col,
-            count: arr[2].as_u64().unwrap_or(0),
-            has_count: json_flag_truthy(&arr[3]),
+            count: if has_count {
+                arr[2].as_u64().unwrap_or(0)
+            } else {
+                0
+            },
+            has_count,
+            is_region_entry: json_flag_truthy(&arr[4]),
             is_gap: json_flag_truthy(&arr[5]),
         });
     }
@@ -671,9 +684,10 @@ fn expand_segment_line_hits(segments: &[JsonValue]) -> Result<BTreeMap<u64, u64>
         }
         let line_segs = &parsed[group_start..idx];
 
+        // Interior lines with no segments of their own inherit the wrapped segment
+        // whenever `WrappedSegment && WrappedSegment->HasCount`.
         if let Some(w) = wrapped
             && w.has_count
-            && !w.is_gap
             && curr_line > prev_line.saturating_add(1)
         {
             let gap = curr_line - prev_line - 1;
@@ -687,20 +701,21 @@ fn expand_segment_line_hits(segments: &[JsonValue]) -> Result<BTreeMap<u64, u64>
             }
         }
 
-        let wrapped_contributes = wrapped
-            .filter(|w| w.has_count && !w.is_gap && line_segs[0].col > 1)
-            .map(|w| w.count);
-        let mut max_count = wrapped_contributes;
-        for seg in line_segs {
-            if seg.has_count && !seg.is_gap {
-                max_count = Some(match max_count {
-                    Some(prev) => prev.max(seg.count),
-                    None => seg.count,
-                });
+        let has_region_start = line_segs.iter().any(|seg| seg.is_start_of_region());
+        let start_of_skipped_region = line_segs
+            .first()
+            .is_some_and(|first| !first.has_count && first.is_region_entry);
+        let mapped =
+            !start_of_skipped_region && (wrapped.is_some_and(|w| w.has_count) || has_region_start);
+
+        if mapped {
+            let mut execution_count = wrapped.filter(|w| w.has_count).map_or(0, |w| w.count);
+            for seg in line_segs {
+                if seg.is_start_of_region() {
+                    execution_count = execution_count.max(seg.count);
+                }
             }
-        }
-        if let Some(hits) = max_count {
-            line_hits.insert(curr_line, hits);
+            line_hits.insert(curr_line, execution_count);
         }
 
         wrapped = line_segs.last().copied();
@@ -1310,8 +1325,14 @@ pub fn reconcile_waivers_against_llvm_json_with_options(
                         covered_list.join(", ")
                     ));
                 }
-                let actual_start = uncovered_lines[0];
-                let actual_end = *uncovered_lines.last().unwrap();
+                let (Some(&actual_start), Some(&actual_end)) =
+                    (uncovered_lines.first(), uncovered_lines.last())
+                else {
+                    return Err(format!(
+                        "waiver '{}': target line(s) at {}:{}-{} not found in llvm-cov export",
+                        waiver.id, waiver.file, waiver.line_start, waiver.line_end
+                    ));
+                };
                 if waiver.line_start != actual_start || waiver.line_end != actual_end {
                     return Err(format!(
                         "waiver '{}': line span {}:{}-{} must tightly bound uncovered executable lines (expected {actual_start}..={actual_end})",
