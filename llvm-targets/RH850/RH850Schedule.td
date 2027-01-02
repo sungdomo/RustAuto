@@ -184,7 +184,7 @@ def : InstRW<[WriteG4MHFXU5], (instrs
   CEILF_SW4, CEILF_SUW4, FLOORF_SW4, FLOORF_SUW4,
   CVTF_SW4, CVTF_SUW4, CVTF_WS4, CVTF_UWS4, CVTF_HS4, CVTF_SH4
 )>;
-def : InstRW<[WriteG4MHFXULd], (instrs LDV_QW, LDV_DW, LDV_W, LDV_W_LANE, LDVZ_H4)>;
+def : InstRW<[WriteG4MHFXULd], (instrs LDV_QW, LDV_DW, LDV_DW_LANE, LDV_W, LDV_W_LANE, LDVZ_H4)>;
 def : InstRW<[WriteG4MHFXUSt], (instrs STV_QW, STV_DW, STV_W, STVZ_H4)>;
 def : InstRW<[WriteG4MHFXUDiv], (instrs DIVF_S4, RECIPF_S4)>;
 def : InstRW<[WriteG4MHFXUSqrt], (instrs SQRTF_S4)>;

@@ -4,7 +4,8 @@ use rustauto_targets::cli::{
 };
 use rustauto_targets::{
     CompilerKind, SafetyCheckConfig, ValidationOutcome, check_specs_against_patch,
-    validate_clang_args_detailed, validate_rustc_args_detailed, write_audit_manifest_with_cache,
+    validate_clang_args_detailed, validate_rustc_args_detailed,
+    write_audit_manifest_to_dir_with_cache, write_audit_manifest_with_cache,
 };
 use std::env;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,7 @@ Environment variables (RUSTC_WRAPPER / CMAKE_*_COMPILER_LAUNCHER mode):
   RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS=1
   RUSTAUTO_ACK_HOST_ONLY_TARGET=1
   RUSTAUTO_AUDIT_MANIFEST=/path/to/audit-manifest.json
+  RUSTAUTO_AUDIT_MANIFEST_DIR=/path/to/audit-manifest-dir
   RUSTAUTO_AUDIT_CACHE=0|1 (default: 1)
 "
 }
@@ -184,13 +186,19 @@ fn run_wrapper(rustc: &str, rustc_args: &[String]) -> ExitCode {
         eprintln!("rustauto-safety-check: warning: {warning}");
     }
 
-    if report.outcome != ValidationOutcome::Bypassed
-        && let Some(manifest_path) = &config.audit_manifest
-        && let Err(err) =
+    if report.outcome != ValidationOutcome::Bypassed {
+        let audit_res = if let Some(manifest_dir) = &config.audit_manifest_dir {
+            write_audit_manifest_to_dir_with_cache(manifest_dir, rustc, &report, config.audit_cache)
+                .map(|_| ())
+        } else if let Some(manifest_path) = &config.audit_manifest {
             write_audit_manifest_with_cache(manifest_path, rustc, &report, config.audit_cache)
-    {
-        eprintln!("rustauto-safety-check: audit manifest error: {err}");
-        return ExitCode::from(EXIT_ERROR as u8);
+        } else {
+            Ok(())
+        };
+        if let Err(err) = audit_res {
+            eprintln!("rustauto-safety-check: audit manifest error: {err}");
+            return ExitCode::from(EXIT_ERROR as u8);
+        }
     }
 
     if !report.errors.is_empty() {

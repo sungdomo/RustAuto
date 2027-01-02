@@ -77,6 +77,10 @@ public:
     addPass(&BranchRelaxationPassID);
     addPass(createTriCoreCompressInstPass());
   }
+
+  void addPreEmitPass2() override {
+    addPass(createCFIInstrInserter());
+  }
 };
 } // end anonymous namespace
 

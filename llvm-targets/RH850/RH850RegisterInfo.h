@@ -31,6 +31,7 @@ struct RH850RegisterInfo : public RH850GenRegisterInfo {
                            RegScavenger *RS = nullptr) const override;
 
   Register getFrameRegister(const MachineFunction &MF) const override;
+  bool canRealignStack(const MachineFunction &MF) const override;
   bool hasBasePointer(const MachineFunction &MF) const;
 
   bool getRegAllocationHints(Register VirtReg, ArrayRef<MCPhysReg> Order,

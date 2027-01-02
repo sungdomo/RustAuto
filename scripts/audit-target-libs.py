@@ -14,7 +14,6 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -175,7 +174,13 @@ def _run_self_test() -> int:
     return 0
 
 
-def run_audit(json_out: Path, md_out: Path, *, jobs: int | None = None) -> tuple[int, dict]:
+def run_audit(
+    json_out: Path,
+    md_out: Path,
+    *,
+    prefix: Path | None = None,
+    jobs: int | None = None,
+) -> tuple[int, dict]:
     worker_jobs = cli_util.default_jobs() if jobs is None else jobs
     cli_util.require_tools(
         [
@@ -187,37 +192,58 @@ def run_audit(json_out: Path, md_out: Path, *, jobs: int | None = None) -> tuple
         ],
         root=ROOT_DIR,
     )
-    rustc = cli_util.find_binary(
-        "rustc",
-        candidates=[
-            ROOT_DIR / "build" / "toolchain" / "bin" / "rustc",
-            ROOT_DIR
-            / "upstream"
-            / "rust"
-            / "build"
-            / "x86_64-unknown-linux-gnu"
-            / "stage1"
-            / "bin"
-            / "rustc",
-        ],
+    effective_prefix = cli_util.detect_installed_prefix(SCRIPT_DIR, prefix)
+    strict = effective_prefix is not None
+    rustc = cli_util.find_rustc(ROOT_DIR, effective_prefix, strict_prefix=strict)
+    host_rustc = os.environ.get("RUSTC") or cli_util.find_host_rustc(
+        purpose="for Clause 12 differential oracle"
     )
-    host_rustc = os.environ.get("RUSTC") or shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc")
-    llvm_nm = cli_util.find_binary(
-        "llvm-nm",
-        candidates=[
-            ROOT_DIR / "build" / "toolchain" / "bin" / "llvm-nm",
-            ROOT_DIR / "build" / "llvm-rustc" / "bin" / "llvm-nm",
-        ],
-    )
+    nm_candidates: list[Path] = []
+    if effective_prefix is not None:
+        nm_candidates.append(effective_prefix / "bin" / "llvm-nm")
+    else:
+        nm_candidates.extend(
+            [
+                ROOT_DIR / "build" / "toolchain" / "bin" / "llvm-nm",
+                ROOT_DIR / "build" / "llvm-rustc" / "bin" / "llvm-nm",
+            ]
+        )
+    llvm_nm = cli_util.find_binary("llvm-nm", candidates=nm_candidates)
     dwarfdump = cli_util.resolve_dwarfdump()
 
-    tc162_sys = cli_util.find_sysroot(ROOT_DIR, TC162_TARGET)
-    tc18_sys = cli_util.find_sysroot(ROOT_DIR, TC18_TARGET)
-    src = ROOT_DIR / "tests" / "validation" / "val_compiler_builtins.rs"
-    tc3_ld = ROOT_DIR / "bsp" / "tricore-tc3xx" / "qemu-testboard.x"
-    tc4_ld = ROOT_DIR / "bsp" / "tricore-tc4xx" / "ram-hil.x"
-    tc3_start = ROOT_DIR / "build" / "bsp" / "tricore_start_qemu.o"
-    tc4_start = ROOT_DIR / "build" / "bsp" / "tricore_tc4xx_start_ram.o"
+    tc162_sys = cli_util.find_sysroot(ROOT_DIR, TC162_TARGET, effective_prefix, strict_prefix=strict)
+    tc18_sys = cli_util.find_sysroot(ROOT_DIR, TC18_TARGET, effective_prefix, strict_prefix=strict)
+    bsp_dir = cli_util.find_bsp_dir(ROOT_DIR, effective_prefix)
+    src = cli_util.find_validation_file(ROOT_DIR, "val_compiler_builtins.rs", effective_prefix)
+    tc3_ld = bsp_dir / "tricore-tc3xx" / "qemu-testboard.x"
+    if effective_prefix is not None and (tc18_sys / "start.o").is_file():
+        tc4_ld = (
+            tc18_sys / "default.ld"
+            if (tc18_sys / "default.ld").is_file()
+            else bsp_dir / "tricore-tc4xx" / "memory.x"
+        )
+    else:
+        tc4_ld = bsp_dir / "tricore-tc4xx" / "ram-hil.x"
+    tc3_start = cli_util.find_start_object(
+        ROOT_DIR, tc162_sys, "tricore_start_qemu.o", effective_prefix
+    )
+    tc4_start = cli_util.find_start_object(
+        ROOT_DIR, tc18_sys, "tricore_tc4xx_start_ram.o", effective_prefix
+    )
+    if strict:
+        for label, p in (
+            ("TC1.6.2 linker script", tc3_ld),
+            ("TC1.8 linker script", tc4_ld),
+            ("TC1.6.2 startup object", tc3_start),
+            ("TC1.8 startup object", tc4_start),
+        ):
+            if p is None or not p.is_file():
+                raise RuntimeError(f"Missing required {label}: {p}")
+    else:
+        if tc3_start is None:
+            tc3_start = ROOT_DIR / "build" / "bsp" / "tricore_start_qemu.o"
+        if tc4_start is None:
+            tc4_start = ROOT_DIR / "build" / "bsp" / "tricore_tc4xx_start_ram.o"
 
     rlib_counts: dict[str, int] = {}
     for tgt, sysroot in ((TC162_TARGET, tc162_sys), (TC18_TARGET, tc18_sys)):
@@ -362,6 +388,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     default_jobs = cli_util.default_jobs()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--prefix",
+        type=Path,
+        default=None,
+        help="Optional installed RustAuto toolchain prefix.",
+    )
+    parser.add_argument(
         "--json",
         type=Path,
         default=ROOT_DIR / "build" / "clause12" / "clause12_audit.json",
@@ -392,7 +424,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.self_test:
         return _run_self_test()
-    rc, report = run_audit(args.json.resolve(), args.md.resolve(), jobs=args.jobs)
+    prefix = args.prefix.resolve() if args.prefix else None
+    rc, report = run_audit(
+        args.json.resolve(),
+        args.md.resolve(),
+        prefix=prefix,
+        jobs=args.jobs,
+    )
     for chk in report["checks"]:
         print(f"[clause12] {chk['status']} {chk['id']} ({chk['target']} -O{chk['opt_level']}): {chk['detail']}")
     print(f"[clause12] Verdict: {report['verdict']} -> {args.json}")

@@ -3,8 +3,7 @@ use crate::{
     SHT_SYMTAB, STT_FUNC,
 };
 
-pub use crate::{SHF_ALLOC, SHT_NOBITS};
-pub const SHN_ABS: u16 = 0xFFF1;
+pub use crate::{SHF_ALLOC, SHN_ABS, SHT_NOBITS};
 pub const STB_GLOBAL: u8 = 1;
 
 #[derive(Debug, Clone)]

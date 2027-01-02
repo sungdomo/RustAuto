@@ -1,5 +1,5 @@
 use crate::{
-    Architecture, EM_TRICORE, EM_V800, ET_EXEC, ET_REL, Elf32Phdr, Elf32Shdr, PT_LOAD, SHF_ALLOC,
+    Architecture, EM_TRICORE, EM_V800, ET_EXEC, ET_REL, Elf32Phdr, Elf32Shdr, SHF_ALLOC,
     SHN_LORESERVE, SHN_UNDEF, SHT_NOBITS, SHT_STRTAB, SHT_SYMTAB, STB_GLOBAL, STB_LOCAL, STB_WEAK,
     STT_FILE, STT_FUNC, STT_OBJECT, parse_elf32, parse_elf32_sections, validate_parsed_elf32,
     visit_elf32_symbols,
@@ -570,55 +570,12 @@ fn find_owning_region(regions: &[MemoryRegion], addr: u64, size: u64) -> Option<
 /// from the containing `PT_LOAD` program header's `p_paddr`.
 fn resolve_section_lma(sh: &Elf32Shdr, phdrs: &[Elf32Phdr]) -> u64 {
     let vma = u64::from(sh.sh_addr);
-    let size = u64::from(sh.sh_size);
-    let off = u64::from(sh.sh_offset);
-
-    if sh.sh_type == SHT_NOBITS || size == 0 {
+    if sh.sh_type == SHT_NOBITS || sh.sh_size == 0 {
         return vma;
     }
 
-    // First pass: match by both file offset range and virtual address range.
-    for ph in phdrs {
-        if ph.p_type != PT_LOAD || ph.p_filesz == 0 {
-            continue;
-        }
-        let ph_off = u64::from(ph.p_offset);
-        let ph_filesz = u64::from(ph.p_filesz);
-        let ph_vaddr = u64::from(ph.p_vaddr);
-        let ph_memsz = u64::from(ph.p_memsz);
-        let ph_paddr = u64::from(ph.p_paddr);
-
-        let in_file = off >= ph_off
-            && off
-                .checked_add(size)
-                .is_some_and(|end| end <= ph_off.saturating_add(ph_filesz));
-        let in_vaddr = vma >= ph_vaddr
-            && vma
-                .checked_add(size)
-                .is_some_and(|end| end <= ph_vaddr.saturating_add(ph_memsz));
-
-        if in_file && in_vaddr {
-            return ph_paddr.saturating_add(vma - ph_vaddr);
-        }
-    }
-
-    // Fallback pass: match by virtual address range within `p_filesz` (for synthetic
-    // ELFs where section file offsets are laid out separately from phdr payloads).
-    for ph in phdrs {
-        if ph.p_type != PT_LOAD || ph.p_filesz == 0 {
-            continue;
-        }
-        let ph_vaddr = u64::from(ph.p_vaddr);
-        let ph_filesz = u64::from(ph.p_filesz);
-        let ph_paddr = u64::from(ph.p_paddr);
-
-        let in_vaddr = vma >= ph_vaddr
-            && vma
-                .checked_add(size)
-                .is_some_and(|end| end <= ph_vaddr.saturating_add(ph_filesz));
-        if in_vaddr {
-            return ph_paddr.saturating_add(vma - ph_vaddr);
-        }
+    if let Some(ph) = crate::find_section_pt_load(sh, phdrs) {
+        return u64::from(ph.p_paddr).saturating_add(vma - u64::from(ph.p_vaddr));
     }
 
     vma
@@ -1000,7 +957,7 @@ pub fn analyze_elf32_memory_with_options(
 mod tests {
     use super::*;
     use crate::test_support::{Elf32Builder, ProgramHeaderSpec, SectionSpec, SegmentPayload};
-    use crate::{PF_R, PF_W, PF_X, SHF_EXECINSTR, SHF_WRITE};
+    use crate::{PF_R, PF_W, PF_X, PT_LOAD, SHF_EXECINSTR, SHF_WRITE};
 
     const TC3XX_SCRIPT: &str = include_str!("../../../bsp/tricore-tc3xx/memory.x");
     const TC4XX_SCRIPT: &str = include_str!("../../../bsp/tricore-tc4xx/memory.x");

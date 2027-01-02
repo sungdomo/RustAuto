@@ -181,8 +181,8 @@ define float @extract_lane3_v4f32(<4 x float> %v) {
 
 define float @extract_var_v4f32(<4 x float> %v, i32 %idx) {
 ; FXU-LABEL: extract_var_v4f32:
-; FXU: stv.w
-; FXU: ld.w
+; FXU: stv.qw
+; FXU: {{s?ld\.w}}
 ; FXU: dispose
   %r = extractelement <4 x float> %v, i32 %idx
   ret float %r
@@ -190,7 +190,7 @@ define float @extract_var_v4f32(<4 x float> %v, i32 %idx) {
 
 define <4 x float> @build_nonsplat_v4f32(float %a, float %b, float %c, float %d) {
 ; FXU-LABEL: build_nonsplat_v4f32:
-; FXU: ldv.w
+; FXU: ldv.qw
 ; FXU: dispose
   %v0 = insertelement <4 x float> poison, float %a, i32 0
   %v1 = insertelement <4 x float> %v0, float %b, i32 1
