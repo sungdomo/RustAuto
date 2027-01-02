@@ -499,7 +499,7 @@ pub struct ElfSource<'a> {
 #[derive(Debug, Clone, Eq)]
 pub struct FlashImage {
     machine: u16,
-    entry: u32,
+    entry: Option<u32>,
     regions: Vec<Region>,
     applied_remaps: Vec<RemapSpec>,
 }
@@ -580,7 +580,7 @@ impl FlashImage {
         let regions = merge_regions(raw_regions)?;
         Ok(Self {
             machine: hdr.e_machine,
-            entry: hdr.e_entry,
+            entry: Some(hdr.e_entry),
             regions,
             applied_remaps: Vec::new(),
         })
@@ -591,7 +591,7 @@ impl FlashImage {
         let decoded = decode_ihex(text)?;
         Ok(Self {
             machine: 0,
-            entry: decoded.start_address.unwrap_or(0),
+            entry: decoded.start_address,
             regions: decoded.regions,
             applied_remaps: Vec::new(),
         })
@@ -602,7 +602,7 @@ impl FlashImage {
         let decoded = decode_srec(text)?;
         Ok(Self {
             machine: 0,
-            entry: decoded.start_address.unwrap_or(0),
+            entry: decoded.start_address,
             regions: decoded.regions,
             applied_remaps: Vec::new(),
         })
@@ -619,7 +619,7 @@ impl FlashImage {
         }])?;
         Ok(Self {
             machine: 0,
-            entry: 0,
+            entry: None,
             regions,
             applied_remaps: Vec::new(),
         })
@@ -655,10 +655,10 @@ impl FlashImage {
                     ));
                 }
             }
-            if input.image.entry != 0 {
+            if let Some(input_entry) = input.image.entry {
                 entry = Some(match entry {
-                    Some(prev) => prev.min(input.image.entry),
-                    None => input.image.entry,
+                    Some(prev) => prev.min(input_entry),
+                    None => input_entry,
                 });
             }
             for region in input.image.regions {
@@ -695,14 +695,18 @@ impl FlashImage {
         let regions = merge_regions(raw_regions)?;
         Ok(Self {
             machine,
-            entry: entry.unwrap_or(0),
+            entry,
             regions,
             applied_remaps: Vec::new(),
         })
     }
 
     /// Construct a [`FlashImage`] directly from regions (used in tests and custom pipelines).
-    pub fn from_regions(machine: u16, entry: u32, regions: Vec<Region>) -> Result<Self, String> {
+    pub fn from_regions(
+        machine: u16,
+        entry: Option<u32>,
+        regions: Vec<Region>,
+    ) -> Result<Self, String> {
         let merged = merge_regions(regions)?;
         Ok(Self {
             machine,
@@ -729,9 +733,9 @@ impl FlashImage {
         }
     }
 
-    /// ELF32 entry point address (`e_entry`).
+    /// Optional entry point address (`e_entry`, Intel HEX `05`, or S-Record `S7`/`S8`/`S9`).
     #[must_use]
-    pub const fn entry(&self) -> u32 {
+    pub const fn entry(&self) -> Option<u32> {
         self.entry
     }
 
@@ -1274,11 +1278,18 @@ impl FlashImage {
                         data: region.data.clone(),
                     });
                 }
-                if next_entry != 0
-                    && let Some(shifted) = i64::from(next_entry).checked_add(delta)
-                    && (0..=i64::from(u32::MAX)).contains(&shifted)
-                {
-                    next_entry = shifted as u32;
+                if let Some(entry_addr) = next_entry {
+                    let shifted = i64::from(entry_addr).checked_add(delta).ok_or_else(|| {
+                        format!(
+                            "remap offset {delta} overflows address calculation for entry 0x{entry_addr:08x}"
+                        )
+                    })?;
+                    if !(0..=i64::from(u32::MAX)).contains(&shifted) {
+                        return Err(format!(
+                            "remap offset {delta} moves entry 0x{entry_addr:08x} outside 32-bit address space"
+                        ));
+                    }
+                    next_entry = Some(shifted as u32);
                 }
             }
             RemapSpec::Range {
@@ -1334,10 +1345,10 @@ impl FlashImage {
                         });
                     }
                 }
-                if next_entry != 0 {
-                    let e = u64::from(next_entry);
+                if let Some(entry_addr) = next_entry {
+                    let e = u64::from(entry_addr);
                     if e >= src_start && e < src_end {
-                        next_entry = (u64::from(target_base) + (e - src_start)) as u32;
+                        next_entry = Some((u64::from(target_base) + (e - src_start)) as u32);
                     }
                 }
             }
@@ -1994,7 +2005,7 @@ mod tests {
         let elf = build_tricore_flash_elf_with_crc_slot();
         let img = FlashImage::from_elf32(&elf).unwrap();
         assert_eq!(img.arch_label(), "tricore");
-        assert_eq!(img.entry(), 0x8000_0000);
+        assert_eq!(img.entry(), Some(0x8000_0000));
         assert_eq!(img.regions().len(), 3);
         // Sorted by address despite reverse PT_LOAD order in ELF.
         assert_eq!(img.regions()[0].start, 0x8000_0000);
@@ -2038,6 +2049,7 @@ mod tests {
         let elf = build_rh850_flash_elf();
         let img = FlashImage::from_elf32(&elf).unwrap();
         assert_eq!(img.arch_label(), "rh850");
+        assert_eq!(img.entry(), Some(0x0000_0000));
         assert_eq!(img.regions().len(), 2);
         assert_eq!(img.regions()[0].start, 0x0000_0000);
         assert_eq!(img.regions()[1].start, RH850_OPBT_ORIGIN);
@@ -2045,10 +2057,12 @@ mod tests {
         let hex = img.to_ihex(&IhexOptions::default()).unwrap();
         let decoded_hex = decode_ihex(&hex).unwrap();
         assert_eq!(decoded_hex.regions, img.regions());
+        assert_eq!(decoded_hex.start_address, Some(0x0000_0000));
 
         let s37 = img.to_srec(&SrecOptions::default()).unwrap();
         let decoded_s37 = decode_srec(&s37).unwrap();
         assert_eq!(decoded_s37.regions, img.regions());
+        assert_eq!(decoded_s37.start_address, Some(0x0000_0000));
 
         // S19/S28 reject OPBT at 0xFF32_0080, but succeed when windowed to Code Flash.
         assert!(
@@ -2139,7 +2153,7 @@ mod tests {
         // Streaming CRC-32 across a sparse 16 MiB window must match direct profile update.
         let mut sparse = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 Region {
                     start: 0x8000_0000,
@@ -2183,7 +2197,7 @@ mod tests {
     fn rejects_oversized_gap_fill_and_read_range() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0xAA; 4],
@@ -2201,7 +2215,7 @@ mod tests {
     fn ihex_splits_records_cleanly_at_64k_boundary() {
         let img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_FFF8,
+            Some(0x8000_FFF8),
             vec![Region {
                 start: 0x8000_FFF8,
                 data: (0u8..24).collect(),
@@ -2382,7 +2396,7 @@ mod tests {
     fn merges_ihex_srec_elf_and_bin_deterministically_and_detects_overlaps() {
         let boot_img = FlashImage::from_regions(
             0,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0xB0, 0x07, 0x10, 0xAD],
@@ -2405,7 +2419,7 @@ mod tests {
 
         let extra_srec = FlashImage::from_regions(
             0,
-            0,
+            Some(0x8002_0100),
             vec![Region {
                 start: 0x8002_0100,
                 data: vec![0x55, 0xAA],
@@ -2458,7 +2472,7 @@ mod tests {
 
         assert_eq!(merged_a, merged_b);
         assert_eq!(merged_a.arch_label(), "tricore");
-        assert_eq!(merged_a.entry(), 0x8000_0000);
+        assert_eq!(merged_a.entry(), Some(0x8000_0000));
         assert_eq!(merged_a.regions().len(), 4);
         assert_eq!(
             merged_a.to_ihex(&IhexOptions::default()).unwrap(),
@@ -2617,7 +2631,7 @@ mod tests {
     fn write_bytes_overwrites_in_region_in_place_without_reallocation() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 Region {
                     start: 0x8000_0000,
@@ -2662,7 +2676,7 @@ mod tests {
     fn write_bytes_falls_back_to_merge_for_gaps_and_boundary_spanning_writes() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 Region {
                     start: 0x8000_0010,
@@ -2706,7 +2720,7 @@ mod tests {
     fn apply_crc_blocks_supports_chained_hierarchical_crc_blocks() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0x00; 32],
@@ -2955,7 +2969,7 @@ mod tests {
     fn apply_crc_blocks_enforces_per_block_and_cumulative_byte_budget() {
         let base_img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0x01, 0x02, 0x03, 0x04],
@@ -3065,7 +3079,7 @@ mod tests {
     fn remap_shifts_offset_and_range_and_rejects_overflow_and_overlap() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![
                 Region {
                     start: 0x8000_0000,
@@ -3085,7 +3099,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.moved_regions, 2);
         assert_eq!(res.moved_bytes, 6);
-        assert_eq!(img.entry(), 0xA000_0000);
+        assert_eq!(img.entry(), Some(0xA000_0000));
         assert_eq!(img.regions()[0].start, 0xA000_0000);
         assert_eq!(img.regions()[1].start, 0xA001_0000);
 
@@ -3128,7 +3142,7 @@ mod tests {
     fn align_pads_region_boundaries_to_power_of_two_and_coalesces_shared_pages() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0010,
+            Some(0x8000_0010),
             vec![
                 Region {
                     start: 0x8000_0010,
@@ -3170,7 +3184,7 @@ mod tests {
         // Reject 32-bit overflow during align.
         let mut high = FlashImage::from_regions(
             EM_TRICORE,
-            0,
+            None,
             vec![Region {
                 start: 0xFFFF_FFF0,
                 data: vec![0x01; 16],
@@ -3301,7 +3315,7 @@ mod tests {
     fn apply_hash_and_sign_blocks_enforce_byte_budget() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0xAA; 16],
@@ -3409,7 +3423,7 @@ mod tests {
     fn remap_history_is_atomic_and_excluded_from_partial_eq() {
         let mut remapped = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0x11, 0x22, 0x33, 0x44],
@@ -3423,7 +3437,7 @@ mod tests {
         // Equivalent image constructed directly at 0xA000_0000 compares equal despite empty remap history.
         let direct = FlashImage::from_regions(
             EM_TRICORE,
-            0xA000_0000,
+            Some(0xA000_0000),
             vec![Region {
                 start: 0xA000_0000,
                 data: vec![0x11, 0x22, 0x33, 0x44],
@@ -3454,7 +3468,7 @@ mod tests {
     fn remap_symbol_span_handles_offset_range_chained_and_straddling() {
         let mut img = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0xAA; 16],
@@ -3502,7 +3516,7 @@ mod tests {
 
         let mut neg = FlashImage::from_regions(
             EM_TRICORE,
-            0x8000_0000,
+            Some(0x8000_0000),
             vec![Region {
                 start: 0x8000_0000,
                 data: vec![0xBB; 16],
@@ -3745,5 +3759,140 @@ mod tests {
             )
             .unwrap();
         assert_eq!(relocated_hash[0].target_addr, Some(0xA002_0080));
+    }
+
+    #[test]
+    fn rh850_zero_entry_relocates_under_offset_and_range_remaps() {
+        let code = [0x00, 0x00, 0x60, 0x00, 0x7F, 0x00, 0x01, 0x02];
+        let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+        b.entry(0x0000_0000)
+            .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &code));
+        b.add_text_section(".text", 0x0000_0000, SHF_ALLOC | SHF_EXECINSTR, &code);
+        let elf = b.build();
+
+        // 1. Offset remap shifts Some(0x0000_0000) to Bank B and emits 05 + S7 for Bank B.
+        let mut offset_img = FlashImage::from_elf32(&elf).unwrap();
+        assert_eq!(offset_img.entry(), Some(0x0000_0000));
+        offset_img
+            .apply_remap(&RemapSpec::Offset { delta: 0x0020_0000 })
+            .unwrap();
+        assert_eq!(offset_img.entry(), Some(0x0020_0000));
+        assert_eq!(offset_img.regions()[0].start, 0x0020_0000);
+
+        let offset_hex = offset_img.to_ihex(&IhexOptions::default()).unwrap();
+        assert_eq!(
+            decode_ihex(&offset_hex).unwrap().start_address,
+            Some(0x0020_0000)
+        );
+        let offset_srec = offset_img.to_srec(&SrecOptions::default()).unwrap();
+        assert_eq!(
+            decode_srec(&offset_srec).unwrap().start_address,
+            Some(0x0020_0000)
+        );
+
+        // 2. Range remap covering 0x0000_0000 shifts Some(0x0000_0000) to Bank B and emits 05 + S7.
+        let mut range_img = FlashImage::from_elf32(&elf).unwrap();
+        range_img
+            .apply_remap(&RemapSpec::parse("0x00000000..0x00100000->0x00400000").unwrap())
+            .unwrap();
+        assert_eq!(range_img.entry(), Some(0x0040_0000));
+        assert_eq!(range_img.regions()[0].start, 0x0040_0000);
+
+        let range_hex = range_img.to_ihex(&IhexOptions::default()).unwrap();
+        assert_eq!(
+            decode_ihex(&range_hex).unwrap().start_address,
+            Some(0x0040_0000)
+        );
+        let range_srec = range_img.to_srec(&SrecOptions::default()).unwrap();
+        assert_eq!(
+            decode_srec(&range_srec).unwrap().start_address,
+            Some(0x0040_0000)
+        );
+
+        // 3. Offset remap that pushes a present entry outside 32-bit address space returns an error
+        //    without mutating the image, even when all regions remain in range.
+        let mut underflow_img = FlashImage::from_regions(
+            EM_V800,
+            Some(0x0000_0000),
+            vec![Region {
+                start: 0x0010_0000,
+                data: vec![0xAA; 8],
+            }],
+        )
+        .unwrap();
+        let snapshot = underflow_img.clone();
+        let err = underflow_img
+            .apply_remap(&RemapSpec::Offset { delta: -0x1000 })
+            .unwrap_err();
+        assert!(
+            err.contains("entry 0x00000000") && err.contains("outside 32-bit address space"),
+            "{err}"
+        );
+        assert_eq!(underflow_img, snapshot);
+    }
+
+    #[test]
+    fn rh850_merge_named_preserves_zero_entry_over_nonzero_application() {
+        let boot_elf = {
+            let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+            b.entry(0x0000_0000)
+                .add_phdr(ProgramHeaderSpec::load_bytes(0x0000_0000, &[0xB0; 8]));
+            b.add_text_section(".text", 0x0000_0000, SHF_ALLOC | SHF_EXECINSTR, &[0xB0; 8]);
+            b.build()
+        };
+        let app_elf = {
+            let mut b = Elf32Builder::new(ET_EXEC, EM_V800);
+            b.entry(0x0001_0000)
+                .add_phdr(ProgramHeaderSpec::load_bytes(0x0001_0000, &[0xA1; 16]));
+            b.add_text_section(".text", 0x0001_0000, SHF_ALLOC | SHF_EXECINSTR, &[0xA1; 16]);
+            b.build()
+        };
+
+        let boot_img = FlashImage::from_elf32(&boot_elf).unwrap();
+        let app_img = FlashImage::from_elf32(&app_elf).unwrap();
+        let cal_img = FlashImage::from_bin(0x0002_0000, &[0xCA, 0x1B]).unwrap();
+        assert_eq!(cal_img.entry(), None);
+
+        let merged_boot_first = FlashImage::merge_named(vec![
+            NamedImage {
+                source: "boot.elf".to_string(),
+                image: boot_img.clone(),
+            },
+            NamedImage {
+                source: "app.elf".to_string(),
+                image: app_img.clone(),
+            },
+            NamedImage {
+                source: "cal.bin@0x00020000".to_string(),
+                image: cal_img.clone(),
+            },
+        ])
+        .unwrap();
+        let merged_app_first = FlashImage::merge_named(vec![
+            NamedImage {
+                source: "app.elf".to_string(),
+                image: app_img,
+            },
+            NamedImage {
+                source: "cal.bin@0x00020000".to_string(),
+                image: cal_img.clone(),
+            },
+            NamedImage {
+                source: "boot.elf".to_string(),
+                image: boot_img,
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(merged_boot_first, merged_app_first);
+        assert_eq!(merged_boot_first.entry(), Some(0x0000_0000));
+
+        // Merging only raw binaries keeps entry as None.
+        let merged_bins = FlashImage::merge_named(vec![NamedImage {
+            source: "cal.bin@0x00020000".to_string(),
+            image: cal_img,
+        }])
+        .unwrap();
+        assert_eq!(merged_bins.entry(), None);
     }
 }
