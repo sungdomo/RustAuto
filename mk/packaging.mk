@@ -96,8 +96,9 @@ PACKAGE_STANDALONE_UNPACK_DIR := build/package-standalone/unpacked
 PACKAGE_STANDALONE_PKG_DIR := $(PACKAGE_STANDALONE_UNPACK_DIR)/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64
 PACKAGE_STANDALONE_NOSTD_ELFS := $(foreach t,$(SYSROOT_TARGETS),build/package-standalone/cargo-nostd-demo/$(t)/release/cargo-nostd-demo)
 PACKAGE_STANDALONE_C_FFI_ELFS := $(foreach t,$(SYSROOT_TARGETS),build/package-standalone/cargo-c-ffi-demo/$(t)/release/cargo-c-ffi-demo)
+PACKAGE_STANDALONE_MULTICORE_ELFS := $(foreach t,$(SYSROOT_TARGETS),build/package-standalone/cargo-multicore-demo/$(t)/release/cargo-multicore-demo)
 PACKAGE_STANDALONE_STD_ELFS := $(foreach t,$(STD_SYSROOT_TARGETS),build/package-standalone/cargo-std-demo/$(t)/release/cargo-std-demo)
-PACKAGE_STANDALONE_ELFS := $(PACKAGE_STANDALONE_NOSTD_ELFS) $(PACKAGE_STANDALONE_C_FFI_ELFS) $(PACKAGE_STANDALONE_STD_ELFS)
+PACKAGE_STANDALONE_ELFS := $(PACKAGE_STANDALONE_NOSTD_ELFS) $(PACKAGE_STANDALONE_C_FFI_ELFS) $(PACKAGE_STANDALONE_MULTICORE_ELFS) $(PACKAGE_STANDALONE_STD_ELFS)
 
 $(PACKAGE_STANDALONE_STAMP): package-toolchain $(FORCE_PREREQ)
 	@rm -rf $(PACKAGE_STANDALONE_UNPACK_DIR)
@@ -132,11 +133,14 @@ $(PACKAGE_STANDALONE_NOSTD_ELFS): build/package-standalone/cargo-nostd-demo/%/re
 $(PACKAGE_STANDALONE_C_FFI_ELFS): build/package-standalone/cargo-c-ffi-demo/%/release/cargo-c-ffi-demo: $(PACKAGE_STANDALONE_STAMP) $(FORCE_PREREQ)
 	$(call BUILD_PACKAGE_STANDALONE_TARGET,cargo-c-ffi-demo,$*,if [ "$$t" = "tricore-tc18-unknown-none-eabi" ]; then readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000"; fi;)
 
+$(PACKAGE_STANDALONE_MULTICORE_ELFS): build/package-standalone/cargo-multicore-demo/%/release/cargo-multicore-demo: $(PACKAGE_STANDALONE_STAMP) $(FORCE_PREREQ)
+	$(call BUILD_PACKAGE_STANDALONE_TARGET,cargo-multicore-demo,$*,if [ "$${t#tricore-tc18-}" != "$$t" ]; then readelf -S "$$elf" | grep -q "\.dlmu_bss_tc0" && readelf -S "$$elf" | grep -q " 7000" && ! readelf -S "$$elf" | grep -q " d000"; elif [ "$${t#tricore-}" != "$$t" ]; then readelf -S "$$elf" | grep -q "\.dlmu_bss_tc0"; else readelf -S "$$elf" | grep -q "\.shared_bss"; fi;)
+
 $(PACKAGE_STANDALONE_STD_ELFS): build/package-standalone/cargo-std-demo/%/release/cargo-std-demo: $(PACKAGE_STANDALONE_STAMP) $(FORCE_PREREQ)
 	$(call BUILD_PACKAGE_STANDALONE_TARGET,cargo-std-demo,$*,)
 
 test-package-standalone: package-toolchain $(PACKAGE_STANDALONE_ELFS) ## Verify Cargo demos build offline from release tarball
-	@echo "Standalone release tarball Cargo example builds passed for all 3 demos across all targets."
+	@echo "Standalone release tarball Cargo example builds passed for all 4 demos across all targets."
 
 test-release-tarball: package-toolchain ## Verify release tarball integrity and installer
 	bash scripts/test-release-tarball.sh build/release/rustauto-$(RUSTAUTO_VERSION)-linux-x86_64-full.tar.gz

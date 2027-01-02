@@ -502,7 +502,51 @@ test-cmake-validation-clang-tidy:
 		-DTEST_MODE=MULTI_CACHE_JOBS \
 		-DRUSTAUTO_CLANG_TIDY_JOBS=1 >/dev/null; \
 	RUSTAUTO_TIDY_LOG="$$root/tidy-multi-cache.log" cmake --build "$$root/tidy-multi-cache" --target probe_tidy_app_clang_tidy >/dev/null; \
-	test "$$(wc -l < "$$root/tidy-multi-cache.log")" -eq 1
+	test "$$(wc -l < "$$root/tidy-multi-cache.log")" -eq 1; \
+	mkdir -p "$$root/mock-tc/bin" "$$root/mock-tc/scripts" "$$root/probe-tidy-cross"; \
+	for b in clang clang++ ld.lld; do \
+		printf '#!/bin/sh\nexit 0\n' > "$$root/mock-tc/bin/$$b"; \
+		chmod +x "$$root/mock-tc/bin/$$b"; \
+	done; \
+	printf '#!/bin/sh\nif [ -n "$${RUSTAUTO_TIDY_LOG:-}" ]; then printf "%%s\\n" "$$*" >> "$$RUSTAUTO_TIDY_LOG"; fi\nprintf "0 warnings generated.\\n"\nexit 0\n' > "$$root/mock-tc/bin/clang-tidy"; \
+	chmod +x "$$root/mock-tc/bin/clang-tidy"; \
+	cp -p "$(CURDIR)/scripts/clang-tidy-report.py" "$$root/mock-tc/scripts/clang-tidy-report.py"; \
+	cp -a "$(CURDIR)/scripts/rustauto_tools" "$$root/mock-tc/scripts/rustauto_tools"; \
+	cp -a "$(CURDIR)/scripts/rustauto_tools" "$$root/scripts/rustauto_tools"; \
+	printf 'int main(void) { return 0; }\n' > "$$root/probe-tidy-cross/main.c"; \
+	printf 'int helper(void) { return 42; }\n' > "$$root/probe-tidy-cross/helper.c"; \
+	printf 'cmake_minimum_required(VERSION 3.20)\nproject(probe_tidy_cross LANGUAGES NONE)\noption(RUSTAUTO_ENABLE_CLANG_TIDY "Enable clang-tidy" OFF)\nadd_custom_target(probe_tidy_app)\nif(RUSTAUTO_ENABLE_CLANG_TIDY)\n  if(DEFINED TEST_MODE AND TEST_MODE STREQUAL "MULTI_DIRECT")\n    rustauto_add_clang_tidy(probe_tidy_app PRESET c11 JOBS 2 SOURCES main.c helper.c)\n  else()\n    rustauto_add_clang_tidy(probe_tidy_app PRESET c11 TEXT "$${CMAKE_CURRENT_BINARY_DIR}/tidy.txt" SARIF "$${CMAKE_CURRENT_BINARY_DIR}/tidy.sarif" SOURCES main.c)\n  endif()\nendif()\n' > "$$root/probe-tidy-cross/CMakeLists.txt"; \
+	for tc in tricore-rustauto.cmake rh850-rustauto.cmake; do \
+		tag="$${tc%%-*}"; \
+		env -u RUSTAUTO_CLANG_TIDY cmake -S "$$root/probe-tidy-cross" -B "$$root/tidy-cross-$$tag" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+			-DRUSTAUTO_SAFETY_CHECK=OFF \
+			-DRUSTAUTO_ENABLE_CLANG_TIDY=ON >/dev/null; \
+		grep -qx "RUSTAUTO_CLANG_TIDY:FILEPATH=$$root/mock-tc/bin/clang-tidy" "$$root/tidy-cross-$$tag/CMakeCache.txt"; \
+		grep -qx "RUSTAUTO_CLANG_TIDY_REPORT:FILEPATH=$$root/mock-tc/scripts/clang-tidy-report.py" "$$root/tidy-cross-$$tag/CMakeCache.txt"; \
+		RUSTAUTO_TIDY_LOG="$$root/tidy-cross-$$tag.log" cmake --build "$$root/tidy-cross-$$tag" --target probe_tidy_app_clang_tidy >/dev/null; \
+		grep -q -- "c11-automotive.clang-tidy" "$$root/tidy-cross-$$tag.log"; \
+		test -s "$$root/tidy-cross-$$tag/tidy.txt"; \
+		test -s "$$root/tidy-cross-$$tag/tidy.sarif"; \
+		python3 -c 'import json; d=json.load(open("'"$$root"'/tidy-cross-'"$$tag"'/tidy.sarif")); assert d["version"]=="2.1.0" and d["runs"][0]["tool"]["driver"]["name"]=="clang-tidy"'; \
+		env -u RUSTAUTO_CLANG_TIDY cmake -S "$$root/probe-tidy-cross" -B "$$root/tidy-cross-$$tag-multi" \
+			-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/$$tc" \
+			-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+			-DRUSTAUTO_SAFETY_CHECK=OFF \
+			-DRUSTAUTO_ENABLE_CLANG_TIDY=ON \
+			-DTEST_MODE=MULTI_DIRECT >/dev/null; \
+		grep -qx "RUSTAUTO_CLANG_TIDY_REPORT:FILEPATH=$$root/mock-tc/scripts/clang-tidy-report.py" "$$root/tidy-cross-$$tag-multi/CMakeCache.txt"; \
+		RUSTAUTO_TIDY_LOG="$$root/tidy-cross-$$tag-multi.log" cmake --build "$$root/tidy-cross-$$tag-multi" --target probe_tidy_app_clang_tidy >/dev/null; \
+		test "$$(wc -l < "$$root/tidy-cross-$$tag-multi.log")" -eq 2; \
+	done; \
+	env -u RUSTAUTO_CLANG_TIDY cmake -S "$$root/probe-tidy-cross" -B "$$root/tidy-cross-override" \
+		-DCMAKE_TOOLCHAIN_FILE="$(CURDIR)/cmake/tricore-rustauto.cmake" \
+		-DRUSTAUTO_TOOLCHAIN_DIR="$$root/mock-tc" \
+		-DRUSTAUTO_SAFETY_CHECK=OFF \
+		-DRUSTAUTO_ENABLE_CLANG_TIDY=ON \
+		-DRUSTAUTO_CLANG_TIDY_REPORT="$$root/scripts/clang-tidy-report.py" >/dev/null; \
+	grep -q "^RUSTAUTO_CLANG_TIDY_REPORT:.*=$$root/scripts/clang-tidy-report.py$$" "$$root/tidy-cross-override/CMakeCache.txt"
 
 test-cmake-validation-space-path:
 	@set -e; \

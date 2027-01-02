@@ -245,13 +245,9 @@ static void fmt_dec_sci_digits(double aval, int ndigits, char *digits, int *out_
   *out_exp10 = exp10;
 }
 
-static void fmt_float(OutBuf *o, double val, int width, int prec, int left,
-                      int zero, int plus, int space, int alt, int upper) {
-  if (prec < 0)
-    prec = 6;
-  if (prec > 12)
-    prec = 12;
-
+static int fmt_float_prepare(OutBuf *o, double val, int width, int left,
+                             int plus, int space, int upper, char *out_sign,
+                             double *out_aval) {
   int neg = signbit(val) != 0;
   char sign = 0;
   if (neg)
@@ -264,8 +260,47 @@ static void fmt_float(OutBuf *o, double val, int width, int prec, int left,
   double aval = stdio_fabs(val);
   if (isnan(aval) || isinf(aval)) {
     fmt_float_special(o, aval, sign, width, left, upper);
-    return;
+    return 1;
   }
+
+  *out_sign = sign;
+  if (out_aval)
+    *out_aval = aval;
+  return 0;
+}
+
+static int fmt_float_pad_begin(OutBuf *o, int width, int body_len, int left,
+                               int zero, char sign, const char *prefix,
+                               size_t prefix_len) {
+  int total = (sign ? 1 : 0) + (int)prefix_len + body_len;
+  int pad = width - total;
+  if (!left && !zero)
+    out_pad(o, ' ', pad);
+  if (sign)
+    out_ch(o, sign);
+  if (prefix && prefix_len > 0u)
+    out_bytes(o, prefix, prefix_len);
+  if (!left && zero)
+    out_pad(o, '0', pad);
+  return pad;
+}
+
+static void fmt_float_pad_end(OutBuf *o, int left, int pad) {
+  if (left)
+    out_pad(o, ' ', pad);
+}
+
+static void fmt_float(OutBuf *o, double val, int width, int prec, int left,
+                      int zero, int plus, int space, int alt, int upper) {
+  if (prec < 0)
+    prec = 6;
+  if (prec > 12)
+    prec = 12;
+
+  char sign = 0;
+  double aval = 0.0;
+  if (fmt_float_prepare(o, val, width, left, plus, space, upper, &sign, &aval))
+    return;
 
   int has_dot = (prec > 0 || alt);
   if (aval >= 18446744073709551616.0) {
@@ -276,21 +311,14 @@ static void fmt_float(OutBuf *o, double val, int width, int prec, int left,
     int int_width = exp10 + 1;
     int sig = (int_width < BIG_SIG_DIGITS) ? int_width : BIG_SIG_DIGITS;
     int int_zeros = int_width - sig;
-    int total = (sign ? 1 : 0) + int_width + (has_dot ? 1 : 0) + prec;
-    int pad = width - total;
-    if (!left && !zero)
-      out_pad(o, ' ', pad);
-    if (sign)
-      out_ch(o, sign);
-    if (!left && zero)
-      out_pad(o, '0', pad);
+    int body_len = int_width + (has_dot ? 1 : 0) + prec;
+    int pad = fmt_float_pad_begin(o, width, body_len, left, zero, sign, NULL, 0u);
     out_bytes(o, digits, (size_t)sig);
     out_pad(o, '0', int_zeros);
     if (has_dot)
       out_ch(o, '.');
     out_pad(o, '0', prec);
-    if (left)
-      out_pad(o, ' ', pad);
+    fmt_float_pad_end(o, left, pad);
     return;
   }
 
@@ -328,21 +356,14 @@ static void fmt_float(OutBuf *o, double val, int width, int prec, int left,
     }
   }
 
-  int total = (sign ? 1 : 0) + ilen + (has_dot ? 1 : 0) + prec;
-  int pad = width - total;
-  if (!left && !zero)
-    out_pad(o, ' ', pad);
-  if (sign)
-    out_ch(o, sign);
-  if (!left && zero)
-    out_pad(o, '0', pad);
+  int body_len = ilen + (has_dot ? 1 : 0) + prec;
+  int pad = fmt_float_pad_begin(o, width, body_len, left, zero, sign, NULL, 0u);
   for (int i = ilen - 1; i >= 0; --i)
     out_ch(o, ibuf[i]);
   if (has_dot)
     out_ch(o, '.');
   out_bytes(o, fbuf, (size_t)prec);
-  if (left)
-    out_pad(o, ' ', pad);
+  fmt_float_pad_end(o, left, pad);
 }
 
 static void fmt_float_exp(OutBuf *o, double val, int width, int prec, int left,
@@ -350,20 +371,10 @@ static void fmt_float_exp(OutBuf *o, double val, int width, int prec, int left,
   if (prec < 0)
     prec = 6;
 
-  int neg = signbit(val) != 0;
   char sign = 0;
-  if (neg)
-    sign = '-';
-  else if (plus)
-    sign = '+';
-  else if (space)
-    sign = ' ';
-
-  double aval = stdio_fabs(val);
-  if (isnan(aval) || isinf(aval)) {
-    fmt_float_special(o, aval, sign, width, left, upper);
+  double aval = 0.0;
+  if (fmt_float_prepare(o, val, width, left, plus, space, upper, &sign, &aval))
     return;
-  }
 
   int eff_prec = (prec > 15) ? 15 : prec;
   int extra_zeros = prec - eff_prec;
@@ -374,22 +385,15 @@ static void fmt_float_exp(OutBuf *o, double val, int width, int prec, int left,
   char ebuf[16];
   int elen = fmt_exp_suffix(ebuf, upper ? 'E' : 'e', exp10, 2);
   int has_dot = (prec > 0 || alt);
-  int total = (sign ? 1 : 0) + 1 + (has_dot ? 1 : 0) + prec + elen;
-  int pad = width - total;
-  if (!left && !zero)
-    out_pad(o, ' ', pad);
-  if (sign)
-    out_ch(o, sign);
-  if (!left && zero)
-    out_pad(o, '0', pad);
+  int body_len = 1 + (has_dot ? 1 : 0) + prec + elen;
+  int pad = fmt_float_pad_begin(o, width, body_len, left, zero, sign, NULL, 0u);
   out_ch(o, digits[0]);
   if (has_dot)
     out_ch(o, '.');
   out_bytes(o, digits + 1, (size_t)eff_prec);
   out_pad(o, '0', extra_zeros);
   out_bytes(o, ebuf, (size_t)elen);
-  if (left)
-    out_pad(o, ' ', pad);
+  fmt_float_pad_end(o, left, pad);
 }
 
 static void fmt_float_gen(OutBuf *o, double val, int width, int prec, int left,
@@ -399,20 +403,10 @@ static void fmt_float_gen(OutBuf *o, double val, int width, int prec, int left,
   if (prec == 0)
     prec = 1;
 
-  int neg = signbit(val) != 0;
   char sign = 0;
-  if (neg)
-    sign = '-';
-  else if (plus)
-    sign = '+';
-  else if (space)
-    sign = ' ';
-
-  double aval = stdio_fabs(val);
-  if (isnan(aval) || isinf(aval)) {
-    fmt_float_special(o, aval, sign, width, left, upper);
+  double aval = 0.0;
+  if (fmt_float_prepare(o, val, width, left, plus, space, upper, &sign, &aval))
     return;
-  }
 
   int eff_p = (prec > 16) ? 16 : prec;
   int extra_zeros = prec - eff_p;
@@ -430,22 +424,15 @@ static void fmt_float_gen(OutBuf *o, double val, int width, int prec, int left,
     char ebuf[16];
     int elen = fmt_exp_suffix(ebuf, upper ? 'E' : 'e', exp10, 2);
     int has_dot = (frac_len > 0 || trailing_zeros > 0 || alt);
-    int total = (sign ? 1 : 0) + 1 + (has_dot ? 1 : 0) + frac_len + trailing_zeros + elen;
-    int pad = width - total;
-    if (!left && !zero)
-      out_pad(o, ' ', pad);
-    if (sign)
-      out_ch(o, sign);
-    if (!left && zero)
-      out_pad(o, '0', pad);
+    int body_len = 1 + (has_dot ? 1 : 0) + frac_len + trailing_zeros + elen;
+    int pad = fmt_float_pad_begin(o, width, body_len, left, zero, sign, NULL, 0u);
     out_ch(o, digits[0]);
     if (has_dot)
       out_ch(o, '.');
     out_bytes(o, digits + 1, (size_t)frac_len);
     out_pad(o, '0', trailing_zeros);
     out_bytes(o, ebuf, (size_t)elen);
-    if (left)
-      out_pad(o, ' ', pad);
+    fmt_float_pad_end(o, left, pad);
     return;
   }
 
@@ -462,23 +449,16 @@ static void fmt_float_gen(OutBuf *o, double val, int width, int prec, int left,
         --frac_from_d;
     }
     int has_dot = (frac_from_d > 0 || frac_zeros > 0 || alt);
-    int total = (sign ? 1 : 0) + int_from_d + int_zeros + (has_dot ? 1 : 0) +
-                frac_from_d + frac_zeros;
-    int pad = width - total;
-    if (!left && !zero)
-      out_pad(o, ' ', pad);
-    if (sign)
-      out_ch(o, sign);
-    if (!left && zero)
-      out_pad(o, '0', pad);
+    int body_len = int_from_d + int_zeros + (has_dot ? 1 : 0) +
+                   frac_from_d + frac_zeros;
+    int pad = fmt_float_pad_begin(o, width, body_len, left, zero, sign, NULL, 0u);
     out_bytes(o, digits, (size_t)int_from_d);
     out_pad(o, '0', int_zeros);
     if (has_dot)
       out_ch(o, '.');
     out_bytes(o, digits + frac_start, (size_t)frac_from_d);
     out_pad(o, '0', frac_zeros);
-    if (left)
-      out_pad(o, ' ', pad);
+    fmt_float_pad_end(o, left, pad);
     return;
   }
 
@@ -490,44 +470,27 @@ static void fmt_float_gen(OutBuf *o, double val, int width, int prec, int left,
       --frac_from_d;
   }
   int has_dot = (lead_zeros > 0 || frac_from_d > 0 || frac_zeros > 0 || alt);
-  int total = (sign ? 1 : 0) + 1 + (has_dot ? 1 : 0) + lead_zeros + frac_from_d + frac_zeros;
-  int pad = width - total;
-  if (!left && !zero)
-    out_pad(o, ' ', pad);
-  if (sign)
-    out_ch(o, sign);
-  if (!left && zero)
-    out_pad(o, '0', pad);
+  int body_len = 1 + (has_dot ? 1 : 0) + lead_zeros + frac_from_d + frac_zeros;
+  int pad = fmt_float_pad_begin(o, width, body_len, left, zero, sign, NULL, 0u);
   out_ch(o, '0');
   if (has_dot)
     out_ch(o, '.');
   out_pad(o, '0', lead_zeros);
   out_bytes(o, digits, (size_t)frac_from_d);
   out_pad(o, '0', frac_zeros);
-  if (left)
-    out_pad(o, ' ', pad);
+  fmt_float_pad_end(o, left, pad);
 }
 
 static void fmt_float_hex(OutBuf *o, double val, int width, int prec, int left,
                           int zero, int plus, int space, int alt, int upper) {
+  char sign = 0;
+  if (fmt_float_prepare(o, val, width, left, plus, space, upper, &sign, NULL))
+    return;
+
   uint64_t bits;
   memcpy(&bits, &val, sizeof(bits));
-  int neg = (bits >> 63) != 0ULL;
   int raw_exp = (int)((bits >> 52) & 0x7FFULL);
   uint64_t frac = bits & 0x000FFFFFFFFFFFFFULL;
-
-  char sign = 0;
-  if (neg)
-    sign = '-';
-  else if (plus)
-    sign = '+';
-  else if (space)
-    sign = ' ';
-
-  if (raw_exp == 0x7FF) {
-    fmt_float_special(o, stdio_fabs(val), sign, width, left, upper);
-    return;
-  }
 
   int lead;
   int exp2;
@@ -594,23 +557,16 @@ static void fmt_float_hex(OutBuf *o, double val, int width, int prec, int left,
   char ebuf[16];
   int elen = fmt_exp_suffix(ebuf, upper ? 'P' : 'p', exp2, 1);
   int has_dot = (hlen > 0 || extra_zeros > 0 || alt);
-  int total = (sign ? 1 : 0) + 2 + 1 + (has_dot ? 1 : 0) + hlen + extra_zeros + elen;
-  int pad = width - total;
-  if (!left && !zero)
-    out_pad(o, ' ', pad);
-  if (sign)
-    out_ch(o, sign);
-  out_bytes(o, upper ? "0X" : "0x", 2u);
-  if (!left && zero)
-    out_pad(o, '0', pad);
+  int body_len = 1 + (has_dot ? 1 : 0) + hlen + extra_zeros + elen;
+  int pad = fmt_float_pad_begin(o, width, body_len, left, zero, sign,
+                                upper ? "0X" : "0x", 2u);
   out_ch(o, hex_digits[lead]);
   if (has_dot)
     out_ch(o, '.');
   out_bytes(o, hbuf, (size_t)hlen);
   out_pad(o, '0', extra_zeros);
   out_bytes(o, ebuf, (size_t)elen);
-  if (left)
-    out_pad(o, ' ', pad);
+  fmt_float_pad_end(o, left, pad);
 }
 
 static int vformat_out(OutBuf *op, const char *fmt, va_list ap) {
@@ -1291,60 +1247,7 @@ RUSTAUTO_SHARED_DATA SEGGER_RTT_CB _SEGGER_RTT = {
     },
 };
 
-static int rtt_putc_default(int c) {
-  unsigned char byte = (unsigned char)(c & 0xFF);
-  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_up_lock);
-
-  SEGGER_RTT_BUFFER_UP *up = &_SEGGER_RTT.aUp[0];
-  uint32_t size = up->SizeOfBuffer;
-  if (size > 1u && up->pBuffer != NULL) {
-    uint32_t wr = __atomic_load_n(&up->WrOff, __ATOMIC_RELAXED);
-    uint32_t rd = __atomic_load_n(&up->RdOff, __ATOMIC_ACQUIRE);
-    if (wr >= size)
-      wr = 0u;
-    if (rd >= size)
-      rd = 0u;
-
-    uint32_t next_wr = wr + 1u;
-    if (next_wr >= size)
-      next_wr = 0u;
-
-    /* SEGGER_RTT_MODE_NO_BLOCK_SKIP (Flags == 0): host owns RdOff, so drop the
-     * incoming byte when full rather than mutating RdOff. */
-    if (next_wr == rd) {
-      ++_rustauto_rtt_dropped;
-    } else {
-      up->pBuffer[wr] = (char)byte;
-      __atomic_store_n(&up->WrOff, next_wr, __ATOMIC_RELEASE);
-    }
-  }
-
-  rustauto_spin_unlock_irqrestore(&g_rtt_up_lock, irq_state);
-  return (int)byte;
-}
-
-__attribute__((weak, alias("rtt_putc_default"))) int _rustauto_putc(int c);
-
-/* Opaque volatile pointers prevent compiler optimization or LTO from folding the weak check. */
-static int (*const volatile g_rtt_putc_cur)(int) = _rustauto_putc;
-static int (*const volatile g_rtt_putc_def)(int) = rtt_putc_default;
-
-static inline int rustauto_putc_is_overridden(void) {
-  return g_rtt_putc_cur != g_rtt_putc_def;
-}
-
-__attribute__((weak)) size_t _rustauto_write(const char *buf, size_t len) {
-  if (!buf || len == 0u)
-    return 0u;
-
-  if (rustauto_putc_is_overridden()) {
-    for (size_t i = 0u; i < len; ++i) {
-      if (_rustauto_putc((unsigned char)buf[i]) == EOF)
-        return i;
-    }
-    return len;
-  }
-
+static void rtt_up_write(const char *buf, size_t len) {
   uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_up_lock);
 
   SEGGER_RTT_BUFFER_UP *up = &_SEGGER_RTT.aUp[0];
@@ -1382,6 +1285,38 @@ __attribute__((weak)) size_t _rustauto_write(const char *buf, size_t len) {
   }
 
   rustauto_spin_unlock_irqrestore(&g_rtt_up_lock, irq_state);
+}
+
+static int rtt_putc_default(int c) {
+  unsigned char byte = (unsigned char)(c & 0xFF);
+  char ch = (char)byte;
+  rtt_up_write(&ch, 1u);
+  return (int)byte;
+}
+
+__attribute__((weak, alias("rtt_putc_default"))) int _rustauto_putc(int c);
+
+/* Opaque volatile pointers prevent compiler optimization or LTO from folding the weak check. */
+static int (*const volatile g_rtt_putc_cur)(int) = _rustauto_putc;
+static int (*const volatile g_rtt_putc_def)(int) = rtt_putc_default;
+
+static inline int rustauto_putc_is_overridden(void) {
+  return g_rtt_putc_cur != g_rtt_putc_def;
+}
+
+__attribute__((weak)) size_t _rustauto_write(const char *buf, size_t len) {
+  if (!buf || len == 0u)
+    return 0u;
+
+  if (rustauto_putc_is_overridden()) {
+    for (size_t i = 0u; i < len; ++i) {
+      if (_rustauto_putc((unsigned char)buf[i]) == EOF)
+        return i;
+    }
+    return len;
+  }
+
+  rtt_up_write(buf, len);
   return len;
 }
 
@@ -1408,8 +1343,8 @@ int puts(const char *s) {
   return '\n';
 }
 
-static int rtt_getc_default(void) {
-  int result = EOF;
+static size_t rtt_down_read(char *buf, size_t max_bytes, int stop_on_nl) {
+  size_t copied = 0u;
   uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_down_lock);
 
   SEGGER_RTT_BUFFER_DOWN *down = &_SEGGER_RTT.aDown[0];
@@ -1421,17 +1356,56 @@ static int rtt_getc_default(void) {
       rd = 0u;
     /* Host owns WrOff; treat out-of-range WrOff or empty buffer as non-blocking EOF. */
     if (wr < size && rd != wr) {
-      unsigned char byte = (unsigned char)down->pBuffer[rd];
-      uint32_t next_rd = rd + 1u;
-      if (next_rd >= size)
-        next_rd = 0u;
-      __atomic_store_n(&down->RdOff, next_rd, __ATOMIC_RELEASE);
-      result = (int)byte;
+      uint32_t avail = (wr >= rd) ? (wr - rd) : (size - rd + wr);
+      uint32_t limit = (max_bytes < (size_t)avail) ? (uint32_t)max_bytes : avail;
+      if (limit > 0u) {
+        uint32_t tail = size - rd;
+        uint32_t first = (limit < tail) ? limit : tail;
+        const char *seg1 = down->pBuffer + rd;
+        uint32_t n = 0u;
+        if (stop_on_nl) {
+          const char *nl = (const char *)memchr(seg1, '\n', first);
+          if (nl != NULL) {
+            n = (uint32_t)(nl - seg1) + 1u;
+            memcpy(buf, seg1, n);
+          } else {
+            memcpy(buf, seg1, first);
+            n = first;
+            uint32_t rem = limit - first;
+            if (rem > 0u) {
+              const char *seg2 = down->pBuffer;
+              nl = (const char *)memchr(seg2, '\n', rem);
+              uint32_t second = (nl != NULL) ? ((uint32_t)(nl - seg2) + 1u) : rem;
+              memcpy(buf + first, seg2, second);
+              n += second;
+            }
+          }
+        } else {
+          memcpy(buf, seg1, first);
+          uint32_t second = limit - first;
+          if (second > 0u)
+            memcpy(buf + first, down->pBuffer, second);
+          n = limit;
+        }
+
+        uint32_t new_rd = rd + n;
+        if (new_rd >= size)
+          new_rd -= size;
+        __atomic_store_n(&down->RdOff, new_rd, __ATOMIC_RELEASE);
+        copied = (size_t)n;
+      }
     }
   }
 
   rustauto_spin_unlock_irqrestore(&g_rtt_down_lock, irq_state);
-  return result;
+  return copied;
+}
+
+static int rtt_getc_default(void) {
+  char byte = 0;
+  if (rtt_down_read(&byte, 1u, 0) == 0u)
+    return EOF;
+  return (int)(unsigned char)byte;
 }
 
 __attribute__((weak, alias("rtt_getc_default"))) int _rustauto_getc(void);
@@ -1459,38 +1433,7 @@ __attribute__((weak)) size_t _rustauto_read(char *buf, size_t len) {
     return n;
   }
 
-  size_t read_count = 0u;
-  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_down_lock);
-
-  SEGGER_RTT_BUFFER_DOWN *down = &_SEGGER_RTT.aDown[0];
-  uint32_t size = down->SizeOfBuffer;
-  if (size > 1u && down->pBuffer != NULL) {
-    uint32_t wr = __atomic_load_n(&down->WrOff, __ATOMIC_ACQUIRE);
-    uint32_t rd = __atomic_load_n(&down->RdOff, __ATOMIC_RELAXED);
-    if (rd >= size)
-      rd = 0u;
-    if (wr < size && rd != wr) {
-      uint32_t avail = (wr >= rd) ? (wr - rd) : (size - rd + wr);
-      uint32_t n = (len < (size_t)avail) ? (uint32_t)len : avail;
-      if (n > 0u) {
-        uint32_t tail = size - rd;
-        uint32_t first = (n < tail) ? n : tail;
-        memcpy(buf, down->pBuffer + rd, first);
-        uint32_t second = n - first;
-        if (second > 0u)
-          memcpy(buf + first, down->pBuffer, second);
-
-        uint32_t new_rd = rd + n;
-        if (new_rd >= size)
-          new_rd -= size;
-        __atomic_store_n(&down->RdOff, new_rd, __ATOMIC_RELEASE);
-        read_count = (size_t)n;
-      }
-    }
-  }
-
-  rustauto_spin_unlock_irqrestore(&g_rtt_down_lock, irq_state);
-  return read_count;
+  return rtt_down_read(buf, len, 0);
 }
 
 struct _rustauto_file {
@@ -1575,48 +1518,7 @@ char *fgets(char *buf, int size, FILE *stream) {
     return buf;
   }
 
-  uint32_t max_bytes = (uint32_t)(size - 1);
-  uint32_t copied = 0u;
-  uint32_t irq_state = rustauto_spin_lock_irqsave(&g_rtt_down_lock);
-
-  SEGGER_RTT_BUFFER_DOWN *down = &_SEGGER_RTT.aDown[0];
-  uint32_t buf_size = down->SizeOfBuffer;
-  if (buf_size > 1u && down->pBuffer != NULL) {
-    uint32_t wr = __atomic_load_n(&down->WrOff, __ATOMIC_ACQUIRE);
-    uint32_t rd = __atomic_load_n(&down->RdOff, __ATOMIC_RELAXED);
-    if (rd >= buf_size)
-      rd = 0u;
-    if (wr < buf_size && rd != wr) {
-      uint32_t avail = (wr >= rd) ? (wr - rd) : (buf_size - rd + wr);
-      uint32_t limit = (max_bytes < avail) ? max_bytes : avail;
-      uint32_t tail = buf_size - rd;
-      uint32_t first = (limit < tail) ? limit : tail;
-      const char *seg1 = down->pBuffer + rd;
-      const char *nl = (const char *)memchr(seg1, '\n', first);
-      if (nl != NULL) {
-        copied = (uint32_t)(nl - seg1) + 1u;
-        memcpy(buf, seg1, copied);
-      } else {
-        memcpy(buf, seg1, first);
-        copied = first;
-        uint32_t rem = limit - first;
-        if (rem > 0u) {
-          const char *seg2 = down->pBuffer;
-          nl = (const char *)memchr(seg2, '\n', rem);
-          uint32_t second = (nl != NULL) ? ((uint32_t)(nl - seg2) + 1u) : rem;
-          memcpy(buf + first, seg2, second);
-          copied += second;
-        }
-      }
-
-      uint32_t new_rd = rd + copied;
-      if (new_rd >= buf_size)
-        new_rd -= buf_size;
-      __atomic_store_n(&down->RdOff, new_rd, __ATOMIC_RELEASE);
-    }
-  }
-
-  rustauto_spin_unlock_irqrestore(&g_rtt_down_lock, irq_state);
+  size_t copied = rtt_down_read(buf, (size_t)(size - 1), 1);
   if (copied == 0u)
     return NULL;
   buf[copied] = '\0';
