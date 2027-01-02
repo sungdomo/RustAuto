@@ -55,19 +55,44 @@ fmt: ## Format all workspace and standalone Rust crates with rustfmt
 	done
 	PATH="$(HOME)/.cargo/bin:$(PATH)" rustfmt --edition 2024 crates/rustauto-profiler-builtins/src/lib.rs
 
-fmt-check: ## Check Rust formatting across workspace and standalone crates
+FMT_CHECK_STANDALONE_TARGETS := $(addprefix fmt-check-manifest-,$(STANDALONE_CARGO_MANIFESTS))
+LINT_SUBTARGETS := \
+	fmt-check \
+	lint-clippy-workspace \
+	lint-clippy-atomic64 \
+	lint-ruff \
+	lint-shellcheck \
+	lint-hygiene
+
+.PHONY: fmt-check-workspace fmt-check-profiler-builtins $(FMT_CHECK_STANDALONE_TARGETS) $(LINT_SUBTARGETS)
+
+fmt-check-workspace:
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) fmt --all -- --check
-	@set -e; for m in $(STANDALONE_CARGO_MANIFESTS); do \
-		PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) fmt --manifest-path "$$m" -- --check; \
-	done
+
+$(FMT_CHECK_STANDALONE_TARGETS): fmt-check-manifest-%:
+	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) fmt --manifest-path $* -- --check
+
+fmt-check-profiler-builtins:
 	PATH="$(HOME)/.cargo/bin:$(PATH)" rustfmt --edition 2024 --check crates/rustauto-profiler-builtins/src/lib.rs
 
-lint: fmt-check ## Run rustfmt, clippy, ruff, shellcheck, and file hygiene checks
+fmt-check: fmt-check-workspace $(FMT_CHECK_STANDALONE_TARGETS) fmt-check-profiler-builtins ## Check Rust formatting across workspace and standalone crates
+
+lint-clippy-workspace:
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) clippy --workspace --all-targets -- -D warnings
+
+lint-clippy-atomic64:
 	PATH="$(HOME)/.cargo/bin:$(PATH)" $(CARGO) clippy --manifest-path crates/rustauto-atomic64/Cargo.toml --all-targets -- -D warnings
+
+lint-ruff:
 	$(RUFF) check --select E4,E7,E9,F scripts/ tests/ bsp/
+
+lint-shellcheck:
 	$(SHELLCHECK) scripts/*.sh
+
+lint-hygiene:
 	python3 scripts/check-hygiene.py
+
+lint: $(LINT_SUBTARGETS) ## Run rustfmt, clippy, ruff, shellcheck, and file hygiene checks
 
 check-env: ## Verify host toolchain, LLVM headers, and disk space
 	bash scripts/check-env.sh

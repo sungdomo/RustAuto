@@ -33,8 +33,21 @@ jobs:
           python3 -m pip install --user --break-system-packages ruff==0.17.6 shellcheck-py==0.11.0.1 pyyaml==6.0.2
           echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
 
+      - name: Cache Cargo Lint Artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            crates/rustauto-atomic64/target/
+          key: rustauto-lint-cargo-v1-rust1.101.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/**/Cargo.toml', 'crates/**/*.rs') }}
+          restore-keys: |
+            rustauto-lint-cargo-v1-rust1.101.0-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Run Format, Static Lint & File Hygiene Checks
-        run: make lint
+        run: make -j"$(nproc)" lint
 
   host-fast:
     name: Host TableGen, Target Specs, ELF, ABI & QEMU Smoke
@@ -80,6 +93,9 @@ jobs:
       - name: Install Host Dependencies
         uses: ./.github/actions/setup-llvm-rust
         with:
+          llvm-mode: full
+          install-rust: "true"
+          install-clippy: "false"
           extra-apt-packages: gdb-multiarch qemu-system-misc cmake
 
       - name: Run Offline Host Verification
@@ -99,22 +115,35 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-
-      - name: Install Build & Verification Dependencies
-        uses: ./.github/actions/setup-llvm-rust
-        with:
-          extra-apt-packages: gdb-multiarch qemu-system-misc cmake ninja-build git patchelf
-
-      - name: Free Runner Disk Space
-        uses: ./.github/actions/free-runner-disk
-
       - name: Cache Prebuilt LLVM 22 & Stage-1 Rustc
         id: compiler-cache
         uses: ./.github/actions/compiler-cache
         with:
           mode: cache
+
+      - name: Restore Staged Sysroot, C/C++ Runtime & Toolchain Cache
+        id: toolchain-cache
+        if: steps.compiler-cache.outputs.cache-hit == 'true'
+        uses: ./.github/actions/toolchain-cache
+        with:
+          mode: cache
+
+      - name: Setup sccache
+        if: steps.compiler-cache.outputs.cache-hit != 'true' || steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+      - name: Install Build & Verification Dependencies
+        if: steps.compiler-cache.outputs.cache-hit != 'true' || steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/setup-llvm-rust
+        with:
+          llvm-mode: ${{ steps.compiler-cache.outputs.cache-hit == 'true' && 'none' || 'full' }}
+          install-rust: "true"
+          install-clippy: "false"
+          extra-apt-packages: gdb-multiarch qemu-system-misc cmake ninja-build git patchelf
+
+      - name: Free Runner Disk Space
+        if: steps.compiler-cache.outputs.cache-hit != 'true' || steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/free-runner-disk
 
       - name: Sync Pinned Upstream LLVM 22.1.8 & Rust 1.101.0
         if: steps.compiler-cache.outputs.cache-hit != 'true'
@@ -127,12 +156,6 @@ jobs:
       - name: Build Stage-1 Rustc Compiler
         if: steps.compiler-cache.outputs.cache-hit != 'true'
         run: make build-rustc
-
-      - name: Restore Staged Sysroot, C/C++ Runtime & Toolchain Cache
-        id: toolchain-cache
-        uses: ./.github/actions/toolchain-cache
-        with:
-          mode: cache
 
       - name: Cache Pinned FFI Tools (bindgen 0.72.1 & cbindgen 0.29.2)
         id: ffi-tools-cache
@@ -183,6 +206,9 @@ jobs:
       - name: Install Verification Dependencies
         uses: ./.github/actions/setup-llvm-rust
         with:
+          llvm-mode: tools-only
+          install-rust: "true"
+          install-clippy: "false"
           extra-apt-packages: gdb-multiarch qemu-system-misc cmake git
 
       - name: Free Runner Disk Space
@@ -251,6 +277,9 @@ jobs:
       - name: Install Verification Dependencies
         uses: ./.github/actions/setup-llvm-rust
         with:
+          llvm-mode: tools-only
+          install-rust: "true"
+          install-clippy: "false"
           extra-apt-packages: gdb-multiarch qemu-system-misc cmake git
 
       - name: Free Runner Disk Space
@@ -288,6 +317,9 @@ jobs:
       - name: Install Packaging Dependencies
         uses: ./.github/actions/setup-llvm-rust
         with:
+          llvm-mode: tools-only
+          install-rust: "false"
+          install-clippy: "false"
           extra-apt-packages: cmake git pigz
 
       - name: Free Runner Disk Space

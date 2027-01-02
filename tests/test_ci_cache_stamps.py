@@ -721,13 +721,53 @@ class TestCiCacheStamps(unittest.TestCase):
         ):
             self.assertIn(needle, tc_action)
 
-        # Verify build-compiler invokes toolchain-cache restore before Make and gates Make + save on cache-hit != 'true'.
+        # Verify build-compiler checks compiler-cache and toolchain-cache before setup/disk/sccache/sync,
+        # skips setup on double cache hit, and gates Make + save on cache-hit != 'true'.
         tc_restore_idx = ci_text.index("id: toolchain-cache")
+        sccache_idx = ci_text.index("- name: Setup sccache")
+        setup_idx = ci_text.index("- name: Install Build & Verification Dependencies")
+        free_disk_idx = ci_text.index("- name: Free Runner Disk Space", cache_idx)
         make_build_idx = ci_text.index("- name: Build Shared Sysroot, C/C++ Runtime, Safety CLIs & Staged Toolchain")
         tc_save_idx = ci_text.index("- name: Save Staged Sysroot, C/C++ Runtime & Toolchain Cache")
-        self.assertLess(sync_idx, tc_restore_idx)
-        self.assertLess(tc_restore_idx, make_build_idx)
+        self.assertLess(cache_idx, tc_restore_idx)
+        self.assertLess(tc_restore_idx, sccache_idx)
+        self.assertLess(sccache_idx, setup_idx)
+        self.assertLess(setup_idx, free_disk_idx)
+        self.assertLess(free_disk_idx, sync_idx)
+        self.assertLess(sync_idx, make_build_idx)
         self.assertLess(make_build_idx, tc_save_idx)
+        self.assertIn(
+            "- name: Restore Staged Sysroot, C/C++ Runtime & Toolchain Cache\n"
+            "        id: toolchain-cache\n"
+            "        if: steps.compiler-cache.outputs.cache-hit == 'true'\n"
+            "        uses: ./.github/actions/toolchain-cache\n"
+            "        with:\n"
+            "          mode: cache",
+            ci_text,
+            msg="build-compiler toolchain-cache restore must run right after compiler-cache when compiler-cache hits",
+        )
+        miss_cond = "steps.compiler-cache.outputs.cache-hit != 'true' || steps.toolchain-cache.outputs.cache-hit != 'true'"
+        self.assertIn(
+            f"- name: Setup sccache\n        if: {miss_cond}",
+            ci_text,
+            msg="build-compiler Setup sccache must be skipped on double cache hit",
+        )
+        self.assertIn(
+            "- name: Install Build & Verification Dependencies\n"
+            f"        if: {miss_cond}\n"
+            "        uses: ./.github/actions/setup-llvm-rust\n"
+            "        with:\n"
+            "          llvm-mode: ${{ steps.compiler-cache.outputs.cache-hit == 'true' && 'none' || 'full' }}\n"
+            '          install-rust: "true"\n'
+            '          install-clippy: "false"',
+            ci_text,
+            msg="build-compiler setup-llvm-rust must be skipped on double cache hit and use llvm-mode none on compiler-cache hit",
+        )
+        self.assertIn(
+            f"- name: Free Runner Disk Space\n        if: {miss_cond}",
+            ci_text,
+            msg="build-compiler Free Runner Disk Space must be skipped on double cache hit",
+        )
         self.assertIn(
             "- name: Build Shared Sysroot, C/C++ Runtime, Safety CLIs & Staged Toolchain\n"
             "        if: steps.toolchain-cache.outputs.cache-hit != 'true'\n"
@@ -745,6 +785,33 @@ class TestCiCacheStamps(unittest.TestCase):
             ci_text,
             msg="build-compiler toolchain-cache save must be gated on exact cache miss",
         )
+
+        # Verify lint job caches Cargo lint artifacts with pinned actions/cache SHA and runs parallel make lint.
+        lint_start = ci_text.index("  lint:")
+        host_fast_start = ci_text.index("  host-fast:")
+        lint_block = ci_text[lint_start:host_fast_start]
+        self.assertIn('run: make -j"$(nproc)" lint', lint_block)
+        self.assertIn("uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0", lint_block)
+        self.assertIn("crates/rustauto-atomic64/target/", lint_block)
+
+        # Verify per-job setup-llvm-rust parameterization across host-fast and downstream jobs.
+        build_compiler_start_idx = ci_text.index("  build-compiler:")
+        validate_rustc_start_idx = ci_text.index("  validate-rustc-isa:")
+        validate_clang_start_idx = ci_text.index("  validate-clang-runtime-and-fuzz:")
+        package_start_idx = ci_text.index("  package-artifacts:")
+        qual_suite_start_idx = ci_text.index("  qualification-suite:")
+
+        host_fast_block = ci_text[host_fast_start:build_compiler_start_idx]
+        self.assertIn('llvm-mode: full\n          install-rust: "true"\n          install-clippy: "false"', host_fast_block)
+
+        validate_rustc_block = ci_text[validate_rustc_start_idx:validate_clang_start_idx]
+        self.assertIn('llvm-mode: tools-only\n          install-rust: "true"\n          install-clippy: "false"', validate_rustc_block)
+
+        validate_clang_block = ci_text[validate_clang_start_idx:package_start_idx]
+        self.assertIn('llvm-mode: tools-only\n          install-rust: "true"\n          install-clippy: "false"', validate_clang_block)
+
+        package_block = ci_text[package_start_idx:qual_suite_start_idx]
+        self.assertIn('llvm-mode: tools-only\n          install-rust: "false"\n          install-clippy: "false"', package_block)
 
         cc_action = (ROOT_DIR / ".github/actions/compiler-cache/action.yml").read_text(encoding="utf-8")
         for needle in (
@@ -923,13 +990,24 @@ class TestCiCacheStamps(unittest.TestCase):
             "Acquire::https::Timeout=",
             "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $llvm_key",
             "sha256sum -c -",
+            "llvm-mode:",
+            "install-rust:",
+            "install-clippy:",
+            "full|tools-only|none",
+            "if ! dpkg -s ca-certificates curl gnupg >/dev/null 2>&1; then",
+            "llvm_pkgs=(llvm-22 llvm-22-dev llvm-22-tools lld-22 clang-22 binutils python3)",
+            "llvm_pkgs=(llvm-22 llvm-22-tools binutils python3)",
+            'if [[ "${INSTALL_RUST}" == "true" ]]; then',
+            'if [[ "${INSTALL_CLIPPY}" == "true" ]]; then',
         ):
             self.assertIn(needle, setup_action)
-        self.assertEqual(
-            setup_action.count('sudo apt-get "${apt_opts[@]}"'),
-            4,
-            msg="All four apt-get invocations in setup-llvm-rust should pass apt_opts",
-        )
+        apt_lines = [line.strip() for line in setup_action.splitlines() if "sudo apt-get" in line]
+        self.assertGreaterEqual(len(apt_lines), 4)
+        for apt_line in apt_lines:
+            self.assertTrue(
+                apt_line.startswith('sudo apt-get "${apt_opts[@]}"'),
+                msg=f"Every apt-get invocation in setup-llvm-rust must pass apt_opts: {apt_line}",
+            )
 
     def test_safety_tools_manifest_make_cache_and_action_parity(self) -> None:
         build_mk = (ROOT_DIR / "mk/build.mk").read_text(encoding="utf-8")
@@ -1349,6 +1427,25 @@ class TestCiCacheStamps(unittest.TestCase):
         for elf in expected_pkg_standalone_elfs:
             self.assertIn(elf, pkg_standalone_deps)
             self.assertIn("build/package-standalone/.unpacked.stamp", prereqs.get(elf, []))
+
+        # 10. fmt-check and lint: parallel Make subtarget decomposition
+        fmt_check_deps = prereqs.get("fmt-check", [])
+        self.assertIn("fmt-check-workspace", fmt_check_deps)
+        self.assertIn("fmt-check-profiler-builtins", fmt_check_deps)
+        standalone_fmt_deps = [d for d in fmt_check_deps if d.startswith("fmt-check-manifest-")]
+        self.assertEqual(len(standalone_fmt_deps), 9)
+        self.assertIn("fmt-check-manifest-crates/rustauto-atomic64/Cargo.toml", standalone_fmt_deps)
+
+        lint_deps = prereqs.get("lint", [])
+        for expected_lint_dep in (
+            "fmt-check",
+            "lint-clippy-workspace",
+            "lint-clippy-atomic64",
+            "lint-ruff",
+            "lint-shellcheck",
+            "lint-hygiene",
+        ):
+            self.assertIn(expected_lint_dep, lint_deps)
 
         # Verify dry-run commands for Cargo target-dir isolation, CMake -j1, test-lto, and test-package-standalone
         with tempfile.TemporaryDirectory(prefix="rustauto-dryrun-decomp-") as td:
