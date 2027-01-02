@@ -58,8 +58,8 @@ build-sysroot: $(STAMP_DIR)/sysroot.stamp $(STAGE1_RUST_LLD) ## Build no_std cor
 
 build-std-sysroot: ## Build std sysroots for rustauto-eabi targets
 	@test -x $(RUSTC_STAGE1) || (echo "ERROR: $(RUSTC_STAGE1) not built; run 'make bootstrap-compiler' first." >&2; exit 1)
-	cd upstream/rust && BOOTSTRAP_SKIP_TARGET_SANITY=1 python3 x.py build --stage 1 library/std library/proc_macro \
-		--target x86_64-unknown-linux-gnu,tricore-tc162-unknown-rustauto-eabi,tricore-tc18-unknown-rustauto-eabi,rh850-g3m-unknown-rustauto-eabi,rh850-g4mh-unknown-rustauto-eabi \
+	cd upstream/rust && CARGO_INCREMENTAL="$${CARGO_INCREMENTAL:-0}" BOOTSTRAP_SKIP_TARGET_SANITY=1 python3 x.py build --stage 1 library/std \
+		--target tricore-tc162-unknown-rustauto-eabi,tricore-tc18-unknown-rustauto-eabi,rh850-g3m-unknown-rustauto-eabi,rh850-g4mh-unknown-rustauto-eabi \
 		--warnings=warn --set rust.backtrace=false --set rust.debuginfo-level-std=0 --set build.optimized-compiler-builtins=false
 	@echo "Target std + panic_unwind sysroots built for all 4 *-unknown-rustauto-eabi targets."
 

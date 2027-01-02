@@ -44,7 +44,33 @@ else
   exit 1
 fi
 
-cat > "${RUST_DIR}/bootstrap.toml" <<EOF
+RUSTC_WRAPPER_BIN=""
+BOOTSTRAP_CCACHE=""
+if [[ -n "${RUSTC_WRAPPER+x}" ]]; then
+  RUSTC_WRAPPER_BIN="${RUSTC_WRAPPER}"
+  if [[ -n "${RUSTC_WRAPPER_BIN}" && "$(basename -- "${RUSTC_WRAPPER_BIN}")" == "sccache" ]] && command -v sccache >/dev/null 2>&1; then
+    BOOTSTRAP_CCACHE="sccache"
+  fi
+elif command -v sccache >/dev/null 2>&1; then
+  RUSTC_WRAPPER_BIN="sccache"
+  BOOTSTRAP_CCACHE="sccache"
+elif command -v ccache >/dev/null 2>&1; then
+  BOOTSTRAP_CCACHE="ccache"
+fi
+
+if [[ -n "${RUSTC_WRAPPER_BIN}" ]]; then
+  echo "[build-rustc] Using rustc wrapper: ${RUSTC_WRAPPER_BIN}"
+fi
+if [[ -n "${BOOTSTRAP_CCACHE}" ]]; then
+  echo "[build-rustc] Using bootstrap C/C++ cache: ${BOOTSTRAP_CCACHE}"
+fi
+
+# Rust 1.101.0 bootstrap uses #[serde(deny_unknown_fields)] on bootstrap.toml
+# and has no [build] rustc-wrapper key; instead, x.py forwards an outer
+# RUSTC_WRAPPER env var to RUSTC_WRAPPER_REAL inside its internal rustc shim,
+# while [build] ccache = "sccache"|"ccache" (literal name) wraps C/C++ glue.
+{
+  cat <<EOF
 change-id = "ignore"
 profile = "compiler"
 
@@ -58,6 +84,11 @@ tools = ["clippy", "rustfmt", "rust-analyzer-proc-macro-srv"]
 docs = false
 host = ["x86_64-unknown-linux-gnu"]
 target = ["x86_64-unknown-linux-gnu"]
+EOF
+  if [[ -n "${BOOTSTRAP_CCACHE}" ]]; then
+    printf 'ccache = "%s"\n' "${BOOTSTRAP_CCACHE}"
+  fi
+  cat <<EOF
 
 [rust]
 channel = "dev"
@@ -70,25 +101,36 @@ llvm-tools = false
 llvm-config = "${LLVM_CONFIG}"
 llvm-has-rust-patches = false
 EOF
+} > "${RUST_DIR}/bootstrap.toml"
+
+run_x_py() {
+  if [[ -n "${RUSTC_WRAPPER_BIN}" ]]; then
+    CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
+    BOOTSTRAP_SKIP_TARGET_SANITY=1 \
+    CC="${CC_BIN}" \
+    CXX="${CXX_BIN}" \
+    RUSTC_WRAPPER="${RUSTC_WRAPPER_BIN}" \
+      python3 x.py "$@"
+  else
+    CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
+    BOOTSTRAP_SKIP_TARGET_SANITY=1 \
+    CC="${CC_BIN}" \
+    CXX="${CXX_BIN}" \
+      env -u RUSTC_WRAPPER \
+      python3 x.py "$@"
+  fi
+}
 
 cd "${RUST_DIR}"
-CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
-BOOTSTRAP_SKIP_TARGET_SANITY=1 \
-CC="${CC_BIN}" \
-CXX="${CXX_BIN}" \
-  python3 x.py build --stage 1 compiler/rustc library/std library/proc_macro clippy rustfmt rust-analyzer-proc-macro-srv \
+run_x_py build --stage 1 compiler/rustc library/std library/proc_macro clippy rustfmt rust-analyzer-proc-macro-srv \
   --target x86_64-unknown-linux-gnu \
   --warnings=warn \
   --set rust.backtrace=false \
   --set rust.debuginfo-level-std=0 \
   --set build.optimized-compiler-builtins=false
 
-CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
-BOOTSTRAP_SKIP_TARGET_SANITY=1 \
-CC="${CC_BIN}" \
-CXX="${CXX_BIN}" \
-  python3 x.py build --stage 1 library/std library/proc_macro \
-  --target x86_64-unknown-linux-gnu,tricore-tc162-unknown-rustauto-eabi,tricore-tc18-unknown-rustauto-eabi,rh850-g3m-unknown-rustauto-eabi,rh850-g4mh-unknown-rustauto-eabi \
+run_x_py build --stage 1 library/std \
+  --target tricore-tc162-unknown-rustauto-eabi,tricore-tc18-unknown-rustauto-eabi,rh850-g3m-unknown-rustauto-eabi,rh850-g4mh-unknown-rustauto-eabi \
   --warnings=warn \
   --set rust.backtrace=false \
   --set rust.debuginfo-level-std=0 \
@@ -128,6 +170,10 @@ if [[ -x "${ROOT_DIR}/build/llvm-rustc/bin/lld" ]]; then
   RUST_LLD_DIR="${RUST_DIR}/build/x86_64-unknown-linux-gnu/stage1/lib/rustlib/x86_64-unknown-linux-gnu/bin"
   mkdir -p "${RUST_LLD_DIR}"
   cp -f "${ROOT_DIR}/build/llvm-rustc/bin/lld" "${RUST_LLD_DIR}/rust-lld"
+fi
+
+if [[ -n "${RUSTC_WRAPPER_BIN}" && "$(basename -- "${RUSTC_WRAPPER_BIN}")" == "sccache" ]]; then
+  "${RUSTC_WRAPPER_BIN}" --show-stats
 fi
 
 echo "[build-rustc] Built stage-1 rustc. Next step: make install-toolchain"
