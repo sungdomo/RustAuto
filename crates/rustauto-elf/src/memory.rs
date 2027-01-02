@@ -1,7 +1,7 @@
 use crate::{
     Architecture, EM_TRICORE, EM_V800, ET_EXEC, ET_REL, Elf32Phdr, Elf32Shdr, PT_LOAD, SHF_ALLOC,
     SHN_LORESERVE, SHN_UNDEF, SHT_NOBITS, SHT_STRTAB, SHT_SYMTAB, STB_GLOBAL, STB_LOCAL, STB_WEAK,
-    STT_FILE, STT_FUNC, STT_OBJECT, parse_elf32, parse_elf32_sections, validate_for_arch,
+    STT_FILE, STT_FUNC, STT_OBJECT, parse_elf32, parse_elf32_sections, validate_parsed_elf32,
     visit_elf32_symbols,
 };
 use std::collections::{BTreeMap, HashSet};
@@ -624,11 +624,37 @@ fn resolve_section_lma(sh: &Elf32Shdr, phdrs: &[Elf32Phdr]) -> u64 {
     vma
 }
 
+/// Options controlling ELF32 memory usage analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryAnalysisOptions {
+    /// Whether to scan `.symtab` and populate per-region and unmapped symbol lists.
+    pub include_symbols: bool,
+}
+
+impl Default for MemoryAnalysisOptions {
+    fn default() -> Self {
+        Self {
+            include_symbols: true,
+        }
+    }
+}
+
 /// Analyze an ELF32 binary (`EM_TRICORE` or `EM_V800`) against `regions` and
 /// return deterministic per-region VMA and LMA utilization.
 pub fn analyze_elf32_memory(
     bytes: &[u8],
     regions: &[MemoryRegion],
+) -> Result<MemoryUsageReport, String> {
+    analyze_elf32_memory_with_options(bytes, regions, MemoryAnalysisOptions::default())
+}
+
+/// Analyze an ELF32 binary (`EM_TRICORE` or `EM_V800`) against `regions` with
+/// configurable analysis options (e.g., skipping `.symtab` materialization when
+/// symbol-level reporting is not requested).
+pub fn analyze_elf32_memory_with_options(
+    bytes: &[u8],
+    regions: &[MemoryRegion],
+    options: MemoryAnalysisOptions,
 ) -> Result<MemoryUsageReport, String> {
     let (hdr, phdrs) = parse_elf32(bytes)?;
     let arch = match hdr.e_machine {
@@ -648,8 +674,8 @@ pub fn analyze_elf32_memory(
         ));
     }
 
-    // Validate PT_LOAD bounds and alignment for the detected architecture.
-    let validation = validate_for_arch(bytes, arch)?;
+    // Validate PT_LOAD bounds and alignment for the detected architecture without re-parsing.
+    let validation = validate_parsed_elf32(bytes, &hdr, &phdrs, arch)?;
     let sections = parse_elf32_sections(bytes, &hdr)?;
 
     let mut region_sections: Vec<Vec<SectionPlacement>> = vec![Vec::new(); regions.len()];
@@ -665,7 +691,11 @@ pub fn analyze_elf32_memory(
         lma_region: Option<usize>,
         has_distinct_lma: bool,
     }
-    let mut section_mappings: Vec<Option<SectionMapping>> = vec![None; sections.len()];
+    let mut section_mappings: Vec<Option<SectionMapping>> = if options.include_symbols {
+        vec![None; sections.len()]
+    } else {
+        Vec::new()
+    };
 
     for (sec_idx, sh) in sections.iter().enumerate() {
         if (sh.sh_flags & SHF_ALLOC) == 0 || sh.sh_size == 0 {
@@ -735,13 +765,15 @@ pub fn analyze_elf32_memory(
             }
         }
 
-        section_mappings[sec_idx] = Some(SectionMapping {
-            vma,
-            lma,
-            vma_region,
-            lma_region: distinct_lma_region,
-            has_distinct_lma,
-        });
+        if options.include_symbols {
+            section_mappings[sec_idx] = Some(SectionMapping {
+                vma,
+                lma,
+                vma_region,
+                lma_region: distinct_lma_region,
+                has_distinct_lma,
+            });
+        }
     }
 
     // 3. Attribute `.symtab` symbols (`STT_FUNC` and `STT_OBJECT` with non-zero size)
@@ -754,7 +786,7 @@ pub fn analyze_elf32_memory(
             && sections[sh.sh_link as usize].sh_type == SHT_STRTAB
     });
 
-    if has_symtab {
+    if options.include_symbols && has_symtab {
         struct SymCandidate {
             bind_rank: u8,
             name: String,
@@ -909,7 +941,9 @@ pub fn analyze_elf32_memory(
                 .then_with(|| a.name.cmp(&b.name))
                 .then_with(|| a.placement.cmp(&b.placement))
         });
-        sort_symbols(&mut syms);
+        if options.include_symbols {
+            sort_symbols(&mut syms);
+        }
 
         let used_bytes: u64 = placed
             .iter()
@@ -946,7 +980,9 @@ pub fn analyze_elf32_memory(
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.placement.cmp(&b.placement))
     });
-    sort_symbols(&mut unmapped_symbols);
+    if options.include_symbols {
+        sort_symbols(&mut unmapped_symbols);
+    }
 
     Ok(MemoryUsageReport {
         arch: validation.arch,
@@ -1457,5 +1493,101 @@ SECTIONS {
             .unwrap();
         assert_eq!(cflash.used_bytes, 512);
         assert!(cflash.symbols.is_empty());
+    }
+
+    #[test]
+    fn analyze_with_include_symbols_false_preserves_sections_and_has_symtab_without_scanning() {
+        use crate::test_support::SymbolSpec;
+
+        let regions = parse_linker_script_memory(TC3XX_SCRIPT).unwrap();
+        let text = vec![0x00u8; 1024];
+        let data = vec![0x55u8; 256];
+
+        let mut builder = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+        builder.entry(0x8000_0000);
+        builder
+            .add_phdr(make_load_phdr(
+                0x8000_0000,
+                0x8000_0000,
+                &text,
+                1024,
+                PF_R | PF_X,
+            ))
+            .add_phdr(make_load_phdr(
+                0x7000_0000,
+                0x8000_0800,
+                &data,
+                256,
+                PF_R | PF_W,
+            ));
+        let text_idx = builder.add_text(0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &text);
+        let mut data_sec = SectionSpec::progbits(".data", &data);
+        data_sec.sh_flags = SHF_ALLOC | SHF_WRITE;
+        data_sec.sh_addr = 0x7000_0000;
+        builder.add_section(data_sec);
+        let data_idx: u16 = 5;
+        builder.add_func_symbol("main_loop", 0x8000_0000, 256, text_idx);
+        builder.add_symbol(SymbolSpec::typed(
+            "g_cal_table",
+            0x7000_0000,
+            256,
+            (STB_GLOBAL << 4) | STT_OBJECT,
+            data_idx,
+        ));
+        let elf = builder.build();
+
+        let full = analyze_elf32_memory(&elf, &regions).unwrap();
+        let no_syms = analyze_elf32_memory_with_options(
+            &elf,
+            &regions,
+            MemoryAnalysisOptions {
+                include_symbols: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(no_syms.arch, full.arch);
+        assert_eq!(no_syms.entry, full.entry);
+        assert!(no_syms.has_symtab);
+        assert_eq!(no_syms.has_symtab, full.has_symtab);
+        assert_eq!(no_syms.total_flash_used, full.total_flash_used);
+        assert_eq!(no_syms.total_ram_used, full.total_ram_used);
+        assert_eq!(no_syms.unmapped_sections, full.unmapped_sections);
+        assert!(no_syms.unmapped_symbols.is_empty());
+        assert_eq!(no_syms.regions.len(), full.regions.len());
+
+        for (r_no, r_full) in no_syms.regions.iter().zip(&full.regions) {
+            assert_eq!(r_no.region, r_full.region);
+            assert_eq!(r_no.used_bytes, r_full.used_bytes);
+            assert_eq!(r_no.free_bytes, r_full.free_bytes);
+            assert_eq!(r_no.overflow_bytes, r_full.overflow_bytes);
+            assert_eq!(r_no.sections, r_full.sections);
+            assert!(r_no.symbols.is_empty());
+        }
+
+        // Corrupt `.symtab` sh_size to extend past EOF: `include_symbols: true` must
+        // fail while `include_symbols: false` succeeds without scanning `.symtab`.
+        let (hdr, _) = parse_elf32(&elf).unwrap();
+        let sections = parse_elf32_sections(&elf, &hdr).unwrap();
+        let symtab_idx = sections
+            .iter()
+            .position(|sh| sh.sh_type == SHT_SYMTAB)
+            .unwrap();
+        let mut corrupted = elf.clone();
+        let sh_size_off = (hdr.e_shoff as usize) + symtab_idx * (hdr.e_shentsize as usize) + 20;
+        corrupted[sh_size_off..sh_size_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        assert!(analyze_elf32_memory(&corrupted, &regions).is_err());
+        let skipped = analyze_elf32_memory_with_options(
+            &corrupted,
+            &regions,
+            MemoryAnalysisOptions {
+                include_symbols: false,
+            },
+        )
+        .unwrap();
+        assert!(skipped.has_symtab);
+        assert_eq!(skipped.total_flash_used, full.total_flash_used);
+        assert_eq!(skipped.total_ram_used, full.total_ram_used);
     }
 }
