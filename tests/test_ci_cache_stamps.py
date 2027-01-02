@@ -1324,7 +1324,7 @@ class TestCiCacheStamps(unittest.TestCase):
             prereqs.get("build/clang-lto/ffi_c_rh850.bc.o", []),
         )
 
-        # 9. test-package-standalone: 16 per-target ELFs depending on single unpack stamp
+        # 9. test-package-standalone: 22 per-target ELFs depending on single unpack stamp
         pkg_standalone_deps = prereqs.get("test-package-standalone", [])
         self.assertIn("package-toolchain", pkg_standalone_deps)
         self.assertIn(
@@ -1341,11 +1341,15 @@ class TestCiCacheStamps(unittest.TestCase):
                 for tgt in SYSROOT_TARGETS
             ]
             + [
+                f"build/package-standalone/cargo-multicore-demo/{tgt}/release/cargo-multicore-demo"
+                for tgt in SYSROOT_TARGETS
+            ]
+            + [
                 f"build/package-standalone/cargo-std-demo/{tgt}/release/cargo-std-demo"
                 for tgt in std_targets
             ]
         )
-        self.assertEqual(len(expected_pkg_standalone_elfs), 16)
+        self.assertEqual(len(expected_pkg_standalone_elfs), 22)
         for elf in expected_pkg_standalone_elfs:
             self.assertIn(elf, pkg_standalone_deps)
             self.assertIn("build/package-standalone/.unpacked.stamp", prereqs.get(elf, []))
@@ -1376,7 +1380,7 @@ class TestCiCacheStamps(unittest.TestCase):
             self.assertNotIn("tricore_exec_smoke.elf", lto_out)
             self.assertNotIn("rh850_exec_smoke.elf", lto_out)
             pkg_out = _run_make_dry_run(ws, ["test-package-standalone"], extra_args=["-j4"])
-            for demo in ("cargo-nostd-demo", "cargo-c-ffi-demo", "cargo-std-demo"):
+            for demo in ("cargo-nostd-demo", "cargo-c-ffi-demo", "cargo-multicore-demo", "cargo-std-demo"):
                 self.assertIn(f"build/package-standalone/.target/{demo}/$t", pkg_out)
 
     def test_reproducibility_sha256_parallel_matches_serial(self) -> None:
