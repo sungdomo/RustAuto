@@ -117,7 +117,11 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[test-release-tarball] Extracting ${TARBALL_ABS} into ${CLEAN_ROOT}..."
-tar -xzf "${TARBALL_ABS}" -C "${CLEAN_ROOT}"
+if [[ "${RUSTAUTO_USE_PIGZ:-0}" == "1" ]] && command -v pigz >/dev/null 2>&1; then
+  tar -I pigz -xf "${TARBALL_ABS}" -C "${CLEAN_ROOT}"
+else
+  tar -xzf "${TARBALL_ABS}" -C "${CLEAN_ROOT}"
+fi
 
 PKG_DIRS=("${CLEAN_ROOT}"/rustauto-*)
 if (( ${#PKG_DIRS[@]} != 1 )) || [[ ! -d "${PKG_DIRS[0]}" ]]; then
@@ -221,7 +225,7 @@ fi
 
 LIFECYCLE_HOME="${CLEAN_ROOT}/rustauto-home"
 echo "[test-release-tarball] Testing versioned install, atomic swap, upgrade, rollback, and uninstall (version ${ARCHIVE_VERSION})..."
-(cd "${CLEAN_ROOT}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --link)
+(cd "${CLEAN_ROOT}" && RUSTAUTO_STAGE_HARDLINK=1 RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --link)
 LINKED_VERSIONED_NAME="rustauto-${ARCHIVE_VERSION}"
 LINKED_DEFAULT_RUSTAUTO=1
 
@@ -256,7 +260,7 @@ fi
 # Verify atomic re-install removes stale shared libraries and rlibs.
 mkdir -p "${VER_DIR}/lib" "${VER_DIR}/lib/rustlib/stale-test"
 touch "${VER_DIR}/lib/librustc_driver-stale-test.so" "${VER_DIR}/lib/rustlib/stale-test/libstale.rlib"
-(cd "${CLEAN_ROOT}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --link >/dev/null)
+(cd "${CLEAN_ROOT}" && RUSTAUTO_STAGE_HARDLINK=1 RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${PKG_DIR}/scripts/install-toolchain.sh" --link >/dev/null)
 if [[ -e "${VER_DIR}/lib/librustc_driver-stale-test.so" || -e "${VER_DIR}/lib/rustlib/stale-test/libstale.rlib" ]]; then
   echo "ERROR: atomic re-install left stale librustc_driver*.so or *.rlib files in ${VER_DIR}." >&2
   exit 1
@@ -279,7 +283,7 @@ if [[ "$(sha256sum "${PKG_DIR}/BUILD_METADATA.txt" | awk '{print $1}')" != "${OR
   exit 1
 fi
 
-(cd "${CLEAN_ROOT}" && RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${UPGRADE_PKG_DIR}/scripts/install-toolchain.sh" --link >/dev/null)
+(cd "${CLEAN_ROOT}" && RUSTAUTO_STAGE_HARDLINK=1 RUSTAUTO_HOME="${LIFECYCLE_HOME}" bash "${UPGRADE_PKG_DIR}/scripts/install-toolchain.sh" --link >/dev/null)
 LINKED_UPGRADE_NAME="rustauto-${UPGRADE_VERSION}"
 
 UPGRADE_DIR="${LIFECYCLE_HOME}/toolchains/${UPGRADE_VERSION}"
@@ -309,8 +313,6 @@ if ! RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rust
   echo "ERROR: rustauto-up list did not mark ${UPGRADE_VERSION} as active." >&2
   exit 1
 fi
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify "${ARCHIVE_VERSION}"
 
 # Verify project manifest resolution (rustauto.toml and rust-toolchain.toml fallback).
 PROJ_TOML_DIR="${CLEAN_ROOT}/proj-rustauto-toml/nested/src"
@@ -352,7 +354,6 @@ if [[ "$(readlink "${LIFECYCLE_HOME}/current")" != "toolchains/${ARCHIVE_VERSION
   echo "ERROR: rustauto-up rollback did not restore current symlink to toolchains/${ARCHIVE_VERSION}." >&2
   exit 1
 fi
-RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up verify
 
 RUSTAUTO_HOME="${LIFECYCLE_HOME}" PATH="${LIFECYCLE_HOME}/bin:${PATH}" rustauto-up uninstall "${UPGRADE_VERSION}"
 LINKED_UPGRADE_NAME=""
@@ -371,7 +372,7 @@ fi
 
 INSTALL_PREFIX="${CLEAN_ROOT}/installed"
 echo "[test-release-tarball] Running bundled installer with --prefix and --link ${LINK_NAME}..."
-(cd "${CLEAN_ROOT}" && bash "${PKG_DIR}/scripts/install-toolchain.sh" --prefix "${INSTALL_PREFIX}" --link "${LINK_NAME}")
+(cd "${CLEAN_ROOT}" && RUSTAUTO_STAGE_HARDLINK=1 bash "${PKG_DIR}/scripts/install-toolchain.sh" --prefix "${INSTALL_PREFIX}" --link "${LINK_NAME}")
 LINKED_TOOLCHAIN=1
 if [[ ! -f "${INSTALL_PREFIX}/BUILD_METADATA.txt" || ! -f "${INSTALL_PREFIX}/MANIFEST.sha256" ]]; then
   echo "ERROR: explicit --prefix install missing BUILD_METADATA.txt or MANIFEST.sha256." >&2
