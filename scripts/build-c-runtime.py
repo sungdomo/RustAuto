@@ -600,6 +600,7 @@ def prepare_variant(
     libc_srcs = [
         "crt_start.c",
         "stack_protector.c",
+        "atomic64.c",
         "string.c",
         "twoway.c",
         "decimal_float.c",

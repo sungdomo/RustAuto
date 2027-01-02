@@ -21,15 +21,31 @@ int main() {
   uint32_t h = 2166136261u;
 
   /* <atomic> */
+  static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t),
+                "std::atomic<uint64_t> must match uint64_t size (no embedded lock)");
+  static_assert(alignof(std::atomic<uint64_t>) >= alignof(uint64_t) &&
+                    alignof(std::atomic<uint64_t>) == 8u,
+                "std::atomic<uint64_t> must be 8-byte aligned for _Atomic uint64_t ABI parity");
+
   std::atomic<uint32_t> counter(10u);
   counter.fetch_add(7u);
   uint32_t expected = 17u;
   counter.compare_exchange_strong(expected, 25u);
   h = hash_u32(h, counter.load());
 
-  std::atomic<uint64_t> counter64(1000ULL);
-  counter64.fetch_add(234ULL);
-  h = hash_u32(h, static_cast<uint32_t>(counter64.load()));
+  std::atomic<uint64_t> counter64(0x00000000FFFFFFF0ULL);
+  counter64.fetch_add(0x20ULL);
+  counter64.fetch_sub(0x10ULL);
+  uint64_t exp64 = 0x0000000100000000ULL;
+  if (!counter64.compare_exchange_strong(exp64, 0x00000001000000A5ULL))
+    return 1;
+  counter64.fetch_or(0x0000000000000F00ULL);
+  counter64.fetch_and(0x0000000100000FFFULL);
+  counter64.fetch_xor(0x0000000000000055ULL);
+  uint64_t prev64 = counter64.exchange(1234ULL);
+  counter64.store(prev64);
+  uint64_t val64 = counter64.load();
+  h = hash_u32(h, static_cast<uint32_t>((val64 >> 32) ^ val64));
 
   /* <ratio> + <chrono> */
   using SumRatio = std::ratio_add<std::ratio<1, 4>, std::ratio<1, 2>>;

@@ -40,8 +40,15 @@ void operator delete(void *p, size_t) noexcept {
 static int check_atomic() {
   static_assert(std::atomic<uint32_t>::is_always_lock_free, "32-bit atomic must be lock-free");
   static_assert(!std::atomic<uint64_t>::is_always_lock_free, "64-bit atomic must respect max_atomic_width=32");
+  static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t),
+                "std::atomic<uint64_t> must match uint64_t size (no embedded lock)");
+  static_assert(alignof(std::atomic<uint64_t>) >= alignof(uint64_t) &&
+                    alignof(std::atomic<uint64_t>) == 8u,
+                "std::atomic<uint64_t> must be 8-byte aligned for _Atomic uint64_t ABI parity");
 
   std::atomic<uint32_t> a32(10u);
+  if (!a32.is_lock_free())
+    return 1;
   if (a32.fetch_add(5u) != 10u || a32.load() != 15u)
     return 1;
   uint32_t exp = 15u;
@@ -49,8 +56,43 @@ static int check_atomic() {
     return 2;
 
   std::atomic<uint64_t> a64(100ULL);
+  if (a64.is_lock_free())
+    return 3;
   if (a64.fetch_add(23ULL) != 100ULL || a64.load() != 123ULL)
     return 3;
+  if (a64.fetch_sub(23ULL) != 123ULL || a64.load() != 100ULL)
+    return 3;
+  if (a64.exchange(0x100000000ULL) != 100ULL || a64.load() != 0x100000000ULL)
+    return 3;
+  uint64_t exp64 = 1ULL;
+  if (a64.compare_exchange_strong(exp64, 2ULL) || exp64 != 0x100000000ULL)
+    return 3;
+  if (!a64.compare_exchange_strong(exp64, 0x1000000F0ULL))
+    return 3;
+  if (a64.fetch_or(0x0FULL) != 0x1000000F0ULL ||
+      a64.fetch_and(0x100000055ULL) != 0x1000000FFULL ||
+      a64.fetch_xor(0x0FULL) != 0x100000055ULL ||
+      a64.load() != 0x10000005AULL)
+    return 3;
+  a64.store(0xDEADBEEFCAFEBABEULL);
+  if (a64.load() != 0xDEADBEEFCAFEBABEULL)
+    return 3;
+
+  struct Wide16 {
+    uint64_t lo;
+    uint64_t hi;
+  };
+  static_assert(!std::atomic<Wide16>::is_always_lock_free,
+                "16-byte atomic must remain lock-based");
+  std::atomic<Wide16> w16(Wide16{1ULL, 2ULL});
+  if (w16.is_lock_free())
+    return 6;
+  Wide16 wexp{1ULL, 2ULL};
+  if (!w16.compare_exchange_strong(wexp, Wide16{3ULL, 4ULL}))
+    return 6;
+  Wide16 wcur = w16.load();
+  if (wcur.lo != 3ULL || wcur.hi != 4ULL)
+    return 6;
 
   std::atomic_flag fl = ATOMIC_FLAG_INIT;
   if (fl.test_and_set() || !fl.test_and_set())

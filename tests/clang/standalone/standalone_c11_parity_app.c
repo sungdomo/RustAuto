@@ -1,6 +1,7 @@
 #include <fenv.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -149,6 +150,70 @@ int main(void) {
   wmemset(wbuf, (wchar_t)'X', 4u);
   wbuf[4] = (wchar_t)0;
   h = hash_u32(h, (uint32_t)wcslen(wbuf) + (uint32_t)wbuf[0]);
+
+  /* 6. <stdatomic.h> 32-bit and 64-bit C11 atomics */
+  _Static_assert(sizeof(_Atomic uint64_t) == sizeof(uint64_t),
+                 "_Atomic uint64_t size must match uint64_t");
+  _Atomic uint32_t a32 = 10u;
+  atomic_store(&a32, 20u);
+  if (atomic_load(&a32) != 20u)
+    return 6;
+  if (atomic_exchange(&a32, 30u) != 20u || atomic_load(&a32) != 30u)
+    return 6;
+  uint32_t exp32 = 25u;
+  if (atomic_compare_exchange_strong(&a32, &exp32, 40u) || exp32 != 30u)
+    return 6;
+  if (!atomic_compare_exchange_strong(&a32, &exp32, 40u) || atomic_load(&a32) != 40u)
+    return 6;
+  if (atomic_fetch_add(&a32, 5u) != 40u || atomic_fetch_sub(&a32, 3u) != 45u)
+    return 6;
+  if (atomic_fetch_or(&a32, 0x100u) != 42u || atomic_fetch_and(&a32, 0x10Fu) != (42u | 0x100u))
+    return 6;
+  if (atomic_fetch_xor(&a32, 0x05u) != ((42u | 0x100u) & 0x10Fu))
+    return 6;
+  h = hash_u32(h, atomic_load(&a32));
+
+  _Atomic uint64_t a64;
+  atomic_init(&a64, 0x00000000FFFFFFF0ULL);
+  atomic_store_explicit(&a64, 0x00000000FFFFFFFEULL, memory_order_release);
+  if (atomic_load_explicit(&a64, memory_order_acquire) != 0x00000000FFFFFFFEULL)
+    return 6;
+  if (atomic_fetch_add(&a64, 4ULL) != 0x00000000FFFFFFFEULL)
+    return 6;
+  if (atomic_load(&a64) != 0x0000000100000002ULL)
+    return 6;
+  if (atomic_fetch_sub(&a64, 3ULL) != 0x0000000100000002ULL)
+    return 6;
+  if (atomic_load(&a64) != 0x00000000FFFFFFFFULL)
+    return 6;
+  if (atomic_exchange(&a64, 0x123456789ABCDEF0ULL) != 0x00000000FFFFFFFFULL)
+    return 6;
+  uint64_t exp64 = 0ULL;
+  if (atomic_compare_exchange_strong(&a64, &exp64, 1ULL) ||
+      exp64 != 0x123456789ABCDEF0ULL)
+    return 6;
+  if (!atomic_compare_exchange_strong(&a64, &exp64, 0x0F0F0F0F0F0F0F0FULL))
+    return 6;
+  if (atomic_fetch_or(&a64, 0xF000000000000001ULL) != 0x0F0F0F0F0F0F0F0FULL)
+    return 6;
+  if (atomic_fetch_and(&a64, 0xFFFFFFFF0000FFFFULL) != 0xFF0F0F0F0F0F0F0FULL)
+    return 6;
+  if (atomic_fetch_xor(&a64, 0x0000000000000F0FULL) != 0xFF0F0F0F00000F0FULL)
+    return 6;
+  uint64_t fin64 = atomic_load(&a64);
+  if (fin64 != 0xFF0F0F0F00000000ULL)
+    return 6;
+  h = hash_u32(h, (uint32_t)(fin64 >> 32) ^ (uint32_t)fin64);
+
+  atomic_flag flag = ATOMIC_FLAG_INIT;
+  if (atomic_flag_test_and_set(&flag) || !atomic_flag_test_and_set(&flag))
+    return 6;
+  atomic_flag_clear(&flag);
+  if (atomic_flag_test_and_set_explicit(&flag, memory_order_acq_rel))
+    return 6;
+  atomic_thread_fence(memory_order_seq_cst);
+  atomic_signal_fence(memory_order_acq_rel);
+  h = hash_u32(h, 0xA701u);
 
   return (int)((h % 120u) + 7u);
 }
