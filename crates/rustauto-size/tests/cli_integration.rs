@@ -1231,3 +1231,313 @@ fn unknown_region_filter_fails_in_single_and_diff_modes_and_valid_filter_shows_b
         "stdout={mixed_out}"
     );
 }
+
+fn push_uleb_test(buf: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut b = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+        }
+        buf.push(b);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn build_demangle_and_dwarf_fixture(step_size: u32, extra_text_size: usize) -> Vec<u8> {
+    let text_len = 512 + extra_text_size;
+    let text = vec![0u8; text_len];
+    let data = vec![0u8; 128];
+
+    // Minimal DWARF v4 .debug_abbrev + .debug_info attributing global Rust & C++ symbols
+    // to src/motor.rs and drivers/can.cpp.
+    let mut abbrev = Vec::new();
+    // Abbrev 1: DW_TAG_compile_unit (0x11), has_children=1, name(string), low_pc(addr), high_pc(data4)
+    push_uleb_test(&mut abbrev, 1);
+    push_uleb_test(&mut abbrev, 0x11);
+    abbrev.push(1);
+    push_uleb_test(&mut abbrev, 0x03);
+    push_uleb_test(&mut abbrev, 0x08);
+    push_uleb_test(&mut abbrev, 0x11);
+    push_uleb_test(&mut abbrev, 0x01);
+    push_uleb_test(&mut abbrev, 0x12);
+    push_uleb_test(&mut abbrev, 0x06);
+    abbrev.extend_from_slice(&[0, 0]);
+    // Abbrev 2: DW_TAG_subprogram (0x2e), has_children=0, linkage_name(string), low_pc(addr), high_pc(data4)
+    push_uleb_test(&mut abbrev, 2);
+    push_uleb_test(&mut abbrev, 0x2e);
+    abbrev.push(0);
+    push_uleb_test(&mut abbrev, 0x6e);
+    push_uleb_test(&mut abbrev, 0x08);
+    push_uleb_test(&mut abbrev, 0x11);
+    push_uleb_test(&mut abbrev, 0x01);
+    push_uleb_test(&mut abbrev, 0x12);
+    push_uleb_test(&mut abbrev, 0x06);
+    abbrev.extend_from_slice(&[0, 0]);
+    abbrev.push(0);
+
+    let mut debug_info = Vec::new();
+    // CU 1: src/motor.rs
+    let mut cu1 = Vec::new();
+    cu1.extend_from_slice(&4u16.to_le_bytes());
+    cu1.extend_from_slice(&0u32.to_le_bytes());
+    cu1.push(4);
+    push_uleb_test(&mut cu1, 1);
+    cu1.extend_from_slice(b"src/motor.rs\0");
+    cu1.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+    cu1.extend_from_slice(&0x100u32.to_le_bytes());
+    push_uleb_test(&mut cu1, 2);
+    cu1.extend_from_slice(b"_RNvCs1234_7ecu_app4step\0");
+    cu1.extend_from_slice(&0x8000_0000u32.to_le_bytes());
+    cu1.extend_from_slice(&step_size.to_le_bytes());
+    cu1.push(0);
+    debug_info.extend_from_slice(&(cu1.len() as u32).to_le_bytes());
+    debug_info.extend_from_slice(&cu1);
+
+    // CU 2: drivers/can.cpp
+    let mut cu2 = Vec::new();
+    cu2.extend_from_slice(&4u16.to_le_bytes());
+    cu2.extend_from_slice(&0u32.to_le_bytes());
+    cu2.push(4);
+    push_uleb_test(&mut cu2, 1);
+    cu2.extend_from_slice(b"drivers/can.cpp\0");
+    cu2.extend_from_slice(&0x8000_0100u32.to_le_bytes());
+    cu2.extend_from_slice(&0x100u32.to_le_bytes());
+    cu2.push(0);
+    debug_info.extend_from_slice(&(cu2.len() as u32).to_le_bytes());
+    debug_info.extend_from_slice(&cu2);
+
+    let mut b = Elf32Builder::new(ET_EXEC, EM_TRICORE);
+    b.entry(0x8000_0000);
+    b.add_phdr(make_load_phdr(
+        0x8000_0000,
+        0x8000_0000,
+        &text,
+        text.len() as u32,
+        PF_R | PF_X,
+    ));
+    b.add_phdr(make_load_phdr(
+        0x7000_0000,
+        0x8000_1000,
+        &data,
+        data.len() as u32,
+        PF_R | PF_W,
+    ));
+    let text_idx = b.add_text(0x8000_0000, SHF_ALLOC | SHF_EXECINSTR, &text);
+    let data_idx = b.add_text_section(".data", 0x7000_0000, SHF_ALLOC | SHF_WRITE, &data);
+    b.add_section(SectionSpec::progbits(".debug_info", &debug_info));
+    b.add_section(SectionSpec::progbits(".debug_abbrev", &abbrev));
+
+    b.add_symbol(SymbolSpec::typed(
+        "local_init.c",
+        0,
+        0,
+        (STB_LOCAL << 4) | STT_FILE,
+        SHN_ABS,
+    ));
+    b.add_symbol(SymbolSpec::typed(
+        "local_init",
+        0x7000_0000,
+        64,
+        (STB_LOCAL << 4) | STT_OBJECT,
+        data_idx,
+    ));
+    b.add_symbol(SymbolSpec::typed(
+        "_RNvCs1234_7ecu_app4step",
+        0x8000_0000,
+        step_size,
+        (STB_GLOBAL << 4) | STT_FUNC,
+        text_idx,
+    ));
+    b.add_symbol(SymbolSpec::typed(
+        "_ZN3can4sendEj",
+        0x8000_0100,
+        96,
+        (STB_WEAK << 4) | STT_FUNC,
+        text_idx,
+    ));
+    b.build()
+}
+
+#[test]
+fn demangle_and_group_by_crate_and_file_match_region_totals_and_preserve_json_baseline_compat() {
+    let dir = PrivateTempDir::new("rustauto_size_demangle_group").unwrap();
+    let elf_v1 = dir.path().join("v1.elf");
+    let elf_v2 = dir.path().join("v2.elf");
+    let script = repo_root().join("bsp/tricore-tc3xx/memory.x");
+    fs::write(&elf_v1, build_demangle_and_dwarf_fixture(128, 0)).unwrap();
+    fs::write(&elf_v2, build_demangle_and_dwarf_fixture(192, 64)).unwrap();
+
+    // 1) --symbols --demangle renders human-readable Rust v0 and C++ Itanium names.
+    let sym_table = Command::new(BIN)
+        .args([
+            elf_v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--symbols",
+            "--demangle",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(sym_table.status.code(), Some(0));
+    let sym_out = String::from_utf8_lossy(&sym_table.stdout);
+    assert!(sym_out.contains("ecu_app::step"), "stdout={sym_out}");
+    assert!(
+        sym_out.contains("can::send(unsigned int)"),
+        "stdout={sym_out}"
+    );
+    assert!(sym_out.contains("(src/motor.rs)"), "stdout={sym_out}");
+    assert!(sym_out.contains("(drivers/can.cpp)"), "stdout={sym_out}");
+    assert!(sym_out.contains("(local_init.c)"), "stdout={sym_out}");
+
+    // 2) --group-by crate --json retains raw `name` keys in symbols and grouped sum == region total.
+    let crate_json = Command::new(BIN)
+        .args([
+            elf_v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--symbols",
+            "--demangle",
+            "--group-by",
+            "crate",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(crate_json.status.code(), Some(0));
+    let crate_json_s = String::from_utf8_lossy(&crate_json.stdout);
+    // Raw name retained in JSON
+    assert!(
+        crate_json_s.contains("\"name\": \"_RNvCs1234_7ecu_app4step\""),
+        "json={crate_json_s}"
+    );
+    assert!(
+        crate_json_s.contains("\"demangled_name\": \"ecu_app::step\""),
+        "json={crate_json_s}"
+    );
+    assert!(
+        crate_json_s.contains("\"crate_name\": \"ecu_app\""),
+        "json={crate_json_s}"
+    );
+    // Verify grouped_total_bytes == sum of all region used_bytes (512 + 128 + 128 LMA = 768)
+    let parsed = rustauto_targets::json::parse_json(&crate_json_s).unwrap();
+    let root = parsed.as_object().unwrap();
+    let region_sum: u64 = root["regions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_object().unwrap()["used_bytes"].as_u64().unwrap())
+        .sum();
+    let group_sum: u64 = root["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g.as_object().unwrap()["used_bytes"].as_u64().unwrap())
+        .sum();
+    assert_eq!(group_sum, region_sum);
+    assert_eq!(root["grouped_total_bytes"].as_u64().unwrap(), region_sum);
+
+    // 3) --group-by file --csv is deterministic and includes DWARF CU files + STT_FILE.
+    let file_csv_a = Command::new(BIN)
+        .args([
+            elf_v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--group-by",
+            "file",
+            "--csv",
+        ])
+        .output()
+        .unwrap();
+    let file_csv_b = Command::new(BIN)
+        .args([
+            elf_v1.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--group-by",
+            "file",
+            "--csv",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(file_csv_a.status.code(), Some(0));
+    assert_eq!(file_csv_a.stdout, file_csv_b.stdout);
+    let file_csv_s = String::from_utf8_lossy(&file_csv_a.stdout);
+    assert!(
+        file_csv_s.starts_with("file,used_bytes,symbol_count,share_percent\n"),
+        "csv={file_csv_s}"
+    );
+    assert!(
+        file_csv_s.contains("src/motor.rs,128,1,"),
+        "csv={file_csv_s}"
+    );
+    assert!(
+        file_csv_s.contains("drivers/can.cpp,96,1,"),
+        "csv={file_csv_s}"
+    );
+    assert!(
+        file_csv_s.contains("local_init.c,128,2,"),
+        "csv={file_csv_s}"
+    );
+
+    // 4) Diff against an older JSON baseline that only has raw `name` (no demangled_name/crate_name).
+    let legacy_baseline = dir.path().join("legacy_baseline.json");
+    let legacy_json = r#"{
+  "tool": "rustauto-size",
+  "arch": "tricore",
+  "entry": "0x80000000",
+  "has_symtab": true,
+  "regions": [
+    {
+      "name": "PFLASH0",
+      "attributes": "rx",
+      "origin": "0x80000000",
+      "total_bytes": 2097152,
+      "used_bytes": 640,
+      "symbols": [
+        {
+          "name": "_RNvCs1234_7ecu_app4step",
+          "kind": "FUNC",
+          "section": ".text",
+          "placement": "VMA",
+          "addr": "0x80000000",
+          "size_bytes": 128
+        }
+      ]
+    },
+    {
+      "name": "DSPR0",
+      "attributes": "rw",
+      "origin": "0x70000000",
+      "total_bytes": 245760,
+      "used_bytes": 128,
+      "symbols": []
+    }
+  ]
+}"#;
+    fs::write(&legacy_baseline, legacy_json).unwrap();
+
+    let diff_out = Command::new(BIN)
+        .args([
+            "diff",
+            legacy_baseline.to_str().unwrap(),
+            elf_v2.to_str().unwrap(),
+            "--script",
+            script.to_str().unwrap(),
+            "--demangle",
+            "--group-by",
+            "crate",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(diff_out.status.code(), Some(0));
+    let diff_s = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(
+        diff_s.contains("Usage deltas grouped by crate:"),
+        "diff={diff_s}"
+    );
+    assert!(diff_s.contains("ecu_app::step"), "diff={diff_s}");
+    assert!(diff_s.contains("+64"), "diff={diff_s}");
+}

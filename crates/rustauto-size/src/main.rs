@@ -3,11 +3,11 @@ use rustauto_elf::{
     parse_elf32_header, parse_linker_script_memory,
 };
 use rustauto_size::{
-    BudgetConfig, RegionBudget, RenderOptions, compute_diff_with_options, evaluate_budgets,
-    evaluate_diff_budgets, load_profile_regions, merge_region_budget, parse_budget_json,
-    parse_max_delta_spec, parse_max_usage_spec, parse_size_report_json, render_csv_with_options,
-    render_diff_csv, render_diff_json, render_diff_table, render_json_with_options,
-    render_table_with_options, validate_region_filters,
+    BudgetConfig, GroupBy, RegionBudget, RenderOptions, compute_diff_with_options,
+    evaluate_budgets, evaluate_diff_budgets, load_profile_regions, merge_region_budget,
+    parse_budget_json, parse_max_delta_spec, parse_max_usage_spec, parse_size_report_json,
+    render_csv_with_options, render_diff_csv, render_diff_json, render_diff_table,
+    render_json_with_options, render_table_with_options, validate_region_filters,
 };
 use rustauto_targets::cli::{
     ArgParser, ArgToken, EXIT_ERROR, EXIT_OK, EXIT_USAGE, discover_repo_root, print_arg_error,
@@ -42,6 +42,8 @@ struct CliArgs {
     max_deltas: Vec<(String, RegionBudget)>,
     sections: bool,
     symbols: bool,
+    demangle: bool,
+    group_by: GroupBy,
     top: Option<usize>,
     regions: Vec<String>,
     format: OutputFormat,
@@ -80,6 +82,10 @@ Options:
                                 (partial JSON snapshots with snapshot_filters.is_partial=true are rejected)
   --sections                    Include per-section VMA and LMA breakdown under each region
   --symbols                     Include per-symbol (.symtab) attribution or symbol deltas
+  --demangle                    Demangle Rust (v0/legacy) and common C++ Itanium symbols in output
+  --group-by <region|crate|file>
+                                Group size usage/deltas by memory region (default), Rust crate, or
+                                DWARF/STT_FILE source file (grouped byte sums match region totals)
   --top <N>                     Limit displayed symbols to the top <N> entries (1..=i64::MAX)
   --region <NAME>               Filter output to a specific memory region (repeatable; exits 1 on
                                 unknown region and prints both filtered and overall totals in tables)
@@ -126,6 +132,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
     let mut max_deltas: Vec<(String, RegionBudget)> = Vec::new();
     let mut sections = false;
     let mut symbols = false;
+    let mut demangle = false;
+    let mut group_by = GroupBy::Region;
     let mut top: Option<usize> = None;
     let mut regions: Vec<String> = Vec::new();
     let mut as_json = false;
@@ -225,6 +233,21 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
             } => {
                 ArgParser::reject_value("--symbols", inline_value)?;
                 symbols = true;
+            }
+            ArgToken::Flag {
+                name: "--demangle",
+                inline_value,
+            } => {
+                ArgParser::reject_value("--demangle", inline_value)?;
+                demangle = true;
+            }
+            ArgToken::Flag {
+                name: "--group-by",
+                inline_value,
+            } => {
+                let raw =
+                    parser.take_value("--group-by", inline_value, Some("<region|crate|file>"))?;
+                group_by = GroupBy::parse(raw)?;
             }
             ArgToken::Flag {
                 name: "--top",
@@ -371,6 +394,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliOutcome, String> {
         max_deltas,
         sections,
         symbols,
+        demangle,
+        group_by,
         top,
         regions,
         format,
@@ -493,7 +518,7 @@ fn main() {
     }
 
     let analysis_opts = MemoryAnalysisOptions {
-        include_symbols: cli.symbols,
+        include_symbols: cli.symbols || cli.group_by != GroupBy::Region,
     };
 
     let report =
@@ -535,7 +560,7 @@ fn main() {
         }
 
         let mut warnings = Vec::new();
-        if cli.symbols {
+        if cli.symbols || cli.group_by != GroupBy::Region {
             if !report.has_symtab {
                 let msg = format!(
                     "'{}' has no .symtab (stripped binary); falling back to section-level diffing",
@@ -553,6 +578,24 @@ fn main() {
                 warnings.push(msg);
             }
         }
+        if cli.group_by == GroupBy::File {
+            if report.has_symtab && !report.has_debug_info {
+                let msg = format!(
+                    "'{}' has no DWARF .debug_info; global/weak symbols without STT_FILE will be grouped under <unknown>",
+                    cli.elf_path
+                );
+                eprintln!("{TOOL_NAME}: warning: {msg}");
+                warnings.push(msg);
+            }
+            if baseline_report.has_symtab && !baseline_report.has_debug_info {
+                let msg = format!(
+                    "baseline '{}' has no DWARF .debug_info; global/weak symbols without file attribution will be grouped under <unknown>",
+                    baseline_path
+                );
+                eprintln!("{TOOL_NAME}: warning: {msg}");
+                warnings.push(msg);
+            }
+        }
 
         let diff = compute_diff_with_options(&baseline_report, &report, cli.symbols);
         let available_regions: Vec<&str> = diff.regions.iter().map(|r| r.name.as_str()).collect();
@@ -564,6 +607,8 @@ fn main() {
         let opts = RenderOptions {
             show_sections: cli.sections,
             show_symbols: cli.symbols,
+            demangle: cli.demangle,
+            group_by: cli.group_by,
             top: cli.top,
             regions: cli.regions,
             warnings,
@@ -638,9 +683,17 @@ fn main() {
     }
 
     let mut warnings = Vec::new();
-    if cli.symbols && !report.has_symtab {
+    if (cli.symbols || cli.group_by != GroupBy::Region) && !report.has_symtab {
         let msg = format!(
             "'{}' has no .symtab (stripped binary); falling back to section-level reporting",
+            cli.elf_path
+        );
+        eprintln!("{TOOL_NAME}: warning: {msg}");
+        warnings.push(msg);
+    }
+    if cli.group_by == GroupBy::File && report.has_symtab && !report.has_debug_info {
+        let msg = format!(
+            "'{}' has no DWARF .debug_info; global/weak symbols without STT_FILE will be grouped under <unknown>",
             cli.elf_path
         );
         eprintln!("{TOOL_NAME}: warning: {msg}");
@@ -661,6 +714,8 @@ fn main() {
     let opts = RenderOptions {
         show_sections: cli.sections,
         show_symbols: cli.symbols,
+        demangle: cli.demangle,
+        group_by: cli.group_by,
         top: cli.top,
         regions: cli.regions,
         warnings,
@@ -858,5 +913,33 @@ mod tests {
         let target_str = target.to_str().unwrap();
         write_output_file(target_str, "{}".to_string()).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "{}");
+    }
+
+    #[test]
+    fn parses_demangle_and_group_by_flags_and_rejects_invalid() {
+        let out = parse_cli_args(&s(&[
+            "fw.elf",
+            "--symbols",
+            "--demangle",
+            "--group-by",
+            "crate",
+        ]))
+        .unwrap();
+        let CliOutcome::Run(cli) = out else {
+            panic!("expected Run");
+        };
+        assert!(cli.demangle);
+        assert_eq!(cli.group_by, GroupBy::Crate);
+
+        let out_file = parse_cli_args(&s(&["fw.elf", "--group-by=file"])).unwrap();
+        let CliOutcome::Run(cli_file) = out_file else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli_file.group_by, GroupBy::File);
+
+        assert!(parse_cli_args(&s(&["fw.elf", "--group-by", "section"])).is_err());
+        assert!(parse_cli_args(&s(&["fw.elf", "--demangle=true"])).is_err());
+        assert!(help_text().contains("--demangle"));
+        assert!(help_text().contains("--group-by"));
     }
 }
