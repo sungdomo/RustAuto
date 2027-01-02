@@ -1541,3 +1541,230 @@ fn rustauto_self_test_accepts_toolchain_dir_env_precedence_and_fails_closed() {
         "stderr={stderr_env}"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn rustauto_safety_check_cli_audit_manifest_dir_mode_and_mutual_exclusion() {
+    use rustauto_targets::audit_dir_cache_path;
+    use rustauto_targets::json::{JsonValue, parse_json};
+
+    // 1. --help documents RUSTAUTO_AUDIT_MANIFEST_DIR.
+    let help_out = Command::new(safety_check_bin())
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert_eq!(help_out.status.code(), Some(0));
+    let help_stdout = String::from_utf8_lossy(&help_out.stdout);
+    assert!(
+        help_stdout.contains("RUSTAUTO_AUDIT_MANIFEST_DIR"),
+        "expected RUSTAUTO_AUDIT_MANIFEST_DIR in --help:\n{help_stdout}"
+    );
+
+    let dir_guard =
+        PrivateTempDir::new_with_suffix("rustauto_targets_cli_test", "safety_check_audit_dir")
+            .unwrap();
+    let base = dir_guard.path().to_path_buf();
+    let manifest_dir = base.join("safety-audit");
+    let single_manifest = base.join("single-audit.json");
+
+    let fake_rustc = base.join("rustc");
+    let fake_clang = base.join("clang");
+    let fake_clangxx = base.join("clang++");
+    write_executable(
+        &fake_rustc,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"rustc 1.101.0\"; exit 0; fi\nexit 0\n",
+    );
+    write_executable(
+        &fake_clang,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"clang version 22.1.8\"; exit 0; fi\nexit 0\n",
+    );
+    write_executable(
+        &fake_clangxx,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"clang version 22.1.8\"; exit 0; fi\nexit 0\n",
+    );
+
+    // 2. Setting both RUSTAUTO_AUDIT_MANIFEST and RUSTAUTO_AUDIT_MANIFEST_DIR fails closed.
+    let conflict_out = Command::new(safety_check_bin())
+        .env("RUSTAUTO_AUDIT_MANIFEST", &single_manifest)
+        .env("RUSTAUTO_AUDIT_MANIFEST_DIR", &manifest_dir)
+        .args([
+            fake_clang.to_str().unwrap(),
+            "--target=tricore-unknown-none-eabi",
+            "-O2",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/work=/src",
+            "-c",
+            "a.c",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(conflict_out.status.code(), Some(1));
+    let conflict_stderr = String::from_utf8_lossy(&conflict_out.stderr);
+    assert!(
+        conflict_stderr.contains("RUSTAUTO_AUDIT_MANIFEST")
+            && conflict_stderr.contains("RUSTAUTO_AUDIT_MANIFEST_DIR"),
+        "expected mutual exclusion error on stderr, got:\n{conflict_stderr}"
+    );
+    assert!(!manifest_dir.exists());
+    assert!(!single_manifest.exists());
+
+    // 3. Mixed rustc (with opt-out), clang (pass), clang++ (pass), and clang (fail) all preserve
+    // their own content-addressed JSON files in RUSTAUTO_AUDIT_MANIFEST_DIR.
+    let rust_out = Command::new(safety_check_bin())
+        .env_remove("RUSTAUTO_AUDIT_MANIFEST")
+        .env("RUSTAUTO_AUDIT_MANIFEST_DIR", &manifest_dir)
+        .env("RUSTAUTO_SAFETY_PROFILE", "release")
+        .env("RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS", "1")
+        .args([
+            fake_rustc.to_str().unwrap(),
+            "--crate-name",
+            "ecu_app",
+            "--crate-type",
+            "lib",
+            "--target",
+            "tricore-tc18-unknown-none-eabi",
+            "-C",
+            "panic=abort",
+            "-C",
+            "opt-level=2",
+            "--remap-path-prefix=/work=/src",
+            "-Z",
+            "emit-stack-sizes",
+            "src/lib.rs",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rust_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&rust_out.stderr)
+    );
+
+    let c_pass_out = Command::new(safety_check_bin())
+        .env_remove("RUSTAUTO_AUDIT_MANIFEST")
+        .env("RUSTAUTO_AUDIT_MANIFEST_DIR", &manifest_dir)
+        .env("RUSTAUTO_SAFETY_PROFILE", "release")
+        .args([
+            fake_clang.to_str().unwrap(),
+            "--target=tricore-unknown-none-eabi",
+            "-mcpu=tc49x",
+            "-O2",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/work=/src",
+            "-c",
+            "sensor.c",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        c_pass_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&c_pass_out.stderr)
+    );
+
+    let cxx_pass_out = Command::new(safety_check_bin())
+        .env_remove("RUSTAUTO_AUDIT_MANIFEST")
+        .env("RUSTAUTO_AUDIT_MANIFEST_DIR", &manifest_dir)
+        .env("RUSTAUTO_SAFETY_PROFILE", "release")
+        .args([
+            fake_clangxx.to_str().unwrap(),
+            "--target=tricore-unknown-none-eabi",
+            "-mcpu=tc49x",
+            "-Oz",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-fstack-size-section",
+            "-ffile-prefix-map=/work=/src",
+            "-c",
+            "ctrl.cpp",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cxx_pass_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&cxx_pass_out.stderr)
+    );
+
+    let c_fail_out = Command::new(safety_check_bin())
+        .env_remove("RUSTAUTO_AUDIT_MANIFEST")
+        .env("RUSTAUTO_AUDIT_MANIFEST_DIR", &manifest_dir)
+        .env("RUSTAUTO_SAFETY_PROFILE", "release")
+        .args([
+            fake_clang.to_str().unwrap(),
+            "--target=tricore-unknown-none-eabi",
+            "-O3",
+            "-c",
+            "bad.c",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(c_fail_out.status.code(), Some(1));
+
+    // Shared sidecar cache exists as .audit.cache.json.
+    assert!(audit_dir_cache_path(&manifest_dir).is_file());
+
+    let mut manifest_names = Vec::new();
+    let mut saw_rustc_opt_out = false;
+    let mut saw_clang_pass = false;
+    let mut saw_clang_fail = false;
+    let mut saw_clangxx_pass = false;
+
+    for entry in fs::read_dir(&manifest_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+        if name.starts_with('.') {
+            assert_eq!(name, ".audit.cache.json");
+            continue;
+        }
+        manifest_names.push(name.clone());
+        let doc = parse_json(&fs::read_to_string(&path).unwrap()).unwrap();
+        let obj = doc.as_object().unwrap();
+        assert_eq!(
+            obj.get("schema_version").and_then(JsonValue::as_str),
+            Some("1")
+        );
+        let kind = obj
+            .get("compiler_kind")
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let verdict = obj.get("verdict").and_then(JsonValue::as_str).unwrap();
+        let opt_outs = obj
+            .get("active_opt_outs")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        match (kind, verdict) {
+            ("rustc", "pass") => {
+                assert!(name.starts_with("rustc-") && name.ends_with(".json"));
+                if opt_outs
+                    .iter()
+                    .any(|v| v.as_str() == Some("RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS=1"))
+                {
+                    saw_rustc_opt_out = true;
+                }
+            }
+            ("clang", "pass") => {
+                assert!(name.starts_with("clang-") && name.ends_with(".json"));
+                saw_clang_pass = true;
+            }
+            ("clang", "fail") => {
+                assert!(name.starts_with("clang-") && name.ends_with(".json"));
+                saw_clang_fail = true;
+            }
+            ("clang++", "pass") => {
+                assert!(name.starts_with("clang++-") && name.ends_with(".json"));
+                saw_clangxx_pass = true;
+            }
+            other => panic!("unexpected (compiler_kind, verdict): {other:?}"),
+        }
+    }
+
+    assert_eq!(manifest_names.len(), 4, "files={manifest_names:?}");
+    assert!(saw_rustc_opt_out);
+    assert!(saw_clang_pass);
+    assert!(saw_clang_fail);
+    assert!(saw_clangxx_pass);
+}

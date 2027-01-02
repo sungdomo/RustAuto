@@ -26,7 +26,7 @@ export PATH="${HOME}/.local/rustauto/bin:${HOME}/.local/rustauto/current/bin:${P
 
 ## Shipped Helper Scripts (`<prefix>/scripts/`)
 
-Every release tarball and installed toolchain prefix also ships seven offline helper scripts in `<prefix>/scripts/` (alongside `elf32_util.py` and `rustauto_tools/compliance.py`):
+Every release tarball and installed toolchain prefix also ships eleven offline helper scripts in `<prefix>/scripts/` (alongside `cli_util.py`, `qemu_util.py`, `elf32_util.py`, and `rustauto_tools/compliance.py`):
 
 | Script | Purpose |
 | :--- | :--- |
@@ -36,7 +36,11 @@ Every release tarball and installed toolchain prefix also ships seven offline he
 | `scripts/verify-tricore-flash-elf.py` | Verify TriCore TC3xx/TC4xx multi-core Flash ELF32 layout, UCB BMHD CRC-32, copy/clear tables, and `_start` disassembly |
 | `scripts/clang-tidy-report.py` | Parallel `clang-tidy` runner exporting plain-text, SARIF 2.1.0, ISO 26262-6 compliance matrices, and deviation registers (see [Section 8](#8-scriptsclang-tidy-reportpy)) |
 | `scripts/clippy-report.py` | Cargo Clippy compliance runner exporting plain-text, SARIF 2.1.0, ISO 26262-6 / FLS compliance matrices, and strict inline `#[allow]`/`#[expect]` deviation registers (see [Section 8b](#8b-scriptsclippy-reportpy)) |
-| `scripts/run-qkit.py` | Customer Qualification Kit (QKit) runner for ISO 26262-8 Clause 11 emitting deterministic `TQR.json` and `TQR.md` reports (see [Section 10](#10-scriptsrun-qkitpy)) |
+| `scripts/run-qkit.py` | Customer Qualification Kit (QKit) runner for ISO 26262-8 Clause 11 & Clause 12 emitting deterministic `TQR.json`, `TQR.md`, sub-reports, and assessor evidence bundles (see [Section 12](#12-scriptsrun-qkitpy)) |
+| `scripts/verify-traceability.py` | Verify bidirectional ISO 26262-8 traceability (`FLS` ↔ `REQ-*` ↔ validation tests ↔ `TQR.json`) in repository or installed-prefix (`--prefix`) mode |
+| `scripts/test-fls-validation.py` | Run FLS-mapped `#![no_std]` Rust conformance validation (host differential vs. TriCore QEMU, TC1.8 ELF/DWARF, `panic=abort` traps, stack canary) against `--prefix` or repo |
+| `scripts/test-core-alloc.py` | Run custom `#![no_std]` `core`/`alloc` test harness validation suite (host differential vs. TriCore QEMU + negative fail-closed test + TC1.8/RH850 ELF/DWARF) against `--prefix` or repo |
+| `scripts/audit-target-libs.py` | Run ISO 26262-8 Clause 12 target-library audit (`compiler_builtins` & `core` subset, symbol hygiene, soft-float vs. hardware DFPU lowering) against `--prefix` or repo |
 
 ---
 
@@ -418,29 +422,35 @@ rustauto-safety-check <rustc|clang|clang++> <compiler-args...>
 | `RUSTAUTO_SAFETY_PROFILE` | Validation profile: `auto` (default), `debug`, `integration`, or `release` |
 | `RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS` | Set to `1` to permit builds with overflow checks disabled |
 | `RUSTAUTO_ACK_HOST_ONLY_TARGET` | Set to `1` to acknowledge targets with host-only verification status |
-| `RUSTAUTO_AUDIT_MANIFEST` | File path to write a JSON validation audit manifest |
+| `RUSTAUTO_AUDIT_MANIFEST` | Single file path to write a JSON validation audit manifest (use for single-invocation commands; mutually exclusive with `RUSTAUTO_AUDIT_MANIFEST_DIR`) |
+| `RUSTAUTO_AUDIT_MANIFEST_DIR` | Directory path to write one content-addressed `<compiler_kind>-<sha256_prefix>.json` audit manifest per unique invocation (recommended for Cargo and multi-unit C/C++ builds; shares `.audit.cache.json`; mutually exclusive with `RUSTAUTO_AUDIT_MANIFEST`) |
 | `RUSTAUTO_AUDIT_CACHE` | Enable (`1`, default) or disable (`0`) audit manifest caching |
 
 ### Offline Examples
 
 Release builds on `#![no_std]` safety targets require `overflow-checks = true` in `[profile.release]` (or `-C overflow-checks=yes`), `--remap-path-prefix`, and `-Z emit-stack-sizes`. Projects scaffolded with `cargo rustauto-new` (and the bundled `examples/cargo-nostd-demo` / `examples/cargo-c-ffi-demo` demos) preconfigure these flags in `Cargo.toml` and `.cargo/config.toml`.
 
+For Cargo workspaces and mixed Rust + C/C++ (`rustauto-cc`) builds, use `RUSTAUTO_AUDIT_MANIFEST_DIR` so concurrent `rustc`, `clang`, and `clang++` invocations never overwrite each other. Clean the directory (`rm -rf target/safety-audit`) before a fresh qualification build so stale manifests from earlier builds are not replayed by `scripts/run-qkit.py --audit-manifest-dir`.
+
 ```bash
 # Enforce ISO 26262-8 release safety flags in a project preconfigured by `cargo rustauto-new`
+rm -rf target/safety-audit
 RUSTC_WRAPPER=rustauto-safety-check \
 RUSTAUTO_SAFETY_PROFILE=release \
-RUSTAUTO_AUDIT_MANIFEST=target/safety-audit.json \
+RUSTAUTO_AUDIT_MANIFEST_DIR=target/safety-audit \
   cargo build --offline --release --target tricore-tc18-unknown-none-eabi
 
 # Or pass mandatory release flags explicitly via RUSTFLAGS for an unconfigured project
+rm -rf target/safety-audit
 RUSTFLAGS="-C overflow-checks=yes --remap-path-prefix=$(pwd)=/src -Z emit-stack-sizes" \
 RUSTC_WRAPPER=rustauto-safety-check \
 RUSTAUTO_SAFETY_PROFILE=release \
-RUSTAUTO_AUDIT_MANIFEST=target/safety-audit.json \
+RUSTAUTO_AUDIT_MANIFEST_DIR=target/safety-audit \
   cargo build --offline --release --target tricore-tc18-unknown-none-eabi
 
-# Wrap a standalone Clang invocation directly
-rustauto-safety-check clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -ffreestanding -fstack-size-section -ffile-prefix-map=$(pwd)=/src -c driver.c -o driver.o
+# Wrap a standalone Clang invocation directly (single-file manifest)
+RUSTAUTO_AUDIT_MANIFEST=target/driver-audit.json \
+  rustauto-safety-check clang --target=tricore-unknown-none-eabi -mcpu=tc49x -O2 -ffreestanding -fstack-size-section -ffile-prefix-map=$(pwd)=/src -c driver.c -o driver.o
 ```
 
 ---
@@ -1123,27 +1133,36 @@ rustauto-prof check subsystem.rapr \
 
 ## `rustauto-a2l`
 
-Zero-dependency ASAP2 (`.a2l`) calibration synchronizer and CI drift checker for TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) ELF32 binaries. Uses the native DWARF v4/v5 parser in `rustauto-elf` (with `.symtab` fallback for flat symbols) to resolve `SYMBOL_LINK` expressions (including nested structs, unions, multi-dimensional array indices, bitfields, and non-zero byte offsets), recursively loads `/include` graphs with shared `RECORD_LAYOUT` definitions and cycle detection, ignores `0xffffffff` dead-relocation tombstones from `--gc-sections`, preserves original comments, whitespace, `IF_DATA` XCP/CCP transport blocks, `COMPU_METHOD`, and `RECORD_LAYOUT` definitions, and produces bit-for-bit deterministic `.a2l` and JSON outputs.
+Zero-dependency ASAP2 (`.a2l`) calibration generator, synchronizer, and CI drift checker for TriCore (`EM_TRICORE`) and RH850 (`EM_V800`) ELF32 binaries. Supports both direct DWARF-to-A2L scaffolding (`--generate`, emitting complete ASAP2 1.7 documents with `MOD_COMMON`, `MOD_PAR`/`MEMORY_SEGMENT`, deduplicated `RECORD_LAYOUT`, `MEASUREMENT`, `CHARACTERISTIC`, and `AXIS_PTS` blocks referencing built-in `NO_COMPU_METHOD`) and span-preserving synchronization/verification of existing `.a2l` templates and `/include` graphs. Uses the native DWARF v4/v5 parser in `rustauto-elf` (with `.symtab` fallback for flat symbols in sync/check mode) to resolve `SYMBOL_LINK` expressions (including nested structs, unions, multi-dimensional array indices, bitfields, and non-zero byte offsets), ignores `0xffffffff` dead-relocation tombstones from `--gc-sections`, preserves original comments, whitespace, `IF_DATA` XCP/CCP transport blocks, `COMPU_METHOD`, and `RECORD_LAYOUT` definitions during sync, and produces bit-for-bit deterministic `.a2l` and JSON outputs.
 
 ### Usage
 
 ```bash
 rustauto-a2l --elf <ELF_PATH> [--elf <ELF_PATH> ...] --a2l <INPUT.a2l> [--output <OUT.a2l> | --in-place | --check] [OPTIONS]
+rustauto-a2l --elf <ELF_PATH> [--elf <ELF_PATH> ...] --generate --output <OUT.a2l> [GENERATE OPTIONS]
 ```
 
 ### Flags
 
 | Flag | Description |
 | :--- | :--- |
-| `--elf <PATH>` | Linked TriCore or RH850 ELF32 binary (required; may be repeated to search multiple ELF32 binaries in order for multi-core ECUs, with all paths recorded in JSON `elves`) |
-| `--a2l <PATH>` | Root input/template ASAP2 (`.a2l`) file (required; `/include` directives at top-level/`MODULE` scope are resolved recursively relative to each parent file in deterministic order, constrained to the root `.a2l` directory with symlink rejection and depth/file caps, rejecting missing files and cycles with file and line diagnostics) |
-| `-o`, `--output <PATH>` | Write synchronized `.a2l` file to `<PATH>` (mutually exclusive with `--in-place` and `--check`; rejected if an `/include` graph modifies more than one file or modifies an included file—use `--in-place` or `--check` instead) |
-| `--in-place` | Atomically overwrite `--a2l` and any modified `/include` files in place (mutually exclusive with `--output` and `--check`; refuses to overwrite symbolic links) |
+| `--elf <PATH>` | Linked TriCore or RH850 ELF32 binary (required; may be repeated to search or combine multiple ELF32 binaries in order for multi-core ECUs, with all paths recorded in JSON `elves`) |
+| `--a2l <PATH>` | Root input/template ASAP2 (`.a2l`) file (required unless `--generate` is specified; `/include` directives at top-level/`MODULE` scope are resolved recursively relative to each parent file in deterministic order, constrained to the root `.a2l` directory with symlink rejection and depth/file caps, rejecting missing files and cycles with file and line diagnostics) |
+| `--generate` | Direct DWARF-to-A2L generation mode: scaffold a valid ASAP2 1.7 `.a2l` file directly from one or more linked ELF32 binaries without a pre-existing `--a2l` file (requires `--output <PATH>`; mutually exclusive with `--a2l`, `--in-place`, `--check`, `--strict`, `--sync-types`, and `--no-type-check`). Flattens structs, unions, nested arrays, and bitfields with bounded recursion depth and cumulative block limits, skips dead-stripped `0xffffffff` tombstones and unnamed bitfield padding, classifies writable RAM as `MEASUREMENT` and read-only flash data as `CHARACTERISTIC`, attaches exact `SYMBOL_LINK` expressions, references built-in `NO_COMPU_METHOD`, and emits deduplicated `RECORD_LAYOUT`, `MOD_COMMON`, and `MOD_PAR`/`MEMORY_SEGMENT` blocks |
+| `--linker-script <PATH>` | Generate mode only: parse GNU linker script `MEMORY { ... }` regions to populate `MOD_PAR` `MEMORY_SEGMENT` blocks (default: derive segments from ELF32 `PT_LOAD` program headers) |
+| `--cal-section <NAME>` | Generate mode only (repeatable): classify variables in ELF32 section `<NAME>` as `CHARACTERISTIC` even when `SHF_WRITE` is set (e.g. RAM calibration overlay sections) |
+| `--axis-section <NAME>` | Generate mode only (repeatable): classify 1D array variables in ELF32 section `<NAME>` as `AXIS_PTS` |
+| `--section <NAME>` | Generate mode only (repeatable): include only variables residing in the specified ELF32 section(s) |
+| `--symbol-prefix <PREFIX>` | Generate mode only (repeatable): include only symbols whose `SYMBOL_LINK` expression starts with `<PREFIX>` |
+| `--project <NAME>` | Generate mode only: override the ASAP2 `PROJECT` identifier (default: `RUSTAUTO_PROJECT`) |
+| `--module <NAME>` | Generate mode only: override the ASAP2 `MODULE` identifier (default: `RUSTAUTO_ECU`) |
+| `-o`, `--output <PATH>` | Write generated or synchronized `.a2l` file to `<PATH>` (mutually exclusive with `--in-place` and `--check`; in sync mode, rejected if an `/include` graph modifies more than one file or modifies an included file—use `--in-place` or `--check` instead) |
+| `--in-place` | Atomically overwrite `--a2l` and any modified `/include` files in place (mutually exclusive with `--output`, `--check`, and `--generate`; refuses to overwrite symbolic links) |
 | `--check` | CI verification mode: do not write files; exit `1` on any address drift, missing symbol, `0xffffffff` dead-relocation tombstone, missing/cyclic/disallowed `/include`, or DWARF type/dimension/bitmask mismatch (including missing or extra `MATRIX_DIM` and invalid `BIT_MASK` directives across all included files) |
 | `--strict` | Fail with exit code `1` if any referenced symbol is missing or invalid (always enabled in `--check` mode) |
-| `--sync-types` | Update mode only: update mismatched `DATATYPE`, `MATRIX_DIM`, and `BIT_MASK` fields; insert missing `MATRIX_DIM`/`BIT_MASK` directives before `/end`, remove extra `MATRIX_DIM` on non-arrays (preserving `MATRIX_DIM` on flexible/incomplete DWARF arrays) and invalid `BIT_MASK` on non-integers (preserving intentional `BIT_MASK` on plain integers within their bit width); rebind mismatched `CHARACTERISTIC` and `AXIS_PTS` deposit tokens only to a structurally identical existing `RECORD_LAYOUT` in the include graph without mutating shared layout definitions. When no compatible `RECORD_LAYOUT` exists, `rustauto-a2l` does not synthesize new layout blocks—it intentionally emits a warning (even with `--strict`) so all valid address and type updates are still written, while `--check` enforces an error and exits `1` |
+| `--sync-types` | Update mode only: update mismatched `DATATYPE`, `MATRIX_DIM`, and `BIT_MASK` fields; insert missing `MATRIX_DIM`/`BIT_MASK` directives before `/end`, remove extra `MATRIX_DIM` on non-arrays (preserving `MATRIX_DIM` on flexible/incomplete DWARF arrays) and invalid `BIT_MASK` on non-integers (preserving intentional `BIT_MASK` on plain integers within their bit width); rebind mismatched `CHARACTERISTIC` and `AXIS_PTS` deposit tokens only to a structurally identical existing `RECORD_LAYOUT` in the include graph without mutating shared layout definitions. When no compatible `RECORD_LAYOUT` exists in sync mode, `rustauto-a2l` does not synthesize new layout blocks—it intentionally emits a warning (even with `--strict`) so all valid address and type updates are still written, while `--check` enforces an error and exits `1` |
 | `--no-type-check` | Skip DWARF `DATATYPE`, `MATRIX_DIM`, and `BIT_MASK` validation |
-| `--json` | Emit deterministic JSON summary report to stdout (includes `elves` array and per-diagnostic `file` and `line` fields) |
+| `--json` | Emit deterministic JSON summary report to stdout (`mode` is `"generate"`, `"update"`, or `"check"`; includes `elves` array, `dead_stripped_symbols`, and block counts / per-diagnostic `file` and `line` fields) |
 | `--json-out <PATH>` | Write deterministic JSON summary report to `<PATH>` |
 | `-h`, `--help` | Print help message and exit `0` |
 | `-V`, `--version` | Print version information and exit `0` |
@@ -1154,13 +1173,29 @@ rustauto-a2l --elf <ELF_PATH> [--elf <ELF_PATH> ...] --a2l <INPUT.a2l> [--output
 
 | Code | Meaning |
 | :---: | :--- |
-| `0` | Synchronization succeeded or `--check` confirmed zero address/symbol/type drift (or `--help` / `--version` displayed) |
-| `1` | Missing symbol (in `--strict` / `--check` mode), `0xffffffff` dead-relocation tombstone, address drift (`--check`), type/dimension/bitmask mismatch, missing/cyclic `/include`, multi-file `--output` rejection, ELF/DWARF/A2L parse error, or I/O error |
+| `0` | Generation or synchronization succeeded, or `--check` confirmed zero address/symbol/type drift (or `--help` / `--version` displayed) |
+| `1` | Missing DWARF `.debug_info` (in `--generate` mode), missing symbol (in `--strict` / `--check` mode), `0xffffffff` dead-relocation tombstone, address drift (`--check`), type/dimension/bitmask mismatch, missing/cyclic `/include`, multi-file `--output` rejection, ELF/DWARF/linker-script/A2L parse error, or I/O error |
 | `2` | Invalid or conflicting command-line arguments |
 
 ### Offline Examples
 
 ```bash
+# Bootstrap a new ASAP2 1.7 .a2l file directly from a linked TriCore ELF32 binary and linker script
+rustauto-a2l \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app.elf \
+  --generate \
+  --output build/ecu_generated.a2l \
+  --linker-script bsp/tricore-tc4xx/memory.x \
+  --cal-section .cal_ram \
+  --json-out build/a2l_generate_report.json
+
+# Verify the generated .a2l file passes zero-drift CI checking against the same ELF32 binary
+rustauto-a2l \
+  --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app.elf \
+  --a2l build/ecu_generated.a2l \
+  --check \
+  --json
+
 # Synchronize ECU_ADDRESS fields for Vector CANape / ETAS INCA after linking a TriCore ELF32
 rustauto-a2l \
   --elf target/tricore-tc18-unknown-none-eabi/release/ecu_app.elf \
@@ -1213,7 +1248,13 @@ python3 scripts/run-qkit.py --self-test
 | `--with-clang` | Run `QKIT-SAFETY-CHECK-CLANG` and `QKIT-REPRO-COMPILE-CLANG` gates (also auto-enabled when an ingested manifest has `compiler_kind` of `clang` or `clang++`) |
 | `--qemu-tricore` | Run optional TriCore `tc37x` QEMU `#![no_std]` execution gate (`QKIT-QEMU-TRICORE`) |
 | `--qemu-rh850` | Run optional RH850 `rh850-u2b` (`g4mh2`) QEMU `#![no_std]` execution gate (`QKIT-QEMU-RH850`, host emulation; non-silicon) |
-| `--source-date-epoch <sec>` | Override report timestamp with deterministic Unix epoch seconds |
+| `--with-fls` | Run staged FLS conformance validation gate (`QKIT-FLS-VALIDATION`) and emit `fls_validation_report.json` |
+| `--with-clause12` | Run staged ISO 26262-8 Clause 12 target-library audit gate (`QKIT-CLAUSE12-AUDIT`) and emit `clause12_audit.json` / `clause12_audit.md` |
+| `--with-core-alloc` | Run staged `#![no_std]` `core`/`alloc` custom test harness gate (`QKIT-CORE-ALLOC`) and emit `core_alloc_report.json` |
+| `--with-traceability` | Run staged ISO 26262-8 bidirectional traceability verification gate (`QKIT-TRACEABILITY`) in installed-prefix mode |
+| `--full-qualification` | Enable all four extended qualification gates (`--with-fls`, `--with-clause12`, `--with-core-alloc`, `--with-traceability`) |
+| `--bundle-out <path>` | Export a deterministic assessor evidence archive (`.tar.gz`) containing `TQR.json`, `TQR.md`, sub-reports, `traceability.json`, and `SHA256SUMS` |
+| `--source-date-epoch <sec>` | Override report timestamp and bundle archive timestamps with deterministic Unix epoch seconds |
 | `-j`, `--jobs <N>` | Maximum concurrent worker threads for qualification checks |
 | `--self-test` | Run built-in mock pass/fail self-tests and exit |
 | `-h`, `--help` | Print help message and exit `0` |

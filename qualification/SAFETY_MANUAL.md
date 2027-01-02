@@ -63,9 +63,10 @@ cmake -DCMAKE_C_COMPILER_LAUNCHER=rustauto-safety-check -DCMAKE_CXX_COMPILER_LAU
   - `release`: enforces all release safety flags unconditionally.
 - **Overflow opt-out (`RUSTAUTO_ALLOW_NO_OVERFLOW_CHECKS=1`)**: Permits `-C overflow-checks=no` or release builds without `-C overflow-checks=yes` only when wrapping arithmetic is explicitly documented.
 - **Host-only RH850 target acknowledgment (`RUSTAUTO_ACK_HOST_ONLY_TARGET=1`)**: Host-only RH850 targets (`rh850-*`, see `KB-001` / `KL-01`) emit a qualification-scope warning on all validated builds and hard-fail under `RUSTAUTO_SAFETY_PROFILE=release` unless `RUSTAUTO_ACK_HOST_ONLY_TARGET=1` is explicitly set to acknowledge that no physical RH850 silicon qualification is claimed.
-- **Audit manifest & cache (`RUSTAUTO_AUDIT_MANIFEST`, `RUSTAUTO_AUDIT_CACHE`)**:
-  - `RUSTAUTO_AUDIT_MANIFEST=/path/to/audit-manifest.json`: writes a JSON audit manifest recording compiler kind, target, effective profile, validated flags, active opt-outs, warnings, and errors for non-bypassed invocations.
-  - `RUSTAUTO_AUDIT_CACHE=0|1` (default: `1`): enables (`1`) or disables (`0`) audit manifest caching/deduplication across repeated invocations.
+- **Audit manifest & cache (`RUSTAUTO_AUDIT_MANIFEST_DIR`, `RUSTAUTO_AUDIT_MANIFEST`, `RUSTAUTO_AUDIT_CACHE`)**:
+  - `RUSTAUTO_AUDIT_MANIFEST_DIR=/path/to/audit-manifest-dir` (**recommended for Cargo and multi-unit C/C++ builds**): writes one content-addressed `schema_version` 1 JSON manifest (`<compiler_kind>-<sha256_prefix>.json`) per unique non-bypassed invocation and shares a single hidden `.audit.cache.json` sidecar inside the directory so parallel `rustc`, `clang`, and `clang++` workers never overwrite each other. Clean the directory (for example, `rm -rf target/safety-audit`) before a fresh qualification build so stale manifests from prior builds are not replayed by `scripts/run-qkit.py --audit-manifest-dir`.
+  - `RUSTAUTO_AUDIT_MANIFEST=/path/to/audit-manifest.json`: writes a single JSON audit manifest recording compiler kind, target, effective profile, validated flags, active opt-outs, warnings, and errors for standalone single-invocation commands. Mutually exclusive with `RUSTAUTO_AUDIT_MANIFEST_DIR` (setting both fails closed with a configuration error).
+  - `RUSTAUTO_AUDIT_CACHE=0|1` (default: `1`): enables (`1`) or disables (`0`) audit manifest metadata caching across repeated invocations.
 - **Target spec parity**: Run `rustauto-safety-check --check-specs` (also gated in `make all` and `make test-safety`) to verify `targets/*.json` matches the built-in compiler target definitions in `patches/rust-1.101-rustauto.patch`.
 
 ### Opt-In Runtime Stack-Smashing Protection (Stack Canaries)

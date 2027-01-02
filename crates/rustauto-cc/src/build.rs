@@ -819,6 +819,10 @@ impl<'a> Build<'a> {
                 stdout_out,
                 "cargo:rerun-if-env-changed=RUSTAUTO_AUDIT_MANIFEST"
             );
+            let _ = writeln!(
+                stdout_out,
+                "cargo:rerun-if-env-changed=RUSTAUTO_AUDIT_MANIFEST_DIR"
+            );
             let _ = writeln!(stdout_out, "cargo:rerun-if-env-changed={ENV_COV_MODE}");
             let _ = writeln!(
                 stdout_out,

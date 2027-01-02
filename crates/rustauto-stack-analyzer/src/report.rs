@@ -356,6 +356,7 @@ pub fn render_json(report: &AnalysisReport) -> String {
             "      \"name\": {},\n",
             escape_json_string(&c.name)
         ));
+        s.push_str(&format!("      \"unified_stack\": {},\n", c.unified_stack));
         s.push_str("      \"entries\": [");
         for (j, n) in c.entries.iter().enumerate() {
             if j > 0 {
@@ -395,6 +396,10 @@ pub fn render_json(report: &AnalysisReport) -> String {
         s.push_str(&format!(
             "      \"worst_trap_stack_bytes\": {},\n",
             c.worst_trap_stack_bytes
+        ));
+        s.push_str(&format!(
+            "      \"worst_total_stack_bytes\": {},\n",
+            c.worst_total_stack_bytes()
         ));
         s.push_str(&format!(
             "      \"worst_user_csa_frames\": {},\n",
@@ -596,8 +601,14 @@ pub fn render_csv(report: &AnalysisReport) -> String {
             .get(&tr.symbol)
             .map(|f| f.frame_bytes)
             .unwrap_or(0);
+        let trap_ok = report
+            .effective_max_stack_bytes
+            .is_none_or(|l| tr.worst_stack_bytes <= l)
+            && report
+                .effective_max_csa_frames
+                .is_none_or(|l| tr.worst_csa_frames <= l);
         out.push_str(&format!(
-            "trap,{},{},{},{},{},{},{},{},{},{},{},{},{},{},,\n",
+            "trap,{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             csv_escape(&tr.symbol),
             tr.trap_class,
             frame,
@@ -612,6 +623,8 @@ pub fn render_csv(report: &AnalysisReport) -> String {
             tr.has_dynamic_stack,
             tr.has_cycle,
             tr.unresolved_indirect,
+            if trap_ok { "pass" } else { "fail" },
+            csv_escape(&tr.critical_chain.join(" -> ")),
         ));
     }
 
@@ -628,14 +641,21 @@ pub fn render_csv(report: &AnalysisReport) -> String {
             .effective_csa_budget_frames
             .map(|v| v.to_string())
             .unwrap_or_default();
+        let (ustack_row_budget, ustack_row_status) = if c.unified_stack {
+            // Unified-stack cores have no separate user-only stack budget; the
+            // combined budget and pass/fail status belong to the `core` row.
+            ("", "pass")
+        } else {
+            (ub.as_str(), if c.ustack_passed() { "pass" } else { "fail" })
+        };
         out.push_str(&format!(
             "core_ustack,{},,,{},{},,,{},{},,false,false,false,false,{},{}\n",
             csv_escape(&c.name),
             c.worst_ustack_bytes,
             c.worst_user_csa_frames,
-            ub,
+            ustack_row_budget,
             cb,
-            if c.ustack_passed() { "pass" } else { "fail" },
+            ustack_row_status,
             csv_escape(&c.entries.join("; ")),
         ));
         out.push_str(&format!(
@@ -651,7 +671,7 @@ pub fn render_csv(report: &AnalysisReport) -> String {
         out.push_str(&format!(
             "core,{},,,{},{},,,{},{},,false,false,false,false,{},\n",
             csv_escape(&c.name),
-            c.worst_ustack_bytes.max(c.worst_istack_bytes),
+            c.worst_total_stack_bytes(),
             c.worst_csa_frames,
             ub,
             cb,
@@ -866,9 +886,37 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
         });
     }
 
-    // Per-core budget violations and audit summaries (TriCore multi-core / split-stack).
+    // Per-core budget violations and audit summaries (TriCore split-stack and RH850 unified-stack).
     for c in &report.cores {
-        if let Some(limit) = c.effective_ustack_budget_bytes
+        if c.unified_stack {
+            if let Some(limit) = c.effective_ustack_budget_bytes
+                && c.worst_total_stack_bytes() > limit
+            {
+                results.push(SarifResult {
+                    rule_id: "RUSTAUTO-STACK-008",
+                    level: "error",
+                    message: format!(
+                        "Core '{}' stack budget exceeded: {} B > {} B (user={} B, isr={} B, trap={} B)",
+                        c.name,
+                        c.worst_total_stack_bytes(),
+                        limit,
+                        c.worst_ustack_bytes,
+                        c.worst_isr_stack_bytes,
+                        c.worst_trap_stack_bytes
+                    ),
+                    symbol: c.entries.first().cloned(),
+                    props: vec![
+                        ("core".into(), escape_json_string(&c.name)),
+                        ("core_id".into(), c.core_id.to_string()),
+                        (
+                            "worst_total_stack_bytes".into(),
+                            c.worst_total_stack_bytes().to_string(),
+                        ),
+                        ("stack_budget_bytes".into(), limit.to_string()),
+                    ],
+                });
+            }
+        } else if let Some(limit) = c.effective_ustack_budget_bytes
             && c.worst_ustack_bytes > limit
         {
             results.push(SarifResult {
@@ -940,10 +988,19 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
                 ],
             });
         }
-        results.push(SarifResult {
-            rule_id: "RUSTAUTO-STACK-011",
-            level: "note",
-            message: format!(
+        let summary_msg = if c.unified_stack {
+            format!(
+                "Core '{}' stack={} B (budget={}, user={} B, isr={} B, trap={} B) status={}",
+                c.name,
+                c.worst_total_stack_bytes(),
+                fmt_opt_u64(c.effective_ustack_budget_bytes),
+                c.worst_ustack_bytes,
+                c.worst_isr_stack_bytes,
+                c.worst_trap_stack_bytes,
+                if c.budget_passed() { "pass" } else { "fail" },
+            )
+        } else {
+            format!(
                 "Core '{}' ustack={} B (budget={}) istack={} B (budget={}) csa={} (budget={}) status={}",
                 c.name,
                 c.worst_ustack_bytes,
@@ -953,12 +1010,53 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
                 c.worst_csa_frames,
                 fmt_opt_u64(c.effective_csa_budget_frames),
                 if c.budget_passed() { "pass" } else { "fail" },
-            ),
-            symbol: c.entries.first().cloned(),
-            props: vec![
+            )
+        };
+        let summary_props = if c.unified_stack {
+            vec![
                 ("record_type".into(), "\"core\"".into()),
                 ("core".into(), escape_json_string(&c.name)),
                 ("core_id".into(), c.core_id.to_string()),
+                ("unified_stack".into(), "true".into()),
+                (
+                    "worst_total_stack_bytes".into(),
+                    c.worst_total_stack_bytes().to_string(),
+                ),
+                (
+                    "worst_ustack_bytes".into(),
+                    c.worst_ustack_bytes.to_string(),
+                ),
+                (
+                    "worst_istack_bytes".into(),
+                    c.worst_istack_bytes.to_string(),
+                ),
+                (
+                    "worst_isr_stack_bytes".into(),
+                    c.worst_isr_stack_bytes.to_string(),
+                ),
+                (
+                    "worst_trap_stack_bytes".into(),
+                    c.worst_trap_stack_bytes.to_string(),
+                ),
+                (
+                    "stack_budget_bytes".into(),
+                    fmt_opt_u64(c.effective_ustack_budget_bytes),
+                ),
+                (
+                    "budget_status".into(),
+                    format!("\"{}\"", if c.budget_passed() { "pass" } else { "fail" }),
+                ),
+            ]
+        } else {
+            vec![
+                ("record_type".into(), "\"core\"".into()),
+                ("core".into(), escape_json_string(&c.name)),
+                ("core_id".into(), c.core_id.to_string()),
+                ("unified_stack".into(), "false".into()),
+                (
+                    "worst_total_stack_bytes".into(),
+                    c.worst_total_stack_bytes().to_string(),
+                ),
                 (
                     "worst_ustack_bytes".into(),
                     c.worst_ustack_bytes.to_string(),
@@ -984,7 +1082,14 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
                     "budget_status".into(),
                     format!("\"{}\"", if c.budget_passed() { "pass" } else { "fail" }),
                 ),
-            ],
+            ]
+        };
+        results.push(SarifResult {
+            rule_id: "RUSTAUTO-STACK-011",
+            level: "note",
+            message: summary_msg,
+            symbol: c.entries.first().cloned(),
+            props: summary_props,
         });
     }
     for note in &report.diagnostics {
@@ -999,15 +1104,21 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
 
     // System-level budget violations (legacy single-stack mode only).
     if report.cores.is_empty() {
+        let system_scope = match (!report.isrs.is_empty(), !report.traps.is_empty()) {
+            (true, true) => Some("entries + ISR preemption + trap handlers"),
+            (true, false) => Some("entries + ISR preemption"),
+            (false, true) => Some("entries + trap handlers"),
+            (false, false) => None,
+        };
         if let Some(limit) = report.effective_max_stack_bytes
-            && !report.isrs.is_empty()
+            && let Some(scope) = system_scope
             && report.system_worst_stack_bytes > limit
         {
             results.push(SarifResult {
                 rule_id: "RUSTAUTO-STACK-005",
                 level: "error",
                 message: format!(
-                    "System stack budget exceeded (entries + ISR preemption): {} B > {} B",
+                    "System stack budget exceeded ({scope}): {} B > {} B",
                     report.system_worst_stack_bytes, limit
                 ),
                 symbol: None,
@@ -1021,14 +1132,14 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
             });
         }
         if let Some(limit) = report.effective_max_csa_frames
-            && !report.isrs.is_empty()
+            && let Some(scope) = system_scope
             && report.system_worst_csa_frames > limit
         {
             results.push(SarifResult {
                 rule_id: "RUSTAUTO-STACK-006",
                 level: "error",
                 message: format!(
-                    "System CSA budget exceeded (entries + ISR preemption): {} frames > {} frames",
+                    "System CSA budget exceeded ({scope}): {} frames > {} frames",
                     report.system_worst_csa_frames, limit
                 ),
                 symbol: None,
@@ -1096,7 +1207,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
         (
             "RUSTAUTO-STACK-008",
             "CoreUstackBudgetExceeded",
-            "Per-core TriCore USTACK usage exceeds configured or ELF linker budget",
+            "Per-core stack/USTACK usage exceeds configured or ELF linker budget",
         ),
         (
             "RUSTAUTO-STACK-009",
@@ -1111,7 +1222,7 @@ pub fn render_sarif(report: &AnalysisReport, elf_path: Option<&str>) -> String {
         (
             "RUSTAUTO-STACK-011",
             "CoreStackAuditSummary",
-            "Per-core TriCore USTACK, ISTACK, and CSA usage audit summary",
+            "Per-core stack (USTACK/ISTACK/unified) and CSA usage audit summary",
         ),
     ];
     for (idx, (id, name, desc)) in rules.iter().enumerate() {

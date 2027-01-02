@@ -247,11 +247,7 @@ fn scaffolds_all_ten_targets_and_four_templates_with_zero_parent_relative_paths(
 
     for target in TARGET_CATALOG {
         let templates_for_target: &[TemplateKind] = if target.os == "rustauto" {
-            &[
-                TemplateKind::Std,
-                TemplateKind::CFfi,
-                TemplateKind::CmakeCpp,
-            ]
+            &[TemplateKind::Std, TemplateKind::CFfi]
         } else {
             &[
                 TemplateKind::NoStd,
@@ -788,7 +784,8 @@ fn escape_helpers_and_comment_renderers_never_emit_raw_control_chars() {
             .any(|line| line.trim_start().starts_with("injected_key"))
     );
 
-    let cmake = templates::render_cmake_lists("ecu-demo", target, "tc37x", &assets);
+    let cmake =
+        templates::render_cmake_lists("ecu-demo", target, "tc37x", BoardMode::Qemu, &assets);
     assert!(!cmake.contains('\r'));
     assert!(
         !cmake
@@ -3175,12 +3172,7 @@ fn debugger_profile_and_all_renderers_cover_full_target_cpu_board_abi_matrix() {
             Architecture::Rh850 => &[BoardMode::Iss, BoardMode::Silicon, BoardMode::RamHil],
         };
         let valid_templates: &[TemplateKind] = if target.os == "rustauto" {
-            &[
-                TemplateKind::Std,
-                TemplateKind::CFfi,
-                TemplateKind::CmakeCpp,
-                TemplateKind::AutosarSwc,
-            ]
+            &[TemplateKind::Std, TemplateKind::CFfi]
         } else {
             &[
                 TemplateKind::NoStd,
@@ -4447,22 +4439,25 @@ fn cmake_lists_renderers_produce_exact_output_for_tricore_and_rh850() {
         (
             "tricore-tc162-unknown-none-eabi",
             "tc37x",
+            BoardMode::Qemu,
             "tricore-rustauto.cmake",
             "tricore-tc3xx",
         ),
         (
             "rh850-g4mh-unknown-none-eabi",
             "g4mh",
+            BoardMode::Silicon,
             "rh850-rustauto.cmake",
             "rh850-u2x",
         ),
     ];
 
-    for (target_triple, cpu, toolchain_file, memory_profile) in cases {
+    for (target_triple, cpu, board, toolchain_file, memory_profile) in cases {
         let target = lookup_target(target_triple).unwrap();
+        let board_str = board.as_str();
 
         let expected_cmake = format!(
-            r#"cmake_minimum_required(VERSION 3.20)
+            r#"cmake_minimum_required(VERSION 3.21)
 # Configure and build with CMakePresets.json:
 #   cmake --preset debug && cmake --build --preset debug
 #   cmake --preset release && cmake --build --preset release
@@ -4473,6 +4468,7 @@ fn cmake_lists_renderers_produce_exact_output_for_tricore_and_rh850() {
 #     -DCMAKE_TOOLCHAIN_FILE="/opt/rustauto/share/rustauto/cmake/{toolchain_file}" \
 #     -DRUSTAUTO_TOOLCHAIN_DIR="/opt/rustauto" \
 #     -DRUSTAUTO_CPU={cpu} \
+#     -DRUSTAUTO_BOARD={board_str} \
 #     -DCMAKE_BUILD_TYPE=Release
 project(ecu_demo LANGUAGES C CXX)
 
@@ -4489,6 +4485,9 @@ target_compile_options(dsp_c PRIVATE -Wall -Werror -g)
 add_executable(ecu-demo.elf src/main.cpp)
 target_link_libraries(ecu-demo.elf PRIVATE dsp_c m)
 target_compile_options(ecu-demo.elf PRIVATE -fno-exceptions -fno-rtti -Wall -Werror -g)
+if(COMMAND rustauto_configure_board)
+  rustauto_configure_board(ecu-demo.elf)
+endif()
 
 option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust staticlib into ecu-demo.elf" OFF)
 option(RUSTAUTO_ENABLE_THIN_LTO "Enable cross-language ThinLTO between C/C++ and Rust staticlib" OFF)
@@ -4549,7 +4548,7 @@ if(RUSTAUTO_ENABLE_CLANG_TIDY AND COMMAND rustauto_add_clang_tidy)
 endif()
 "#
         );
-        let actual_cmake = templates::render_cmake_lists("ecu-demo", target, cpu, &assets);
+        let actual_cmake = templates::render_cmake_lists("ecu-demo", target, cpu, board, &assets);
         assert_eq!(
             actual_cmake, expected_cmake,
             "render_cmake_lists mismatch for {target_triple}"
@@ -4557,7 +4556,7 @@ endif()
         assert!(actual_cmake.contains("RUSTAUTO_ENABLE_FLASH_IMAGES"));
 
         let expected_autosar_cmake = format!(
-            r#"cmake_minimum_required(VERSION 3.20)
+            r#"cmake_minimum_required(VERSION 3.21)
 # Configure and build with CMakePresets.json (enables opt-in AUTOSAR Classic headers):
 #   cmake --preset debug && cmake --build --preset debug
 #   cmake --preset release && cmake --build --preset release
@@ -4568,6 +4567,7 @@ endif()
 #     -DCMAKE_TOOLCHAIN_FILE="/opt/rustauto/share/rustauto/cmake/{toolchain_file}" \
 #     -DRUSTAUTO_TOOLCHAIN_DIR="/opt/rustauto" \
 #     -DRUSTAUTO_CPU={cpu} \
+#     -DRUSTAUTO_BOARD={board_str} \
 #     -DRUSTAUTO_ENABLE_AUTOSAR_HEADERS=ON \
 #     -DCMAKE_BUILD_TYPE=Release
 project(ecu_demo LANGUAGES C)
@@ -4583,6 +4583,9 @@ target_compile_options(bsw_stub PRIVATE -Wall -Werror -g)
 add_executable(ecu-demo.elf src/main.c)
 target_link_libraries(ecu-demo.elf PRIVATE bsw_stub)
 target_compile_options(ecu-demo.elf PRIVATE -Wall -Werror -g)
+if(COMMAND rustauto_configure_board)
+  rustauto_configure_board(ecu-demo.elf)
+endif()
 
 option(RUSTAUTO_ENABLE_RUST_STATICLIB "Build and link the #![no_std] Rust SW-C staticlib into ecu-demo.elf" ON)
 option(RUSTAUTO_ENABLE_THIN_LTO "Enable cross-language ThinLTO between C BSW and Rust SW-C staticlib" OFF)
@@ -4636,7 +4639,7 @@ endif()
 "#
         );
         let actual_autosar_cmake =
-            templates::render_autosar_cmake_lists("ecu-demo", target, cpu, &assets);
+            templates::render_autosar_cmake_lists("ecu-demo", target, cpu, board, &assets);
         assert_eq!(
             actual_autosar_cmake, expected_autosar_cmake,
             "render_autosar_cmake_lists mismatch for {target_triple}"
@@ -4659,25 +4662,28 @@ fn cmake_presets_renderers_produce_exact_output_for_tricore_and_rh850() {
         (
             "tricore-tc162-unknown-none-eabi",
             "tc37x",
+            BoardMode::Silicon,
             "tricore-rustauto.cmake",
         ),
         (
             "rh850-g4mh-unknown-none-eabi",
             "g4mh",
+            BoardMode::RamHil,
             "rh850-rustauto.cmake",
         ),
     ];
 
-    for (target_triple, cpu, toolchain_file) in cases {
+    for (target_triple, cpu, board, toolchain_file) in cases {
         let target = lookup_target(target_triple).unwrap();
         let abi = target.abi;
+        let board_str = board.as_str();
 
         let expected_presets = format!(
             r#"{{
-  "version": 6,
+  "version": 3,
   "cmakeMinimumRequired": {{
     "major": 3,
-    "minor": 25,
+    "minor": 21,
     "patch": 0
   }},
   "configurePresets": [
@@ -4689,6 +4695,7 @@ fn cmake_presets_renderers_produce_exact_output_for_tricore_and_rh850() {
         "RUSTAUTO_TOOLCHAIN_DIR": "/opt/rustauto",
         "RUSTAUTO_CPU": "{cpu}",
         "RUSTAUTO_ABI": "{abi}",
+        "RUSTAUTO_BOARD": "{board_str}",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }}
     }},
@@ -4744,7 +4751,8 @@ fn cmake_presets_renderers_produce_exact_output_for_tricore_and_rh850() {
 }}
 "#
         );
-        let actual_presets = templates::render_cmake_presets("ecu-demo", target, cpu, &assets);
+        let actual_presets =
+            templates::render_cmake_presets("ecu-demo", target, cpu, board, &assets);
         assert_eq!(
             actual_presets, expected_presets,
             "render_cmake_presets mismatch for {target_triple}"
@@ -4753,10 +4761,10 @@ fn cmake_presets_renderers_produce_exact_output_for_tricore_and_rh850() {
 
         let expected_autosar_presets = format!(
             r#"{{
-  "version": 6,
+  "version": 3,
   "cmakeMinimumRequired": {{
     "major": 3,
-    "minor": 25,
+    "minor": 21,
     "patch": 0
   }},
   "configurePresets": [
@@ -4768,6 +4776,7 @@ fn cmake_presets_renderers_produce_exact_output_for_tricore_and_rh850() {
         "RUSTAUTO_TOOLCHAIN_DIR": "/opt/rustauto",
         "RUSTAUTO_CPU": "{cpu}",
         "RUSTAUTO_ABI": "{abi}",
+        "RUSTAUTO_BOARD": "{board_str}",
         "RUSTAUTO_ENABLE_AUTOSAR_HEADERS": "ON",
         "RUSTAUTO_ENABLE_RUST_STATICLIB": "ON",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
@@ -4826,7 +4835,7 @@ fn cmake_presets_renderers_produce_exact_output_for_tricore_and_rh850() {
 "#
         );
         let actual_autosar_presets =
-            templates::render_autosar_cmake_presets("ecu-demo", target, cpu, &assets);
+            templates::render_autosar_cmake_presets("ecu-demo", target, cpu, board, &assets);
         assert_eq!(
             actual_autosar_presets, expected_autosar_presets,
             "render_autosar_cmake_presets mismatch for {target_triple}"
@@ -6411,4 +6420,134 @@ fn generated_gdbinit_loads_helpers_and_printers_offline_from_tmp() {
         !combined.contains("Undefined command"),
         "command registration failed:\n{combined}"
     );
+}
+
+#[test]
+fn cmake_templates_propagate_board_and_align_to_cmake_3_21() {
+    let tmp = PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "cmake_board").unwrap();
+    let prefix = make_mock_prefix(tmp.path());
+
+    // 1. cmake-cpp with --board silicon on TriCore
+    let cpp_dest = tmp.path().join("silicon-cpp");
+    let cpp_cfg = CliConfig {
+        project_dir: cpp_dest.clone(),
+        package_name: Some("silicon-cpp".to_string()),
+        target: Some("tricore-tc162-unknown-none-eabi".to_string()),
+        template: TemplateKind::CmakeCpp,
+        board: Some(BoardMode::Silicon),
+        cpu: Some("tc37x".to_string()),
+        cores: None,
+        prefix: Some(prefix.clone()),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: None,
+        ide: crate::ide_import::VendorIde::Auto,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    scaffold_project(&cpp_cfg).unwrap();
+
+    let cpp_cmake = fs::read_to_string(cpp_dest.join("CMakeLists.txt")).unwrap();
+    let cpp_presets = fs::read_to_string(cpp_dest.join("CMakePresets.json")).unwrap();
+    assert!(cpp_cmake.contains("cmake_minimum_required(VERSION 3.21)"));
+    assert!(cpp_cmake.contains("-DRUSTAUTO_BOARD=silicon"));
+    assert!(cpp_cmake.contains("rustauto_configure_board(silicon-cpp.elf)"));
+    assert!(cpp_presets.contains("\"version\": 3,"));
+    assert!(cpp_presets.contains("\"minor\": 21,"));
+    assert!(cpp_presets.contains("\"RUSTAUTO_BOARD\": \"silicon\","));
+
+    // 2. autosar-swc with --board ram-hil on RH850
+    let swc_dest = tmp.path().join("hil-swc");
+    let swc_cfg = CliConfig {
+        project_dir: swc_dest.clone(),
+        package_name: Some("hil-swc".to_string()),
+        target: Some("rh850-g4mh-unknown-none-eabi".to_string()),
+        template: TemplateKind::AutosarSwc,
+        board: Some(BoardMode::RamHil),
+        cpu: Some("rh850g4mh".to_string()),
+        cores: None,
+        prefix: Some(prefix),
+        allow_missing_prefix: false,
+        rustup_toolchain: Some("rustauto".to_string()),
+        debuggers: DebuggerSelection::all(),
+        vendor_crates: false,
+        force: false,
+        from_ide: None,
+        ide: crate::ide_import::VendorIde::Auto,
+        config: None,
+        allow_external_roots: Vec::new(),
+        dry_run: false,
+    };
+    scaffold_project(&swc_cfg).unwrap();
+
+    let swc_cmake = fs::read_to_string(swc_dest.join("CMakeLists.txt")).unwrap();
+    let swc_presets = fs::read_to_string(swc_dest.join("CMakePresets.json")).unwrap();
+    assert!(swc_cmake.contains("cmake_minimum_required(VERSION 3.21)"));
+    assert!(swc_cmake.contains("-DRUSTAUTO_BOARD=ram-hil"));
+    assert!(swc_cmake.contains("rustauto_configure_board(hil-swc.elf)"));
+    assert!(swc_presets.contains("\"version\": 3,"));
+    assert!(swc_presets.contains("\"minor\": 21,"));
+    assert!(swc_presets.contains("\"RUSTAUTO_BOARD\": \"ram-hil\","));
+}
+
+#[test]
+fn cmake_templates_reject_std_targets_before_writing_files() {
+    let tmp =
+        PrivateTempDir::new_with_suffix("cargo_rustauto_new_test", "cmake_std_guard").unwrap();
+    let prefix = make_mock_prefix(tmp.path());
+
+    for template in [TemplateKind::CmakeCpp, TemplateKind::AutosarSwc] {
+        for std_triple in [
+            "tricore-tc162-unknown-rustauto-eabi",
+            "tricore-tc18-unknown-rustauto-eabi",
+            "rh850-g3m-unknown-rustauto-eabi",
+            "rh850-g4mh-unknown-rustauto-eabi",
+        ] {
+            let dest = tmp
+                .path()
+                .join(format!("bad-{}-{}", template.as_str(), std_triple));
+            let cfg = CliConfig {
+                project_dir: dest.clone(),
+                package_name: Some("bad-std".to_string()),
+                target: Some(std_triple.to_string()),
+                template,
+                board: None,
+                cpu: None,
+                cores: None,
+                prefix: Some(prefix.clone()),
+                allow_missing_prefix: false,
+                rustup_toolchain: Some("rustauto".to_string()),
+                debuggers: DebuggerSelection::all(),
+                vendor_crates: false,
+                force: false,
+                from_ide: None,
+                ide: crate::ide_import::VendorIde::Auto,
+                config: None,
+                allow_external_roots: Vec::new(),
+                dry_run: false,
+            };
+            let err = scaffold_project(&cfg).unwrap_err();
+            assert!(
+                err.contains(&format!(
+                    "template '{}' requires a no_std target (*-unknown-none-*), got '{std_triple}'",
+                    template.as_str()
+                )),
+                "unexpected error for {} + {std_triple}: {err}",
+                template.as_str()
+            );
+            assert!(
+                err.contains("tricore-tc162-unknown-none-eabi"),
+                "error should list valid no_std targets: {err}"
+            );
+            assert!(
+                !dest.exists(),
+                "must not create project directory when rejecting std target: {}",
+                dest.display()
+            );
+        }
+    }
 }

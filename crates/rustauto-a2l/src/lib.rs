@@ -6,9 +6,14 @@
 //! and optional `DATATYPE`/`MATRIX_DIM`/`BIT_MASK` fields while preserving comments,
 //! whitespace, `IF_DATA` XCP/CCP blocks, `COMPU_METHOD`, and `RECORD_LAYOUT` definitions.
 
+pub mod generate;
 pub mod parser;
 pub mod sync;
 
+pub use generate::{
+    A2lGenerateOptions, A2lGenerateOutput, A2lGenerateReport, A2lMemorySegment,
+    generate_a2l_multi_elf, generate_a2l_str,
+};
 pub use parser::{
     A2lBlock, A2lBlockKind, AddressField, BitMaskField, DataTypeField, IncludeDirective,
     MatrixDimField, ParsedA2l, RecordLayoutInfo, Span, SymbolLink, parse_a2l,

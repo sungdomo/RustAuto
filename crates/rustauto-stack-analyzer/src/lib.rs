@@ -177,6 +177,7 @@ pub struct CoreConfig {
 pub struct CoreReport {
     pub core_id: u8,
     pub name: String,
+    pub unified_stack: bool,
     pub entries: Vec<String>,
     pub isrs: Vec<String>,
     pub traps: Vec<String>,
@@ -198,9 +199,24 @@ pub struct CoreReport {
 }
 
 impl CoreReport {
+    pub fn worst_total_stack_bytes(&self) -> u64 {
+        if self.unified_stack {
+            self.worst_ustack_bytes
+                .saturating_add(self.worst_istack_bytes)
+        } else {
+            self.worst_ustack_bytes.max(self.worst_istack_bytes)
+        }
+    }
+
     pub fn ustack_passed(&self) -> bool {
+        let usage = if self.unified_stack {
+            self.worst_ustack_bytes
+                .saturating_add(self.worst_istack_bytes)
+        } else {
+            self.worst_ustack_bytes
+        };
         self.effective_ustack_budget_bytes
-            .is_none_or(|limit| self.worst_ustack_bytes <= limit)
+            .is_none_or(|limit| usage <= limit)
     }
 
     pub fn istack_passed(&self) -> bool {
@@ -318,7 +334,8 @@ pub use decode::{
 };
 use decode::{
     decode_rh850_calls_and_dynamic_with_rodata, decode_tricore_calls_and_dynamic_with_rodata,
-    discover_tricore_vectors, parse_vector_section_kind, section_slice,
+    discover_rh850_vectors, discover_tricore_vectors, parse_rh850_vector_section_kind,
+    parse_vector_section_kind, section_slice,
 };
 use graph::{CallGraph, RecursionBoundsCtx, WorstScratch};
 pub use report::{render_csv, render_dot, render_json, render_sarif};
@@ -418,9 +435,108 @@ fn suggest_close_symbols(
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchProfile {
+    TriCore,
+    Rh850,
+}
+
+impl ArchProfile {
+    fn from_machine(e_machine: u16) -> Result<Self, String> {
+        match e_machine {
+            EM_TRICORE => Ok(Self::TriCore),
+            EM_V800 => Ok(Self::Rh850),
+            _ => Err(format!(
+                "Unsupported e_machine {e_machine} (expected EM_TRICORE=44 or EM_V800=36)"
+            )),
+        }
+    }
+
+    fn is_tricore(self) -> bool {
+        self == Self::TriCore
+    }
+
+    fn is_rh850(self) -> bool {
+        self == Self::Rh850
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::TriCore => "tricore",
+            Self::Rh850 => "rh850",
+        }
+    }
+
+    fn core_label(self, core_id: u8) -> String {
+        match self {
+            Self::TriCore => format!("cpu{core_id}"),
+            Self::Rh850 => format!("pe{core_id}"),
+        }
+    }
+
+    fn has_split_interrupt_stack_default(self) -> bool {
+        self.is_tricore()
+    }
+
+    fn max_core_id(self) -> u8 {
+        match self {
+            Self::TriCore => 5,
+            Self::Rh850 => 3,
+        }
+    }
+
+    fn primary_entry_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::TriCore => &["rust_main", "main", "_start"],
+            Self::Rh850 => &["rust_main", "_rust_main", "main", "_main", "_start"],
+        }
+    }
+
+    fn single_core_entry_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::TriCore => &["_start", "main", "rust_main"],
+            Self::Rh850 => &["_start", "main", "_main", "rust_main", "_rust_main"],
+        }
+    }
+
+    fn secondary_core_range(self) -> std::ops::RangeInclusive<u8> {
+        1..=self.max_core_id()
+    }
+
+    fn secondary_main_for_core(
+        self,
+        core_id: u8,
+        funcs: &BTreeMap<String, FuncInfo>,
+    ) -> Option<String> {
+        if core_id == 0 {
+            return None;
+        }
+        match self {
+            Self::TriCore => {
+                let sym = format!("rust_main_core{core_id}");
+                funcs.contains_key(&sym).then_some(sym)
+            }
+            Self::Rh850 => {
+                let sym = format!("rust_main_pe{core_id}");
+                if funcs.contains_key(&sym) {
+                    return Some(sym);
+                }
+                let ccrh_sym = format!("_rust_main_pe{core_id}");
+                funcs.contains_key(&ccrh_sym).then_some(ccrh_sym)
+            }
+        }
+    }
+
+    fn has_secondary_main(self, funcs: &BTreeMap<String, FuncInfo>) -> bool {
+        self.secondary_core_range()
+            .any(|c| self.secondary_main_for_core(c, funcs).is_some())
+    }
+}
+
 fn validate_config_symbols(
     cfg: &AnalyzerConfig,
     funcs: &BTreeMap<String, FuncInfo>,
+    arch: ArchProfile,
 ) -> Result<(), String> {
     let mut missing: Vec<(String, String)> = Vec::new();
 
@@ -466,17 +582,35 @@ fn validate_config_symbols(
             missing.push((sym.clone(), "isr_cores".to_string()));
         }
     }
+    let max_core = arch.max_core_id();
     for (&core_id, core_cfg) in &cfg.cores {
+        if core_id > max_core {
+            return Err(format!(
+                "core id {core_id} in configuration 'cores' out of range for {}: expected 0..={max_core}",
+                arch.name()
+            ));
+        }
+        let core_label = arch.core_label(core_id);
         for entry in &core_cfg.entries {
             if !funcs.contains_key(entry) {
-                missing.push((entry.clone(), format!("cores.cpu{core_id}.entries")));
+                missing.push((entry.clone(), format!("cores.{core_label}.entries")));
             }
         }
         for isr in &core_cfg.isrs {
             if !funcs.contains_key(&isr.symbol) {
                 missing.push((
                     isr.symbol.clone(),
-                    format!("cores.cpu{core_id}.isrs (priority {})", isr.priority),
+                    format!("cores.{core_label}.isrs (priority {})", isr.priority),
+                ));
+            }
+        }
+    }
+    for (sym, cids) in &cfg.isr_cores {
+        for &core_id in cids {
+            if core_id > max_core {
+                return Err(format!(
+                    "core id {core_id} in configuration 'isr_cores.{sym}' out of range for {}: expected 0..={max_core}",
+                    arch.name()
                 ));
             }
         }
@@ -508,33 +642,35 @@ const STT_SECTION: u8 = 3;
 fn parse_core_id_str(s: &str) -> Result<u8, String> {
     let trimmed = s.trim().to_ascii_lowercase();
     let num_str = trimmed
-        .strip_prefix("cpu")
+        .strip_prefix("core")
+        .or_else(|| trimmed.strip_prefix("cpu"))
+        .or_else(|| trimmed.strip_prefix("pe"))
         .or_else(|| trimmed.strip_prefix("tc"))
         .unwrap_or(&trimmed);
-    let id: u8 = num_str
-        .parse()
-        .map_err(|_| format!("invalid core identifier '{s}': expected 0..=5 or 'cpu0'..'cpu5'"))?;
-    if id > 5 {
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!(
-            "core identifier '{s}' out of range: AURIX supports cores 0..=5"
+            "invalid core identifier '{s}': expected 0..=255 or 'pe0'/'core0'/'cpu0'/'tc0'"
         ));
     }
+    let id: u8 = num_str
+        .parse()
+        .map_err(|_| format!("core identifier '{s}' out of range: expected core id 0..=255"))?;
     Ok(id)
 }
 
 fn parse_core_id_json(v: &JsonValue, ctx: &str) -> Result<u8, String> {
     match v {
         JsonValue::Number(_) => {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| format!("{ctx} must be a core id 0..=5 or 'cpu0'..'cpu5'"))?;
-            if n > 5 {
-                return Err(format!("{ctx} core id {n} out of range (expected 0..=5)"));
-            }
-            Ok(n as u8)
+            let n = v.as_u64().ok_or_else(|| {
+                format!("{ctx} must be a core id 0..=255 or 'pe0'/'core0'/'cpu0'/'tc0'")
+            })?;
+            u8::try_from(n)
+                .map_err(|_| format!("{ctx} core id {n} out of range (expected 0..=255)"))
         }
         JsonValue::String(s) => parse_core_id_str(s),
-        _ => Err(format!("{ctx} must be a core id 0..=5 or 'cpu0'..'cpu5'")),
+        _ => Err(format!(
+            "{ctx} must be a core id 0..=255 or 'pe0'/'core0'/'cpu0'/'tc0'"
+        )),
     }
 }
 
@@ -940,13 +1076,53 @@ const CORE_CSA_SYMS: [(&str, &str, &str, &str); 6] = [
     ("__CSA5_BEGIN", "__CSA5", "__CSA5_END", "__CSA5_SIZE"),
 ];
 
+const RH850_PE_STACK_SECS: [&[&str]; 4] = [
+    &[".stack_pe0", ".stack0"],
+    &[".stack_pe1", ".stack1"],
+    &[".stack_pe2", ".stack2"],
+    &[".stack_pe3", ".stack3"],
+];
+
+const RH850_PE_STACK_SYMS: [(&str, &str, &str, &str, &str); 4] = [
+    (
+        "__STACK_PE0_BEGIN",
+        "__STACK_PE0_END",
+        "___STACK_PE0_BEGIN",
+        "___STACK_PE0_END",
+        "__STACK_PE0_SIZE",
+    ),
+    (
+        "__STACK_PE1_BEGIN",
+        "__STACK_PE1_END",
+        "___STACK_PE1_BEGIN",
+        "___STACK_PE1_END",
+        "__STACK_PE1_SIZE",
+    ),
+    (
+        "__STACK_PE2_BEGIN",
+        "__STACK_PE2_END",
+        "___STACK_PE2_BEGIN",
+        "___STACK_PE2_END",
+        "__STACK_PE2_SIZE",
+    ),
+    (
+        "__STACK_PE3_BEGIN",
+        "__STACK_PE3_END",
+        "___STACK_PE3_BEGIN",
+        "___STACK_PE3_END",
+        "__STACK_PE3_SIZE",
+    ),
+];
+
 struct ElfBudgetIndex<'a> {
     sections: HashMap<&'a str, u64>,
     syms: HashMap<&'a str, u32>,
 }
 
 impl<'a> ElfBudgetIndex<'a> {
-    fn build(sections: &'a [Elf32Shdr], syms: &'a [Elf32Sym], is_tricore: bool) -> Self {
+    fn build(sections: &'a [Elf32Shdr], syms: &'a [Elf32Sym], arch: ArchProfile) -> Self {
+        let is_tricore = arch.is_tricore();
+        let is_rh850 = arch.is_rh850();
         let mut budget_sections = HashMap::new();
         for s in sections {
             if s.sh_size > 0
@@ -954,7 +1130,13 @@ impl<'a> ElfBudgetIndex<'a> {
                     || (is_tricore
                         && (s.name.starts_with(".ustack")
                             || s.name.starts_with(".istack")
-                            || s.name.starts_with(".csa"))))
+                            || s.name.starts_with(".csa")))
+                    || (is_rh850
+                        && (s.name.starts_with(".stack_pe")
+                            || matches!(
+                                s.name.as_str(),
+                                ".stack0" | ".stack1" | ".stack2" | ".stack3"
+                            ))))
             {
                 budget_sections
                     .entry(s.name.as_str())
@@ -964,11 +1146,19 @@ impl<'a> ElfBudgetIndex<'a> {
 
         let mut budget_syms = HashMap::new();
         for s in syms {
-            if matches!(s.name.as_str(), "__STACK_BEGIN" | "__STACK_END")
-                || (is_tricore
-                    && (s.name.starts_with("__USTACK")
-                        || s.name.starts_with("__ISTACK")
-                        || s.name.starts_with("__CSA")))
+            if matches!(
+                s.name.as_str(),
+                "__STACK_BEGIN"
+                    | "__STACK_END"
+                    | "___STACK_BEGIN"
+                    | "___STACK_END"
+                    | "__STACK_SIZE"
+            ) || (is_tricore
+                && (s.name.starts_with("__USTACK")
+                    || s.name.starts_with("__ISTACK")
+                    || s.name.starts_with("__CSA")))
+                || (is_rh850
+                    && (s.name.starts_with("__STACK_PE") || s.name.starts_with("___STACK_PE")))
             {
                 budget_syms.entry(s.name.as_str()).or_insert(s.st_value);
             }
@@ -994,15 +1184,29 @@ impl<'a> ElfBudgetIndex<'a> {
     }
 }
 
-fn extract_elf_budgets(index: &ElfBudgetIndex<'_>, is_tricore: bool) -> (Option<u64>, Option<u64>) {
-    let stack_budget = index.sec_size(&[".stack"]).or_else(|| {
-        let begin = index.sym_addr("__STACK_BEGIN")?;
-        let end = index.sym_addr("__STACK_END")?;
-        let diff = u64::from(begin.abs_diff(end));
-        (diff > 0).then_some(diff)
-    });
+fn extract_elf_budgets(
+    index: &ElfBudgetIndex<'_>,
+    arch: ArchProfile,
+) -> (Option<u64>, Option<u64>) {
+    let stack_budget = index
+        .sec_size(&[".stack"])
+        .or_else(|| {
+            let begin = index
+                .sym_addr("__STACK_BEGIN")
+                .or_else(|| index.sym_addr("___STACK_BEGIN"))?;
+            let end = index
+                .sym_addr("__STACK_END")
+                .or_else(|| index.sym_addr("___STACK_END"))?;
+            let diff = u64::from(begin.abs_diff(end));
+            (diff > 0).then_some(diff)
+        })
+        .or_else(|| {
+            index
+                .sym_addr("__STACK_SIZE")
+                .and_then(|sz| (sz > 0).then_some(u64::from(sz)))
+        });
 
-    let csa_budget = if is_tricore {
+    let csa_budget = if arch.is_tricore() {
         index.sec_size(&[".csa"]).map(|sz| sz / 64).or_else(|| {
             let begin = index.sym_addr("__CSA_BEGIN")?;
             let end = index.sym_addr("__CSA_END")?;
@@ -1122,6 +1326,42 @@ fn extract_tricore_core_budgets(index: &ElfBudgetIndex<'_>) -> BTreeMap<u8, Core
     out
 }
 
+fn extract_rh850_core_budgets(index: &ElfBudgetIndex<'_>) -> BTreeMap<u8, CoreElfBudgets> {
+    let mut out = BTreeMap::new();
+    for core_id in 0u8..=3 {
+        let idx = core_id as usize;
+        let stack_budget_bytes = index.sec_size(RH850_PE_STACK_SECS[idx]).or_else(|| {
+            let (begin_sym, end_sym, ccrh_begin, ccrh_end, size_sym) = RH850_PE_STACK_SYMS[idx];
+            match (
+                index
+                    .sym_addr(begin_sym)
+                    .or_else(|| index.sym_addr(ccrh_begin)),
+                index.sym_addr(end_sym).or_else(|| index.sym_addr(ccrh_end)),
+            ) {
+                (Some(a), Some(b)) => {
+                    let diff = u64::from(a.abs_diff(b));
+                    (diff > 0).then_some(diff)
+                }
+                _ => index
+                    .sym_addr(size_sym)
+                    .and_then(|sz| (sz > 0).then_some(u64::from(sz))),
+            }
+        });
+        if let Some(bytes) = stack_budget_bytes {
+            out.insert(
+                core_id,
+                CoreElfBudgets {
+                    ustack_budget_bytes: Some(bytes),
+                    istack_budget_bytes: None,
+                    csa_budget_frames: None,
+                    has_split_stack_hint: true,
+                },
+            );
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DiscoveredVector {
     table_kind: VectorTableKind,
@@ -1141,12 +1381,8 @@ pub fn analyze_elf_with_config(
     let (hdr, _) = parse_elf32(bytes)?;
     let e_type = hdr.e_type;
     let e_machine = hdr.e_machine;
-    if e_machine != EM_TRICORE && e_machine != EM_V800 {
-        return Err(format!(
-            "Unsupported e_machine {e_machine} (expected EM_TRICORE=44 or EM_V800=36)"
-        ));
-    }
-    let is_tricore = e_machine == EM_TRICORE;
+    let arch = ArchProfile::from_machine(e_machine)?;
+    let is_tricore = arch.is_tricore();
     let sections = parse_elf32_sections(bytes, &hdr)?;
     let syms = parse_elf32_symbols(bytes, &sections)?;
     let has_tricore_vectors = is_tricore
@@ -1155,7 +1391,12 @@ pub fn analyze_elf_with_config(
                 && sh.sh_size >= 32
                 && parse_vector_section_kind(&sh.name).is_some()
         });
-
+    let has_rh850_vectors = arch.is_rh850()
+        && sections.iter().any(|sh| {
+            sh.sh_type == SHT_PROGBITS
+                && sh.sh_size >= 4
+                && parse_rh850_vector_section_kind(&sh.name).is_some()
+        });
     let mut funcs: BTreeMap<String, FuncInfo> = BTreeMap::new();
     let mut func_shndx: HashMap<String, usize> = HashMap::new();
     let mut addr_to_func: BTreeMap<u32, String> = BTreeMap::new();
@@ -1241,7 +1482,7 @@ pub fn analyze_elf_with_config(
         }
     }
 
-    validate_config_symbols(cfg, &funcs)?;
+    validate_config_symbols(cfg, &funcs, arch)?;
 
     // Parse `.stack_sizes` sections (handling optional `.rela.stack_sizes` in ET_REL).
     let stack_size_sec_indices: BTreeSet<usize> = sections
@@ -1336,9 +1577,8 @@ pub fn analyze_elf_with_config(
             Some((s.sh_addr, bytes.get(start..end)?))
         })
         .collect();
-    let budget_index = ElfBudgetIndex::build(&sections, &syms, is_tricore);
-    let (elf_stack_budget_bytes, elf_csa_budget_frames) =
-        extract_elf_budgets(&budget_index, is_tricore);
+    let budget_index = ElfBudgetIndex::build(&sections, &syms, arch);
+    let (elf_stack_budget_bytes, elf_csa_budget_frames) = extract_elf_budgets(&budget_index, arch);
     let effective_max_stack_bytes = cfg.max_stack.or(elf_stack_budget_bytes);
     let effective_max_csa_frames = cfg.max_csa.or(elf_csa_budget_frames);
 
@@ -1481,27 +1721,26 @@ pub fn analyze_elf_with_config(
         .map(|f| f.name.clone())
         .collect();
 
-    // Auto-discover TriCore vector tables (.traptab_tc*, .inttab_tc*, .hvtab_tc*)
-    // and per-core memory pools (USTACK/ISTACK/CSA for CPU0..CPU5).
-    let core_elf_budgets = if is_tricore {
-        extract_tricore_core_budgets(&budget_index)
-    } else {
-        BTreeMap::new()
+    // Auto-discover architecture-specific vector tables and per-core memory budgets.
+    let core_elf_budgets = match arch {
+        ArchProfile::TriCore => extract_tricore_core_budgets(&budget_index),
+        ArchProfile::Rh850 => extract_rh850_core_budgets(&budget_index),
     };
     let discovered_vectors = if has_tricore_vectors {
         discover_tricore_vectors(bytes, &sections, &addr_to_func, &addr_to_exec_sym)
+    } else if has_rh850_vectors {
+        discover_rh850_vectors(bytes, &sections, &addr_to_func)
     } else {
         Vec::new()
     };
 
-    // Determine whether multi-core / split-stack TriCore mode is active.
-    let has_secondary_main = (1u8..=5).any(|c| funcs.contains_key(&format!("rust_main_core{c}")));
-    let has_split_budget_hint = core_elf_budgets.values().any(|b| b.has_split_stack_hint);
-    let is_tricore_multicore_mode = is_tricore
-        && (has_split_budget_hint
-            || has_secondary_main
-            || !cfg.cores.is_empty()
-            || !cfg.isr_cores.is_empty());
+    // Determine whether multi-core mode is active for the target architecture.
+    let has_secondary_main = arch.has_secondary_main(&funcs);
+    let has_per_core_budget_hint = core_elf_budgets.values().any(|b| b.has_split_stack_hint);
+    let is_multicore_mode = has_per_core_budget_hint
+        || has_secondary_main
+        || !cfg.cores.is_empty()
+        || !cfg.isr_cores.is_empty();
 
     // Build effective ISR list (explicit cfg.isrs + cfg.cores[*].isrs + discovered .inttab*).
     struct EffectiveIsr {
@@ -1588,9 +1827,9 @@ pub fn analyze_elf_with_config(
         }
     }
 
-    // Determine active cores and per-core entry roots when in multi-core / split-stack mode.
+    // Determine active cores and per-core entry roots when in multi-core mode.
     let mut active_core_ids: BTreeSet<u8> = BTreeSet::new();
-    if is_tricore_multicore_mode {
+    if is_multicore_mode {
         for (&cid, b) in &core_elf_budgets {
             if b.ustack_budget_bytes.is_some()
                 || b.istack_budget_bytes.is_some()
@@ -1599,14 +1838,15 @@ pub fn analyze_elf_with_config(
                 active_core_ids.insert(cid);
             }
         }
-        if funcs.contains_key("rust_main")
-            || funcs.contains_key("main")
-            || funcs.contains_key("_start")
+        if arch
+            .primary_entry_candidates()
+            .iter()
+            .any(|cand| funcs.contains_key(*cand))
         {
             active_core_ids.insert(0);
         }
-        for c in 1u8..=5 {
-            if funcs.contains_key(&format!("rust_main_core{c}")) {
+        for c in arch.secondary_core_range() {
+            if arch.secondary_main_for_core(c, &funcs).is_some() {
                 active_core_ids.insert(c);
             }
         }
@@ -1625,7 +1865,7 @@ pub fn analyze_elf_with_config(
 
     let mut per_core_entries: BTreeMap<u8, Vec<String>> = BTreeMap::new();
     let mut roots: Vec<String> = Vec::new();
-    if is_tricore_multicore_mode {
+    if is_multicore_mode {
         for &cid in &active_core_ids {
             let mut c_entries = Vec::new();
             if let Some(core_cfg) = cfg.cores.get(&cid)
@@ -1635,18 +1875,16 @@ pub fn analyze_elf_with_config(
             } else if cid == 0 {
                 if !cfg.entries.is_empty() {
                     c_entries.extend(cfg.entries.iter().cloned());
-                } else if funcs.contains_key("rust_main") {
-                    c_entries.push("rust_main".to_string());
-                } else if funcs.contains_key("main") {
-                    c_entries.push("main".to_string());
-                } else if funcs.contains_key("_start") {
-                    c_entries.push("_start".to_string());
+                } else {
+                    for &cand in arch.primary_entry_candidates() {
+                        if funcs.contains_key(cand) {
+                            c_entries.push(cand.to_string());
+                            break;
+                        }
+                    }
                 }
-            } else {
-                let sym = format!("rust_main_core{cid}");
-                if funcs.contains_key(&sym) {
-                    c_entries.push(sym);
-                }
+            } else if let Some(sym) = arch.secondary_main_for_core(cid, &funcs) {
+                c_entries.push(sym);
             }
             for e in &c_entries {
                 if !roots.contains(e) {
@@ -1658,7 +1896,7 @@ pub fn analyze_elf_with_config(
     } else {
         roots = cfg.entries.clone();
         if roots.is_empty() {
-            for cand in ["_start", "main", "rust_main"] {
+            for &cand in arch.single_core_entry_candidates() {
                 if funcs.contains_key(cand) {
                     roots.push(cand.to_string());
                 }
@@ -1667,6 +1905,7 @@ pub fn analyze_elf_with_config(
                 if fi.has_svlcx
                     && !roots.contains(&fi.name)
                     && !effective_isrs.iter().any(|isr| isr.symbol == fi.name)
+                    && !discovered_traps.iter().any(|trap| trap.symbol == fi.name)
                 {
                     roots.push(fi.name.clone());
                 }
@@ -1789,7 +2028,8 @@ pub fn analyze_elf_with_config(
         });
     }
 
-    // Compute per-trap worst case (hardware trap entry saves 1 upper CSA on TriCore).
+    // Compute per-trap worst case (hardware trap entry saves 1 upper CSA on TriCore;
+    // RH850 does not use CSA frames).
     let mut traps = Vec::new();
     for tv in &discovered_traps {
         let res = graph.compute_worst_root_bounded(
@@ -1800,15 +2040,21 @@ pub fn analyze_elf_with_config(
             &rec_ctx,
             &mut scratch,
         )?;
-        let wc_upper = res
-            .upper_csa
-            .checked_add(1)
-            .and_then(|v| v.checked_add(tv.extra_upper_csa))
-            .ok_or_else(|| format!("CSA frame count overflow for trap '{}'", tv.symbol))?;
-        let wc_lower = res
-            .lower_csa
-            .checked_add(tv.extra_lower_csa)
-            .ok_or_else(|| format!("CSA frame count overflow for trap '{}'", tv.symbol))?;
+        let wc_upper = if is_tricore {
+            res.upper_csa
+                .checked_add(1)
+                .and_then(|v| v.checked_add(tv.extra_upper_csa))
+                .ok_or_else(|| format!("CSA frame count overflow for trap '{}'", tv.symbol))?
+        } else {
+            0
+        };
+        let wc_lower = if is_tricore {
+            res.lower_csa
+                .checked_add(tv.extra_lower_csa)
+                .ok_or_else(|| format!("CSA frame count overflow for trap '{}'", tv.symbol))?
+        } else {
+            0
+        };
         let wc = wc_upper
             .checked_add(wc_lower)
             .ok_or_else(|| format!("CSA frame count overflow for trap '{}'", tv.symbol))?;
@@ -1828,12 +2074,12 @@ pub fn analyze_elf_with_config(
         });
     }
 
-    // Assemble per-core reports when in TriCore multi-core / split-stack mode.
+    // Assemble per-core reports when in multi-core mode.
     let mut cores = Vec::new();
     let mut diagnostics = Vec::new();
-    if is_tricore_multicore_mode {
+    if is_multicore_mode {
         let active_vec: Vec<u8> = active_core_ids.iter().copied().collect();
-        let active_names: Vec<String> = active_vec.iter().map(|c| format!("cpu{c}")).collect();
+        let active_names: Vec<String> = active_vec.iter().map(|&c| arch.core_label(c)).collect();
         let has_secondary_inttab = effective_isrs
             .iter()
             .any(|i| matches!(i.discovered_table_core, Some(c) if c > 0));
@@ -1950,15 +2196,16 @@ pub fn analyze_elf_with_config(
                     lvl.worst_isr = isr.symbol.clone();
                 }
             }
+            let core_label = arch.core_label(cid);
             let c_isr_levels: Vec<IsrLevelReport> = c_levels.into_values().collect();
             let worst_isr_stack_bytes = c_isr_levels
                 .iter()
                 .try_fold(0u64, |acc, l| acc.checked_add(l.max_stack_bytes))
-                .ok_or_else(|| format!("ISR stack overflow on cpu{cid}"))?;
+                .ok_or_else(|| format!("ISR stack overflow on {core_label}"))?;
             let worst_isr_csa_frames = c_isr_levels
                 .iter()
                 .try_fold(0u64, |acc, l| acc.checked_add(l.max_csa_frames))
-                .ok_or_else(|| format!("ISR CSA overflow on cpu{cid}"))?;
+                .ok_or_else(|| format!("ISR CSA overflow on {core_label}"))?;
 
             let mut c_trap_names = Vec::new();
             let mut worst_trap_stack_bytes = 0u64;
@@ -1974,15 +2221,21 @@ pub fn analyze_elf_with_config(
 
             let worst_istack_bytes = worst_isr_stack_bytes
                 .checked_add(worst_trap_stack_bytes)
-                .ok_or_else(|| format!("ISTACK usage overflow on cpu{cid}"))?;
+                .ok_or_else(|| format!("ISTACK usage overflow on {core_label}"))?;
             let worst_csa_frames = worst_user_csa_frames
                 .checked_add(worst_isr_csa_frames)
                 .and_then(|v| v.checked_add(worst_trap_csa_frames))
-                .ok_or_else(|| format!("CSA usage overflow on cpu{cid}"))?;
+                .ok_or_else(|| format!("CSA usage overflow on {core_label}"))?;
 
             let elf_b = core_elf_budgets.get(&cid);
             let cfg_b = cfg.cores.get(&cid);
-            let elf_ustack_budget_bytes = elf_b.and_then(|b| b.ustack_budget_bytes);
+            let elf_ustack_budget_bytes = elf_b.and_then(|b| b.ustack_budget_bytes).or_else(|| {
+                if arch.is_rh850() {
+                    elf_stack_budget_bytes
+                } else {
+                    None
+                }
+            });
             let elf_istack_budget_bytes = elf_b.and_then(|b| b.istack_budget_bytes);
             let elf_csa_budget_frames = elf_b.and_then(|b| b.csa_budget_frames);
             let effective_ustack_budget_bytes = cfg_b
@@ -1992,14 +2245,26 @@ pub fn analyze_elf_with_config(
             let effective_istack_budget_bytes = cfg_b
                 .and_then(|c| c.istack_budget_bytes)
                 .or(elf_istack_budget_bytes);
-            let effective_csa_budget_frames = cfg_b
-                .and_then(|c| c.csa_budget_frames)
-                .or(cfg.max_csa)
-                .or(elf_csa_budget_frames);
+            let effective_csa_budget_frames = if is_tricore {
+                cfg_b
+                    .and_then(|c| c.csa_budget_frames)
+                    .or(cfg.max_csa)
+                    .or(elf_csa_budget_frames)
+            } else {
+                None
+            };
+            let unified_stack = !arch.has_split_interrupt_stack_default()
+                && effective_istack_budget_bytes.is_none();
+            if unified_stack {
+                let _ = worst_ustack_bytes
+                    .checked_add(worst_istack_bytes)
+                    .ok_or_else(|| format!("unified stack usage overflow on {core_label}"))?;
+            }
 
             cores.push(CoreReport {
                 core_id: cid,
-                name: format!("cpu{cid}"),
+                name: core_label,
+                unified_stack,
                 entries: c_entries,
                 isrs: c_isr_names,
                 traps: c_trap_names,
@@ -2041,23 +2306,35 @@ pub fn analyze_elf_with_config(
         .iter()
         .try_fold(0u64, |acc, l| acc.checked_add(l.max_csa_frames))
         .ok_or_else(|| "CSA frame count overflow across ISR preemption levels".to_string())?;
-    let system_worst_stack_bytes = max_entry_stack
-        .checked_add(isr_stack_sum)
-        .ok_or_else(|| "system stack usage overflow".to_string())?;
+    let worst_trap_stack_bytes = traps.iter().map(|t| t.worst_stack_bytes).max().unwrap_or(0);
+    let worst_trap_csa_frames = traps.iter().map(|t| t.worst_csa_frames).max().unwrap_or(0);
+    let system_worst_stack_bytes = if !cores.is_empty() && arch.is_rh850() {
+        cores
+            .iter()
+            .map(CoreReport::worst_total_stack_bytes)
+            .max()
+            .unwrap_or(0)
+    } else if !cores.is_empty() {
+        max_entry_stack
+            .checked_add(isr_stack_sum)
+            .ok_or_else(|| "system stack usage overflow".to_string())?
+    } else {
+        max_entry_stack
+            .checked_add(isr_stack_sum)
+            .and_then(|v| v.checked_add(worst_trap_stack_bytes))
+            .ok_or_else(|| "system stack usage overflow".to_string())?
+    };
     let system_worst_csa_frames = if !cores.is_empty() {
         cores.iter().map(|c| c.worst_csa_frames).max().unwrap_or(0)
     } else {
         max_entry_csa
             .checked_add(isr_csa_sum)
+            .and_then(|v| v.checked_add(worst_trap_csa_frames))
             .ok_or_else(|| "system CSA frame count overflow".to_string())?
     };
 
     Ok(AnalysisReport {
-        arch: if is_tricore {
-            "tricore".to_string()
-        } else {
-            "rh850".to_string()
-        },
+        arch: arch.name().to_string(),
         e_machine,
         functions: funcs,
         recursive_sccs,

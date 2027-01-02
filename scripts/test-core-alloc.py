@@ -114,6 +114,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Custom #![no_std] test harness + core/alloc QEMU validation"
     )
+    parser.add_argument(
+        "--prefix",
+        type=Path,
+        default=None,
+        help="Optional installed RustAuto toolchain prefix.",
+    )
     parser.add_argument("--opt-levels", default="0,2,z")
     parser.add_argument("--json", dest="json_out", default=None)
     parser.add_argument(
@@ -134,7 +140,9 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --opt-levels must be non-empty", file=sys.stderr)
         return 2
 
-    rustc_target = cli_util.find_rustc(ROOT_DIR)
+    effective_prefix = cli_util.detect_installed_prefix(SCRIPT_DIR, args.prefix)
+    strict = effective_prefix is not None
+    rustc_target = cli_util.find_rustc(ROOT_DIR, effective_prefix, strict_prefix=strict)
     host_rustc = cli_util.find_host_rustc()
     dwarfdump = cli_util.resolve_dwarfdump()
     cli_util.require_tools(
@@ -147,21 +155,44 @@ def main(argv: list[str] | None = None) -> int:
         root=ROOT_DIR,
     )
 
-    suite_rs = ROOT_DIR / "tests" / "validation" / "val_core_alloc_suite.rs"
-    harness_rs = ROOT_DIR / "tests" / "validation" / "nostd_test_harness.rs"
-    tc_start = ROOT_DIR / "build" / "bsp" / "tricore_start_qemu.o"
-    tc18_start = ROOT_DIR / "build" / "bsp" / "tricore_tc4xx_start_ram.o"
-    rh_start = ROOT_DIR / "build" / "bsp" / "rh850_start.o"
-    for p in (suite_rs, harness_rs, tc_start, tc18_start, rh_start):
-        if not p.is_file():
+    sysroots = {
+        TC162_TARGET: cli_util.find_sysroot(
+            ROOT_DIR, TC162_TARGET, effective_prefix, require_alloc=True, strict_prefix=strict
+        ),
+        TC18_TARGET: cli_util.find_sysroot(
+            ROOT_DIR, TC18_TARGET, effective_prefix, require_alloc=True, strict_prefix=strict
+        ),
+        RH850_TARGET: cli_util.find_sysroot(
+            ROOT_DIR, RH850_TARGET, effective_prefix, require_alloc=True, strict_prefix=strict
+        ),
+    }
+
+    bsp_dir = cli_util.find_bsp_dir(ROOT_DIR, effective_prefix)
+    suite_rs = cli_util.find_validation_file(ROOT_DIR, "val_core_alloc_suite.rs", effective_prefix)
+    harness_rs = cli_util.find_validation_file(ROOT_DIR, "nostd_test_harness.rs", effective_prefix)
+    tc_start = cli_util.find_start_object(
+        ROOT_DIR, sysroots[TC162_TARGET], "tricore_start_qemu.o", effective_prefix
+    )
+    tc18_start = cli_util.find_start_object(
+        ROOT_DIR, sysroots[TC18_TARGET], "tricore_tc4xx_start_ram.o", effective_prefix
+    )
+    rh_start = cli_util.find_start_object(
+        ROOT_DIR, sysroots[RH850_TARGET], "rh850_start.o", effective_prefix
+    )
+    tc162_lds = bsp_dir / "tricore-tc3xx" / "qemu-testboard.x"
+    if effective_prefix is not None and (sysroots[TC18_TARGET] / "start.o").is_file():
+        tc18_lds = (
+            sysroots[TC18_TARGET] / "default.ld"
+            if (sysroots[TC18_TARGET] / "default.ld").is_file()
+            else bsp_dir / "tricore-tc4xx" / "memory.x"
+        )
+    else:
+        tc18_lds = bsp_dir / "tricore-tc4xx" / "ram-hil.x"
+    rh_lds = bsp_dir / "rh850-u2x" / "memory.x"
+    for p in (suite_rs, harness_rs, tc_start, tc18_start, rh_start, tc162_lds, tc18_lds, rh_lds):
+        if p is None or not p.is_file():
             print(f"ERROR: missing required file {p}", file=sys.stderr)
             return 2
-
-    sysroots = {
-        TC162_TARGET: cli_util.find_sysroot(ROOT_DIR, TC162_TARGET, require_alloc=True),
-        TC18_TARGET: cli_util.find_sysroot(ROOT_DIR, TC18_TARGET, require_alloc=True),
-        RH850_TARGET: cli_util.find_sysroot(ROOT_DIR, RH850_TARGET, require_alloc=True),
-    }
     env = os.environ.copy()
     env["RUSTC_BOOTSTRAP"] = "1"
     results: list[CaseResult] = []
@@ -256,7 +287,6 @@ def main(argv: list[str] | None = None) -> int:
             return subprocess.run(cmd, cwd=out.parent, env=env, text=True, capture_output=True, check=False)
 
         # 2. TriCore tc37x QEMU across opt levels (disable default 12K heap since FreeListAlloc owns 12K).
-        tc162_lds = ROOT_DIR / "bsp" / "tricore-tc3xx" / "qemu-testboard.x"
         tc162_link_extra = ["-C", "link-arg=--defsym=__HEAP_SIZE=0"]
         qemu_rh = find_qemu_rh850()
 
@@ -378,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
             sub18.mkdir()
             elf18 = sub18 / "core_alloc_tc18.elf"
             p18 = build_nostd_test(
-                suite_rs, TC18_TARGET, "2", ROOT_DIR / "bsp" / "tricore-tc4xx" / "ram-hil.x", tc18_start, elf18
+                suite_rs, TC18_TARGET, "2", tc18_lds, tc18_start, elf18
             )
             if p18.returncode != 0:
                 return CaseResult("tc18-O2-elf", TC18_TARGET, "O2", False, p18.stderr.strip()[:500])
@@ -398,7 +428,7 @@ def main(argv: list[str] | None = None) -> int:
             subrh.mkdir()
             elfrh = subrh / "core_alloc_rh850.elf"
             prh = build_nostd_test(
-                suite_rs, RH850_TARGET, "2", ROOT_DIR / "bsp" / "rh850-u2x" / "memory.x", rh_start, elfrh
+                suite_rs, RH850_TARGET, "2", rh_lds, rh_start, elfrh
             )
             if prh.returncode != 0:
                 return CaseResult("rh850-O2-elf", RH850_TARGET, "O2", False, prh.stderr.strip()[:500])
